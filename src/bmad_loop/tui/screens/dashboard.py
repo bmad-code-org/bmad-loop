@@ -55,6 +55,7 @@ from ..widgets import (
     StoriesTable,
     TicketsTable,
     agent_label,
+    format_elapsed,
     pause_tag,
     status_cell,
     stopping_tag,
@@ -154,6 +155,9 @@ class _PollContext:
         self.watcher = data.RunWatcher(run_dir)
         self.journal = data.JournalTail(run_dir)
         self.entries: list[dict[str, Any]] = []
+        # every journal entry, folded as read: `entries` keeps only a bounded tail
+        self.clocks = data.StoryClocks()
+        self.journal_restarts = 0  # `journal.restarts` the clocks were folded from
         self.log: data.LogView | None = None
         self.log_task: str | None = None
         # (parked, answerable, fault) of the parked-prompt note the Log pane last
@@ -194,6 +198,7 @@ class _Snapshot:
     tickets_mode: bool = False  # selected run is tickets mode (its loader gave a TicketsBoard)
     tickets: data.TicketsBoard | None = None  # tickets board, when tickets_mode
     new_entries: list[dict[str, Any]] = field(default_factory=list)
+    elapsed: dict[str, float] = field(default_factory=dict)  # task key -> worked seconds
     log_task: str | None = None
     log_reset: bool = False
     log_lines: Text | None = None  # full re-render; None = unchanged this tick
@@ -364,6 +369,7 @@ class DashboardScreen(Screen[None]):
         tasks.add_column("dev", key="dev", width=6)  # room for `×NN ↻M`
         tasks.add_column("review", key="review", width=6)
         tasks.add_column("tokens", key="tokens", width=12)
+        tasks.add_column("time", key="time", width=9)  # `H:MM:SS`, room for 10h+
         tasks.add_column("info", key="info")
         tasks.add_column("raw", key="raw", width=13)
         self.query_one("#runheader", RunHeader).show_empty(self.project)
@@ -925,6 +931,15 @@ class DashboardScreen(Screen[None]):
                 snap.new_entries = ctx.journal.read_new(pin=snap.state)
                 ctx.entries.extend(snap.new_entries)
                 del ctx.entries[:-_MAX_ENTRIES]
+                if ctx.journal.restarts != ctx.journal_restarts:
+                    # the reader went back to the start: fold the re-read rows afresh
+                    ctx.journal_restarts = ctx.journal.restarts
+                    ctx.clocks = data.StoryClocks()
+                ctx.clocks.feed(snap.new_entries)
+                # A run with a live engine counts up to now; any other run's clocks
+                # stop at its last journal entry (UNKNOWN liveness honored as live).
+                live_engine = snap.status in (data.RUNNING, data.UNKNOWN)
+                snap.elapsed = ctx.clocks.elapsed(time.time() if live_engine else None)
                 snap.decision = data.pending_decision(ctx.entries)
                 if snap.decision is not None and ctx.decision_toasted != snap.decision[0]:
                     snap.toast_decision = True
@@ -1055,7 +1070,7 @@ class DashboardScreen(Screen[None]):
         self._apply_board(snap)
         if snap.state is not None:
             live = snap.agent if isinstance(snap.agent, data.ActiveAgent) else None
-            self._apply_tasks(snap.state, live)
+            self._apply_tasks(snap.state, live, snap.elapsed)
         if snap.toast_decision and snap.decision is not None:
             self.notify(
                 snap.decision[1] or snap.decision[0],
@@ -1192,7 +1207,12 @@ class DashboardScreen(Screen[None]):
             # just appeared — bring the cursor to it
             table.move_cursor(row=self._run_rows.index(self.selected_run_id))
 
-    def _apply_tasks(self, state: RunState, agent: data.ActiveAgent | None = None) -> None:
+    def _apply_tasks(
+        self,
+        state: RunState,
+        agent: data.ActiveAgent | None = None,
+        elapsed: dict[str, float] | None = None,
+    ) -> None:
         table = self.query_one("#tasks", DataTable)
         weight = state.cache_read_weight()
         for key, task in state.tasks.items():
@@ -1204,12 +1224,15 @@ class DashboardScreen(Screen[None]):
             tokens = f"{weighted:,}" if has_tokens else "-"
             raw = f"{task.tokens.total:,}" if has_tokens else "-"
             info = task.defer_reason or (task.commit_sha or "")[:12]
+            worked = (elapsed or {}).get(key)
+            clock = format_elapsed(worked) if worked is not None else "-"
             cells = {
                 "phase": str(task.phase),
                 "agent": self._agent_cell(task, key, agent),
                 "dev": _counter_cell(task.attempt, task.dev_usage_relaunches),
                 "review": _counter_cell(task.review_cycle, task.review_usage_relaunches),
                 "tokens": tokens,
+                "time": clock,
                 "info": info,
                 "raw": raw,  # must be last — matches add_column order
             }

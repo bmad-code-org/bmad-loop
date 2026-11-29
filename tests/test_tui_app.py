@@ -833,6 +833,86 @@ async def test_task_table_marks_usage_relaunch_refunds(project_tree):
         assert tasks_table.get_cell("1-2-logout", "review") == "×3 ↻1"
 
 
+def _write_journal(run_dir: Path, rows: list[dict[str, object]]) -> None:
+    with (run_dir / "journal.jsonl").open("a", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+
+
+async def test_task_table_shows_each_story_worked_time(project_tree):
+    """The `time` column sits between `tokens` and `info`: a finished story's
+    clock is frozen at its worked time (the run's pause left out), a story the
+    live engine is working counts up to now, and a task with no start reads `-`."""
+    root = project_tree.project
+    done = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DONE)
+    working = StoryTask(story_key="1-2-logout", epic=1, phase=Phase.DEV_RUNNING)
+    waiting = StoryTask(story_key="1-3-reset", epic=1, phase=Phase.PENDING)
+    run_dir = make_run(
+        root,
+        "20260611-100000-aaaa",
+        alive=True,
+        tasks={"1-1-login": done, "1-2-logout": working, "1-3-reset": waiting},
+    )
+    now = time.time()
+    _write_journal(
+        run_dir,
+        [
+            {"ts": now - 9000, "kind": "story-start", "story_key": "1-1-login"},
+            {"ts": now - 8000, "kind": "run-paused", "story_key": "1-1-login"},
+            {"ts": now - 5000, "kind": "run-resume"},
+            {"ts": now - 4858, "kind": "story-done", "story_key": "1-1-login"},
+            {"ts": now - 3600, "kind": "story-start", "story_key": "1-2-logout"},
+        ],
+    )
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        tasks_table = screen.query_one("#tasks", DataTable)
+        await until(pilot, lambda: screen.selected_run_id == "20260611-100000-aaaa")
+        await until(pilot, lambda: tasks_table.row_count == 3)
+        await until(pilot, lambda: tasks_table.get_cell("1-1-login", "time") != "-")
+        keys = [column.key.value for column in tasks_table.ordered_columns]
+        assert keys[keys.index("tokens") + 1 : keys.index("info")] == ["time"]
+        assert tasks_table.get_cell("1-1-login", "time") == "0:19:02"  # 1000s + 142s
+        assert tasks_table.get_cell("1-2-logout", "time").startswith("1:00:")
+        assert tasks_table.get_cell("1-3-reset", "time") == "-"
+
+
+async def test_task_table_time_refolds_when_the_journal_is_rewritten(project_tree):
+    """A journal that shrinks is re-read from the start; the clocks are folded
+    afresh rather than replaying the re-read rows over the old fold, so a story
+    held by a pause keeps its time.
+
+    ABLATION: drop the `ctx.journal.restarts` reset in `_poll` and the cell reads
+    0:00:00 — the replayed `story-start` lands while the old fold is held."""
+    root = project_tree.project
+    task = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DEV_RUNNING)
+    run_dir = make_run(root, "20260611-100000-aaaa", alive=True, tasks={"1-1-login": task})
+    now = time.time()
+    rows: list[dict[str, object]] = [
+        {"ts": now - 1000, "kind": "story-start", "story_key": "1-1-login"},
+        {"ts": now - 900, "kind": "run-paused", "story_key": "1-1-login"},
+    ]
+    _write_journal(run_dir, [dict(row, pad="x" * 64) for row in rows])
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        tasks_table = screen.query_one("#tasks", DataTable)
+        await until(pilot, lambda: screen.selected_run_id == "20260611-100000-aaaa")
+        await until(pilot, lambda: tasks_table.row_count == 1)
+        await until(pilot, lambda: tasks_table.get_cell("1-1-login", "time") == "0:01:40")
+        (run_dir / "journal.jsonl").write_text("", encoding="utf-8")
+        _write_journal(run_dir, rows)  # the same rows, shorter: the reader restarts
+        ctx = screen._ctx
+        assert ctx is not None
+        await until(pilot, lambda: ctx.journal.restarts == 1)
+        await until(pilot, lambda: ctx.journal_restarts == 1)
+        await pilot.pause(1.5)
+        assert tasks_table.get_cell("1-1-login", "time") == "0:01:40"
+
+
 async def test_zero_weighted_tokens_shows_zero_not_dash(project_tree):
     """With cache_read_weight=0 a cache-read-only task has weighted==0 but nonzero raw.
     The tokens cell must render "0" (a real value), not "-" — which reads as missing
