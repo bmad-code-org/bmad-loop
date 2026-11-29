@@ -148,6 +148,14 @@ def _format_age(seconds: float) -> str:
     return f"{minutes // 60}h{minutes % 60:02d}m"
 
 
+def format_elapsed(seconds: float) -> str:
+    """A task's worked time for the task table's `time` column, as `H:MM:SS`
+    (`0:52:22`, `12:04:05`): whole seconds, so a running clock visibly ticks on
+    every poll. A negative value (a clock stepped backward) reads as `0:00:00`."""
+    whole = max(0, int(seconds))
+    return f"{whole // 3600}:{whole % 3600 // 60:02d}:{whole % 60:02d}"
+
+
 def _format_countdown(seconds: float) -> str:
     """A parked prompt's remaining auto-deny time for the header's
     `· auto-denies in M:SS` text (#855): whole seconds, so it reads like the
