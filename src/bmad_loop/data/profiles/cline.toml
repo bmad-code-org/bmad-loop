@@ -1,0 +1,27 @@
+# Cline CLI, using file-based hooks in .cline/hooks/.
+# init writes the JSON registration shim at config_path and executable scripts
+# for each mapped native event. --yolo would disable Cline's hook forwarding,
+# so unattended runs use --auto-approve true instead.
+name = "cline"
+binary = "cline"
+prompt_template = "{prompt}"
+bypass_args = ["--auto-approve", "true"]
+model_flag = "--model"
+usage_parser = "none"
+skill_tree = ".agents/skills"
+seed_files = [
+  ".cline/hooks/TaskStart.sh",
+  ".cline/hooks/TaskComplete.sh",
+  ".cline/hooks/SessionShutdown.sh",
+  ".cline/hooks/TaskError.sh",
+]
+first_run_note = "run `cline auth` once in this project and choose a provider and model"
+
+[hooks]
+dialect = "cline-file-hooks"
+config_path = ".cline/hooks.json"
+events = { TaskStart = "SessionStart", TaskComplete = "Stop", SessionShutdown = "SessionEnd", TaskError = "StopFailure" }
+
+[user_skills]
+precedence = "unordered"
+roots = ["~/.cline/skills", "~/.agents/skills"]

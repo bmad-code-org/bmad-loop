@@ -1690,6 +1690,30 @@ def test_provision_worktree_lays_down_skills_and_hook(tmp_path):
     assert json.loads(next((wt / "events").glob("*.json")).read_text())["event"] == "Stop"
 
 
+def test_cline_registration_writes_executable_hook_scripts(tmp_path):
+    """Cline discovers hooks as files, so init must lay them down with the relay.
+
+    The scripts map taskId to sessionId and workspace root to cwd, and carry the
+    agent_error message in error_details so StopFailure keeps its reason.
+    """
+    cline = get_profile("cline")
+    assert _register_hooks(tmp_path, cline) == 0
+    hooks = tmp_path / ".cline" / "hooks"
+    scripts = sorted(hooks.glob("*.sh"))
+    assert [p.name for p in scripts] == [
+        "SessionShutdown.sh",
+        "TaskComplete.sh",
+        "TaskError.sh",
+        "TaskStart.sh",
+    ]
+    start = (hooks / "TaskStart.sh").read_text()
+    assert "relay SessionStart" in start
+    assert "sessionId" in start and "cwd" in start
+    error = (hooks / "TaskError.sh").read_text()
+    assert "relay StopFailure" in error and "error_details" in error
+    assert all(path.stat().st_mode & 0o111 for path in scripts)
+
+
 def test_provision_worktree_rewrites_seeded_relative_hook_to_absolute(tmp_path):
     """The main repo's .claude/settings.json carries a $CLAUDE_PROJECT_DIR-relative
     relay command. Seeded into a worktree, that variable resolves to the worktree,
