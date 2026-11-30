@@ -1,0 +1,20 @@
+# Experimental Cline CLI profile for bmad-loop.
+#
+# Cline discovers hooks as executable files in .cline/hooks/, not as a JSON
+# settings file. This profile uses the claude-settings-json dialect only as the
+# registration shape bmad-loop validates; the files in hooks/ are what Cline
+# actually runs. See README.md in this folder before using it.
+name = "cline"
+binary = "cline"
+prompt_template = "{prompt}"
+# Cline disables hooks in yolo mode, so keep act mode for unattended runs.
+bypass_args = ["--auto-approve", "false"]
+model_flag = "--model"
+usage_parser = "none"
+skill_tree = ".agents/skills"
+first_run_note = "run `cline auth` once in this project and choose a provider and model"
+
+[hooks]
+dialect = "claude-settings-json"
+config_path = ".cline/hooks.json"
+events = { TaskStart = "SessionStart", TaskComplete = "Stop", SessionShutdown = "SessionEnd", TaskError = "StopFailure" }

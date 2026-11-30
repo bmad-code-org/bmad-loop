@@ -9,6 +9,7 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Add a verified Cline CLI hook bridge example: an experimental profile, executable hook scripts that relay `TaskStart`, `TaskComplete`, `SessionShutdown`, and `TaskError`, and a setup guide. See `docs/cline-hook-bridge.md`.
 - Add the experimental `tickets` work source for BMAD v7 initiative ticket trees
   (`[stories] source = "tickets"`): dispatch `bmad-build-auto ticket <ref>` in initiative
   build order, verify each plan at `built`, and mark it `done` through `tickets.py mark`
