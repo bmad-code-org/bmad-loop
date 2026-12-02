@@ -115,7 +115,7 @@ Unless the user explicitly asked to skip it (e.g. `skills only` / `--no-tool`), 
 
    > **Note:** `--force-skills` also overwrites `bmad-loop-setup` itself (it ships in the same bundle). That's expected and safe — the freshly laid-down setup skill takes effect on the **next** invocation, and your `_bmad/custom/*.toml` overrides (keyed by skill directory name) are untouched.
 
-4. **Point the user at per-role adapter config.** `--cli` in step 3 only registers _hooks_ for each CLI. Which CLI actually **runs** each stage is governed by `{project-root}/.bmad-loop/policy.toml`, written from a template by `init`. The `[adapter] name` (default `claude`) applies to every stage; optional `[adapter.dev]`, `[adapter.review]`, and `[adapter.triage]` tables override individual stages (each takes its own `name`, `model`, `effort` and `extra_args`). So a mixed setup — e.g. `claude` for dev, `codex` for review — needs both the hooks registered (step 3) **and** the role pointed at that CLI in `policy.toml`:
+4. **Point the user at per-role adapter config.** `--cli` in step 3 only registers _hooks_ for each CLI. Which CLI actually **runs** each stage is governed by `{project-root}/.bmad-loop/policy.toml`, written from a template by `init`. The `[adapter] name` (default `claude`) applies to every stage; optional `[adapter.dev]`, `[adapter.review]`, `[adapter.triage]`, and `[adapter.retro]` tables override individual stages (each takes its own `name`, `model`, `effort` and `extra_args`). So a mixed setup — e.g. `claude` for dev, `codex` for review — needs both the hooks registered (step 3) **and** the role pointed at that CLI in `policy.toml`:
 
    ```toml
    [adapter]
@@ -125,7 +125,7 @@ Unless the user explicitly asked to skip it (e.g. `skills only` / `--no-tool`), 
    name = "codex"         # review runs on codex instead
    ```
 
-   Tell the user where the file is and that any CLI named in `policy.toml` must also have been registered with `--cli` in step 3 (re-run `bmad-loop init --cli <name>` to add one later). If they only use a single CLI, set `[adapter] name` to that CLI (retain the `claude` default only when Claude is selected) — the default is `claude`, so leaving the file untouched selects Claude even when a different CLI was registered.
+   Tell the user where the file is and that any CLI named in `policy.toml` must also have been registered with `--cli` in step 3 (re-run `bmad-loop init --cli <name>` to add one later). If they only use a single CLI, set `[adapter] name` to that CLI (retain the `claude` default only when Claude is selected) — the default is `claude`, so leaving the file untouched selects Claude even when a different CLI was registered. Also check `[adapter.dev]`, `[adapter.review]`, `[adapter.triage]`, and `[adapter.retro]` for a `name` key: each `name` must match the selected CLI, or be removed so the stage inherits `[adapter] name` — otherwise a stage override keeps running on a different CLI even after the global `name` is set.
 
 5. **Preflight** — verify config, sprint-status, git, tmux, and the coding CLI selected in `policy.toml`:
 
