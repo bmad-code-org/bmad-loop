@@ -2022,7 +2022,7 @@ def test_e2e_session_timeout_teardown(
         session_name = f"bmad-loop-{run_id}"
         assert _tmux_has_session(private_tmux_server, session_name)
         windows = _tmux_window_names(private_tmux_server, session_name)
-        assert task_id[-40:] not in windows and len(windows) == 1, windows
+        assert runs.task_window_name(task_id) not in windows and len(windows) == 1, windows
         if shutil.which("pgrep"):
             pg = subprocess.run(["pgrep", "-af", "fake-cli.sh"], capture_output=True, text=True)
             assert not [ln for ln in pg.stdout.splitlines() if str(root) in ln], pg.stdout
@@ -2128,7 +2128,7 @@ def test_e2e_stop_failure_account_error_pauses_uncharged(
         # the agent window is gone; the paused run keeps only its root shell window
         session_name = f"bmad-loop-{run_id}"
         windows = _tmux_window_names(private_tmux_server, session_name)
-        assert end["task_id"][-40:] not in windows and len(windows) == 1, windows
+        assert runs.task_window_name(end["task_id"]) not in windows and len(windows) == 1, windows
     finally:
         # The paused run left its session for a resume that never comes.
         if run_id is not None:

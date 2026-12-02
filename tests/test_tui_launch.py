@@ -2582,7 +2582,7 @@ def _open_session(project: Path, task_id: str | None, *, ended: bool = False) ->
         Journal(run_dir).append("session-end", task_id=task_id)
 
 
-_LONG_TASK = "story-" + "x" * 60  # the window name keeps the id's last 40 chars
+_LONG_TASK = "story-" + "x" * 60  # its window name is runs.task_window_name's last-40 slice
 
 
 @pytest.mark.parametrize(
@@ -2591,7 +2591,20 @@ _LONG_TASK = "story-" + "x" * 60  # the window name keeps the id's last 40 chars
         # the open session's window, even with an operator's window listed after it
         ("dev-1", False, [("@1", "shell"), ("@5", "dev-1"), ("@9", "zsh")], ["@5"]),
         # a long task id is matched on the truncated name the adapter gave it
-        (_LONG_TASK, False, [("@1", "shell"), ("@5", _LONG_TASK[-40:]), ("@9", "zsh")], ["@5"]),
+        (
+            _LONG_TASK,
+            False,
+            [("@1", "shell"), ("@5", runs.task_window_name(_LONG_TASK)), ("@9", "zsh")],
+            ["@5"],
+        ),
+        # the adapter strips a dash-leading slice, so the attach must look up the
+        # same name; the literal is the name the window really gets
+        (
+            "3-2-aaaaaa-a-bbbbbbbbb-c-dd-eeeeeee-ff-ggggggg-dev-1",
+            False,
+            [("@1", "shell"), ("@5", "bbbbbbbbb-c-dd-eeeeeee-ff-ggggggg-dev-1"), ("@9", "zsh")],
+            ["@5"],
+        ),
         # psmux's qualified id is replayed verbatim, never re-composed
         (
             "dev-1",
@@ -2612,6 +2625,7 @@ _LONG_TASK = "story-" + "x" * 60  # the window name keeps the id's last 40 chars
     ids=[
         "open-task-window",
         "truncated-name",
+        "dash-stripped-name",
         "psmux-qualified",
         "renamed-window",
         "session-ended",
