@@ -2244,6 +2244,7 @@ def test_default_profile_declares_no_extra_trees_and_no_user_skills(tmp_path):
 
 _PACKAGED_USER_SKILLS = {
     "claude": UserSkillsSpec("user", (UserSkillRoot("~/.claude/skills", ("CLAUDE_CONFIG_DIR",)),)),
+    "codebuddy": UserSkillsSpec("project", (UserSkillRoot("~/.codebuddy/skills"),)),
     "codex": UserSkillsSpec(
         "unordered",
         (UserSkillRoot("~/.agents/skills"), UserSkillRoot("~/.codex/skills", ("CODEX_HOME",))),

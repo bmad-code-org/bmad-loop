@@ -168,6 +168,7 @@ environment variables that make the CLI skip one:
 | CLI           | Precedence  | User roots, in the order the CLI reads them                                                                 |
 | ------------- | ----------- | ----------------------------------------------------------------------------------------------------------- |
 | claude        | `user`      | `~/.claude/skills` (skipped when `CLAUDE_CONFIG_DIR` is set)                                                |
+| codebuddy     | `project`   | `~/.codebuddy/skills`                                                                                       |
 | codex         | `unordered` | `~/.agents/skills`; `~/.codex/skills` (skipped when `CODEX_HOME` is set)                                    |
 | gemini        | `project`   | `~/.agents/skills`; `~/.gemini/skills` (both skipped when `GEMINI_CLI_HOME` is set)                         |
 | copilot       | `project`   | `~/.copilot/skills`; `~/.agents/skills` (both skipped when `COPILOT_HOME` is set)                           |
@@ -323,7 +324,7 @@ time or retro the epic before its runs are deleted.
 
 ## Choosing which CLIs to drive
 
-The supported adapters are `claude` (the default), `codex`, `gemini`, `copilot`,
+The supported adapters are `claude` (the default), `codebuddy`, `codex`, `gemini`, `copilot`,
 `antigravity` (Google's `agy`, experimental — worktree isolation needs the project root trusted; see [First-run notes](#first-run-notes)), and `opencode`
 (OpenCode 1.x ≥ 1.18 or 2.x ≥ 2.0.21 over HTTP/SSE, profile `opencode-http` — no tmux
 window; needs the `bmad-loop[opencode]` extra and `model` set as `provider/model`). You can pick more
@@ -431,7 +432,7 @@ bmad-loop init --project <project-root> --cli claude --cli codex --cli gemini
 
 Run with no `--cli` and `init` registers hooks for every CLI the `policy.toml` references,
 so a dual-client setup that's already configured in policy needs no extra flags. Names must
-be exactly `claude`, `codex`, `gemini`, `copilot`, `antigravity`, or `opencode-http` (alias
+be exactly `claude`, `codebuddy`, `codex`, `gemini`, `copilot`, `antigravity`, or `opencode-http` (alias
 `opencode`) — `init` errors on an unknown profile and lists the valid ones. A hookless
 profile like `opencode-http` installs its skills but registers no hooks (it signals over
 HTTP/SSE).
@@ -577,8 +578,8 @@ By default, Codex attaches to a shared background app-server daemon, which may h
 
 ### Skill location
 
-`claude` reads skills from `.claude/skills/`; `codex`, `gemini`, `copilot`, and `antigravity`
-read from `.agents/skills/`; opencode reads both. For skills installed in your home folder,
+`claude` reads skills from `.claude/skills/`; `codebuddy` reads from `.codebuddy/skills/`;
+`codex`, `gemini`, `copilot`, and `antigravity` read from `.agents/skills/`; opencode reads both. For skills installed in your home folder,
 see [Project skills and user-level skill roots](#project-skills-and-user-level-skill-roots).
 `init` installs the bundled `bmad-loop-*` skills into the right tree
 for each CLI you pass via `--cli`, so selecting any of the `.agents/skills/` CLIs populates it automatically. It skips skill
@@ -665,8 +666,9 @@ rm -rf "${BMAD_LOOP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/bmad-loop}"
 the standard BMAD skills alone**; install never touched them.
 
 ```bash
-# claude reads from .claude/skills/ ; codex/gemini read from .agents/skills/
+# claude reads from .claude/skills/ ; codebuddy from .codebuddy/skills/ ; codex/gemini from .agents/skills/
 rm -rf .claude/skills/bmad-loop-{dev,review,resolve,sweep,setup}
+rm -rf .codebuddy/skills/bmad-loop-{dev,review,resolve,sweep,setup}
 rm -rf .agents/skills/bmad-loop-{dev,review,resolve,sweep,setup}
 ```
 
