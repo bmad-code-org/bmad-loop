@@ -349,8 +349,9 @@ name = "codex"         # the review pass runs on codex instead
 ```
 
 Any CLI named in `policy.toml` must also have been registered with `--cli`. To add one later,
-re-run `bmad-loop init --cli <name>`. If you only use a single CLI, leave `policy.toml`
-untouched — the default is correct.
+re-run `bmad-loop init --cli <name>`. If you only use a single CLI, set `[adapter] name` to that
+CLI in `policy.toml` — the default is `claude`, so leaving it untouched selects Claude even when
+you registered a different CLI.
 
 ## Installing the tool and TUI
 
@@ -686,6 +687,7 @@ path ends in `.bmad-loop/bmad_loop_hook.py` and whose event argument matches
 that hook event):
 
 - **claude** — `.claude/settings.json`
+- **codebuddy** — `.codebuddy/settings.json`
 - **codex** — `.codex/hooks.json`
 - **gemini** — `.gemini/settings.json`
 - **copilot** — `.github/copilot/settings.json`

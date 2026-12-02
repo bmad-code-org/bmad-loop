@@ -133,7 +133,7 @@ Unless the user explicitly asked to skip it (e.g. `skills only` / `--no-tool`), 
    name = "codex"         # review runs on codex instead
    ```
 
-   Tell the user where the file is and that any CLI named in `policy.toml` must also have been registered with `--cli` in step 3 (re-run `bmad-loop init --cli <name>` to add one later). Leave `policy.toml` untouched if they only use a single CLI — the default is correct.
+   Tell the user where the file is and that any CLI named in `policy.toml` must also have been registered with `--cli` in step 3 (re-run `bmad-loop init --cli <name>` to add one later). If they only use a single CLI, set `[adapter] name` to that CLI (retain the `claude` default only when Claude is selected) — the default is `claude`, so leaving the file untouched selects Claude even when a different CLI was registered.
 
 ## Confirm
 
