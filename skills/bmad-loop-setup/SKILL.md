@@ -17,7 +17,7 @@ So this skill's job is the part the installer structurally **cannot** do:
 
 1. Install **or upgrade** the orchestrator tool (the installer copies skill directories only — it cannot carry a Python package).
 2. Run `bmad-loop init` to register the per-CLI hooks, lay down the bundled skills, and write `.bmad-loop/policy.toml` + gitignore entries.
-3. Preflight with `bmad-loop validate` and point the user at per-role adapter config.
+3. Point the user at per-role adapter config, then preflight with `bmad-loop validate`.
 
 It also refreshes one file — `_bmad/bmad-loop/module-help.csv` — so the module's help entries are present even on a project that installed the tool directly rather than through the BMAD installer. Nothing else under `_bmad/` is written or deleted.
 
@@ -115,15 +115,7 @@ Unless the user explicitly asked to skip it (e.g. `skills only` / `--no-tool`), 
 
    > **Note:** `--force-skills` also overwrites `bmad-loop-setup` itself (it ships in the same bundle). That's expected and safe — the freshly laid-down setup skill takes effect on the **next** invocation, and your `_bmad/custom/*.toml` overrides (keyed by skill directory name) are untouched.
 
-4. **Preflight** — verify config, sprint-status, git, tmux, and the coding CLI:
-
-   ```bash
-   bmad-loop validate --project "{project-root}"
-   ```
-
-   `validate` exits non-zero when the project isn't fully ready (e.g. no `sprint-status.yaml` yet, or `bmad-sprint-planning` hasn't run). On a fresh project that is **expected** — report its findings to the user as a readiness checklist, not as an install failure.
-
-5. **Point the user at per-role adapter config.** `--cli` in step 3 only registers _hooks_ for each CLI. Which CLI actually **runs** each stage is governed by `{project-root}/.bmad-loop/policy.toml`, written from a template by `init`. The `[adapter] name` (default `claude`) applies to every stage; optional `[adapter.dev]`, `[adapter.review]`, and `[adapter.triage]` tables override individual stages (each takes its own `name`, `model`, `effort` and `extra_args`). So a mixed setup — e.g. `claude` for dev, `codex` for review — needs both the hooks registered (step 3) **and** the role pointed at that CLI in `policy.toml`:
+4. **Point the user at per-role adapter config.** `--cli` in step 3 only registers _hooks_ for each CLI. Which CLI actually **runs** each stage is governed by `{project-root}/.bmad-loop/policy.toml`, written from a template by `init`. The `[adapter] name` (default `claude`) applies to every stage; optional `[adapter.dev]`, `[adapter.review]`, and `[adapter.triage]` tables override individual stages (each takes its own `name`, `model`, `effort` and `extra_args`). So a mixed setup — e.g. `claude` for dev, `codex` for review — needs both the hooks registered (step 3) **and** the role pointed at that CLI in `policy.toml`:
 
    ```toml
    [adapter]
@@ -134,6 +126,14 @@ Unless the user explicitly asked to skip it (e.g. `skills only` / `--no-tool`), 
    ```
 
    Tell the user where the file is and that any CLI named in `policy.toml` must also have been registered with `--cli` in step 3 (re-run `bmad-loop init --cli <name>` to add one later). If they only use a single CLI, set `[adapter] name` to that CLI (retain the `claude` default only when Claude is selected) — the default is `claude`, so leaving the file untouched selects Claude even when a different CLI was registered.
+
+5. **Preflight** — verify config, sprint-status, git, tmux, and the coding CLI selected in `policy.toml`:
+
+   ```bash
+   bmad-loop validate --project "{project-root}"
+   ```
+
+   Run this **after** the policy above is set — `validate` reads `policy.toml` and checks only the CLI(s) each role selects, so the preflight reports on the CLI the final policy actually uses. `validate` exits non-zero when the project isn't fully ready (e.g. no `sprint-status.yaml` yet, or `bmad-sprint-planning` hasn't run). On a fresh project that is **expected** — report its findings to the user as a readiness checklist, not as an install failure.
 
 ## Confirm
 
