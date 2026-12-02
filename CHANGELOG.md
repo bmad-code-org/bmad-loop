@@ -9,6 +9,13 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Add a `codebuddy` CLI profile for Tencent's Claude-Code-compatible CodeBuddy Code
+  (finalized against 2.188.1). It reuses the `claude-settings-json` hook dialect and
+  `claude-jsonl` transcript parser (token counts; model ids stay untracked because
+  CodeBuddy writes them to `providerData.model`, not `message.model`), reads hooks
+  from `.codebuddy/settings.json` and skills from `.codebuddy/skills`, and seeds no
+  pane patterns (no real outage was captured for this CLI). Verified with
+  `bmad-loop probe-adapter codebuddy --probe`.
 - Add the experimental `tickets` work source for BMAD v7 initiative ticket trees
   (`[stories] source = "tickets"`): dispatch `bmad-build-auto ticket <ref>` in initiative
   build order, verify each plan at `built`, and mark it `done` through `tickets.py mark`

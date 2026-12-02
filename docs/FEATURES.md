@@ -336,9 +336,10 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 ### Multi-CLI profiles
 
 - **Stability:** stable
-- **Description:** bmad-loop can drive several coding CLIs: claude, codex, gemini, copilot, antigravity and opencode. What differs between them lives in declarative TOML profiles, so adding a CLI that reuses an existing hook dialect needs a profile file, not Python. Antigravity is experimental.
+- **Description:** bmad-loop can drive several coding CLIs: claude, codebuddy, codex, gemini, copilot, antigravity and opencode. What differs between them lives in declarative TOML profiles, so adding a CLI that reuses an existing hook dialect needs a profile file, not Python. Antigravity is experimental.
 - **Properties:**
-  - Bundled profiles: claude, codex, gemini, copilot, antigravity and opencode-http. The names `opencode` and `claude-code-tmux` resolve as aliases.
+  - Bundled profiles: claude, codebuddy, codex, gemini, copilot, antigravity and opencode-http. The names `opencode` and `claude-code-tmux` resolve as aliases.
+  - codebuddy (Tencent's Claude-Code-compatible CLI) reuses the `claude-settings-json` hook dialect and `claude-jsonl` transcript parser; its hook config lives in `.codebuddy/settings.json` and skills in `.codebuddy/skills`. Finalized against 2.188.1.
   - A `.bmad-loop/profiles/*.toml` file whose `name` matches a bundled profile overrides it; a new `name` adds a CLI. Project files win over packaged and entry-point profiles.
   - opencode runs as a headless `opencode serve` over HTTP/SSE. It needs no tmux window and registers no hooks. It speaks the OpenCode 1.x and 2.x server APIs; `validate` reports an unsupported version as `adapter.opencode-version`.
   - codex runs with `--no-daemon` (Codex ≥ 0.156), so tools and hooks see the session's `BMAD_LOOP_*` environment; `validate` reports an older Codex or a profile that drops the flag as `adapter.codex-version`.
@@ -499,7 +500,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** Each session's journal records the models its CLI actually ran on, read from the transcript or usage file the CLI wrote, beside the configured model `session-start` records.
 - **Properties:**
   - A `session-end` entry carries `models` (distinct ids, first-seen, main session first, subagent and fallback models included), or `models_unresolved: true` when a tracked CLI's usage names none; neither key appears for a CLI with no model source.
-  - Claude, Codex, Gemini, Copilot and OpenCode are tracked; antigravity is not. On OpenCode 1.x, `models` lacks a subagent's model unless the session itself also ran it.
+  - Claude, Codex, Gemini, Copilot and OpenCode are tracked; antigravity has no model source. CodeBuddy uses the `claude-jsonl` parser but stores model ids at `providerData.model` (not `message.model`), so a CodeBuddy session with usage records `models_unresolved: true`. On OpenCode 1.x, `models` lacks a subagent's model unless the session itself also ran it.
   - The configured `model` fields (`session-start`, the session record, `adapters_used.<role>.model`) are never overwritten by an observed one.
   - `status --json` reports a role's observed models as `adapters_used.<role>.models_used`, only when some were observed.
   - A tracked session's `session-end` entry carries `tokens_by_model`, its usage split per model (summing to the session's usage, with `<unattributed>` for usage the CLI's file does not tie to a model); `status --json` sums it per task as `tokens_by_model`. Neither appears when no split was read.

@@ -11766,7 +11766,7 @@ def main(argv: list[str] | None = None) -> int:
         "--cli",
         action="append",
         metavar="PROFILE",
-        help="CLI profile(s) to register hooks for (claude | codex | gemini | copilot | "
+        help="CLI profile(s) to register hooks for (claude | codebuddy | codex | gemini | copilot | "
         "antigravity | opencode-http (alias: opencode) | custom; "
         "repeatable; default: profiles referenced by .bmad-loop/policy.toml, or claude)",
     )
@@ -11863,7 +11863,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     probe_p.add_argument(
         "cli",
-        help="CLI profile name (claude | codex | gemini | copilot | antigravity | custom; "
+        help="CLI profile name (claude | codebuddy | codex | gemini | copilot | antigravity | custom; "
         "opencode-http is HTTP-driven — nothing to probe)",
     )
     probe_p.add_argument(

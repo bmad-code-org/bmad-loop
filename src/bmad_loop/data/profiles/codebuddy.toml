@@ -1,0 +1,57 @@
+# CodeBuddy Code (Tencent), a Claude-Code-compatible CLI. Finalized against
+# 2.188.1 with `bmad-loop probe-adapter codebuddy` (zero-launch scan + live
+# `--probe`): it accepts the claude-settings-json hook dialect, writes its hook
+# config to .codebuddy/settings.json, and its transcripts are the same
+# ~/.codebuddy/projects/<munged-cwd>/<session-id>.jsonl shape the claude-jsonl
+# parser reads (message.usage.input_tokens/output_tokens, verified by parsing a
+# real 638-line transcript: 11309104 input / 204682 output tokens).
+#
+# The bmad-loop-relevant flags are byte-for-byte Claude Code's: --session-id,
+# --permission-mode bypassPermissions, --model and --resume-create-missing. The
+# live probe confirmed the claude-settings-json dialect is accepted and that
+# hook payloads carry `transcript_path`, `cwd`, `notification_type` and
+# `hook_event_name`.
+name = "codebuddy"
+binary = "codebuddy"
+prompt_template = "{prompt}"
+bypass_args = ["--permission-mode", "bypassPermissions"]
+model_flag = "--model"
+# No session_id_flag: CodeBuddy accepts --session-id and its SDK hook payload
+# builder emits a session_id field — the live probe captured SessionStart and
+# Stop payloads, both carrying session_id:str. The probe did not pass a
+# caller-chosen id, so that such an id is reported back remains unconfirmed;
+# attribution uses the first-start heuristic, as it does for every CLI except
+# claude.
+usage_parser = "claude-jsonl"
+# Token counts parse from message.usage, but model ids are NOT tracked: they
+# live at providerData.model, not the message.model the claude-jsonl parser
+# reads. Models stay untracked (as with antigravity) until a dedicated parser
+# is added; do not claim otherwise in docs.
+first_run_note = "run `codebuddy` once in the project to accept workspace trust and hooks approval"
+skill_tree = ".codebuddy/skills"
+seed_files = [".codebuddy/settings.json", ".codebuddy/settings.local.json"]
+
+# No pane patterns are seeded: the env-fault/usage/parked strings are only
+# trustworthy when captured from a real outage on this CLI, and the probe turn
+# produced no such line. An unseeded pattern that fires on a healthy session
+# pauses the whole run, which is worse than the fault it is meant to catch.
+# No test names codebuddy explicitly: UNSEEDED_PROFILES in
+# tests/test_env_fault_patterns.py covers only the four CLIs whose patterns were
+# drafted then withdrawn. These fields sit at the TOML defaults.
+
+
+[hooks]
+dialect = "claude-settings-json"
+config_path = ".codebuddy/settings.json"
+# StopFailure is NOT registered: no real failure payload has been captured on
+# this CLI, so its error-value→action map would be unverified (the probe's
+# healthy turn produced no failure). tests/test_profile.py pins that only
+# claude registers it.
+events = { SessionStart = "SessionStart", Stop = "Stop", SessionEnd = "SessionEnd", PreCompact = "PreCompact", Notification = "Notification" }
+
+# The home-relative skill folder CodeBuddy loads on its own (~/.codebuddy/skills,
+# confirmed in the 2.188.1 bundle). Workspace skills at .codebuddy/skills beat it
+# on a name clash. Source: CodeBuddy Code skills docs, checked 2026-12-02.
+[user_skills]
+precedence = "project"
+roots = [{ path = "~/.codebuddy/skills" }]
