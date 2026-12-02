@@ -1135,8 +1135,8 @@ def test_a_launch_leaves_the_record_to_its_child(fake_run, tmp_path: Path):
 
 
 def test_an_uncaptured_window_id_leaves_the_record_alone(monkeypatch, tmp_path: Path):
-    # No id came back, which says nothing about whether the child will drive:
-    # the record may name a live owner, so the launcher leaves it in place.
+    # A new-window that exits 0 but answers no id created no window: the launch
+    # fails loud, and the record, which may name a live owner, stays in place.
     _make_run(tmp_path)
     record = _write_record(tmp_path, "RID", "@3")
 
@@ -1147,7 +1147,8 @@ def test_an_uncaptured_window_id_leaves_the_record_alone(monkeypatch, tmp_path: 
 
     monkeypatch.setattr(tmux_base.subprocess, "run", fake)
     monkeypatch.setattr(tmux_base.shutil, "which", lambda name: f"/usr/bin/{name}")
-    assert launch.start_resolve_detached(tmp_path, "RID") is None
+    with pytest.raises(launch.LaunchError, match="new-window failed: .*printed no window id"):
+        launch.start_resolve_detached(tmp_path, "RID")
     assert record.read_text(encoding="utf-8") == "@3"
 
 

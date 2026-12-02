@@ -65,6 +65,7 @@ from bmad_loop.adapters.base import (
     SessionSpec,
 )
 from bmad_loop.adapters.mock import MockAdapter
+from bmad_loop.adapters.tmux_base import TmuxError
 from bmad_loop.engine import (
     _UNREADABLE_LEDGER_DIGEST,
     Engine,
@@ -2403,6 +2404,35 @@ def test_adapter_crash_journals_aborted_session_end(project, monkeypatch):
     # null weighted here would imply a read that came back empty.
     assert "tokens" not in ends[0]
     assert "tokens_weighted" not in ends[0]
+
+
+def test_window_launch_failure_crashes_the_run_instead_of_a_no_work_pause(project, monkeypatch):
+    """A multiplexer that exits 0 without creating the session's window raises
+    TmuxError from start_session (#1061), where a real adapter's new_window
+    sits, outside adapter.run's try. The run crashes loud and resumable: an
+    aborted session-end names the error, run-crash records it, and nothing
+    pauses as "no work produced", the misdiagnosis an empty window id caused.
+    tests/test_generic_tmux.py pins that the real backend's raise reaches
+    here through GenericTmuxAdapter.run."""
+    monkeypatch.setattr("bmad_loop.engine.kill_session", lambda rid: None)
+    write_sprint(project, {"epic-1": "backlog", "1-1-a": "ready-for-dev"})
+    engine, adapter = make_engine(project, [])
+
+    def no_window(_spec):
+        raise TmuxError("tmux new-window -n '-a' in session 's' exited 0 but printed no window id")
+
+    monkeypatch.setattr(adapter, "start_session", no_window)
+
+    summary = engine.run()
+
+    assert summary.crashed
+    entries = engine.journal.entries()
+    crashes = [e for e in entries if e["kind"] == "run-crash"]
+    assert [c["error"] for c in crashes] == ["TmuxError"]
+    ends = [e for e in entries if e["kind"] == "session-end"]
+    assert [(e["status"], e["error"]) for e in ends] == [("aborted", "TmuxError")]
+    assert not [e for e in entries if e["kind"] == "run-paused"]
+    assert not engine.state.paused_reason
 
 
 def test_timeout_session_end_carries_fire_forensics(project):

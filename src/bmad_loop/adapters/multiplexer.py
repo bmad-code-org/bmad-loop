@@ -259,6 +259,8 @@ class TerminalMultiplexer(ABC):
     ) -> str:
         """Create a window running ``command`` (with ``env`` layered on) in
         ``session``, rooted at ``cwd``. Returns the backend-native window id.
+        Never returns an empty id: a backend that reports success without
+        naming a window raises :class:`MultiplexerError`.
 
         That id is **opaque to core**: it is replayed verbatim as the ``-t``
         target of :meth:`pipe_pane`, :meth:`send_text`, :meth:`kill_window` and
@@ -282,6 +284,8 @@ class TerminalMultiplexer(ABC):
         the exit status stays inspectable instead of the window closing the moment
         the process exits — and finally returns an attached client to its origin
         (keyed by the per-window ``return_opt``). Returns the native window id.
+        Never returns an empty id: a backend that reports success without
+        naming a window raises :class:`MultiplexerError`.
 
         On reaching the park the window prints :data:`PARKED_BANNER` as its last
         line, readable through :meth:`capture_pane`; that is what lets the
