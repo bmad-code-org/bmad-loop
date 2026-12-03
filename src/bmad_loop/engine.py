@@ -3281,6 +3281,8 @@ class Engine:
                 wf_extras["usage_limit_class"] = result.usage_limit_class
             if result.quota_wait_s > 0:
                 wf_extras["quota_wait_s"] = round(result.quota_wait_s, 1)
+            if result.parked_wait_s > 0:
+                wf_extras["parked_wait_s"] = round(result.parked_wait_s, 1)
             self.journal.append(
                 "workflow-end",
                 plugin=lp.name,
@@ -9429,6 +9431,10 @@ class Engine:
         # sat behind a usage-window reset with its timeout frozen.
         if result.quota_wait_s > 0:
             extras["quota_wait_s"] = round(result.quota_wait_s, 1)
+        # parked human prompt (#855): present-only — the seconds the session sat
+        # parked on a permission prompt (session-parked to session-unparked).
+        if result.parked_wait_s > 0:
+            extras["parked_wait_s"] = round(result.parked_wait_s, 1)
         # empty read-back diagnosis (#780): same present-only convention. The
         # last resultless-stop verdict lands here because nothing reads the
         # crumb file, so a spec nested out of the read-back's reach timed out

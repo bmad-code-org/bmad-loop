@@ -1166,6 +1166,9 @@ JOURNAL_BENIGN_FIELDS = frozenset(
         # `session-end` / `workflow-end` (DW-396): the seconds the session sat in a
         # usage-limit quota wait with its timeout frozen — a measured float.
         "quota_wait_s",
+        # `session-end` / `workflow-end` (#855): the seconds the session sat parked
+        # on a human prompt (session-parked to session-unparked) — a measured float.
+        "parked_wait_s",
         # `session-end` / `workflow-end` (#610): the usage limit's reset parsed
         # from the same pane line — ISO-8601, or the raw clause text.
         "usage_limit_resets",
@@ -1375,6 +1378,7 @@ JOURNAL_SPLAT_FIELDS = {
             "parked_evidence",
             "usage_limited",
             "quota_wait_s",
+            "parked_wait_s",
             "usage_limit_resets",
             "usage_limit_class",
             "models",

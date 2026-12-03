@@ -298,12 +298,30 @@ class _ParkedNotice:
     heartbeat sample then adopts one); a heartbeat sample that differs from it
     is the CLI working again. `retry_subtype` is set when the latch's capture
     painted no auto-deny countdown: the next tick parses once more and, on a
-    hit, journals `session-parked` again with `auto_deny_at`."""
+    hit, journals `session-parked` again with `auto_deny_at`.
+
+    `opened_mono` / `opened_wall` are the open notice's start on each clock,
+    stamped when it opens and never by a re-emit (a repeat PermissionPrompt
+    latch, the auto-deny retry). An open notice's length is the LONGER of the
+    two elapsed spans, as `_QuotaWait`'s. `closed_s` sums the notices that
+    already closed; `total_s` is what `wait_for_completion` stamps onto
+    `SessionResult.parked_wait_s`."""
 
     open: bool = False
     baseline: tuple[int, int] | None = None
     retry_subtype: str | None = None
     retry_due: bool = False
+    opened_mono: float = 0.0
+    opened_wall: float = 0.0
+    closed_s: float = 0.0
+
+    def open_s(self) -> float:
+        if not self.open:
+            return 0.0
+        return max(time.monotonic() - self.opened_mono, time.time() - self.opened_wall, 0.0)
+
+    def total_s(self) -> float:
+        return self.closed_s + self.open_s()
 
 
 def _local_now() -> datetime:
@@ -1548,7 +1566,8 @@ class GenericAdapter(_ResultFileMixin, EnvFaultMixin, CodingCLIAdapter):
         window death, a hard stop, the cap) is closed here, so every
         `quota-wait-started` gets its `quota-wait-ended`. A parked notice still
         open at the exit gets its `session-unparked` (`how="ended"`) the same
-        way (#855). An uncleared Claude Code StopFailure's error is stamped onto
+        way (#855), and the parked notices' total rides out as `parked_wait_s`,
+        an open one counted up to the exit. An uncleared Claude Code StopFailure's error is stamped onto
         the result's `stop_failure` (#865)."""
         quota = _QuotaWait()
         notice = _ParkedNotice()
@@ -1570,6 +1589,8 @@ class GenericAdapter(_ResultFileMixin, EnvFaultMixin, CodingCLIAdapter):
             self._note_session_unparked(handle, notice, "ended")
         if quota.closed_s > 0:
             result = dataclasses.replace(result, quota_wait_s=round(quota.closed_s, 3))
+        if notice.closed_s > 0:
+            result = dataclasses.replace(result, parked_wait_s=round(notice.closed_s, 3))
         if self._hook_channel_silent(result):
             result = dataclasses.replace(result, hook_channel_silent=True)
         return result
@@ -3887,7 +3908,11 @@ class GenericAdapter(_ResultFileMixin, EnvFaultMixin, CodingCLIAdapter):
         """Open (or re-emit) the notice for a PermissionPrompt latch: a fresh
         transcript stat as the activity baseline (the heartbeat's key may be
         30 s old), then one pane capture for the auto-deny countdown. No
-        countdown on screen yet arms a single retry on the next tick."""
+        countdown on screen yet arms a single retry on the next tick. Only the
+        first open stamps the notice's start: a re-emit keeps it."""
+        if not notice.open:
+            notice.opened_mono = time.monotonic()
+            notice.opened_wall = time.time()
         notice.open = True
         notice.baseline = (
             self._transcript_activity_key(transcript_path) if transcript_path else None
@@ -3930,7 +3955,9 @@ class GenericAdapter(_ResultFileMixin, EnvFaultMixin, CodingCLIAdapter):
         self, handle: SessionHandle, notice: _ParkedNotice, how: str
     ) -> None:
         """Close the open notice: `session-unparked` (`how` = `stop` |
-        `activity` | `ended`), once per open notice."""
+        `activity` | `ended`), once per open notice. Its length accrues into
+        `closed_s`."""
+        notice.closed_s += notice.open_s()
         notice.open = False
         notice.baseline = None
         notice.retry_due = False
@@ -5507,6 +5534,7 @@ class _DevSynthesisMixin(_ResultFileMixin):
             budget_weighted=result.budget_weighted,
             stop_seen=result.stop_seen,
             quota_wait_s=result.quota_wait_s,
+            parked_wait_s=result.parked_wait_s,
         )
 
 

@@ -16715,6 +16715,27 @@ def test_session_end_carries_quota_wait_s_only_when_positive(project):
     assert "quota_wait_s" not in plain_end
 
 
+def test_session_end_journals_parked_wait_s_present_only(project):
+    """#855: `session-end` carries the seconds the session sat parked on a human
+    prompt only when it parked at all (present-only), beside `quota_wait_s`. The
+    stall is retried, so one run journals the session that parked and then its
+    retry, which never did.
+    ABLATION: drop the `parked_wait_s` extras line from `_session_end_extras` and
+    the first assertion fails; write it unconditionally and the second does."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [
+            SessionResult(status="stalled", parked_wait_s=95.04),
+            SessionResult(status="stalled"),
+        ],
+    )
+    engine.run()
+    ends = {e["task_id"]: e for e in engine.journal.entries() if e["kind"] == "session-end"}
+    assert ends["1-1-a-dev-1"]["parked_wait_s"] == 95.0
+    assert "parked_wait_s" not in ends["1-1-a-dev-2"]
+
+
 def test_session_end_carries_usage_limit_resets_only_when_set(project):
     """#610: the usage limit's parsed reset rides `session-end` present-only and
     names itself in the pause reason; so does the list it matched (DW-591).

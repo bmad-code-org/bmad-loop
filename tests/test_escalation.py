@@ -460,10 +460,13 @@ def test_hook_channel_silent_reason_keeps_lost_session_suffix():
 
 
 def test_hook_channel_silent_defaults_false():
-    """The #752 flag is appended last and defaults off, so every existing
-    construction keeps its routing."""
+    """The #752 flag is appended (only `parked_wait_s` lands after it) and
+    defaults off, so every existing construction keeps its routing."""
     assert SessionResult(status="timeout").hook_channel_silent is False
-    assert dataclasses.fields(SessionResult)[-1].name == "hook_channel_silent"
+    assert [f.name for f in dataclasses.fields(SessionResult)][-2:] == [
+        "hook_channel_silent",
+        "parked_wait_s",
+    ]
 
 
 def test_dev_hook_channel_silent_pauses_even_with_budget_left():
