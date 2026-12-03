@@ -523,8 +523,9 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - Resized pane sizes are saved per project under `[tui]` in policy.toml and restored on the next launch.
   - In tickets mode the middle pane is a tickets board, and **Request replan** goes through `tickets.py mark`.
   - A session parked on a permission prompt shows in the header with the CLI's auto-deny countdown. `Y` approves and `N` denies it only while a fresh pane capture still matches the profile's `[parked_answers]` guards.
+  - The task table's `time` column shows the worked time the engine records in `state.json`: the total, plus the time since the last restart once the two differ. It leaves out pauses, usage-limit waits and parked prompts, ticks only while the run is `running`, and reads `-` for a run recorded before worked time was kept. `status` and `status --json` report the same figures.
 - **Config:** `bmad-loop tui --low-frame-rate`, `[tui] low_frame_rate`; profile keys `auto_deny_patterns`, `[parked_answers]`
-- **Tested by:** `tests/test_tui_app.py`, `tests/test_tui_launch.py`, `tests/test_tui_settings.py`, `tests/test_tui_data.py`, `tests/test_parked_answer.py`
+- **Tested by:** `tests/test_tui_app.py`, `tests/test_tui_launch.py`, `tests/test_tui_settings.py`, `tests/test_tui_data.py`, `tests/test_parked_answer.py`, `tests/test_engine.py`, `tests/test_sweep.py`, `tests/test_cli.py`
 - **Docs:** [TUI guide](tui-guide.md), [Observer/launcher architecture](tui-guide.md#architecture-observerlauncher-never-the-engine), [TUI: tickets mode](tui-guide.md#tickets-mode), [Answering a parked permission prompt](tui-guide.md#answering-a-parked-permission-prompt), [CLI: tui](reference/cli.md#tui)
 
 ### Session and disk cleanup

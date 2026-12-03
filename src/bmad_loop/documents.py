@@ -406,6 +406,14 @@ def status_document(state: RunState, *, graceful_stop_pending: bool = False) -> 
             "dev_usage_relaunches": task.dev_usage_relaunches,
             "review_usage_relaunches": task.review_usage_relaunches,
             "tokens": tokens,
+            # engine-recorded worked time: seconds across every attempt, seconds
+            # since the work last started over, and the wall epoch of the stretch
+            # the engine is timing now; null when untracked (a run recorded
+            # before worked time) or, for worked_since, while no stretch is open.
+            # Additive, no schema bump.
+            "worked_s": task.worked_s,
+            "restart_worked_s": task.restart_worked_s,
+            "worked_since": task.worked_since,
             "commit_sha": task.commit_sha,
             "defer_reason": task.defer_reason,
             # the recovery ref a rolled-back attempt's work was parked on, or

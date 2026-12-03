@@ -2854,6 +2854,44 @@ def test_status_json_carries_the_usage_relaunch_refunds(project, capsys):
     assert entry_done["review_usage_relaunches"] == 0
 
 
+def test_status_json_task_worked_time(project, capsys):
+    """The task doc carries the engine-recorded worked time additively: the
+    banked totals and the open stretch's start as state.json holds them, and
+    null for each on a task whose time was never tracked, never a
+    healthy-looking 0.
+    Ablation: drop the keys from the status task projection and this FAILS on
+    the missing key."""
+    from bmad_loop.model import Phase, StoryTask
+
+    timed = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DEV_RUNNING)
+    timed.worked_s, timed.restart_worked_s, timed.worked_since = 4000.5, 120.0, 5e9
+    legacy = StoryTask(story_key="1-2-logout", epic=1, phase=Phase.DONE)
+    _make_run_with_tokens(project, {"1-1-login": timed, "1-2-logout": legacy}, weight=0.1)
+
+    doc = _status_json(project, capsys)
+    entry_timed, entry_legacy = doc["tasks"]
+    assert (entry_timed["worked_s"], entry_timed["restart_worked_s"]) == (4000.5, 120.0)
+    assert entry_timed["worked_since"] == 5e9
+    for name in ("worked_s", "restart_worked_s", "worked_since"):
+        assert name in entry_legacy and entry_legacy[name] is None
+
+
+def test_status_text_shows_worked_time_beside_tokens(project, capsys):
+    """The text status prints the banked worked time in the TUI cell's format,
+    and nothing for a task whose time was never tracked."""
+    from bmad_loop.model import Phase, StoryTask
+
+    timed = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DONE)
+    timed.worked_s, timed.restart_worked_s = 43445.0, 723.0
+    legacy = StoryTask(story_key="1-2-logout", epic=1, phase=Phase.DONE)
+    _make_run_with_tokens(project, {"1-1-login": timed, "1-2-logout": legacy}, weight=0.1)
+
+    assert cli.main(["status", "--project", str(project.project)]) == 0
+    rows = {line.split()[0]: line for line in capsys.readouterr().out.splitlines() if "×" in line}
+    assert " worked 12:04:05 (12:03)" in rows["1-1-login"]
+    assert "worked" not in rows["1-2-logout"]
+
+
 def test_status_text_names_the_preserve_ref_beside_the_reason(project, capsys):
     from bmad_loop.model import Phase, StoryTask
 

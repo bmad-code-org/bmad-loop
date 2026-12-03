@@ -1544,6 +1544,32 @@ def _optional_seconds(raw: object) -> float | None:
     return float(raw)
 
 
+def format_clock(seconds: float) -> str:
+    """A duration in whole seconds as `M:SS` below an hour (`1:35`, `52:22`)
+    and `H:MM:SS` from an hour up (`12:04:05`). The one clock format the
+    surfaces share: the TUI's parked-prompt countdown and `time` column, and
+    the worked time `bmad-loop status` prints. A negative value (a clock
+    stepped backward) reads as `0:00`; callers clamp a past deadline first."""
+    whole = max(0, int(seconds))
+    hours, rest = divmod(whole, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def worked_cell(total: float | None, since_restart: float | None) -> str:
+    """A task's worked time for display: `-` when it was never tracked (a run
+    recorded before worked time existed), one clock when the time since the
+    last restart matches the total within a second, else the total followed by
+    the time since the restart in parentheses (`12:04:05 (12:03)`)."""
+    if total is None:
+        return "-"
+    if since_restart is None or abs(total - since_restart) < 1.0:
+        return format_clock(total)
+    return f"{format_clock(total)} ({format_clock(since_restart)})"
+
+
 # Sites whose fault fired AFTER a session's own verdict: the decision seam re-probed a
 # failure the deciders were about to charge, or a session's claim was confirmed —
 # both reached for crashed and timed-out sessions too (a third-party adapter's

@@ -49,7 +49,7 @@ from .. import (
 )
 from ..gates import ATTENTION_FILE
 from ..journal import JOURNAL_FILE, LOGS_DIR, STATE_FILE, load_state, unreadable_line_entry
-from ..model import RunState
+from ..model import RunState, StoryTask
 from ..platform_util import (
     UnconfinedWriteError,
     is_link_like,
@@ -255,15 +255,6 @@ class JournalTail:
         # FAULT keeps the offset — only genuine absence or a shrink (truncation /
         # rewrite) restarts from zero — so recovering re-reads nothing twice.
         self.fault: str | None = None
-        # How many times the reader has gone back to the start after reading
-        # something: a fold over every row (`StoryClocks`) must start over when
-        # this moves, or the rows read again are folded twice.
-        self.restarts = 0
-
-    def _restart(self) -> None:
-        if self._offset:
-            self.restarts += 1
-        self._offset = 0
 
     def read_new(self, *, pin: RunState | None = None) -> list[dict[str, Any]]:
         entries = self._read_new()
@@ -301,11 +292,11 @@ class JournalTail:
             return []
         self.fault = None
         if sig is None:
-            self._restart()
+            self._offset = 0
             return []
         size = sig[1]
         if size < self._offset:
-            self._restart()
+            self._offset = 0
         if size == self._offset:
             return []
         try:
@@ -313,7 +304,7 @@ class JournalTail:
                 f.seek(self._offset)
                 chunk = f.read(size - self._offset)
         except (FileNotFoundError, NotADirectoryError):
-            self._restart()  # gone between the stat and the open: absence
+            self._offset = 0  # gone between the stat and the open: absence
             return []
         except OSError as e:
             self.fault = f"journal.jsonl unreadable ({_describe(e)})"
@@ -338,206 +329,6 @@ class JournalTail:
             if isinstance(entry, dict):
                 entries.append(entry)
         return entries
-
-
-# ------------------------------------------------------------- story clocks
-
-# Journal kinds that start a task's clock from zero: a fresh pick, a sweep bundle,
-# or a standalone replay of a kept unit (`unitreplay`, which picks no story).
-_CLOCK_START_KINDS = frozenset({"story-start", "bundle-start", "unit-replay-start"})
-# A resume that restarts a task's work from scratch: it starts over a clock the
-# task already has, and starts none of its own; a task with no clock yet (a sweep's
-# triage or migration leg, or a blocked task re-run through `resolve`, none of
-# which gets a start row) gets one at its first `session-start` instead.
-_CLOCK_RESTART_KIND = "resume-restart"
-# Kinds that stop a task's clock for good, unless later work on it reopens it.
-_CLOCK_END_KINDS = frozenset(
-    {
-        "story-done",
-        "story-escalated",
-        "story-deferred",
-        "story-skipped",
-        "story-awaiting-operator",
-        # worktree isolation defers a unit it cannot mount without a story-deferred
-        "worktree-open-failed",
-    }
-)
-# A sweep's triage and migration legs end with a row that names no task: the
-# leg's task key (`sweep.TRIAGE_KEY`, plus `-<cycle>` from the second triage
-# cycle on, and `sweep.MIGRATE_KEY`) by the kind that ends it. Spelled out
-# rather than imported: `sweep` is heavy and this module stays import-light.
-_SWEEP_LEG_END_KINDS = {"sweep-triage-result": "sweep-triage", "sweep-migrated": "sweep-migrate"}
-# Kinds after which an ended task is being worked again (a resume that carries on
-# rather than restarting): its clock carries on from the time it already showed.
-_CLOCK_REOPEN_KINDS = frozenset(
-    {
-        "session-start",
-        "resume-review",
-        "resume-verify",
-        "resume-reverify",
-        "resume-commit",
-        "resume-env-dispatch",
-    }
-)
-# Kinds that hold every clock until the next `run-resume`.
-_RUN_HOLD_KINDS = frozenset({"run-paused", "run-stop"})
-# Rows the resuming process writes ahead of its `run-resume` (`cli.cmd_resume`):
-# not a sign the previous engine was alive, so they never move the cutoff a
-# resume after an unrecorded engine death holds the clocks from.
-_RESUME_PRELUDE_KINDS = frozenset(
-    {"root-identity-recorded", "root-identity-rebound", "rearm-code-root-restamped"}
-)
-
-
-def _entry_ts(entry: Mapping[str, Any]) -> float | None:
-    """An entry's finite numeric `ts`, or None (a malformed or unreadable row)."""
-    raw = entry.get("ts")
-    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
-        return None
-    try:
-        stamp = float(raw)
-    except OverflowError:
-        return None
-    return stamp if math.isfinite(stamp) else None
-
-
-@dataclass
-class _Clock:
-    """One task's clock: `worked` seconds banked, and the wall time the current
-    counting stretch began (`since`), None while the clock is held."""
-
-    worked: float = 0.0
-    since: float | None = None
-    ended: bool = False
-    quota_wait: bool = False
-
-
-class StoryClocks:
-    """Wall time each task in a run has spent being worked, folded from its
-    journal one batch at a time, for the task table's `time` column.
-
-    A clock starts at zero on `story-start` / `bundle-start` /
-    `unit-replay-start`, or at the first `session-start` of a task that has
-    none (a sweep's triage or migration leg, a blocked task re-run through
-    `resolve`), and starts over on a `resume-restart` of a task that has one,
-    since the work starts over.
-
-    It holds while the run is paused or stopped (`run-paused` / `run-stop`
-    until `run-resume`) and while the task's own session waits out a usage-limit
-    reset (`quota-wait-started` until `quota-wait-ended`, or until a
-    `run-resume`: a wait the engine died in is never closed). A `run-resume`
-    with no hold before it follows an engine that died without a record: the
-    clocks are held from the last entry before it, the run's last sign of life
-    (the resuming process's own prelude rows excepted).
-
-    A clock stops on the task's terminal kind (done, escalated, deferred,
-    skipped, awaiting-operator, worktree-open-failed, or the triage / migration
-    leg's result row); a later session or carry-on resume for that task reopens
-    it where it stopped.
-
-    Fed every journal entry from the start (the dashboard keeps only a bounded
-    tail, so this folds as it goes). Pure: no I/O, never raises on a malformed
-    entry; an entry without a finite `ts` or a string `kind` is skipped."""
-
-    def __init__(self) -> None:
-        self._clocks: dict[str, _Clock] = {}
-        self._task_story: dict[str, str] = {}  # session task_id -> story key
-        self._held = False
-        self._last_ts: float | None = None
-
-    def feed(self, entries: list[dict[str, Any]]) -> None:
-        for entry in entries:
-            ts = _entry_ts(entry)
-            kind = entry.get("kind")
-            if ts is None or not isinstance(kind, str):
-                continue
-            self._apply(entry, kind, ts)
-            if kind not in _RESUME_PRELUDE_KINDS:
-                self._last_ts = ts if self._last_ts is None else max(self._last_ts, ts)
-
-    def elapsed(self, now: float | None) -> dict[str, float]:
-        """Seconds per task key. `now` is the wall time a running clock counts
-        up to; None (a run with no live engine) stops running clocks at the last
-        journal entry instead."""
-        until = now if now is not None else self._last_ts
-        out: dict[str, float] = {}
-        for key, clock in self._clocks.items():
-            total = clock.worked
-            if clock.since is not None and until is not None:
-                total += max(0.0, until - clock.since)
-            out[key] = total
-        return out
-
-    def _counting(self, clock: _Clock) -> bool:
-        return not (clock.ended or clock.quota_wait or self._held)
-
-    @staticmethod
-    def _hold(clock: _Clock, ts: float) -> None:
-        if clock.since is not None:
-            clock.worked += max(0.0, ts - clock.since)
-            clock.since = None
-
-    def _release(self, clock: _Clock, ts: float) -> None:
-        if clock.since is None and self._counting(clock):
-            clock.since = ts
-
-    def _apply(self, entry: dict[str, Any], kind: str, ts: float) -> None:
-        raw_key = entry.get("story_key")
-        key = raw_key if isinstance(raw_key, str) and raw_key else None
-        if kind in _CLOCK_START_KINDS or kind == _CLOCK_RESTART_KIND:
-            if key is not None and (kind in _CLOCK_START_KINDS or key in self._clocks):
-                clock = self._clocks[key] = _Clock()
-                self._release(clock, ts)
-            return
-        if kind == "session-start":
-            task_id = entry.get("task_id")
-            if key is None and isinstance(task_id, str) and task_id:
-                key = _story_key_from_task_id(task_id, str(entry.get("role") or ""))
-            if isinstance(task_id, str) and task_id and key is not None:
-                self._task_story[task_id] = key
-            if key is not None and key not in self._clocks:
-                clock = self._clocks[key] = _Clock()
-                self._release(clock, ts)
-        if kind in _SWEEP_LEG_END_KINDS:
-            leg = _SWEEP_LEG_END_KINDS[kind]
-            for name, clock in self._clocks.items():
-                if name == leg or name.startswith(leg + "-"):
-                    self._hold(clock, ts)
-                    clock.ended = True
-        elif kind in _CLOCK_END_KINDS:
-            clock = self._clocks.get(key) if key is not None else None
-            if clock is not None:
-                self._hold(clock, ts)
-                clock.ended = True
-        elif kind in _CLOCK_REOPEN_KINDS:
-            clock = self._clocks.get(key) if key is not None else None
-            if clock is not None and clock.ended:
-                clock.ended = False
-                clock.quota_wait = False
-                self._release(clock, ts)
-        elif kind in ("quota-wait-started", "quota-wait-ended"):
-            task_id = entry.get("task_id")
-            story = self._task_story.get(task_id) if isinstance(task_id, str) else None
-            clock = self._clocks.get(story) if story is not None else None
-            if clock is not None:
-                self._hold(clock, ts)
-                clock.quota_wait = kind == "quota-wait-started"
-                self._release(clock, ts)
-        elif kind in _RUN_HOLD_KINDS:
-            for clock in self._clocks.values():
-                self._hold(clock, ts)
-            self._held = True
-        elif kind == "run-resume":
-            if not self._held and self._last_ts is not None:
-                for clock in self._clocks.values():
-                    self._hold(clock, self._last_ts)
-            self._held = False
-            for clock in self._clocks.values():
-                # A quota wait still open here belonged to a session of the engine
-                # that stopped; it never writes its `quota-wait-ended`, and a wait
-                # the resumed engine meets is journaled afresh.
-                clock.quota_wait = False
-                self._release(clock, ts)
 
 
 # Pane geometry mirrors adapters.generic PANE_COLUMNS/PANE_LINES (not
@@ -1019,38 +810,53 @@ def _idle_tool(journal_entries: list[dict[str, Any]], start: int, task_id: str) 
     return tool
 
 
+def _finite_stamp(raw: object) -> float | None:
+    """A journal field's finite numeric value, or None (absent, a bool, a
+    non-number, an overflow or a non-finite float)."""
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return None
+    try:
+        stamp = float(raw)
+    except OverflowError:
+        return None
+    return stamp if math.isfinite(stamp) else None
+
+
 def _quota_wait(
     journal_entries: list[dict[str, Any]], start: int, task_id: str
-) -> tuple[float | None, str | None]:
-    """The open session's usage-limit quota wait (DW-396, #610): ``(since,
-    resets_at)`` from the last `quota-wait-started` for `task_id` after index
-    `start` — its journal `ts` and its string `resets_at` (None when the wait
-    line named no reset) — or ``(None, None)`` when no wait is open: a later
-    `quota-wait-ended` for the same task closes it, and a wait can re-open
-    after one ends, so the latest wins. A `quota-wait-started` without a finite
-    numeric `ts` is skipped without erasing an earlier open wait, as
-    `_idle_since` skips a malformed stamp. Never raises on a malformed entry."""
+) -> tuple[float | None, str | None, tuple[tuple[float, float], ...]]:
+    """The open session's usage-limit quota waits (DW-396, #610): ``(since,
+    resets_at, ended)``. ``since`` and ``resets_at`` come from the last
+    `quota-wait-started` for `task_id` after index `start` — its journal `ts`
+    and its string `resets_at` (None when the wait line named no reset) — and
+    are both None when no wait is open: a later `quota-wait-ended` for the same
+    task closes it, and a wait can re-open after one ends, so the latest wins.
+    ``ended`` lists each closed wait as ``(ts, waited_s)``, the adapter's own
+    measure of that wait, for a row whose two fields are finite numbers. A
+    `quota-wait-started` without a finite numeric `ts` is skipped without
+    erasing an earlier open wait, as `_idle_since` skips a malformed stamp.
+    Never raises on a malformed entry."""
     since: float | None = None
     resets: str | None = None
+    ended: list[tuple[float, float]] = []
     for entry in journal_entries[start + 1 :]:
         if str(entry.get("task_id")) != task_id:
             continue
         kind = entry.get("kind")
         if kind == "quota-wait-started":
-            raw = entry.get("ts")
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                try:
-                    stamp = float(raw)
-                except OverflowError:
-                    continue
-                if math.isfinite(stamp):
-                    since = stamp
-                    raw_resets = entry.get("resets_at")
-                    resets = raw_resets if isinstance(raw_resets, str) and raw_resets else None
+            stamp = _finite_stamp(entry.get("ts"))
+            if stamp is not None:
+                since = stamp
+                raw_resets = entry.get("resets_at")
+                resets = raw_resets if isinstance(raw_resets, str) and raw_resets else None
         elif kind == "quota-wait-ended":
             since = None
             resets = None
-    return since, resets
+            ts = _finite_stamp(entry.get("ts"))
+            waited = _finite_stamp(entry.get("waited_s"))
+            if ts is not None and waited is not None:
+                ended.append((ts, waited))
+    return since, resets, tuple(ended)
 
 
 def active_task_id(run_dir: Path, journal_entries: list[dict[str, Any]]) -> str | None:
@@ -1136,6 +942,38 @@ class ActiveAgent:
     # CLI sent none. The agent line shows it in place of the configured `model`
     # when set. APPENDED.
     reported_model: str | None = None
+    # The open session's closed usage-limit quota waits, each ``(ts, waited_s)``
+    # from a `quota-wait-ended` row: `ts` is when the wait ended, `waited_s` the
+    # adapter's measure of it. `live_work_stretch` takes them out of the task's
+    # live worked time. APPENDED.
+    quota_waits_ended: tuple[tuple[float, float], ...] = ()
+
+
+def live_work_stretch(task: StoryTask, key: str, agent: ActiveAgent | None, now: float) -> float:
+    """Seconds the engine has worked `task` since it last banked (`worked_since`)
+    that its state.json does not hold yet, for the task table's live `time`.
+    Zero when no stretch is open. The caller passes a stretch only for a
+    RUNNING run: an open `worked_since` on any other run is one the engine
+    never got to bank.
+
+    When `agent` is driving this task, the adapter-measured waits of its
+    session are left out, as the engine leaves them out when the session ends:
+    every closed quota wait that ended after `worked_since` (its `waited_s`,
+    capped at the part after `worked_since`), and an open quota wait or parked
+    prompt holds the stretch at its start. A clock stepped backward reads 0."""
+    since = task.worked_since
+    if since is None:
+        return 0.0
+    until = now
+    waited = 0.0
+    if agent is not None and agent.story_key == key:
+        for hold in (agent.quota_wait_since, agent.parked_since):
+            if hold is not None:
+                until = min(until, hold)
+        for ended_at, seconds in agent.quota_waits_ended:
+            if ended_at >= since:
+                waited += min(max(0.0, seconds), ended_at - since)
+    return max(0.0, until - since - waited)
 
 
 def _story_key_from_task_id(task_id: str, role: str) -> str:
@@ -1191,7 +1029,7 @@ def active_agent(
             name, model = resolved.name, resolved.model
         story_raw = entry.get("story_key")
         story_key = str(story_raw) if story_raw else _story_key_from_task_id(task_id, role)
-        quota_since, quota_resets = _quota_wait(journal_entries, start_index, task_id)
+        quota_since, quota_resets, quota_ended = _quota_wait(journal_entries, start_index, task_id)
         park = _parked_prompt(journal_entries, start_index, task_id)
         return ActiveAgent(
             task_id=task_id,
@@ -1207,6 +1045,7 @@ def active_agent(
             parked_auto_deny_at=park.auto_deny_at if park else None,
             parked_pane=park.pane if park else None,
             reported_model=_reported_model(journal_entries, start_index, task_id),
+            quota_waits_ended=quota_ended,
         )
     except _MALFORMED_AGENT_FAULTS as e:
         return UnreadableAgent(error=f"malformed session-start or snapshot: {_describe(e)}")

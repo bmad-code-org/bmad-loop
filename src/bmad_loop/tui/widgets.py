@@ -41,7 +41,9 @@ from ..model import (
     PAUSE_TICKET_TREE,
     Phase,
     RunState,
+    format_clock,
 )
+from ..model import worked_cell as worked_cell  # re-exported: the task table's `time` cell
 from ..sprintstatus import SprintStatus, Story
 from ..stories import StoryRow
 from ..ticketmodel import TicketRow
@@ -146,22 +148,6 @@ def _format_age(seconds: float) -> str:
     if minutes < 60:
         return f"{minutes}m"
     return f"{minutes // 60}h{minutes % 60:02d}m"
-
-
-def format_elapsed(seconds: float) -> str:
-    """A task's worked time for the task table's `time` column, as `H:MM:SS`
-    (`0:52:22`, `12:04:05`): whole seconds, so a running clock visibly ticks on
-    every poll. A negative value (a clock stepped backward) reads as `0:00:00`."""
-    whole = max(0, int(seconds))
-    return f"{whole // 3600}:{whole % 3600 // 60:02d}:{whole % 60:02d}"
-
-
-def _format_countdown(seconds: float) -> str:
-    """A parked prompt's remaining auto-deny time for the header's
-    `· auto-denies in M:SS` text (#855): whole seconds, so it reads like the
-    CLI's own on-screen countdown. Callers clamp a past deadline first."""
-    whole = max(0, int(seconds))
-    return f"{whole // 60}:{whole % 60:02d}"
 
 
 def _format_reset(value: str) -> str:
@@ -300,9 +286,7 @@ class RunHeader(Static):
                     if remaining <= 0:
                         text.append(" · auto-deny due", style="yellow")
                     else:
-                        text.append(
-                            f" · auto-denies in {_format_countdown(remaining)}", style="yellow"
-                        )
+                        text.append(f" · auto-denies in {format_clock(remaining)}", style="yellow")
             elif agent.quota_wait_since is not None:
                 # A usage-limit quota wait is open (DW-396): the CLI is waiting
                 # out a usage-window reset it continues from by itself, with the

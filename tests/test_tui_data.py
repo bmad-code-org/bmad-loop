@@ -30,7 +30,7 @@ from conftest import (
 
 from bmad_loop import bmadconfig, platform_util, policy
 from bmad_loop.journal import UNREADABLE_LINE_KIND, Journal, save_state
-from bmad_loop.model import RunState
+from bmad_loop.model import Phase, RunState, StoryTask
 from bmad_loop.runs import RUNS_DIR
 from bmad_loop.tickettree import TicketsTimeout
 from bmad_loop.tui import data, widgets
@@ -2671,315 +2671,92 @@ def test_journal_tail_flags_a_link_on_a_no_record_run(tmp_path, linked):
     assert tail.fault is not None and "is a link" in tail.fault
 
 
-# ------------------------------------------------------------- story clocks
+def test_worked_cell_formats():
+    """The `time` cell: `-` for an untracked task, one clock when the time since
+    the last restart matches the total within a second, else both, total first.
+    Both use the shared clock format: `M:SS` below an hour, `H:MM:SS` from it."""
+    assert widgets.worked_cell(None, None) == "-"
+    assert widgets.worked_cell(None, 12.0) == "-"
+    assert widgets.worked_cell(742.0, 742.0) == "12:22"
+    assert widgets.worked_cell(742.6, 742.0) == "12:22"  # within a second: one figure
+    assert widgets.worked_cell(43445.0, 723.0) == "12:04:05 (12:03)"
+    assert widgets.worked_cell(43445.0, 7323.0) == "12:04:05 (2:02:03)"
+    assert widgets.worked_cell(3599.0, 3599.0) == "59:59"
+    assert widgets.worked_cell(3600.0, 3600.0) == "1:00:00"
+    assert widgets.worked_cell(3600.0, 59.0) == "1:00:00 (0:59)"
 
 
-def _clock_rows(*rows: tuple[float, str, dict[str, object]]) -> list[dict[str, object]]:
-    return [{"ts": ts, "kind": kind, **fields} for ts, kind, fields in rows]
-
-
-def test_story_clock_counts_from_start_and_stops_at_done():
-    """A started task counts up to `now`; its terminal kind freezes it, whatever
-    `now` is later. A task with no start has no clock.
-
-    ABLATION: drop the `_CLOCK_END_KINDS` arm and the frozen value follows `now`."""
-    clocks = data.StoryClocks()
-    clocks.feed(_clock_rows((1000.0, "story-start", {"story_key": "1-1-a"})))
-    assert clocks.elapsed(1030.0) == {"1-1-a": 30.0}
-    clocks.feed(_clock_rows((1100.0, "story-done", {"story_key": "1-1-a"})))
-    assert clocks.elapsed(5000.0) == {"1-1-a": 100.0}
-    assert "1-2-b" not in clocks.elapsed(5000.0)
-
-
-def test_story_clock_holds_while_the_run_is_paused_or_stopped():
-    """`run-paused` and `run-stop` hold every open clock until `run-resume`.
-
-    ABLATION: drop the `_RUN_HOLD_KINDS` arm and the paused stretch is counted."""
-    for hold in ("run-paused", "run-stop"):
-        clocks = data.StoryClocks()
-        clocks.feed(
-            _clock_rows(
-                (0.0, "story-start", {"story_key": "1-1-a"}),
-                (100.0, hold, {"story_key": "1-1-a"}),
-            )
-        )
-        assert clocks.elapsed(900.0) == {"1-1-a": 100.0}  # held, not counting
-        clocks.feed(_clock_rows((1000.0, "run-resume", {})))
-        assert clocks.elapsed(1050.0) == {"1-1-a": 150.0}
-
-
-def test_story_clock_holds_only_its_own_task_through_a_quota_wait():
-    """A usage-limit wait holds the clock of the task whose session waits (mapped
-    through that session's `session-start`), and no other.
-
-    ABLATION: drop the quota arm and both waits' 500s are counted."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "story-start", {"story_key": "1-1-a"}),
-            (0.0, "story-start", {"story_key": "1-2-b"}),
-            (10.0, "session-start", {"story_key": "1-1-a", "task_id": "1-1-a-dev-1"}),
-            (100.0, "quota-wait-started", {"task_id": "1-1-a-dev-1"}),
-            (600.0, "quota-wait-ended", {"task_id": "1-1-a-dev-1"}),
-        )
-    )
-    assert clocks.elapsed(700.0) == {"1-1-a": 200.0, "1-2-b": 700.0}
-    # an unstamped session-start maps through its task id
-    clocks.feed(
-        _clock_rows(
-            (700.0, "session-start", {"task_id": "1-2-b-review-1", "role": "review"}),
-            (800.0, "quota-wait-started", {"task_id": "1-2-b-review-1"}),
-        )
-    )
-    assert clocks.elapsed(1300.0) == {"1-1-a": 800.0, "1-2-b": 800.0}
-
-
-def test_story_clock_resume_clears_a_quota_wait_the_engine_died_in():
-    """An engine that dies mid quota wait never writes its `quota-wait-ended`; the
-    `run-resume` clears that orphaned hold, so carry-on work after it counts.
-
-    ABLATION: drop the `quota_wait = False` on `run-resume` and it reads 100."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "story-start", {"story_key": "1-1-a"}),
-            (10.0, "session-start", {"story_key": "1-1-a", "task_id": "1-1-a-review-1"}),
-            (100.0, "quota-wait-started", {"task_id": "1-1-a-review-1"}),
-            (5000.0, "run-resume", {}),
-            (5000.0, "resume-reverify", {"story_key": "1-1-a"}),
-            (5010.0, "session-start", {"story_key": "1-1-a", "task_id": "1-1-a-review-2"}),
-            (5300.0, "story-done", {"story_key": "1-1-a"}),
-        )
-    )
-    assert clocks.elapsed(9000.0) == {"1-1-a": 400.0}
-
-
-def test_story_clock_stops_when_the_worktree_cannot_open():
-    """Worktree isolation defers a unit it cannot mount with only
-    `worktree-open-failed`: the clock stops there, not at the end of the run.
-
-    ABLATION: drop `worktree-open-failed` from `_CLOCK_END_KINDS` and it reads 900."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "story-start", {"story_key": "1-1-a"}),
-            (5.0, "worktree-open-failed", {"story_key": "1-1-a", "error": "branch held"}),
-            (6.0, "story-start", {"story_key": "1-2-b"}),
-        )
-    )
-    assert clocks.elapsed(900.0) == {"1-1-a": 5.0, "1-2-b": 894.0}
-
-
-def test_story_clock_starts_on_a_standalone_unit_replay():
-    """A replay run (`unitreplay`) picks no story, so its `unit-replay-start` is
-    the clock's start.
-
-    ABLATION: drop `unit-replay-start` from `_CLOCK_START_KINDS` and it reads `{}`."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "unit-replay-start", {"story_key": "1-1-a", "replay_of": "r1"}),
-            (5.0, "resume-reverify", {"story_key": "1-1-a"}),
-            (300.0, "story-done", {"story_key": "1-1-a"}),
-        )
-    )
-    assert clocks.elapsed(900.0) == {"1-1-a": 300.0}
-
-
-def test_story_clock_restarts_from_zero_when_the_work_restarts():
-    """A second `story-start`, or a `resume-restart`, starts the clock over.
-
-    ABLATION: keep the old clock on a start kind and the earlier time carries over."""
-    for restart in ("story-start", "resume-restart"):
-        clocks = data.StoryClocks()
-        clocks.feed(
-            _clock_rows(
-                (0.0, "story-start", {"story_key": "1-1-a"}),
-                (500.0, "story-escalated", {"story_key": "1-1-a"}),
-                (900.0, restart, {"story_key": "1-1-a"}),
-            )
-        )
-        assert clocks.elapsed(960.0) == {"1-1-a": 60.0}
-
-
-def test_story_clock_reopens_where_it_stopped_when_work_carries_on():
-    """An escalated task resumed without a restart (a later session for it) carries
-    on from the time it showed; the pause between is not counted.
-
-    ABLATION: drop the `_CLOCK_REOPEN_KINDS` arm and the clock stays at 300."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "story-start", {"story_key": "1-1-a"}),
-            (300.0, "story-escalated", {"story_key": "1-1-a"}),
-            (301.0, "run-paused", {"story_key": "1-1-a"}),
-            (5000.0, "run-resume", {}),
-            (5010.0, "session-start", {"story_key": "1-1-a", "task_id": "1-1-a-review-1"}),
-        )
-    )
-    assert clocks.elapsed(5110.0) == {"1-1-a": 400.0}
-
-
-def test_story_clock_reopens_on_a_reverify_resume():
-    """A deferred or escalated task resumed through `resume-reverify` re-runs its
-    verification before any new session: that work counts.
-
-    ABLATION: drop `resume-reverify` from `_CLOCK_REOPEN_KINDS` and it reads 300."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "story-start", {"story_key": "1-1-a"}),
-            (300.0, "story-deferred", {"story_key": "1-1-a"}),
-            (301.0, "run-paused", {}),
-            (5000.0, "run-resume", {}),
-            (5000.0, "resume-reverify", {"story_key": "1-1-a"}),
-            (5120.0, "story-done", {"story_key": "1-1-a"}),
-        )
-    )
-    assert clocks.elapsed(9000.0) == {"1-1-a": 420.0}
-
-
-def test_story_clock_restart_starts_no_clock_of_its_own():
-    """A `resume-restart` for a task no start row opened starts no clock by
-    itself: the task's first `session-start` does.
-
-    ABLATION: let `resume-restart` create clocks and a `sweep-triage` clock appears."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "resume-restart", {"story_key": "sweep-triage", "phase": "triage-running"}),
-            (50.0, "bundle-start", {"story_key": "dw-a"}),
-        )
-    )
-    assert clocks.elapsed(100.0) == {"dw-a": 50.0}
-
-
-def test_story_clock_gap_cutoff_ignores_the_resume_prelude():
-    """The resuming process can write root-identity and code-root rows ahead of its
-    `run-resume` (after a reboot, say): they are not the dead engine's last sign of
-    life, so the downtime before them stays out.
-
-    ABLATION: let prelude rows move `_last_ts` and the 10000s gap is counted."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "story-start", {"story_key": "1-1-a"}),
-            (200.0, "session-start", {"story_key": "1-1-a", "task_id": "1-1-a-dev-1"}),
-            (10190.0, "root-identity-rebound", {"root": "run-dir"}),
-            (10195.0, "rearm-code-root-restamped", {"code_root_changed": True}),
-            (10196.0, "root-identity-recorded", {"root": "project"}),
-            (10200.0, "run-resume", {}),
-        )
-    )
-    assert clocks.elapsed(10250.0) == {"1-1-a": 250.0}
-
-
-def test_story_clock_excludes_the_gap_before_a_resume_after_an_engine_death():
-    """An engine that died leaves no hold record; the `run-resume` that follows
-    holds the clocks from the last entry before it.
-
-    ABLATION: drop the unheld-resume backfill and the 10000s gap is counted."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "story-start", {"story_key": "1-1-a"}),
-            (200.0, "session-start", {"story_key": "1-1-a", "task_id": "1-1-a-dev-1"}),
-            (10200.0, "run-resume", {}),
-        )
-    )
-    assert clocks.elapsed(10250.0) == {"1-1-a": 250.0}
-
-
-def test_story_clock_stops_at_the_last_entry_without_a_live_engine():
-    """`now=None` (no live engine) stops a running clock at the run's last entry."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "story-start", {"story_key": "1-1-a"}),
-            (420.0, "session-start", {"story_key": "1-1-a", "task_id": "1-1-a-dev-1"}),
-        )
-    )
-    assert clocks.elapsed(None) == {"1-1-a": 420.0}
-
-
-def test_story_clock_skips_malformed_entries():
-    """An entry without a finite numeric `ts`, or with an ill-typed key, is skipped
-    without raising or disturbing an open clock."""
-    clocks = data.StoryClocks()
-    clocks.feed(_clock_rows((0.0, "story-start", {"story_key": "1-1-a"})))
-    clocks.feed(
-        [
-            {"kind": "story-done", "story_key": "1-1-a"},  # no ts
-            {"ts": "soon", "kind": "story-done", "story_key": "1-1-a"},
-            {"ts": True, "kind": "run-paused"},
-            {"ts": float("nan"), "kind": "run-paused"},
-            {"ts": 10.0, "kind": "story-done", "story_key": 7},
-            {"ts": 10.0, "kind": "quota-wait-started", "task_id": None},
-            {"ts": 10.0, "kind": "session-start", "task_id": 3},
-            {"ts": 10.0, "kind": []},  # unhashable kinds: a set test would raise
-            {"ts": 10.0, "kind": {"story-done": 1}, "story_key": "1-1-a"},
-        ]
-    )
-    assert clocks.elapsed(60.0) == {"1-1-a": 60.0}
-
-
-def test_story_clock_times_the_sweep_triage_and_migration_legs():
-    """A sweep's triage and migration legs get no start row and end on a result
-    row that names no task: their clocks run from their first session to it, a
-    later triage cycle's `sweep-triage-<n>` key included.
-
-    ABLATION: drop the `_SWEEP_LEG_END_KINDS` arm and all three count to `now`."""
-    clocks = data.StoryClocks()
-    clocks.feed(
-        _clock_rows(
-            (0.0, "session-start", {"story_key": "sweep-migrate", "task_id": "m-1"}),
-            (40.0, "sweep-migrated", {"converted": 3, "delivery_id": "d1"}),
-            (50.0, "session-start", {"story_key": "sweep-triage", "task_id": "t-1"}),
-            (110.0, "sweep-triage-result", {"bundles": 2}),
-            (120.0, "bundle-start", {"story_key": "dw-a"}),
-            (500.0, "session-start", {"story_key": "sweep-triage-2", "task_id": "t-2"}),
-            (520.0, "sweep-triage-result", {"bundles": 0}),
-        )
-    )
-    assert clocks.elapsed(1000.0) == {
-        "sweep-migrate": 40.0,
-        "sweep-triage": 60.0,
-        "dw-a": 880.0,
-        "sweep-triage-2": 20.0,
-    }
-
-
-def test_story_clock_sweep_leg_keys_match_the_sweep():
-    """The leg keys spelled out in `_SWEEP_LEG_END_KINDS` are the sweep's own."""
-    from bmad_loop import sweep
-
-    assert set(data._SWEEP_LEG_END_KINDS.values()) == {sweep.TRIAGE_KEY, sweep.MIGRATE_KEY}
-
-
-def test_format_elapsed_reads_hours_minutes_seconds():
-    assert [widgets.format_elapsed(s) for s in (0, 59.9, 3142.2, 43445, -5)] == [
-        "0:00:00",
-        "0:00:59",
-        "0:52:22",
+def test_format_clock_reads_minutes_then_hours():
+    """One clock format for the countdown and the worked time: below an hour it
+    is the countdown's `M:SS`, unchanged; from an hour up `H:MM:SS`; a negative
+    value (a clock stepped backward) reads as zero."""
+    assert [widgets.format_clock(s) for s in (0, 59.9, 95, 3142.2, 3599, 3600, 43445, -5)] == [
+        "0:00",
+        "0:59",
+        "1:35",
+        "52:22",
+        "59:59",
+        "1:00:00",
         "12:04:05",
-        "0:00:00",
+        "0:00",
     ]
 
 
-def test_journal_tail_counts_restarts_from_zero(tmp_path):
-    """`restarts` moves only when the reader goes back to the start after reading
-    something — a shrink or the file going away — never on an ordinary append."""
-    path = tmp_path / "journal.jsonl"
-    tail = data.JournalTail(tmp_path)
-    assert (tail.read_new(), tail.restarts) == ([], 0)  # absent before any read
-    path.write_text('{"kind": "a", "pad": "xxxxxxxxxxxxxxxx"}\n', encoding="utf-8")
-    tail.read_new()
-    with path.open("a", encoding="utf-8") as f:
-        f.write('{"kind": "b"}\n')
-    assert [e["kind"] for e in tail.read_new()] == ["b"]
-    assert tail.restarts == 0
-    path.write_text('{"kind": "a"}\n', encoding="utf-8")  # rewritten shorter
-    assert [e["kind"] for e in tail.read_new()] == ["a"]
-    assert tail.restarts == 1
-    path.unlink()
-    assert (tail.read_new(), tail.restarts) == ([], 2)
+def _worked_task(worked_since: float | None) -> StoryTask:
+    task = StoryTask(story_key="1-1-alpha", epic=1, phase=Phase.DEV_RUNNING)
+    task.worked_s = task.restart_worked_s = 100.0
+    task.worked_since = worked_since
+    return task
+
+
+def test_live_work_stretch_counts_the_open_stretch_less_session_waits():
+    """The live stretch is `now - worked_since` with the driving session's
+    adapter-measured waits left out: a closed quota wait's `waited_s` (capped at
+    the part after `worked_since`), and an open quota wait or parked prompt
+    holds the stretch at its start. Another task's session, or no open stretch,
+    adds nothing of its own; a clock stepped backward reads 0.
+
+    ABLATION: drop the hold loop in `live_work_stretch` and the open-wait
+    assertions redden; drop the `quota_waits_ended` sum and the closed-wait one
+    does."""
+    task = _worked_task(5000.0)
+    start = _stamped_start()
+    assert data.live_work_stretch(_worked_task(None), "1-1-alpha", None, 6000.0) == 0.0
+    assert data.live_work_stretch(task, "1-1-alpha", None, 6000.0) == 1000.0
+    assert data.live_work_stretch(task, "1-1-alpha", None, 4000.0) == 0.0
+
+    t = "1-1-alpha-dev-3"
+    closed = [
+        {"kind": "quota-wait-started", "task_id": t, "ts": 5100.0},
+        {"kind": "quota-wait-ended", "task_id": t, "ts": 5130.0, "waited_s": 30.0},
+    ]
+    agent = data.active_agent([start, *closed], None)
+    assert isinstance(agent, data.ActiveAgent)
+    assert agent.quota_waits_ended == ((5130.0, 30.0),)
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 970.0
+    # the agent drives another task: none of its waits are this one's
+    assert data.live_work_stretch(task, "2-2-beta", agent, 6000.0) == 1000.0
+    # a wait that began before the bank counts only from worked_since
+    straddle = [{"kind": "quota-wait-ended", "task_id": t, "ts": 5010.0, "waited_s": 300.0}]
+    agent = data.active_agent([start, *straddle], None)
+    assert isinstance(agent, data.ActiveAgent)
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 990.0
+
+    opened = {"kind": "quota-wait-started", "task_id": t, "ts": 5600.0}
+    agent = data.active_agent([start, *closed, opened], None)
+    assert isinstance(agent, data.ActiveAgent)
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 570.0
+    agent = data.active_agent([start, _parked(ts=5400.0)], None)
+    assert isinstance(agent, data.ActiveAgent) and agent.parked_since == 5400.0
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 400.0
+
+
+def test_quota_wait_ended_skips_malformed_measures():
+    """A `quota-wait-ended` without a finite `ts` and `waited_s` still closes the
+    wait but adds no measure: a malformed row never raises or counts."""
+    t = "1-1-alpha-dev-3"
+    for ts, waited in ((None, 5.0), (5100.0, "x"), (5100.0, float("nan")), (True, 5.0)):
+        row = {"kind": "quota-wait-ended", "task_id": t, "ts": ts, "waited_s": waited}
+        agent = data.active_agent([_stamped_start(), row], None)
+        assert isinstance(agent, data.ActiveAgent)
+        assert agent.quota_waits_ended == ()
