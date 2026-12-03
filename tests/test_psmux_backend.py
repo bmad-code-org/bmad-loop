@@ -43,9 +43,10 @@ class _RecordRun:
 
     def __call__(self, argv, **kwargs):
         self.calls.append((argv, kwargs))
-        return subprocess.CompletedProcess(
-            argv, self.returncode, stdout=self.stdout, stderr=self.stderr
-        )
+        # A new-window answers a window id unless a test scripts stdout, as the
+        # real one does: one that prints none raises.
+        out = self.stdout or ("@1 %1\n" if "new-window" in argv[:3] else "")
+        return subprocess.CompletedProcess(argv, self.returncode, stdout=out, stderr=self.stderr)
 
 
 @pytest.fixture
@@ -291,11 +292,16 @@ def test_qualification_degrades_to_bare_on_colon_session(monkeypatch, tmp_path):
     assert mux.list_window_ids("a:b") == ["@1", "@2"]
 
 
-def test_new_window_falsy_id_passes_through_unqualified(monkeypatch, tmp_path):
-    # An empty minted id is a failure sentinel, not a target — qualifying it
-    # would forge "s:" out of nothing.
+def test_new_window_without_an_id_raises(monkeypatch, tmp_path):
+    # psmux reads a `-n` value that starts with `-` as an option: new-window
+    # exits 0, prints nothing and creates no window (#1061). That must raise,
+    # never reach _qualified_window_id as "" and read later as a crashed session.
+    # Ablation: drop the base's _require_window_id call and this returns "".
     _window_fake(monkeypatch, new_window_id="")
-    assert PsmuxMultiplexer().new_window("s", "n", tmp_path, {}, "prog") == ""
+    with pytest.raises(
+        TmuxError, match=r"new-window -n '-n' .*printed no window id.*could not be confirmed"
+    ):
+        PsmuxMultiplexer().new_window("s", "-n", tmp_path, {}, "prog")
 
 
 def test_window_alive_accepts_new_window_id(monkeypatch, tmp_path):
@@ -1131,11 +1137,13 @@ def test_qualified_window_id_degrades_on_empty_session():
     assert PsmuxMultiplexer()._qualified_window_id("", "@2") == "@2"
 
 
-def test_parked_window_falsy_id_passes_through(monkeypatch, tmp_path):
-    # An empty id is start_detached's "window id not captured" sentinel; forging
-    # "ctl:" out of it would turn a detected failure into a plausible target.
+def test_parked_window_without_an_id_raises(monkeypatch, tmp_path):
+    # An exit-0 new-window that prints no id created no window: raise rather
+    # than hand start_detached "" (or forge "ctl:" out of it).
+    # Ablation: drop the base's _require_window_id call and this returns "".
     _window_fake(monkeypatch, new_window_id="")
-    assert PsmuxMultiplexer().new_parked_window("ctl", "r", tmp_path, ["p"], "@ret") == ""
+    with pytest.raises(TmuxError, match=r"new-window -n 'r' in session 'ctl'"):
+        PsmuxMultiplexer().new_parked_window("ctl", "r", tmp_path, ["p"], "@ret")
 
 
 def test_list_windows_qualifies_only_the_window_id_column(monkeypatch):

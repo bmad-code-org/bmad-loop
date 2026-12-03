@@ -3170,7 +3170,10 @@ def test_detects_protocol_from_version_output(tmp_path, fake_opencode, monkeypat
     result = adapter.run(make_spec(tmp_path, rec, "completed"))
 
     assert result.status == "completed"
-    assert seen == [(V1Protocol, "1.19.0")]
+    # Every health wait carries the detected codec. Not exactly one wait: a slow
+    # first start on a loaded runner, or a free-port collision, takes the spawn
+    # loop's fresh-port retry, which re-waits with the same protocol.
+    assert seen and set(seen) == {(V1Protocol, "1.19.0")}
     assert calls == [[str(launcher), "--version"]]
     crumbs = [c for c in _lifecycle(tmp_path) if c["event"] == "opencode-server-version"]
     assert len(crumbs) == 1
@@ -4507,7 +4510,10 @@ def test_v2_completed_scenario_end_to_end(tmp_path, v2_fake, monkeypatch):
     assert result.status == "completed"
     assert result.result_json == {"ok": True, "workflow": "fake-triage"}
     assert result.session_id == "ses_fake0000000000000000000001"
-    assert seen == [(V2Protocol, "2.0.27")]
+    # Every health wait carries the detected codec. Not exactly one wait: a slow
+    # first start on a loaded runner, or a free-port collision, takes the spawn
+    # loop's fresh-port retry, which re-waits with the same protocol.
+    assert seen and set(seen) == {(V2Protocol, "2.0.27")}
     crumbs = [c for c in _lifecycle(tmp_path) if c["event"] == "opencode-server-version"]
     assert [(c["version"], c["major"], c["verdict"]) for c in crumbs] == [("2.0.27", 2, "ok")]
     sessions = read_jsonl(rec / "sessions.jsonl")
