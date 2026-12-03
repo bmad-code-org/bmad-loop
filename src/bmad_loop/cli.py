@@ -104,6 +104,7 @@ from .model import (
     Phase,
     RunState,
     StoryTask,
+    worked_cell,
 )
 from .platform_util import (
     MAX_SEGMENT,
@@ -10398,12 +10399,20 @@ def cmd_status(args: argparse.Namespace) -> int:
         # nonzero gate as the TUI counter cell (tui/screens/dashboard.py
         # _counter_cell, not importable here: the TUI is an optional extra).
         relaunched = f" ↻{task.usage_relaunches}" if task.usage_relaunches > 0 else ""
+        # Engine-recorded worked time, as banked in state.json (no live stretch:
+        # this is a snapshot), in the TUI `time` cell's format; omitted for a
+        # task whose time was never tracked.
+        worked = (
+            f" worked {worked_cell(task.worked_s, task.restart_worked_s)}"
+            if task.worked_s is not None
+            else ""
+        )
         # 17 = len("awaiting-operator"), the longest Phase token; a narrower
         # field does not truncate, it shifts every following column on that one
         # row, which reads as corrupt output rather than as a long status.
         print(
             f"  {key:40s} {task.phase:17s} dev×{task.attempt} review×{task.review_cycle}"
-            f"{relaunched} {tokens} {extra}"
+            f"{relaunched} {tokens}{worked} {extra}"
         )
     _STATUS_PRINTERS[worksource.resumed_traits_for(state.source).name](state, project)
     try:

@@ -45,11 +45,12 @@ from .. import (
     stories,
     ticketmodel,
     tickettree,
+    waitspans,
     worksource,
 )
 from ..gates import ATTENTION_FILE
 from ..journal import JOURNAL_FILE, LOGS_DIR, STATE_FILE, load_state, unreadable_line_entry
-from ..model import RunState
+from ..model import RunState, StoryTask
 from ..platform_util import (
     UnconfinedWriteError,
     is_link_like,
@@ -927,6 +928,31 @@ class ActiveAgent:
     # CLI sent none. The agent line shows it in place of the configured `model`
     # when set. APPENDED.
     reported_model: str | None = None
+    # The open session's quota waits and parked prompts as wall spans
+    # `(start, end)`, `end` None while the wait is open (`waitspans.wait_spans`).
+    # `live_work_stretch` takes them out of the task's live worked time. APPENDED.
+    wait_spans: tuple[waitspans.Span, ...] = ()
+
+
+def live_work_stretch(task: StoryTask, key: str, agent: ActiveAgent | None, now: float) -> float:
+    """Seconds the engine has worked `task` since it last banked (`worked_since`)
+    that its state.json does not hold yet, for the task table's live `time`.
+    Zero when no stretch is open. The caller passes a stretch only for a
+    RUNNING run: an open `worked_since` on any other run is one the engine
+    never got to bank.
+
+    When `agent` is driving this task, the waits of its session are left out,
+    as the engine leaves them out when the session ends: the part of each quota
+    wait and parked prompt span after `worked_since`, closed or still open, so
+    the figure neither jumps when a wait closes nor ticks while one is open. A
+    clock stepped backward reads 0."""
+    since = task.worked_since
+    if since is None:
+        return 0.0
+    waited = 0.0
+    if agent is not None and agent.story_key == key:
+        waited = waitspans.waited_within(agent.wait_spans, since, now)
+    return max(0.0, now - since - waited)
 
 
 def _story_key_from_task_id(task_id: str, role: str) -> str:
@@ -998,6 +1024,7 @@ def active_agent(
             parked_auto_deny_at=park.auto_deny_at if park else None,
             parked_pane=park.pane if park else None,
             reported_model=_reported_model(journal_entries, start_index, task_id),
+            wait_spans=tuple(waitspans.wait_spans(journal_entries[start_index + 1 :], {task_id})),
         )
     except _MALFORMED_AGENT_FAULTS as e:
         return UnreadableAgent(error=f"malformed session-start or snapshot: {_describe(e)}")

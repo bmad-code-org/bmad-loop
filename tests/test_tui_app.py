@@ -833,6 +833,153 @@ async def test_task_table_marks_usage_relaunch_refunds(project_tree):
         assert tasks_table.get_cell("1-2-logout", "review") == "×3 ↻1"
 
 
+_WORKED_NOW = 5_000_000_000.0  # a pinned wall "now", far from any real journal ts
+
+
+def _clocked(key: str, phase: Phase, worked: float, restart: float, since: float | None):
+    task = StoryTask(story_key=key, epic=1, phase=phase)
+    task.worked_s, task.restart_worked_s, task.worked_since = worked, restart, since
+    return task
+
+
+def _pin_worked_now(monkeypatch) -> None:
+    from bmad_loop.tui.screens import dashboard as dashboard_mod
+
+    monkeypatch.setattr(dashboard_mod, "_wall_now", lambda: _WORKED_NOW)
+
+
+async def _time_cells(root: Path, run_id: str, keys: list[str]) -> dict[str, str]:
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        tasks_table = screen.query_one("#tasks", DataTable)
+        await until(pilot, lambda: screen.selected_run_id == run_id)
+        await until(pilot, lambda: tasks_table.row_count == len(keys))
+        columns = [column.key.value for column in tasks_table.ordered_columns]
+        assert columns[columns.index("tokens") + 1 : columns.index("info")] == ["time"]
+        return {key: str(tasks_table.get_cell(key, "time")) for key in keys}
+
+
+async def test_task_table_time_reads_engine_worked_time(project_tree, monkeypatch):
+    """The `time` column shows the worked time the engine banked in state.json:
+    one clock while the two figures agree, the total and then the time since the
+    last restart once they differ, and on a RUNNING run the open stretch since
+    `worked_since` added to both."""
+    root = project_tree.project
+    _pin_worked_now(monkeypatch)
+    tasks = {
+        "1-1-login": _clocked("1-1-login", Phase.DONE, 3725.0, 3725.0, None),
+        "1-2-logout": _clocked("1-2-logout", Phase.DEFERRED, 43445.0, 723.0, None),
+        "1-3-reset": _clocked("1-3-reset", Phase.DEV_RUNNING, 100.0, 40.0, _WORKED_NOW - 60),
+    }
+    make_run(root, "20260611-100000-aaaa", alive=True, tasks=tasks)
+    cells = await _time_cells(root, "20260611-100000-aaaa", list(tasks))
+    assert cells == {
+        "1-1-login": "1:02:05",
+        "1-2-logout": "12:04:05 (12:03)",
+        "1-3-reset": "2:40 (1:40)",  # 100 + 60 live, 40 + 60 live
+    }
+
+
+async def test_task_table_time_shows_dash_for_legacy_state(project_tree, monkeypatch):
+    """A task whose state.json carries no worked-time keys (a run recorded before
+    the engine kept them) reads `-`, never a healthy-looking `0:00`, on a live run
+    as on a finished one."""
+    root = project_tree.project
+    _pin_worked_now(monkeypatch)
+    legacy = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DEV_RUNNING)
+    make_run(root, "20260611-100000-aaaa", alive=True, tasks={"1-1-login": legacy})
+    assert await _time_cells(root, "20260611-100000-aaaa", ["1-1-login"]) == {"1-1-login": "-"}
+    done = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DONE)
+    make_run(root, "20260611-100000-aaaa", finished=True, tasks={"1-1-login": done})
+    assert await _time_cells(root, "20260611-100000-aaaa", ["1-1-login"]) == {"1-1-login": "-"}
+
+
+@pytest.mark.parametrize("status", ["paused", "stopped", "interrupted", "unknown"])
+async def test_task_table_time_frozen_when_run_not_running(project_tree, monkeypatch, status):
+    """Only a verifiably RUNNING engine ticks the live stretch: a paused, stopped,
+    interrupted or UNKNOWN-liveness run shows the banked figures, frozen, even
+    with a stale `worked_since` an engine that died never banked.
+
+    ABLATION: gate the live stretch on `snap.status in (RUNNING, UNKNOWN)` and
+    the `unknown` case reddens (it reads 26:40); drop the gate and every case
+    does."""
+    root = project_tree.project
+    _pin_worked_now(monkeypatch)
+    task = _clocked("1-1-login", Phase.DEV_RUNNING, 600.0, 600.0, _WORKED_NOW - 1000)
+    kwargs: dict[str, object] = {"tasks": {"1-1-login": task}}
+    if status == "paused":
+        kwargs.update(paused_stage="story_checkpoint", paused_reason="checkpoint")
+    elif status in ("interrupted", "unknown"):
+        kwargs["alive"] = True  # a pid file, whose liveness the classifier reads as:
+        verdict = "dead" if status == "interrupted" else "unknown"
+        monkeypatch.setattr(runs_mod, "liveness", lambda run_dir: verdict)
+    run_dir = make_run(root, "20260611-100000-aaaa", **kwargs)  # type: ignore[arg-type]
+    if status == "stopped":
+        state = load_state(run_dir)
+        state.stopped = True
+        save_state(run_dir, state)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        tasks_table = screen.query_one("#tasks", DataTable)
+        await until(pilot, lambda: screen.selected_run_id == "20260611-100000-aaaa")
+        await until(pilot, lambda: tasks_table.row_count == 1)
+        ctx = screen._ctx
+        assert ctx is not None
+        assert (
+            ctx.watcher.status()
+            == {
+                "paused": data.PAUSED,
+                "stopped": data.STOPPED,
+                "interrupted": data.INTERRUPTED,
+                "unknown": data.UNKNOWN,
+            }[status]
+        )
+        assert tasks_table.get_cell("1-1-login", "time") == "10:00"
+
+
+async def test_task_table_time_holds_during_open_quota_wait(project_tree, monkeypatch):
+    """On a RUNNING run the driving session's waits stay out of the live
+    stretch, as the engine leaves them out when the session ends: a closed quota
+    wait's `waited_s` comes off, and an open one holds the clock at its start.
+
+    ABLATION: pass `agent=None` to `live_work_stretch` in `_apply_tasks` and the
+    cell counts through both waits (26:40)."""
+    root = project_tree.project
+    _pin_worked_now(monkeypatch)
+    task = _clocked("1-1-login", Phase.DEV_RUNNING, 600.0, 600.0, _WORKED_NOW - 1000)
+    run_dir = make_run(root, "20260611-100000-aaaa", alive=True, tasks={"1-1-login": task})
+    sid = "1-1-login-dev-1"
+    rows: list[dict[str, object]] = [
+        {
+            "ts": _WORKED_NOW - 1000,
+            "kind": "session-start",
+            "task_id": sid,
+            "role": "dev",
+            "adapter": "claude",
+            "model": "opus",
+            "story_key": "1-1-login",
+        },
+        {"ts": _WORKED_NOW - 900, "kind": "quota-wait-started", "task_id": sid},
+        {"ts": _WORKED_NOW - 800, "kind": "quota-wait-ended", "task_id": sid, "waited_s": 100.0},
+        {"ts": _WORKED_NOW - 400, "kind": "quota-wait-started", "task_id": sid},
+    ]
+    with (run_dir / "journal.jsonl").open("a", encoding="utf-8") as f:
+        f.writelines(json.dumps(row) + "\n" for row in rows)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        tasks_table = screen.query_one("#tasks", DataTable)
+        await until(pilot, lambda: screen.selected_run_id == "20260611-100000-aaaa")
+        await until(pilot, lambda: tasks_table.row_count == 1)
+        # 600 banked + (600 s to the open wait's start - 100 s closed wait)
+        await until(pilot, lambda: tasks_table.get_cell("1-1-login", "time") == "18:20")
+
+
 async def test_zero_weighted_tokens_shows_zero_not_dash(project_tree):
     """With cache_read_weight=0 a cache-read-only task has weighted==0 but nonzero raw.
     The tokens cell must render "0" (a real value), not "-" — which reads as missing
@@ -11836,7 +11983,9 @@ async def test_decision_modal_toasts_a_ledger_that_took_no_decision_line(
         await until(pilot, lambda: isinstance(app.screen, DecisionModal))
         # A rival writer removes both targets while the human reads the modal.
         if ledger_missing:
-            project.deferred_work.unlink()
+            # The dashboard's poll worker may hold the ledger open; Windows refuses
+            # the delete (WinError 32) until it closes, so retry like a real writer.
+            platform_util.retrying_unlink(project.deferred_work)
         else:
             project.deferred_work.write_text(
                 "# Deferred Work\n\n"

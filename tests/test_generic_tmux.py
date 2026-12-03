@@ -13803,6 +13803,88 @@ def test_session_unparked_once_on_transcript_activity(tmp_path, monkeypatch):
     assert [e["how"] for e in _journaled(adapter, "session-unparked")] == ["activity"]
 
 
+def test_parked_wait_s_sums_closed_and_open_notices(tmp_path, monkeypatch):
+    """`parked_wait_s` sums every parked notice of the session: a closed one at
+    the LONGER of its monotonic and wall spans (here a 40 s wall step beats the
+    monotonic span), plus one still open at the exit counted up to it.
+
+    ABLATION: drop the `parked_wait_s` stamp from `wait_for_completion` and the
+    result reads 0.0; drop the accrual from `_note_session_unparked` and the
+    closed notice's 40 s is lost."""
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_bytes(b'{"type":"user"}\n')
+    adapter, _, clock, spec = _parked_timeout_adapter(tmp_path, monkeypatch, [], timeout_s=200.0)
+
+    def tick(call_n):
+        clock["mono"] += 11.0
+        if call_n == 2:
+            # the prompt was answered: the CLI writes again, and the wall clock
+            # stepped further than the monotonic one moved
+            _grow(transcript, b'{"type":"assistant"}\n')
+            clock["wall"] += 40.0
+
+    unparked_at = []
+    unpark = adapter._note_session_unparked
+
+    def spy(handle, notice, how):
+        unparked_at.append((how, clock["mono"]))
+        unpark(handle, notice, how)
+
+    adapter._note_session_unparked = spy
+    latch = _hook_event("Notification", "permission_prompt", transcript_path=str(transcript))
+    adapter.watcher = _ScriptedWatcher(
+        [latch, None, None, None, None, None, None, None, latch],
+        on_call=tick,
+    )
+    result = adapter.wait_for_completion(_dev_handle(), spec)
+    # first notice: opened mono 1011 / wall 5000, closed on activity before the
+    # second latch (call 9, mono 1099) opened the next one
+    assert [how for how, _ in unparked_at] == ["activity", "ended"]
+    activity_mono = unparked_at[0][1]
+    assert activity_mono - 1011.0 < 40.0 and activity_mono < 1099.0
+    # the second runs from mono 1099 to the exit (the wall stood still since)
+    assert unparked_at[1][1] == clock["mono"] > 1099.0
+    assert result.parked_wait_s == round(40.0 + (clock["mono"] - 1099.0), 3)
+
+
+def test_parked_wait_s_open_stamp_survives_re_emits(tmp_path, monkeypatch):
+    """A re-emitted `session-parked` (the auto-deny countdown retry, a repeat
+    PermissionPrompt latch) keeps the notice's original start: the wait counts
+    from the FIRST open, not the latest record.
+
+    ABLATION: stamp `opened_mono` / `opened_wall` on every `_note_session_parked`
+    call (drop its `if not notice.open` guard) and the total loses the 22 s
+    before the repeat latch."""
+    adapter, mux, clock, spec = _parked_timeout_adapter(tmp_path, monkeypatch, [], timeout_s=90.0)
+
+    def tick(call_n):
+        clock["mono"] += 11.0
+        if call_n == 2:
+            mux.screen = f"{AUTO_DENY_LINE}\n"
+
+    adapter.watcher = _ScriptedWatcher(
+        [
+            _hook_event("Notification", "permission_prompt"),  # opens: mono 1011
+            None,  # the countdown retry re-emits with `auto_deny_at`
+            _hook_event("Notification", "permission_prompt"),  # a repeat latch: mono 1033
+        ],
+        on_call=tick,
+    )
+    result = adapter.wait_for_completion(_dev_handle(), spec)
+    parked = _journaled(adapter, "session-parked")
+    assert len(parked) == 3
+    assert "auto_deny_at" in parked[1]
+    assert len(_journaled(adapter, "session-unparked")) == 1
+    assert result.parked_wait_s == round(clock["mono"] - 1011.0, 3)
+
+
+def test_parked_wait_s_zero_when_never_parked(tmp_path, monkeypatch):
+    """A session that never opened a parked notice carries 0.0."""
+    adapter, _, _, spec = _parked_timeout_adapter(tmp_path, monkeypatch, [])
+    result = adapter.wait_for_completion(_dev_handle(), spec)
+    assert result.parked_wait_s == 0.0
+
+
 def test_idle_prompt_latch_journals_no_parked_notice(tmp_path, monkeypatch):
     """Only a PermissionPrompt opens the notice: an IdlePrompt latch (claude sends
     one ~60 s after every finished turn) journals nothing and reads no screen."""
@@ -14752,6 +14834,38 @@ def test_quota_prompt_latch_ends_the_wait_parked(tmp_path, monkeypatch, subtype,
     (ended,) = (e for e in q.adapter.journal.entries if e["kind"] == "quota-wait-ended")
     assert ended["how"] == "latch"
     assert _lifecycle_events(q.adapter, "quota-wait-cap") == []
+
+
+def test_permission_latch_ends_the_quota_wait_before_the_parked_notice_opens(tmp_path, monkeypatch):
+    """A permission prompt mid-wait ends the quota wait BEFORE the parked notice
+    opens and captures the pane for its auto-deny countdown, so the capture's
+    time lands on the parked timer alone and worked time never takes it out
+    twice.
+
+    Ablation: open the notice ahead of the latch exit and the 10 s capture runs
+    with the quota wait still open, reddening both assertions."""
+    q = _quota_adapter(tmp_path, monkeypatch, grace=120.0)
+    seen: list[list[str]] = []
+
+    def slow_capture(_handle):
+        seen.append([e["kind"] for e in q.adapter.journal.entries])
+        q.clock["mono"] += 10.0
+        q.clock["wall"] += 10.0
+        return None
+
+    monkeypatch.setattr(q.adapter, "_auto_deny_at", slow_capture)
+    result = _drive_quota(
+        q,
+        _quota_spec(tmp_path, cap_s=3600.0),
+        events={7: _hook_event("Notification", "permission_prompt")},
+        repaint=False,
+    )
+    assert seen and "quota-wait-ended" in seen[0]
+    kinds = [e["kind"] for e in q.adapter.journal.entries]
+    assert kinds.index("quota-wait-ended") < kinds.index("session-parked")
+    (ended,) = (e for e in q.adapter.journal.entries if e["kind"] == "quota-wait-ended")
+    assert result.quota_wait_s == ended["waited_s"]
+    assert result.parked_wait_s >= 10.0
 
 
 def test_idle_prompt_latch_does_not_end_the_wait(tmp_path, monkeypatch):

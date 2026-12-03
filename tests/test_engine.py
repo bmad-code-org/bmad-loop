@@ -18,6 +18,7 @@ from typing import NamedTuple
 
 import pytest
 from conftest import (
+    _CLOCK_T0,
     _FAIL,
     _OK,
     MARKER_IN_PROJECT,
@@ -29,8 +30,10 @@ from conftest import (
     _file_exists_cmd,
     _self_disarming_cmd,
     _spec_baseline,
+    _WallClock,
     _write_check_script,
     assert_multiline_notice_keeps_its_lines,
+    assert_work_clock_invariants,
     committing_crash_state,
     dev_effect,
     fault_locked_ledger_read,
@@ -15714,7 +15717,14 @@ def test_resume_with_env_still_down_repauses_unchanged(project, tmp_path):
 
     assert summary.paused and adapter2.sessions == []
     _dispatch_paused(engine2)
-    assert load_state(engine2.run_dir).tasks["1-1-a"].to_dict() == before
+    after = load_state(engine2.run_dir).tasks["1-1-a"].to_dict()
+    # The re-probe is time the engine spent driving the task, so only the
+    # worked-time clock moves; it is closed again at the pause.
+    assert after["worked_since"] is None
+    clock = ("worked_s", "restart_worked_s", "worked_since")
+    assert {k: v for k, v in after.items() if k not in clock} == {
+        k: v for k, v in before.items() if k not in clock
+    }
     sites = [e["site"] for e in _rows(engine2, "env-probe-failed")]
     assert sites == ["probe:dispatch:dev"] * 2
     assert not _rows(engine2, "env-fault-cleared")
@@ -16713,6 +16723,478 @@ def test_session_end_carries_quota_wait_s_only_when_positive(project):
     engine2.run()
     plain_end = [e for e in engine2.journal.entries() if e["kind"] == "session-end"][-1]
     assert "quota_wait_s" not in plain_end
+
+
+def test_session_end_journals_parked_wait_s_present_only(project):
+    """#855: `session-end` carries the seconds the session sat parked on a human
+    prompt only when it parked at all (present-only), beside `quota_wait_s`. The
+    stall is retried, so one run journals the session that parked and then its
+    retry, which never did.
+    ABLATION: drop the `parked_wait_s` extras line from `_session_end_extras` and
+    the first assertion fails; write it unconditionally and the second does."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [
+            SessionResult(status="stalled", parked_wait_s=95.04),
+            SessionResult(status="stalled"),
+        ],
+    )
+    engine.run()
+    ends = {e["task_id"]: e for e in engine.journal.entries() if e["kind"] == "session-end"}
+    assert ends["1-1-a-dev-1"]["parked_wait_s"] == 95.0
+    assert "parked_wait_s" not in ends["1-1-a-dev-2"]
+
+
+# --- worked-time clock: engine wiring --------------------------------------------
+#
+# Time is driven through `engine._wall_now` (never slept: Windows timer resolution),
+# from a fake epoch far past any real journal `ts`, so a real row can never pass for
+# a sign of life.
+
+# The `wall` fixture, `_WallClock` and `_CLOCK_T0` live in conftest (shared with the
+# sweep, worktree and replay clock tests).
+
+
+def _ticking(effect, wall: _WallClock, seconds: float, *, before=None, **result_fields):
+    """``effect`` taking ``seconds`` of wall time; ``before`` sees the spec first,
+    and ``result_fields`` are stamped onto the returned result."""
+
+    def run(spec):
+        if before is not None:
+            before(spec)
+        wall.tick(seconds)
+        result = effect(spec)
+        return dataclasses.replace(result, **result_fields) if result_fields else result
+
+    return run
+
+
+def _clock(task: StoryTask) -> tuple[float | None, float | None, float | None]:
+    return task.worked_s, task.restart_worked_s, task.worked_since
+
+
+def test_work_clock_opens_on_story_start_and_closes_at_done(project, wall):
+    """The clock opens when `_loop` registers the story (persisted by the
+    story-start save, before any session) and the done task's clock is closed
+    with every session's wall time banked; session-end rows carry the running
+    total. The clock stops at the done save itself: wall time the engine spends
+    after the story (post-story hooks, the next pick) is not the story's.
+    ABLATION: drop the terminal `clock_close` arm in `_save` and the 1000 s after
+    the story is banked by the run-end close."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    seen: list[tuple] = []
+    run_dir = project.project / ".bmad-loop" / "runs" / "test-run"
+
+    def at_dev(_spec):
+        seen.append(_clock(load_state(run_dir).tasks["1-1-a"]))
+
+    engine, _ = make_engine(
+        project,
+        [
+            _ticking(dev_effect(project, "1-1-a"), wall, 100, before=at_dev),
+            _ticking(review_effect(project, "1-1-a", clean=True), wall, 50),
+        ],
+    )
+    after_story = engine._after_story
+
+    def slow_after_story(task):
+        wall.tick(1000)
+        after_story(task)
+
+    engine._after_story = slow_after_story
+    summary = engine.run()
+
+    assert summary.done == 1
+    assert seen == [(0.0, 0.0, _CLOCK_T0)]
+    task = load_state(engine.run_dir).tasks["1-1-a"]
+    assert task.phase == Phase.DONE
+    assert _clock(task) == (150.0, 150.0, None)
+    ends = [e for e in engine.journal.entries() if e["kind"] == "session-end"]
+    assert [(e["worked_s"], e["restart_worked_s"]) for e in ends] == [
+        (100.0, 100.0),
+        (150.0, 150.0),
+    ]
+    assert_work_clock_invariants(load_state(engine.run_dir))
+
+
+def test_work_clock_banks_at_each_save(project, wall):
+    """`_save` is the bank chokepoint: each save moves the open stretch into both
+    totals and advances `worked_since` to the save, so the persisted totals grow
+    while the clock stays open. ABLATION: drop the `clock_bank` arm in `_save` and
+    the totals stay 0."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(project, [])
+    task = StoryTask(story_key="1-1-a", epic=1)
+    engine.state.tasks["1-1-a"] = task
+    engine._work_clock_open(task, restart=True)
+    wall.tick(10)
+    engine._save()
+    assert _clock(load_state(engine.run_dir).tasks["1-1-a"]) == (10.0, 10.0, _CLOCK_T0 + 10)
+    wall.tick(5)
+    engine._save()
+    assert _clock(load_state(engine.run_dir).tasks["1-1-a"]) == (15.0, 15.0, _CLOCK_T0 + 15)
+
+
+def test_work_clock_closes_on_pause_and_reopens_without_restart_on_carry_on_resume(project, wall):
+    """A pause closes the clock, so the human's time is never counted; the resume
+    that carries the same attempt on (`resume-review`) re-opens it without
+    zeroing `restart_worked_s`. The clock stops in the pause arm itself, ahead of
+    the pause's own record. ABLATION: drop `_close_work_clocks` from the
+    `RunPaused` arm and only `run()`'s unwind closes it, banking the 500 s that
+    pass while the pause is journaled."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    gated = Policy(gates=GatesPolicy(mode="per-story-spec-approval"), notify=QUIET)
+    engine, _ = make_engine(
+        project, [_ticking(dev_effect(project, "1-1-a"), wall, 100)], policy=gated
+    )
+    append = engine.journal.append
+
+    def slow_pause_record(kind, **fields):
+        if kind == "run-paused":
+            wall.tick(500)
+        append(kind, **fields)
+
+    engine.journal.append = slow_pause_record
+    assert engine.run().paused
+    assert engine.state.paused_stage == PAUSE_SPEC_APPROVAL
+    assert _clock(load_state(engine.run_dir).tasks["1-1-a"]) == (100.0, 100.0, None)
+
+    wall.tick(5000)  # the human reads the spec
+    resumed, _ = resume_engine(
+        project,
+        engine,
+        [_ticking(review_effect(project, "1-1-a", clean=True), wall, 30)],
+        policy=gated,
+    )
+    assert resumed.run().done == 1
+    kinds = [e["kind"] for e in resumed.journal.entries()]
+    assert "resume-review" in kinds and "resume-restart" not in kinds
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (130.0, 130.0, None)
+    assert_work_clock_invariants(load_state(resumed.run_dir))
+
+
+def test_work_clock_restart_resume_keeps_cumulative_zeroes_restart(project, wall):
+    """Escalate, re-arm, resume: the re-drive goes through `resume-restart`, so
+    `worked_s` keeps the escalated attempt's time while `restart_worked_s` counts
+    only the re-drive. ABLATION: drop `self._work_clock_restart(task)` from the restart arm
+    of `_finish_inflight` and `restart_worked_s` keeps the first attempt's 100 s."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(project, [_ticking(_critical(dev_effect(project, "1-1-a")), wall, 100)])
+    assert engine.run().paused
+    escalated = load_state(engine.run_dir).tasks["1-1-a"]
+    assert escalated.phase == Phase.ESCALATED
+    assert _clock(escalated) == (100.0, 100.0, None)
+
+    wall.tick(3000)  # the operator resolves the escalation
+    rearm_escalation(engine.run_dir, isolated_redrive=False, resolution_recorded=True)
+    resumed, _ = resume_engine(
+        project,
+        engine,
+        [
+            _ticking(dev_effect(project, "1-1-a"), wall, 40),
+            _ticking(review_effect(project, "1-1-a", clean=True), wall, 20),
+        ],
+    )
+    assert resumed.run().done == 1
+    assert "resume-restart" in [e["kind"] for e in resumed.journal.entries()]
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (160.0, 60.0, None)
+    assert_work_clock_invariants(load_state(resumed.run_dir))
+
+
+def test_work_clock_excludes_quota_and_parked_waits(project, wall):
+    """The seconds the adapter measured as a quota wait or a parked human prompt
+    are subtracted at session end. ABLATION: drop `clock_exclude` from
+    `_run_session` and the totals keep the 50 s of waiting."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [
+            _ticking(
+                dev_effect(project, "1-1-a"), wall, 100, quota_wait_s=30.0, parked_wait_s=20.0
+            ),
+            _ticking(review_effect(project, "1-1-a", clean=True), wall, 10),
+        ],
+    )
+    assert engine.run().done == 1
+    assert _clock(load_state(engine.run_dir).tasks["1-1-a"]) == (60.0, 60.0, None)
+    ends = [e for e in engine.journal.entries() if e["kind"] == "session-end"]
+    assert ends[0]["worked_s"] == 50.0
+
+
+def _dead_engine_state(project, engine, *, worked_since: float) -> StoryTask:
+    """Rewrite the persisted task as an engine that died without unwinding left
+    it: 10 s banked and a stretch open since ``worked_since``."""
+    state = load_state(engine.run_dir)
+    task = state.tasks["1-1-a"]
+    task.worked_s = task.restart_worked_s = 10.0
+    task.worked_since = worked_since
+    save_state(engine.run_dir, state)
+    return task
+
+
+def _append_raw_row(run_dir: Path, ts: float, kind: str) -> None:
+    with (run_dir / "journal.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": ts, "kind": kind}) + "\n")
+
+
+def test_work_clock_crash_banks_to_last_sign_of_life(project, wall):
+    """A clock left open by a dead engine is banked up to the last sign of life,
+    the later of the newest pre-resume journal `ts` (the resuming CLI's prelude
+    rows and everything from `run-resume` on skipped) and the session heartbeat's
+    mtime, then closed, before `_finish_inflight` carries the work on.
+    ABLATION: bank to `now` in `_recover_work_clocks` and `worked_s` takes the
+    whole 10000 s outage."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(project, [dev_effect(project, "1-1-a")])
+
+    def crashing_emit(stage, *args, **kwargs):
+        if stage == "post_session":
+            raise RuntimeError("host died in the post-session window")
+        return original_emit(stage, *args, **kwargs)
+
+    original_emit = engine._emit
+    engine._emit = crashing_emit
+    assert engine.run().crashed
+    # A crash that unwinds through Python is closed by `run()`'s finally; only a
+    # death that never unwinds leaves the stale stretch rewritten below.
+    # ABLATION: drop the close in `run()`'s finally and this stays open.
+    assert load_state(engine.run_dir).tasks["1-1-a"].worked_since is None
+
+    task = _dead_engine_state(project, engine, worked_since=_CLOCK_T0)
+    _append_raw_row(engine.run_dir, _CLOCK_T0 + 100, "dev-decision")
+    _append_raw_row(engine.run_dir, _CLOCK_T0 + 5000, "root-identity-recorded")
+    _append_raw_row(engine.run_dir, _CLOCK_T0 + 6000, "run-resume")
+    _append_raw_row(engine.run_dir, _CLOCK_T0 + 7000, "env-probe-ok")
+    heartbeat = engine.run_dir / "tasks" / task.sessions[0].task_id / "heartbeat.json"
+    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    heartbeat.write_text("{}", encoding="utf-8")
+    os.utime(heartbeat, (_CLOCK_T0 + 250, _CLOCK_T0 + 250))
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    # 10 banked + 250 to the heartbeat; the frozen wall adds nothing after resume
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (260.0, 260.0, None)
+    assert "work-clock-discarded" not in [e["kind"] for e in resumed.journal.entries()]
+
+
+def test_work_clock_crash_without_evidence_discards_and_journals(project, wall):
+    """No journal stamp and no heartbeat: the open stretch cannot be bounded, so
+    it is discarded (never counted up to now) and a `work-clock-discarded` row
+    makes the degrade visible. ABLATION: drop the journal append and no row is
+    written; close at `now` instead of discarding and `worked_s` takes the
+    outage."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [dev_effect(project, "1-1-a"), review_effect(project, "1-1-a", clean=True)],
+    )
+    task = StoryTask(story_key="1-1-a", epic=1)
+    task.worked_s = task.restart_worked_s = 10.0
+    task.worked_since = _CLOCK_T0
+    engine.state.tasks["1-1-a"] = task
+    save_state(engine.run_dir, engine.state)
+    assert not (engine.run_dir / "journal.jsonl").exists()
+    wall.tick(10_000)
+
+    assert engine.run().done == 1
+    discarded = [e for e in engine.journal.entries() if e["kind"] == "work-clock-discarded"]
+    assert [e["story_key"] for e in discarded] == ["1-1-a"]
+    final = load_state(engine.run_dir).tasks["1-1-a"]
+    # the re-drive went through resume-restart, so only the cumulative keeps the 10 s
+    assert _clock(final) == (10.0, 0.0, None)
+
+
+def _append_task_row(run_dir: Path, ts: float, kind: str, task_id: str, **fields) -> None:
+    row = {"ts": ts, "kind": kind, "task_id": task_id, **fields}
+    with (run_dir / "journal.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+
+
+def test_work_clock_excludes_journaled_waits_when_a_stop_unwinds_the_session(project, wall):
+    """A hard stop that unwinds `adapter.run` while the session sits parked on a
+    human returns no `SessionResult` to carry `parked_wait_s`: the session's
+    journaled wait spans stand in, so only the 10 s of work is banked, not the
+    90 s parked. ABLATION: drop `_exclude_unwound_waits` from the abort arm of
+    `_run_session`'s finally and the stop handler banks all 100 s."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+
+    def parked_then_stopped(spec):
+        wall.tick(10)
+        # The adapter's row, stamped on the fake epoch the test clock runs on.
+        _append_task_row(engine.run_dir, wall.now, "session-parked", spec.task_id)
+        wall.tick(90)
+        raise RunStopped()
+
+    engine, _ = make_engine(project, [parked_then_stopped])
+    engine.run()
+    persisted = load_state(engine.run_dir)
+    assert persisted.stopped
+    assert _clock(persisted.tasks["1-1-a"]) == (10.0, 10.0, None)
+    assert_work_clock_invariants(persisted)
+
+
+def _crashed_engine(project):
+    """An engine that crashed in the post-session window of its dev session,
+    with its state then rewritten as a death that never unwound."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(project, [dev_effect(project, "1-1-a")])
+    original_emit = engine._emit
+
+    def crashing_emit(stage, *args, **kwargs):
+        if stage == "post_session":
+            raise RuntimeError("host died in the post-session window")
+        return original_emit(stage, *args, **kwargs)
+
+    engine._emit = crashing_emit
+    assert engine.run().crashed
+    task = _dead_engine_state(project, engine, worked_since=_CLOCK_T0)
+    return engine, task
+
+
+def test_work_clock_crash_leaves_journaled_waits_out_of_the_recovered_stretch(project, wall):
+    """A dead engine's open stretch is banked to its last sign of life less the
+    waits its sessions journaled inside it: a closed quota wait, and a park still
+    open at the death counted up to the endpoint. ABLATION: drop the
+    `clock_exclude` from `_recover_work_clocks` and the recovered stretch keeps
+    all 250 s."""
+    engine, task = _crashed_engine(project)
+    session = task.sessions[0].task_id
+    run_dir = engine.run_dir
+    _append_task_row(run_dir, _CLOCK_T0 - 500, "quota-wait-started", session)
+    _append_task_row(run_dir, _CLOCK_T0 + 20, "quota-wait-ended", session)
+    _append_task_row(run_dir, _CLOCK_T0 + 100, "session-parked", session)
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    heartbeat = run_dir / "tasks" / session / "heartbeat.json"
+    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    heartbeat.write_text("{}", encoding="utf-8")
+    os.utime(heartbeat, (_CLOCK_T0 + 250, _CLOCK_T0 + 250))
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    # 10 banked + 250 to the heartbeat, less 20 quota (from worked_since) and 150 parked
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (90.0, 90.0, None)
+
+
+def test_work_clock_crash_ignores_an_external_stop_as_a_sign_of_life(project, wall):
+    """The rows an external `stop` writes for an engine it could not reach (a
+    `run-stop` with `fallback`, a `run-stop-undelivered`) are no sign the engine
+    lived until then: an operator stopping a dead run before resuming it does not
+    credit the outage. ABLATION: drop `_external_stop_row` from
+    `_journal_before_resume` and the stretch runs to the 5500 s stop row."""
+    engine, _task = _crashed_engine(project)
+    run_dir = engine.run_dir
+    _append_raw_row(run_dir, _CLOCK_T0 + 100, "dev-decision")
+    with (run_dir / "journal.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": _CLOCK_T0 + 5000, "kind": "run-stop-undelivered"}) + "\n")
+        fh.write(json.dumps({"ts": _CLOCK_T0 + 5500, "kind": "run-stop", "fallback": True}) + "\n")
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
+
+
+def test_work_clock_crash_skips_an_aborted_resume_as_a_sign_of_life(project, wall):
+    """A resume that failed before its engine started (its `run-resume`, the CLI
+    rows after it, then `resume-aborted`) is no sign the dead engine lived until
+    then: the next successful resume cuts back past it, and the stretch ends at
+    the dead engine's own last row. ABLATION: drop the walk-back loop from
+    `_journal_before_resume` and the stretch runs to the 5200 s `resume-aborted`."""
+    engine, _task = _crashed_engine(project)
+    run_dir = engine.run_dir
+    _append_raw_row(run_dir, _CLOCK_T0 + 100, "dev-decision")
+    _append_raw_row(run_dir, _CLOCK_T0 + 5000, "run-resume")
+    _append_raw_row(run_dir, _CLOCK_T0 + 5100, "bypass-dropped")
+    _append_raw_row(run_dir, _CLOCK_T0 + 5200, "resume-aborted")
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
+
+
+def test_work_clock_crash_skips_malformed_journal_rows(project, wall):
+    """A row whose `kind` is not a string, or whose `ts` is an integer too large
+    for a float, is skipped by crash recovery instead of failing it: the resume
+    still banks the dead engine's stretch to its last well-formed row.
+    ABLATION: drop the string-kind guard from `_journal_before_resume` (TypeError
+    on the unhashable kind) or read `ts` with a bare `float()` in `_newest_ts`
+    (OverflowError), and the resume records a crash instead of finishing."""
+    engine, _task = _crashed_engine(project)
+    run_dir = engine.run_dir
+    _append_raw_row(run_dir, _CLOCK_T0 + 100, "dev-decision")
+    with (run_dir / "journal.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": _CLOCK_T0 + 5000, "kind": []}) + "\n")
+        fh.write(json.dumps({"ts": 10**400, "kind": "dev-decision"}) + "\n")
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
+
+
+def test_work_clock_crash_ends_an_earlier_deaths_open_wait_at_its_resume(project, wall):
+    """A park an earlier dead engine left open (no closer was ever written) ends at
+    the `run-resume` that followed that death: it does not clip over the stretch a
+    later session of the same story worked, so a second recovery banks that
+    stretch whole. ABLATION: drop the `run-resume` close from
+    `waitspans.wait_spans` and the open park eats the 100 s stretch."""
+    engine, task = _crashed_engine(project)
+    session = task.sessions[0].task_id
+    run_dir = engine.run_dir
+    # the earlier death: parked at -500, resumed (and recovered) at -400
+    _append_task_row(run_dir, _CLOCK_T0 - 500, "session-parked", session)
+    _append_raw_row(run_dir, _CLOCK_T0 - 400, "run-resume")
+    # the stretch this recovery banks: opened at T0, last sign of life at +100
+    _append_raw_row(run_dir, _CLOCK_T0 + 100, "dev-decision")
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
+
+
+def test_work_clock_single_open_invariant(project, wall):
+    """One unit at a time: opening a clock banks and closes any other, so no
+    persisted state ever holds two open clocks. ABLATION: drop the close-others
+    loop from `_work_clock_open` and the first task stays open beside the
+    second."""
+    write_sprint(project, {"1-1-a": "ready-for-dev", "1-2-b": "ready-for-dev"})
+    engine, _ = make_engine(project, [])
+    first = StoryTask(story_key="1-1-a", epic=1)
+    second = StoryTask(story_key="1-2-b", epic=1)
+    engine.state.tasks.update({"1-1-a": first, "1-2-b": second})
+    engine._work_clock_open(first, restart=True)
+    wall.tick(7)
+    engine._work_clock_open(second, restart=True)
+    assert _clock(first) == (7.0, 7.0, None)
+    assert _clock(second) == (0.0, 0.0, _CLOCK_T0 + 7)
+
+    open_counts: list[int] = []
+    run_dir = engine.run_dir
+
+    def count_open(_spec):
+        open_counts.append(
+            sum(t.worked_since is not None for t in load_state(run_dir).tasks.values())
+        )
+
+    engine2, _ = make_engine(
+        project,
+        [
+            _ticking(dev_effect(project, key, followup_review=False), wall, 10, before=count_open)
+            for key in ("1-1-a", "1-2-b")
+        ],
+    )
+    assert engine2.run().done == 2
+    assert open_counts == [1, 1]
+    assert all(t.worked_since is None for t in load_state(run_dir).tasks.values())
 
 
 def test_session_end_carries_usage_limit_resets_only_when_set(project):

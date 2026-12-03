@@ -25,6 +25,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Literal,
     Mapping,
@@ -44,6 +45,7 @@ from . import (
     skill_locate,
     ticketstore,
     verify,
+    waitspans,
 )
 from .adapters.base import CodingCLIAdapter, SessionResult, SessionSpec, SpecSnapshot
 from .bmadconfig import ProjectPaths
@@ -174,6 +176,38 @@ HARVEST_REPAIR_READ_ATTEMPTS = 2
 # supplied value silently wins and forges the pane-log pointer. Import the defining
 # set from the minting site so this filter cannot drift from that pair.
 _JOURNAL_RESERVED_KEYS = frozenset({"self", "kind", "story_key", "ts"}) | SELF_MINTED_FIELDS
+
+# The worked-time clock's wall-clock seam (StoryTask.clock_*): every read the engine
+# makes for that bookkeeping goes through here, so tests monkeypatch
+# `engine._wall_now` instead of sleeping. Wall time by decision: host sleep counts,
+# and the stretches compare with journal `ts`.
+_wall_now = time.time
+# Journal kinds the resuming CLI writes ahead of its `run-resume` row
+# (`cli.py` resume path). None of them is a sign of life from the engine that died,
+# so crash recovery's last-sign-of-life read skips them.
+_RESUME_PRELUDE_KINDS = frozenset(
+    {"root-identity-recorded", "root-identity-rebound", "rearm-code-root-restamped"}
+)
+
+
+def _external_stop_row(entry: dict[str, Any]) -> bool:
+    """A row ``runs.stop_run`` writes from outside the engine: its own
+    ``run-stop`` with ``fallback`` set (the engine did not tear itself down) or a
+    ``run-stop-undelivered``. Neither shows the engine was alive when it landed."""
+    kind = entry.get("kind")
+    if kind == "run-stop-undelivered":
+        return True
+    return kind == "run-stop" and bool(entry.get("fallback"))
+
+
+def _newest_ts(entries: list[dict[str, Any]]) -> float | None:
+    """The newest finite journal ``ts`` in ``entries``, or None when none holds one."""
+    newest: float | None = None
+    for entry in entries:
+        value = waitspans.stamp(entry.get("ts"))
+        if value is not None and (newest is None or value > newest):
+            newest = value
+    return newest
 
 
 def _digest_of(text: str | None) -> str:
@@ -1267,6 +1301,14 @@ class Engine:
         try:
             return self._run_inner()
         finally:
+            # A crash, or a nested re-raise, unwinding past `_run_inner` still banks
+            # the open stretch. Best-effort: an IO error here must never mask the
+            # exception that is unwinding this frame.
+            try:
+                if self._close_work_clocks():
+                    self._save()
+            except Exception:  # nosec B110
+                pass
             if nested_probe is not None:
                 nested_probe.dirs.remove(self.run_dir)
             if runner_token is not None:
@@ -1306,6 +1348,9 @@ class Engine:
         self._install_stop_signals()
         try:
             try:
+                # Before `_finish_inflight` (inside `_loop`) re-opens any clock: a
+                # clock still open here was left by an engine that never unwound.
+                self._recover_work_clocks()
                 # Warn once per top-level run before pre_run: a plugin `pause` veto in
                 # _emit_run_boundary("pre_run") raises RunPaused, which would otherwise
                 # skip the promised inert-notifier warning + journal event. Gated on
@@ -1357,6 +1402,10 @@ class Engine:
                         PAUSE_ESCALATION,
                         escalated,
                     )
+                # The work is over: bank and close before `finished` is set. The
+                # finally's save persists it (as it does the pause and stop arms'
+                # closes), so no extra save point can mask those arms' records.
+                self._close_work_clocks()
                 self.state.finished = True
                 self._emit("post_run")
                 self.journal.append("run-complete")
@@ -1369,6 +1418,8 @@ class Engine:
             except RunPaused as pause:
                 # A pause hands the tree to a human: no green pass survives it.
                 self._invalidate_verify_reuse("paused")
+                # A paused unit waits on a human: its clock stops until a resume.
+                self._close_work_clocks()
                 usage = pause.usage_limit
                 self.state.record_pause(
                     pause.reason,
@@ -1391,6 +1442,7 @@ class Engine:
                     **pause_extras,
                 )
             except RunStopped as stop:
+                self._close_work_clocks()
                 if stop.graceful:
                     # Graceful stop: the request was consumed at an item boundary
                     # (_check_stop_request), so the in-flight item already ran to
@@ -1797,6 +1849,7 @@ class Engine:
             self.state.current_epic = story.epic
             task = StoryTask(story_key=story.key, epic=story.epic)
             self.state.tasks[story.key] = task
+            self._work_clock_open(task, restart=True)
             self.journal.append("story-start", story_key=story.key)
             self._save()
             self._run_story(task)
@@ -2593,6 +2646,10 @@ class Engine:
         for task in list(self.state.tasks.values()):
             if task.terminal:
                 continue
+            # The engine drives this task again. Carry-on arms keep counting the
+            # same attempt; the restart arm below zeroes `restart_worked_s` once
+            # the rollback is past.
+            self._work_clock_open(task, restart=False)
             if task.worktree_path:
                 # Portable spec paths are persisted relative to their recorded mount's
                 # project. Re-anchor before dispatching recovery: accepted continuations
@@ -2895,6 +2952,8 @@ class Engine:
                             self._restore_restart_ledger(task, added_ledger)
                 task.rearmed = False  # past rollback (only reached when not paused)
                 task.phase = Phase.PENDING  # deliberate reset, not a normal transition
+                # The work starts over: `worked_s` keeps every earlier attempt.
+                self._work_clock_restart(task)
                 self._save()
                 self._run_story(task)
             # a resumed story that just reached DONE gets the same post-story hook
@@ -3281,6 +3340,8 @@ class Engine:
                 wf_extras["usage_limit_class"] = result.usage_limit_class
             if result.quota_wait_s > 0:
                 wf_extras["quota_wait_s"] = round(result.quota_wait_s, 1)
+            if result.parked_wait_s > 0:
+                wf_extras["parked_wait_s"] = round(result.parked_wait_s, 1)
             self.journal.append(
                 "workflow-end",
                 plugin=lp.name,
@@ -9348,7 +9409,13 @@ class Engine:
 
     # ------------------------------------------------------------- helpers
 
-    def _session_end_extras(self, result: SessionResult, usage: TokenUsage | None = None) -> dict:
+    def _session_end_extras(
+        self,
+        result: SessionResult,
+        usage: TokenUsage | None = None,
+        *,
+        task: StoryTask | None = None,
+    ) -> dict:
         """Timeout forensics for the session-end entry (#157). ``teardown_s``
         is the timeout-fire → journal gap — the window the incident showed
         could silently stretch for hours. A tripped session-budget guard
@@ -9429,6 +9496,16 @@ class Engine:
         # sat behind a usage-window reset with its timeout frozen.
         if result.quota_wait_s > 0:
             extras["quota_wait_s"] = round(result.quota_wait_s, 1)
+        # parked human prompt (#855): present-only — the seconds the session sat
+        # parked on a permission prompt (session-parked to session-unparked).
+        if result.parked_wait_s > 0:
+            extras["parked_wait_s"] = round(result.parked_wait_s, 1)
+        # worked time so far (the task's clock, banked at the last save): present
+        # only once the clock opened, so an untracked task never reads as 0.
+        if task is not None and task.worked_s is not None:
+            extras["worked_s"] = round(task.worked_s, 1)
+        if task is not None and task.restart_worked_s is not None:
+            extras["restart_worked_s"] = round(task.restart_worked_s, 1)
         # empty read-back diagnosis (#780): same present-only convention. The
         # last resultless-stop verdict lands here because nothing reads the
         # crumb file, so a spec nested out of the read-back's reach timed out
@@ -9811,6 +9888,13 @@ class Engine:
         ended = False
         try:
             result = adapter.run(spec)
+            # Worked time leaves out what the adapter measured as waiting, not
+            # working: a usage-window quota wait and a prompt parked on a human.
+            # Banked first, so the subtraction meets the stretch that holds them.
+            waited = result.quota_wait_s + result.parked_wait_s
+            if waited > 0 and task.clock_is_open:
+                task.clock_bank(_wall_now())
+                task.clock_exclude(waited)
             # One shape read for the whole frame (DW-206): `result_json` is
             # parsed JSON off an adapter, so a non-mapping top level reached the
             # `.get`s below behind an `is not None` test alone and raised
@@ -9918,7 +10002,7 @@ class Engine:
                 tokens_weighted=(
                     usage.weighted_total(self.state.cache_read_weight()) if usage else None
                 ),
-                **self._session_end_extras(result, usage),
+                **self._session_end_extras(result, usage, task=task),
             )
             ended = True
         finally:
@@ -9939,10 +10023,15 @@ class Engine:
                             status=result.status,
                             tokens=None,
                             tokens_weighted=None,
-                            **self._session_end_extras(result),
+                            **self._session_end_extras(result, task=task),
                         )
                     else:
                         exc = sys.exc_info()[1]
+                        # No result carries this session's waits out: take them
+                        # from its journaled spans (read before this session-end
+                        # row closes them) ahead of the unwind's handler closing
+                        # the clock over the whole stretch.
+                        self._exclude_unwound_waits(task, task_id)
                         self.journal.append(
                             "session-end",
                             task_id=task_id,
@@ -12934,4 +13023,181 @@ class Engine:
             )
 
     def _save(self) -> None:
+        # The worked-time bank chokepoint: every open clock banks its stretch here,
+        # and a task that reached a terminal phase closes its clock, so done,
+        # deferred, escalated and awaiting-operator all stop counting centrally.
+        # O(tasks), in memory: the only IO stays save_state.
+        now = _wall_now()
+        for task in self.state.tasks.values():
+            if not task.clock_is_open:
+                continue
+            if task.terminal:
+                task.clock_close(now)
+            else:
+                task.clock_bank(now)
         save_state(self.run_dir, self.state)
+
+    def _work_clock_open(self, task: StoryTask, *, restart: bool) -> None:
+        """Open ``task``'s worked-time clock as the engine starts driving it.
+
+        One unit at a time (``scm.max_parallel`` is clamped to 1), so any OTHER
+        open clock is banked and closed first. ``restart`` marks a fresh start of
+        the work (a new story, a rolled-back re-drive): it zeroes
+        ``restart_worked_s`` while ``worked_s`` keeps every earlier attempt.
+        Bookkeeping only; nothing routes on it. Persisted by the caller's save."""
+        now = _wall_now()
+        for other in self.state.tasks.values():
+            if other is not task and other.clock_is_open:
+                other.clock_close(now)
+        task.clock_open(now)
+        if restart:
+            task.clock_restart(now)
+
+    def _work_clock_restart(self, task: StoryTask) -> None:
+        """The work on ``task`` starts over now (a rolled-back re-drive): bank its
+        open stretch, then zero ``restart_worked_s``. Persisted by the caller's
+        save."""
+        task.clock_restart(_wall_now())
+
+    def _close_work_clock(self, task: StoryTask) -> None:
+        """Bank and close ``task``'s clock where the engine stops driving it while
+        it stays non-terminal (a terminal task closes at the next ``_save``).
+        Persisted by the caller's save; a no-op on a closed clock."""
+        if task.clock_is_open:
+            task.clock_close(_wall_now())
+
+    def _close_work_clocks(self) -> bool:
+        """Bank and close every open worked-time clock: the engine stops driving
+        work (pause, stop, finish, unwind). Persisted by the caller's save; True
+        when a clock was open."""
+        now = _wall_now()
+        closed = False
+        for task in self.state.tasks.values():
+            if task.clock_is_open:
+                task.clock_close(now)
+                closed = True
+        return closed
+
+    def _exclude_unwound_waits(self, task: StoryTask, task_id: str) -> None:
+        """Leave a session's waits out of ``task``'s worked time when an abort
+        (``RunStopped``, ``KeyboardInterrupt``, a transport error) unwound
+        ``adapter.run`` and so no ``SessionResult`` carries ``quota_wait_s`` /
+        ``parked_wait_s``. The session's journaled wait spans
+        (:func:`waitspans.wait_spans`) stand in, clipped to the open stretch and
+        counted up to now, so a run stopped while parked on a human does not bank
+        the parked time. The open stretch is banked first, as on the returned
+        path. A no-op on a closed clock. An unreadable journal leaves the waits in
+        and journals ``work-clock-waits-unread`` so the overcount is visible."""
+        since = task.worked_since
+        if since is None:
+            return
+        try:
+            entries = self.journal.entries()
+        except (OSError, UnicodeDecodeError):
+            self.journal.append("work-clock-waits-unread", story_key=task.story_key)
+            return
+        now = _wall_now()
+        waited = waitspans.waited_within(waitspans.wait_spans(entries, {task_id}), since, now)
+        task.clock_bank(now)
+        task.clock_exclude(waited)
+
+    def _recover_work_clocks(self) -> None:
+        """Close the clocks a dead engine left open, at its last sign of life.
+
+        A task whose ``worked_since`` is set at engine entry belongs to an engine
+        that died without unwinding (SIGKILL, host loss): nothing banked the
+        stretch after its last save. Counting up to *now* would credit all the
+        down time as worked, so the stretch is banked up to the last sign of life
+        instead: the newest journal ``ts`` from before this resume (the resuming
+        CLI's own prelude rows skipped) or the newest ``heartbeat.json`` mtime
+        among the task's sessions, whichever is later, never past now. With no
+        such evidence the open stretch is discarded and journaled
+        (``work-clock-discarded``) so the degrade is visible. The quota waits and
+        parked prompts the task's sessions journaled inside the recovered stretch
+        are left out (:func:`waitspans.wait_spans`), a wait still open at the death
+        counted up to the endpoint: no ``SessionResult`` ever returned to take them
+        out."""
+        stale = [task for task in self.state.tasks.values() if task.clock_is_open]
+        if not stale:
+            return
+        now = _wall_now()
+        prior = self._journal_before_resume()
+        journal_ts = _newest_ts(prior)
+        for task in stale:
+            session_ids = self._task_session_ids(task, prior)
+            heartbeat = self._last_heartbeat(session_ids)
+            signs = [ts for ts in (journal_ts, heartbeat) if ts is not None]
+            if not signs:
+                task.clock_discard_open()
+                self.journal.append("work-clock-discarded", story_key=task.story_key)
+                continue
+            since = task.worked_since
+            end = min(now, max(signs))
+            waited = (
+                waitspans.waited_within(waitspans.wait_spans(prior, session_ids), since, end)
+                if since is not None
+                else 0.0
+            )
+            task.clock_close(end)
+            task.clock_exclude(waited)
+        self._save()
+
+    def _journal_before_resume(self) -> list[dict[str, Any]]:
+        """The journal rows the dead engine (and everything before it) wrote: rows
+        up to the ``run-resume`` that started this engine's attempt (every row when
+        there is none), minus the kinds the resuming CLI writes ahead of it and the
+        rows an external ``stop`` writes for an engine it could not reach
+        (:func:`_external_stop_row`): an operator stopping a dead run before
+        resuming it is no sign that the engine lived until then. A resume that
+        failed before its engine started (its ``run-resume`` followed by
+        ``resume-aborted``, ``cli._restore_aborted_resume``) is cut away too, with
+        every row after it: no engine ran then, so neither its rows nor the CLI
+        rows that followed are a sign of life. A row without a string ``kind`` is
+        dropped. Empty when the journal cannot be
+        read; the caller then falls back to heartbeats or discards, visibly."""
+        try:
+            entries = self.journal.entries()
+        except (OSError, UnicodeDecodeError):
+            return []
+        kinds = [entry.get("kind") if isinstance(entry, dict) else None for entry in entries]
+        resumes = [index for index, kind in enumerate(kinds) if kind == "run-resume"]
+        cut = resumes.pop() if resumes else len(entries)
+        # Walk back over the aborted attempts just before this one: a segment from
+        # an earlier `run-resume` up to the cut that holds a `resume-aborted`
+        # never reached an engine, so the cut moves to its `run-resume`.
+        while resumes and "resume-aborted" in kinds[resumes[-1] : cut]:
+            cut = resumes.pop()
+        return [
+            entry
+            for entry in entries[:cut]
+            if isinstance(entry, dict)
+            and isinstance(entry.get("kind"), str)
+            and entry.get("kind") not in _RESUME_PRELUDE_KINDS
+            and not _external_stop_row(entry)
+        ]
+
+    def _task_session_ids(self, task: StoryTask, prior: list[dict[str, Any]]) -> set[str]:
+        """``task``'s session ids: the recorded sessions plus every
+        ``session-start`` the journal holds for the task. A session the engine died
+        inside never reached ``task.sessions``, and it is the freshest."""
+        task_ids = {record.task_id for record in task.sessions}
+        for entry in prior:
+            if entry.get("kind") == "session-start" and entry.get("story_key") == task.story_key:
+                task_id = entry.get("task_id")
+                if isinstance(task_id, str) and task_id:
+                    task_ids.add(task_id)
+        return task_ids
+
+    def _last_heartbeat(self, task_ids: set[str]) -> float | None:
+        """The newest ``tasks/<task_id>/heartbeat.json`` mtime among ``task_ids``
+        (the adapter rewrites it every 30 s while a session runs), or None when
+        none can be stat'ed."""
+        newest: float | None = None
+        for task_id in task_ids:
+            try:
+                mtime = (self.run_dir / "tasks" / task_id / "heartbeat.json").stat().st_mtime
+            except (OSError, ValueError):
+                continue
+            if newest is None or mtime > newest:
+                newest = mtime
+        return newest

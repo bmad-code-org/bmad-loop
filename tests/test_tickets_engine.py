@@ -23,6 +23,7 @@ from conftest import (
     EpicSpec,
     FakeTicketTree,
     V7Layout,
+    assert_work_clock_invariants,
     git,
     run_tickets,
     scripted_verify_runner,
@@ -278,6 +279,7 @@ def test_refine_ticket_pauses(project_v7):
     assert persisted.tasks == {}
     assert [e["ref"] for e in _kinds(engine, "ticket-refine-pause")] == ["1.1"]
     assert adapter.sessions == []
+    assert_work_clock_invariants(load_state(engine.run_dir))
 
 
 def test_refined_plan_checkpoint_pauses_before_dispatch(project_v7):
@@ -1581,6 +1583,31 @@ def test_mark_done_never_policy_leaves_built(project_v7):
     assert len(adapter.sessions) == 1
     assert _committed_status(project_v7, task.commit_sha, plan) == "built"
     assert tree.marks == [] and tree.restores == []
+
+
+def test_tickets_task_worked_time_recorded(project_v7, monkeypatch):
+    """Tickets mode inherits the base engine's worked-time clock: a ticket built
+    to done carries the build session's wall time, banked and closed. Time is
+    driven through `engine._wall_now`, never slept."""
+    clock = [5_000_000_000.0]
+    monkeypatch.setattr("bmad_loop.engine._wall_now", lambda: clock[0])
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    builds = _builds(project_v7, tree, plan)
+
+    def timed_build(spec: SessionSpec) -> SessionResult:
+        clock[0] += 42.0
+        return builds(spec)
+
+    pol = dataclasses.replace(_policy(), tickets=TicketsPolicy(mark_done="never"))
+    engine, _ = make_engine(project_v7, tree, policy=pol, script=[timed_build], max_stories=1)
+
+    engine.run()
+
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.DONE
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (42.0, 42.0, None)
+    assert_work_clock_invariants(load_state(engine.run_dir))
 
 
 def _reviews(layout: V7Layout, plan: Path):

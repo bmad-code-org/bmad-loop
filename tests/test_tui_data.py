@@ -30,10 +30,10 @@ from conftest import (
 
 from bmad_loop import bmadconfig, platform_util, policy
 from bmad_loop.journal import UNREADABLE_LINE_KIND, Journal, save_state
-from bmad_loop.model import RunState
+from bmad_loop.model import Phase, RunState, StoryTask
 from bmad_loop.runs import RUNS_DIR
 from bmad_loop.tickettree import TicketsTimeout
-from bmad_loop.tui import data
+from bmad_loop.tui import data, widgets
 
 
 def make_run(root: Path, run_id: str, **state_kwargs) -> Path:
@@ -2669,3 +2669,119 @@ def test_journal_tail_flags_a_link_on_a_no_record_run(tmp_path, linked):
     tail = data.JournalTail(run_dir)
     assert [e["kind"] for e in tail.read_new(pin=state)] == ["foreign-row"]
     assert tail.fault is not None and "is a link" in tail.fault
+
+
+def test_worked_cell_formats():
+    """The `time` cell: `-` for an untracked task, one clock when the time since
+    the last restart matches the total within a second, else both, total first.
+    Both use the shared clock format: `M:SS` below an hour, `H:MM:SS` from it."""
+    assert widgets.worked_cell(None, None) == "-"
+    assert widgets.worked_cell(None, 12.0) == "-"
+    assert widgets.worked_cell(742.0, 742.0) == "12:22"
+    assert widgets.worked_cell(742.6, 742.0) == "12:22"  # within a second: one figure
+    assert widgets.worked_cell(43445.0, 723.0) == "12:04:05 (12:03)"
+    assert widgets.worked_cell(43445.0, 7323.0) == "12:04:05 (2:02:03)"
+    assert widgets.worked_cell(3599.0, 3599.0) == "59:59"
+    assert widgets.worked_cell(3600.0, 3600.0) == "1:00:00"
+    assert widgets.worked_cell(3600.0, 59.0) == "1:00:00 (0:59)"
+
+
+def test_format_clock_reads_minutes_then_hours():
+    """One clock format for the countdown and the worked time: below an hour it
+    is the countdown's `M:SS`, unchanged; from an hour up `H:MM:SS`; a negative
+    value (a clock stepped backward) reads as zero."""
+    assert [widgets.format_clock(s) for s in (0, 59.9, 95, 3142.2, 3599, 3600, 43445, -5)] == [
+        "0:00",
+        "0:59",
+        "1:35",
+        "52:22",
+        "59:59",
+        "1:00:00",
+        "12:04:05",
+        "0:00",
+    ]
+
+
+def _worked_task(worked_since: float | None) -> StoryTask:
+    task = StoryTask(story_key="1-1-alpha", epic=1, phase=Phase.DEV_RUNNING)
+    task.worked_s = task.restart_worked_s = 100.0
+    task.worked_since = worked_since
+    return task
+
+
+def test_live_work_stretch_counts_the_open_stretch_less_session_waits():
+    """The live stretch is `now - worked_since` with the driving session's quota
+    waits and parked prompts left out, each counted only after `worked_since`:
+    a closed wait takes its span out, and an open one holds the stretch at its
+    start. Another task's session, or no open stretch, adds nothing of its own;
+    a clock stepped backward reads 0.
+
+    ABLATION: drop the `waited_within` call in `live_work_stretch` and every
+    agent-bearing assertion reddens."""
+    task = _worked_task(5000.0)
+    start = _stamped_start()
+    assert data.live_work_stretch(_worked_task(None), "1-1-alpha", None, 6000.0) == 0.0
+    assert data.live_work_stretch(task, "1-1-alpha", None, 6000.0) == 1000.0
+    assert data.live_work_stretch(task, "1-1-alpha", None, 4000.0) == 0.0
+
+    t = "1-1-alpha-dev-3"
+    closed = [
+        {"kind": "quota-wait-started", "task_id": t, "ts": 5100.0},
+        {"kind": "quota-wait-ended", "task_id": t, "ts": 5130.0, "waited_s": 30.0},
+    ]
+    agent = data.active_agent([start, *closed], None)
+    assert isinstance(agent, data.ActiveAgent)
+    assert agent.wait_spans == ((5100.0, 5130.0),)
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 970.0
+    # the agent drives another task: none of its waits are this one's
+    assert data.live_work_stretch(task, "2-2-beta", agent, 6000.0) == 1000.0
+    # a wait that began before the bank counts only from worked_since
+    straddle = [
+        {"kind": "quota-wait-started", "task_id": t, "ts": 4700.0},
+        {"kind": "quota-wait-ended", "task_id": t, "ts": 5010.0, "waited_s": 310.0},
+    ]
+    agent = data.active_agent([start, *straddle], None)
+    assert isinstance(agent, data.ActiveAgent)
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 990.0
+
+    opened = {"kind": "quota-wait-started", "task_id": t, "ts": 5600.0}
+    agent = data.active_agent([start, *closed, opened], None)
+    assert isinstance(agent, data.ActiveAgent)
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 570.0
+    agent = data.active_agent([start, _parked(ts=5400.0)], None)
+    assert isinstance(agent, data.ActiveAgent) and agent.parked_since == 5400.0
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 400.0
+
+
+@pytest.mark.parametrize("closer", ["session-unparked", "parked-answered"])
+def test_live_work_stretch_keeps_out_a_closed_parked_prompt(closer):
+    """A parked prompt that closed (the adapter's `session-unparked`, or an
+    answer sent from the TUI) stays out of the live time: the figure does not
+    jump by the parked span once the prompt closes, and so agrees with the total
+    the engine banks when the session ends.
+
+    ABLATION: fold only quota waits into `wait_spans` and the 100 s park comes
+    back the moment it closes (1000 instead of 900)."""
+    task = _worked_task(5000.0)
+    t = "1-1-alpha-dev-3"
+    rows = [
+        _stamped_start(),
+        _parked(ts=5400.0),
+        {"kind": closer, "task_id": t, "ts": 5500.0},
+    ]
+    agent = data.active_agent(rows, None)
+    assert isinstance(agent, data.ActiveAgent)
+    assert agent.parked_since is None
+    assert agent.wait_spans == ((5400.0, 5500.0),)
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 900.0
+
+
+def test_wait_spans_skip_malformed_stamps():
+    """A wait row without a finite numeric `ts` is skipped by the span fold: a
+    malformed row never raises or counts."""
+    t = "1-1-alpha-dev-3"
+    for ts in (None, "x", float("nan"), True):
+        row = {"kind": "quota-wait-started", "task_id": t, "ts": ts}
+        agent = data.active_agent([_stamped_start(), row], None)
+        assert isinstance(agent, data.ActiveAgent)
+        assert agent.wait_spans == ()

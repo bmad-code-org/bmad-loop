@@ -14289,3 +14289,36 @@ def test_t2_unversioned_journals_under_mark_done_never(project_v7, monkeypatch):
     assert _plan_status(plan) == "built" and not tree.marks
     assert not _kinds(engine, "ticket-mark-latched")
     assert [e["layout"] for e in _kinds(engine, "store-unversioned")] == ["T2"]
+
+
+def test_worktree_open_failed_closes_clock(project, monkeypatch, wall):
+    """A worktree open that raises `verify.GitError` defers the unit; the DEFERRED
+    save ahead of its notify is what closes the story's worked-time clock, so time
+    the engine spends after the deferral (the notify here) is not the story's.
+    ABLATION: drop the terminal `clock_close` arm in `Engine._save` and the 1000 s
+    notify is banked."""
+    from conftest import assert_work_clock_invariants
+
+    import bmad_loop.engine as eng
+    from bmad_loop import gates
+
+    def refuse(*_args, **_kwargs):
+        wall.tick(7)
+        raise verify.GitError("simulated worktree open refusal")
+
+    def slow_notify(*_args, **_kwargs):
+        wall.tick(1000)
+
+    monkeypatch.setattr(eng, "open_unit_workspace", refuse)
+    monkeypatch.setattr(gates, "notify", slow_notify)
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, adapter = make_engine(project, [], policy=wt_policy())
+
+    engine.run()
+
+    assert adapter.sessions == []
+    state = load_state(engine.run_dir)
+    task = state.tasks["1-1-a"]
+    assert task.phase == Phase.DEFERRED
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (7.0, 7.0, None)
+    assert_work_clock_invariants(state)

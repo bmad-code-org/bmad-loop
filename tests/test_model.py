@@ -337,6 +337,150 @@ def test_story_task_t1_premark_latch_round_trips_and_defaults_empty():
     assert (legacy.ticket_premark_status, legacy.ticket_premark_digest) == ("", "")
 
 
+def test_story_task_clock_banks_open_stretches():
+    """The worked-time clock starts untracked (None), opens at 0.0, banks each open
+    stretch into both totals, and a repeated open keeps the stretch's start. A
+    backwards wall step banks nothing."""
+    task = StoryTask(story_key="1-1-a", epic=1)
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (None, None, None)
+    task.clock_bank(100.0)  # closed: a no-op, still untracked
+    assert task.worked_s is None
+    task.clock_open(100.0)
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (0.0, 0.0, 100.0)
+    task.clock_open(130.0)  # already open: the stretch keeps its start
+    assert task.worked_since == 100.0
+    task.clock_bank(160.0)
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (60.0, 60.0, 160.0)
+    task.clock_bank(150.0)  # the wall stepped back: clamped at 0
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (60.0, 60.0, 150.0)
+    task.clock_bank(175.5)
+    assert (task.worked_s, task.restart_worked_s) == (85.5, 85.5)
+    assert task.clock_is_open
+
+
+def test_story_task_clock_restart_keeps_cumulative():
+    """A restart zeroes only `restart_worked_s`; `worked_s` keeps every earlier
+    attempt, and the next stretch counts toward both. A never-opened clock refuses
+    a restart."""
+    task = StoryTask(story_key="1-1-a", epic=1)
+    with pytest.raises(ValueError, match="never-opened"):
+        task.clock_restart(0.0)
+    task.clock_open(0.0)
+    task.clock_close(50.0)
+    task.clock_open(200.0)
+    task.clock_restart(200.0)
+    assert (task.worked_s, task.restart_worked_s) == (50.0, 0.0)
+    task.clock_close(230.0)
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (80.0, 30.0, None)
+
+
+def test_story_task_clock_restart_banks_the_open_stretch_first():
+    """A restart on a clock already open banks the stretch up to the restart
+    before zeroing the fresh figure, so `restart_worked_s` never counts time from
+    before the restart; the cumulative keeps it.
+
+    ABLATION: drop the `clock_bank(now)` in `clock_restart` and the next bank
+    credits the restart figure with 40 s, the 20 s before the restart included."""
+    task = StoryTask(story_key="1-1-a", epic=1)
+    task.clock_open(100.0)
+    task.clock_restart(120.0)
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (20.0, 0.0, 120.0)
+    task.clock_bank(140.0)
+    assert (task.worked_s, task.restart_worked_s) == (40.0, 20.0)
+
+
+@pytest.mark.parametrize("bad", [-5.0, float("nan"), float("inf"), float("-inf"), 0.0])
+def test_story_task_clock_exclude_ignores_negative_and_non_finite(bad):
+    task = StoryTask(story_key="1-1-a", epic=1)
+    task.clock_open(0.0)
+    task.clock_close(100.0)
+    task.clock_exclude(bad)
+    assert (task.worked_s, task.restart_worked_s) == (100.0, 100.0)
+
+
+def test_story_task_clock_exclude_floors_at_zero():
+    """An adapter-measured wait is subtracted from both totals, each floored at 0
+    (the restart figure can be shorter than the wait); an untracked clock stays
+    untracked rather than turning into 0.
+
+    ABLATION: drop the `max(0.0, ...)` floor on `restart_worked_s` and it reads
+    negative."""
+    task = StoryTask(story_key="1-1-a", epic=1)
+    task.clock_exclude(30.0)
+    assert (task.worked_s, task.restart_worked_s) == (None, None)
+    task.clock_open(0.0)
+    task.clock_bank(100.0)
+    task.clock_restart(100.0)
+    task.clock_close(140.0)
+    assert (task.worked_s, task.restart_worked_s) == (140.0, 40.0)
+    task.clock_exclude(60.0)
+    assert (task.worked_s, task.restart_worked_s) == (80.0, 0.0)
+    task.clock_exclude(500.0)
+    assert (task.worked_s, task.restart_worked_s) == (0.0, 0.0)
+
+
+def test_story_task_clock_close_and_discard():
+    """`clock_close` banks the open stretch then closes; `clock_discard_open`
+    closes WITHOUT banking (an unknowable end), keeping the banked totals. Both
+    are no-ops on a closed clock."""
+    task = StoryTask(story_key="1-1-a", epic=1)
+    task.clock_close(10.0)
+    assert (task.worked_s, task.worked_since) == (None, None)
+    task.clock_open(0.0)
+    task.clock_close(40.0)
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (40.0, 40.0, None)
+    assert not task.clock_is_open
+    task.clock_close(90.0)  # already closed: nothing banked
+    assert task.worked_s == 40.0
+    task.clock_open(100.0)
+    task.clock_discard_open()
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (40.0, 40.0, None)
+
+
+_CLOCK_KEYS = ("worked_s", "restart_worked_s", "worked_since")
+
+
+def test_story_task_clock_fields_present_only_roundtrip():
+    """The clock keys are written only once the clock has opened: a legacy task
+    dict (none of them) round-trips with no new key, so legacy-shaped state stays
+    byte-stable and reads back untracked (None, never 0). An opened clock
+    round-trips its values, an open stretch's start included.
+
+    ABLATION: make `to_dict` write the three keys unconditionally and the
+    legacy round trip grows them."""
+    legacy = StoryTask(story_key="1-1-a", epic=1).to_dict()
+    assert not set(_CLOCK_KEYS) & legacy.keys()
+    back = StoryTask.from_dict(json.loads(json.dumps(legacy)))
+    assert (back.worked_s, back.restart_worked_s, back.worked_since) == (None, None, None)
+    assert json.dumps(back.to_dict(), sort_keys=True) == json.dumps(legacy, sort_keys=True)
+
+    task = StoryTask(story_key="1-1-a", epic=1)
+    task.clock_open(1000.0)
+    task.clock_bank(1090.5)
+    task.clock_restart(1090.5)
+    task.clock_bank(1100.0)
+    doc = json.loads(json.dumps(task.to_dict()))
+    assert {k: doc[k] for k in _CLOCK_KEYS} == {
+        "worked_s": 100.0,
+        "restart_worked_s": 9.5,
+        "worked_since": 1100.0,
+    }
+    back = StoryTask.from_dict(doc)
+    assert (back.worked_s, back.restart_worked_s, back.worked_since) == (100.0, 9.5, 1100.0)
+
+    task.clock_close(1100.0)  # closed: worked_since persists as null
+    closed = StoryTask.from_dict(json.loads(json.dumps(task.to_dict())))
+    assert (closed.worked_s, closed.worked_since) == (100.0, None)
+    assert "worked_since" in task.to_dict()
+
+
+def test_story_task_clock_field_refuses_a_non_number():
+    doc = StoryTask(story_key="1-1-a", epic=1).to_dict()
+    doc["worked_s"] = "12"
+    with pytest.raises(ValueError, match="worked-time field"):
+        StoryTask.from_dict(doc)
+
+
 def test_story_task_refuses_a_corrupt_ticket_binding():
     """A binding that is not an object is a corrupt state file: loading refuses it
     rather than dropping the ticket a resume needs. Ablation (performed): read a

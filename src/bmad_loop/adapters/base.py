@@ -442,6 +442,12 @@ class SessionResult:
     # reads result.json: it only routes a non-completed session to an uncharged
     # pause instead of a charged retry. APPENDED.
     hook_channel_silent: bool = False
+    # Cumulative seconds this session sat parked on a human prompt (#855: each
+    # `session-parked` to its `session-unparked`, one still open at the exit
+    # counted up to it), the sibling of `quota_wait_s`; 0.0 = it never parked.
+    # Carried on every result the generic `wait_for_completion` returns (other
+    # adapters keep 0.0), journaled on `session-end` only when positive. APPENDED.
+    parked_wait_s: float = 0.0
 
 
 class CodingCLIAdapter(ABC):

@@ -2156,6 +2156,11 @@ class SweepEngine(Engine):
             ]
             recovered = 0
             if inflight:
+                # Withheld, not driven: the bundles stay nonterminal, but no work
+                # happens on them, so none of their clocks may keep counting.
+                for task in self.state.tasks.values():
+                    if task.story_key in inflight:
+                        self._close_work_clock(task)
                 self.journal.append(
                     "sweep-bundles-withheld",
                     cycle=cycle,
@@ -2837,6 +2842,11 @@ class SweepEngine(Engine):
         ]
         if not stranded:
             return
+        # Not re-driven by this cycle: a stranded bundle's clock stops here rather
+        # than counting the cycle's triage and decisions as its work.
+        for task in self.state.tasks.values():
+            if task.story_key in stranded:
+                self._close_work_clock(task)
         self.journal.append("sweep-inflight-stranded", story_keys=stranded)
         gates.notify(
             self.policy,
@@ -3419,6 +3429,9 @@ class SweepEngine(Engine):
         if task is None:
             task = StoryTask(story_key=key, epic=0, dw_ids=list(bundle.dw_ids))
             self.state.tasks[key] = task
+            # A new bundle is a fresh start of its work (persisted by the save
+            # below, before any session).
+            self._work_clock_open(task, restart=True)
             self.journal.append("bundle-start", story_key=key, dw_ids=list(bundle.dw_ids))
         elif self._recover_inflight_bundle(task):
             return key
@@ -3510,6 +3523,12 @@ class SweepEngine(Engine):
         are defensive: no reachable sequence was demonstrated for DW-162 or
         DW-165; the adoption-site guard makes that hazard structurally impossible.
         """
+        # The engine drives this bundle again, as `Engine._finish_inflight` opens
+        # its tasks: the carry-on arms (an env-dispatch replay, the COMMITTING
+        # window, the accepted DEV_VERIFY continuation) keep counting the same
+        # attempt; the restart tail below zeroes `restart_worked_s` once its
+        # rollback is past. (A task that arrives terminal closes at the next save.)
+        self._work_clock_open(task, restart=False)
         if task.worktree_path:
             # Sweep replaces Engine._loop, so it performs Engine._finish_inflight's
             # mount-relative re-anchor itself. Accepted receipts reopen this mount
@@ -3613,6 +3632,8 @@ class SweepEngine(Engine):
             )
         task.rearmed = False  # past rollback (only reached when not paused)
         task.phase = Phase.PENDING  # deliberate reset, not a normal transition
+        # The work starts over: `worked_s` keeps every earlier attempt.
+        self._work_clock_restart(task)
         return False
 
     # ------------------------------------------------------------ migration
@@ -3891,6 +3912,9 @@ class SweepEngine(Engine):
         if live != rewrite:
             self._migration_evidence_failure(task, "live ledger differs from accepted rewrite")
         self.journal.append("resume-restart", story_key=MIGRATE_KEY, phase=str(task.phase))
+        # The kept rewrite's commit tail carries the same attempt on: the clock
+        # re-opens without zeroing `restart_worked_s`.
+        self._work_clock_open(task, restart=False)
         # Leaving ESCALATED is a deliberate direct assignment, as the restart
         # branch in `_ensure_migration` does; a refusal inside the tail escalates
         # from COMMITTING again and re-stamps the flag.
@@ -4804,9 +4828,17 @@ class SweepEngine(Engine):
         the original ledger before any retry."""
         ledger = self.workspace.paths.deferred_work
         task = self.state.tasks.get(MIGRATE_KEY)
+        # Whether this leg resumes an existing task: its carry-on arms (the
+        # COMMITTING tail, an accepted TRIAGE_VERIFY rewrite) keep counting the
+        # same attempt, and any arm that reaches a new dispatch below zeroes
+        # `restart_worked_s` there.
+        resumed = task is not None
+        if task is not None:
+            self._work_clock_open(task, restart=False)
         if task is None:
             task = StoryTask(story_key=MIGRATE_KEY, epic=0)
             self.state.tasks[MIGRATE_KEY] = task
+            self._work_clock_open(task, restart=True)
         elif (
             task.phase == Phase.PENDING
             and task.migration_recovery_format == _MIGRATION_RECOVERY_FORMAT
@@ -5098,6 +5130,13 @@ class SweepEngine(Engine):
         if not self._migration_input_is_current(text):
             self._retire_migration_dispatch_authority(task, refund_attempt=False)
 
+        if resumed:
+            # A resumed task dispatches a new leg (a restore, a restart after an
+            # escalation, a re-armed PENDING task): the work starts over, and
+            # `worked_s` keeps every earlier attempt. Re-opened, not just
+            # restarted: a save the restart arm made while the task was still
+            # ESCALATED (terminal) closed the clock the entry opened.
+            self._work_clock_open(task, restart=True)
         feedback: Path | None = None
         while True:
             task.attempt += 1
@@ -5551,6 +5590,10 @@ class SweepEngine(Engine):
                 task.dev_usage_relaunches = 0  # refunds never exceed attempt (#959)
                 _rearm_generation(task)  # ...and into a fresh session-id namespace
             task.phase = Phase.PENDING  # deliberate reset, not a normal transition
+        # Every path here dispatches a fresh triage leg (new, a restart after an
+        # interruption or escalation): the work starts over, and `worked_s` keeps
+        # every earlier attempt. `_accept_triage_plan`'s DONE closes it.
+        self._work_clock_open(task, restart=True)
 
         feedback: Path | None = None
         while True:

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import base64
+import math
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -984,6 +985,20 @@ class StoryTask:
     # capped per story by `limits.max_usage_relaunches`.
     dev_usage_relaunches: int = 0
     review_usage_relaunches: int = 0
+    # Worked time: wall-clock seconds the engine spent driving this task, banked by
+    # the engine through the `clock_*` methods below (which never read a clock;
+    # the caller passes `now`). `worked_s` is cumulative across every attempt and
+    # generation, like `tokens`; `restart_worked_s` counts only since the work last
+    # started over (`clock_restart`). Both are None until the clock first opens:
+    # None means untracked (a task recorded before this field existed, or one the
+    # engine never drove), never zero. `worked_since` is the wall epoch the open
+    # stretch began, set only while the engine drives the task and persisted so an
+    # observer can tick the live stretch. The three are written present-only, so
+    # legacy-shaped state round-trips byte-stable. Bookkeeping only: nothing routes,
+    # gates or completes on them. APPENDED.
+    worked_s: float | None = None
+    restart_worked_s: float | None = None
+    worked_since: float | None = None
 
     @property
     def terminal(self) -> bool:
@@ -1034,6 +1049,69 @@ class StoryTask:
             return
         raise KeyError(task_id)
 
+    @property
+    def clock_is_open(self) -> bool:
+        """True while a worked-time stretch is open (`worked_since` is set)."""
+        return self.worked_since is not None
+
+    def clock_open(self, now: float) -> None:
+        """Open the worked-time clock at wall epoch `now`. The first open
+        initialises both totals to 0.0 (from None, "untracked"); an already-open
+        clock keeps its stretch start, so a repeated open never loses time."""
+        if self.worked_s is None:
+            self.worked_s = 0.0
+        if self.restart_worked_s is None:
+            self.restart_worked_s = 0.0
+        if self.worked_since is None:
+            self.worked_since = now
+
+    def clock_bank(self, now: float) -> None:
+        """Bank the open stretch up to wall epoch `now` into both totals and
+        restart the stretch at `now`. A backwards wall step banks nothing (clamped
+        at 0). A no-op while the clock is closed."""
+        since = self.worked_since
+        if since is None:
+            return
+        delta = max(0.0, now - since)
+        self.worked_s = (self.worked_s or 0.0) + delta
+        self.restart_worked_s = (self.restart_worked_s or 0.0) + delta
+        self.worked_since = now
+
+    def clock_close(self, now: float) -> None:
+        """Bank the open stretch up to wall epoch `now`, then close the clock. A
+        no-op while the clock is closed."""
+        self.clock_bank(now)
+        self.worked_since = None
+
+    def clock_restart(self, now: float) -> None:
+        """The work started over at wall epoch `now`: bank the open stretch up to
+        `now` (so time from before the restart stays out of the fresh figure),
+        then zero `restart_worked_s` only; the cumulative `worked_s` keeps every
+        earlier attempt. Call it right after `clock_open`. Raises on a
+        never-opened clock (a wiring fault, not a state to tolerate)."""
+        if self.worked_s is None:
+            raise ValueError(f"story {self.story_key!r}: clock_restart on a never-opened clock")
+        self.clock_bank(now)
+        self.restart_worked_s = 0.0
+
+    def clock_exclude(self, seconds: float) -> None:
+        """Subtract `seconds` an adapter measured as not worked (a usage-limit
+        wait, a parked human prompt) from both totals, each floored at 0. A
+        negative or non-finite figure is ignored, and so is an untracked clock
+        (nothing to subtract from)."""
+        if not math.isfinite(seconds) or seconds <= 0:
+            return
+        if self.worked_s is not None:
+            self.worked_s = max(0.0, self.worked_s - seconds)
+        if self.restart_worked_s is not None:
+            self.restart_worked_s = max(0.0, self.restart_worked_s - seconds)
+
+    def clock_discard_open(self) -> None:
+        """Close the clock WITHOUT banking the open stretch: for a stretch whose
+        end is unknowable (an engine that died with no readable last sign of
+        life). The banked totals stand."""
+        self.worked_since = None
+
     def bookkeeping_for_baseline(self) -> dict[str, Any] | None:
         """`bookkeeping_ledger` while it still describes THIS attempt's baseline, else
         None. The record names the baseline it was minted on; once `baseline_commit`
@@ -1049,7 +1127,7 @@ class StoryTask:
     def to_dict(self, mount_project: Path | None = None) -> dict[str, Any]:
         """``mount_project`` anchors the relative spec spellings: see
         :meth:`_serialized_worktree_path`. ``RunState.to_dict`` passes each task's."""
-        return {
+        d: dict[str, Any] = {
             "story_key": self.story_key,
             "epic": self.epic,
             "phase": str(self.phase),
@@ -1145,6 +1223,13 @@ class StoryTask:
             "ticket_premark_status": self.ticket_premark_status,
             "ticket_premark_digest": self.ticket_premark_digest,
         }
+        # written only once the clock has opened, so legacy-shaped state stays
+        # byte-stable and an untracked task reads back as None, not 0
+        if self.worked_s is not None:
+            d["worked_s"] = self.worked_s
+            d["restart_worked_s"] = self.restart_worked_s
+            d["worked_since"] = self.worked_since
+        return d
 
     def _serialized_worktree_path(
         self, path: str | None, mount_project: Path | None = None
@@ -1444,7 +1529,47 @@ class StoryTask:
             ticket_commit_pending=bool(d.get("ticket_commit_pending", False)),
             ticket_premark_status=str(d.get("ticket_premark_status", "") or ""),
             ticket_premark_digest=str(d.get("ticket_premark_digest", "") or ""),
+            worked_s=_optional_seconds(d.get("worked_s")),
+            restart_worked_s=_optional_seconds(d.get("restart_worked_s")),
+            worked_since=_optional_seconds(d.get("worked_since")),
         )
+
+
+def _optional_seconds(raw: object) -> float | None:
+    """Rehydrate a present-only `StoryTask` worked-time float: absent (None)
+    stays None, meaning untracked. A present value that is not a number fails
+    loud, like every other persisted numeric field."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        raise ValueError(f"worked-time field is not a number: {raw!r}")
+    return float(raw)
+
+
+def format_clock(seconds: float) -> str:
+    """A duration in whole seconds as `M:SS` below an hour (`1:35`, `52:22`)
+    and `H:MM:SS` from an hour up (`12:04:05`). The one clock format the
+    surfaces share: the TUI's parked-prompt countdown and `time` column, and
+    the worked time `bmad-loop status` prints. A negative value (a clock
+    stepped backward) reads as `0:00`; callers clamp a past deadline first."""
+    whole = max(0, int(seconds))
+    hours, rest = divmod(whole, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def worked_cell(total: float | None, since_restart: float | None) -> str:
+    """A task's worked time for display: `-` when it was never tracked (a run
+    recorded before worked time existed), one clock when the time since the
+    last restart matches the total within a second, else the total followed by
+    the time since the restart in parentheses (`12:04:05 (12:03)`)."""
+    if total is None:
+        return "-"
+    if since_restart is None or abs(total - since_restart) < 1.0:
+        return format_clock(total)
+    return f"{format_clock(total)} ({format_clock(since_restart)})"
 
 
 # Sites whose fault fired AFTER a session's own verdict: the decision seam re-probed a

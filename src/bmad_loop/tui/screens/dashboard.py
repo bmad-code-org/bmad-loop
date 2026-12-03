@@ -58,6 +58,7 @@ from ..widgets import (
     pause_tag,
     status_cell,
     stopping_tag,
+    worked_cell,
 )
 from .modals import DeferredEntryModal
 
@@ -115,6 +116,11 @@ _MAX_JOURNAL_OPTIONS = 2000  # visible journal rows kept in the OptionList
 _RESCAN_EVERY = 3  # run-list + sprint rescan cadence, in 1s ticks
 
 _LAUNCH_TIMEOUT = 10.0  # seconds before a pending launch is presumed failed
+
+# Wall clock the task table's live worked time counts up to: the engine stamps
+# `worked_since` with time.time(), so this must be the same clock. A module seam
+# so tests pin "now".
+_wall_now = time.time
 
 _UNAPPLIED: Any = object()  # "no snapshot applied yet" for the identity gates
 
@@ -364,6 +370,8 @@ class DashboardScreen(Screen[None]):
         tasks.add_column("dev", key="dev", width=6)  # room for `×NN ↻M`
         tasks.add_column("review", key="review", width=6)
         tasks.add_column("tokens", key="tokens", width=12)
+        # `H:MM:SS (H:MM:SS)`, room for two figures of 10h+: `12:04:05 (11:59:59)`
+        tasks.add_column("time", key="time", width=19)
         tasks.add_column("info", key="info")
         tasks.add_column("raw", key="raw", width=13)
         self.query_one("#runheader", RunHeader).show_empty(self.project)
@@ -1055,7 +1063,7 @@ class DashboardScreen(Screen[None]):
         self._apply_board(snap)
         if snap.state is not None:
             live = snap.agent if isinstance(snap.agent, data.ActiveAgent) else None
-            self._apply_tasks(snap.state, live)
+            self._apply_tasks(snap.state, live, running=snap.status == data.RUNNING)
         if snap.toast_decision and snap.decision is not None:
             self.notify(
                 snap.decision[1] or snap.decision[0],
@@ -1192,9 +1200,20 @@ class DashboardScreen(Screen[None]):
             # just appeared — bring the cursor to it
             table.move_cursor(row=self._run_rows.index(self.selected_run_id))
 
-    def _apply_tasks(self, state: RunState, agent: data.ActiveAgent | None = None) -> None:
+    def _apply_tasks(
+        self,
+        state: RunState,
+        agent: data.ActiveAgent | None = None,
+        *,
+        running: bool = False,
+    ) -> None:
         table = self.query_one("#tasks", DataTable)
         weight = state.cache_read_weight()
+        # Worked time is what the engine banked in state.json, plus — only while
+        # the engine is verifiably RUNNING, never on UNKNOWN liveness — the open
+        # stretch it has not banked yet, less the active session's waits. Any
+        # other run shows its banked figures, frozen.
+        now = _wall_now()
         for key, task in state.tasks.items():
             weighted = task.tokens.weighted_total(weight)
             has_tokens = bool(task.tokens.total)
@@ -1204,12 +1223,18 @@ class DashboardScreen(Screen[None]):
             tokens = f"{weighted:,}" if has_tokens else "-"
             raw = f"{task.tokens.total:,}" if has_tokens else "-"
             info = task.defer_reason or (task.commit_sha or "")[:12]
+            live = data.live_work_stretch(task, key, agent, now) if running else 0.0
+            clock = worked_cell(
+                None if task.worked_s is None else task.worked_s + live,
+                None if task.restart_worked_s is None else task.restart_worked_s + live,
+            )
             cells = {
                 "phase": str(task.phase),
                 "agent": self._agent_cell(task, key, agent),
                 "dev": _counter_cell(task.attempt, task.dev_usage_relaunches),
                 "review": _counter_cell(task.review_cycle, task.review_usage_relaunches),
                 "tokens": tokens,
+                "time": clock,
                 "info": info,
                 "raw": raw,  # must be last — matches add_column order
             }

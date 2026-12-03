@@ -9,6 +9,9 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Record each task's worked time in `state.json`, in total and since its last restart,
+  leaving out pauses, usage-limit waits and parked prompts; show it in the TUI task
+  table's `time` column, `bmad-loop status` and `status --json`.
 - Add the experimental `tickets` work source for BMAD v7 initiative ticket trees
   (`[stories] source = "tickets"`): dispatch `bmad-build-auto ticket <ref>` in initiative
   build order, verify each plan at `built`, and mark it `done` through `tickets.py mark`
