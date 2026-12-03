@@ -1169,6 +1169,10 @@ JOURNAL_BENIGN_FIELDS = frozenset(
         # `session-end` / `workflow-end` (#855): the seconds the session sat parked
         # on a human prompt (session-parked to session-unparked) — a measured float.
         "parked_wait_s",
+        # `session-end`: the task's worked-time clock as banked at session end —
+        # cumulative and since the last restart, measured floats.
+        "worked_s",
+        "restart_worked_s",
         # `session-end` / `workflow-end` (#610): the usage limit's reset parsed
         # from the same pane line — ISO-8601, or the raw clause text.
         "usage_limit_resets",
@@ -1379,6 +1383,8 @@ JOURNAL_SPLAT_FIELDS = {
             "usage_limited",
             "quota_wait_s",
             "parked_wait_s",
+            "worked_s",
+            "restart_worked_s",
             "usage_limit_resets",
             "usage_limit_class",
             "models",
@@ -1869,6 +1875,10 @@ JOURNAL_KINDS = frozenset(
         # #1002. The same gate running its commands instead: `decline` names why,
         # `detail` carries a fingerprint fault's text.
         "verify-reuse-declined",
+        # Crash recovery found a worked-time clock a dead engine left open and no
+        # sign of life (pre-resume journal `ts`, session heartbeat) to bank it to:
+        # the open stretch is discarded. Carries only `story_key` (routed).
+        "work-clock-discarded",
         "workflow-end",
         "workflow-start",
         # engine.py + runs.py (runs.py's writer is the constructor-inline spelling)
