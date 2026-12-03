@@ -563,25 +563,32 @@ def _module_table(central: dict[str, object] | None, module: str) -> _Table | No
     return table
 
 
+def _load_module_layers(project: Path) -> dict[str, object] | None:
+    """The merged central config a module's own skills read: v7's three layers on a
+    project carrying the v7 marker (v7 core and its modules never read the v6-only
+    ``_bmad/config.user.toml``, so a leftover one must not redirect a module value),
+    else the four v6 layers."""
+    project = Path(project)
+    central, _ = _load_central_detected(project, v7_layers=_is_file(project / V7_MARKER_REL))
+    return central
+
+
 def has_module(project: Path, module: str) -> bool:
     """Whether the central config carries a ``[modules.<module>]`` table, over the
-    layers :func:`load_paths` reads for an auto-detecting caller. Raises
-    :class:`BmadConfigError` on an unreadable layer or a non-table entry."""
-    central, _ = _load_central_detected(Path(project))
-    return _module_table(central, module) is not None
+    layers :func:`_load_module_layers` picks. Raises :class:`BmadConfigError` on an
+    unreadable layer or a non-table entry."""
+    return _module_table(_load_module_layers(project), module) is not None
 
 
 def read_module_value(project: Path, module: str, key: str) -> tuple[object, str] | None:
     """(value, origin) for the dotted ``modules.<module>.<key>``, or None when unset.
 
-    The layers are the ones :func:`load_paths` reads for an auto-detecting caller
-    (:func:`_load_central_detected`): the four v6 layers, retried on v7's three when
-    the v7 marker is present and the v6-only ``_bmad/config.user.toml`` is unusable.
+    The layers are the ones the module's own skills read (:func:`_load_module_layers`):
+    v7's three when the v7 marker is present, else the four v6 layers.
     The value is returned as TOML parsed it; its type is the caller's to check.
     Raises :class:`BmadConfigError` on an unreadable layer, on ``modules`` or
     ``modules.<module>`` that is not a table, and on a key that is itself a table."""
-    central, _ = _load_central_detected(Path(project))
-    table = _module_table(central, module)
+    table = _module_table(_load_module_layers(project), module)
     if table is None:
         return None
     node = table.get(key)

@@ -1532,10 +1532,33 @@ def test_read_module_value_v6_config_user_toml_honored(tmp_path: Path) -> None:
     assert str(root / bmadconfig.CENTRAL_LAYERS_REL[1]) in origin
 
 
+def test_read_module_value_v7_ignores_readable_v6_user_layer(tmp_path: Path) -> None:
+    """On a v7 project a readable leftover `_bmad/config.user.toml` never redirects a
+    module value or invents a module table: v7 core and its modules (TeA 4.x) read
+    only v7's three layers. Without the marker the file is a live v6 layer again."""
+    root = _v7(tmp_path)
+    (root / "_bmad" / "config.user.toml").write_text(
+        '[modules.tea]\ntest_artifacts = "leftover"\n', encoding="utf-8"
+    )
+    assert bmadconfig.read_module_value(root, "tea", "test_artifacts") is None
+    assert bmadconfig.has_module(root, "tea") is False
+    _write_user_config(root, '[modules.tea]\ntest_artifacts = "v7-user"\n')
+    value, origin = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "v7-user"
+    assert str(root / V7_USER_CONFIG_REL) in origin
+    (root / bmadconfig.V7_MARKER_REL).unlink()
+    value, _ = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "v7-user"  # v6 layer order: custom/config.user.toml still wins
+    (root / V7_USER_CONFIG_REL).unlink()
+    value, _ = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "leftover"
+    assert bmadconfig.has_module(root, "tea") is True
+
+
 def test_read_module_value_v7_ignores_v6_user_layer(tmp_path: Path) -> None:
     """On a v7 project a broken leftover `_bmad/config.user.toml` does not refuse the
-    read: as in `load_paths`, the v7 marker retries on v7's three layers, which never
-    include it. Without the marker the same fault raises."""
+    read: v7's three layers, which never include it, are read up front. Without the
+    marker the same fault raises."""
     root = _v7(tmp_path)
     _write_user_config(root, '[modules.tea]\ntest_artifacts = "v7-user"\n')
     (root / "_bmad" / "config.user.toml").write_text("not = [toml\n", encoding="utf-8")

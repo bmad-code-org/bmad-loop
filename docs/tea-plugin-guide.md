@@ -141,7 +141,8 @@ plugin:
 
 1. **Locates TEA's `test_artifacts` directory.** With a `[modules.tea]` table, it
    reads `test_artifacts` from BMAD's central config (`_bmad/config.toml`, then
-   the team and user overrides in `_bmad/custom/`); an unset key means TEA's
+   the team and user overrides in `_bmad/custom/`, the layers v7 reads; a v6
+   install also reads `_bmad/config.user.toml`); an unset key means TEA's
    default, `{project-root}/_bmad-output/test-artifacts`. Without one, it reads
    `test_artifacts` from the classic `_bmad/tea/config.yaml`, with the same
    default. The config format picks only the directory, never which reports
