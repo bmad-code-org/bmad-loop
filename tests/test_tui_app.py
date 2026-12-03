@@ -11983,7 +11983,9 @@ async def test_decision_modal_toasts_a_ledger_that_took_no_decision_line(
         await until(pilot, lambda: isinstance(app.screen, DecisionModal))
         # A rival writer removes both targets while the human reads the modal.
         if ledger_missing:
-            project.deferred_work.unlink()
+            # The dashboard's poll worker may hold the ledger open; Windows refuses
+            # the delete (WinError 32) until it closes, so retry like a real writer.
+            platform_util.retrying_unlink(project.deferred_work)
         else:
             project.deferred_work.write_text(
                 "# Deferred Work\n\n"
