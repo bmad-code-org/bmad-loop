@@ -20,18 +20,28 @@ the two things that need logic:
     (``review.trigger="recommended"`` with no follow-up recommended), and the
     review-budget rescue — so the gates evaluate the exact tree about to commit.
 
-Enforcement is **fail-open by design**: if a gate has no blocking flag, no
+**Only reports written during this gate visit count.** The engine stamps when the
+unit's ``pre_commit_gate`` stage began (``ctx.gate_started_at``); a report older
+than that stamp (less ``FRESH_SLACK_S``) is stale — an earlier attempt's, or a
+committed one — and is ignored. Per gate the candidates are the unit's scoped
+reports, then the ``system`` scoped reports, then the flat legacy reports, whatever
+the config format: a central-TOML install can still run the classic skills that
+write flat files.
+
+Enforcement is **fail-open by design**: if a gate has no blocking flag, no fresh
 artifact, or an artifact that can't be parsed into a known verdict, the commit is
 never blocked. An unknown format must never wrongly stop a commit — only a
 confidently-parsed FAIL/CONCERNS on an operator-marked-blocking gate escalates.
+Every blocking gate's outcome is recorded per unit in ``ctx.shared["tea_gates"]``.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import stat
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from bmad_loop.bmadconfig import (
     BmadConfigError,
@@ -74,50 +84,47 @@ GATE_ARTIFACTS: dict[str, tuple[tuple[str, str], ...]] = {
     "review": (("md_review", "test-review.md"),),
 }
 
-# Labels that precede a concrete verdict on a markdown gate line, per artifact.
-_MD_LABELS: dict[str, tuple[str, ...]] = {
+# A report counts only when written during this gate visit: its mtime must be on or
+# after the engine's ``gate_started_at`` stamp, less this slack. FAT records mtimes
+# at 2 s granularity and SMB shares can round similarly, so a report written in the
+# first instant of the visit may read up to ~2 s older than the stamp.
+FRESH_SLACK_S = 2.0
+
+# The per-gate outcome vocabulary (recorded in the ``tea_gates`` breadcrumb):
+#   read          a fresh report gave PASS / CONCERNS / FAIL / WAIVED
+#   unstamped     a report gave a verdict, read regardless of age, because the unit
+#                 has no gate stamp (a COMMITTING resume of a pre-upgrade run)
+#   not_evaluated a fresh report says NOT_EVALUATED (not gate-eligible; fail-open)
+#   unparseable   fresh report(s) exist, none yields a verdict
+#   stale         report(s) exist, none was written during this gate visit
+#   no_scope      the unit has no TeA run key, and no fresh system / flat report exists
+#   missing       no candidate report exists at all
+ENFORCED_OUTCOMES = frozenset({"read", "unstamped"})
+
+# Labels that precede a verdict on a markdown gate line, per artifact kind.
+_LABELS: dict[str, tuple[str, ...]] = {
     "md_trace": ("gate decision",),
     "md_nfr": ("gate status", "overall status", "overall_status"),
+    "md_review": ("recommendation",),
 }
 
-
-def _verdict_token(text: str) -> str | None:
-    """The canonical gate verdict named anywhere in ``text``, or None. CONCERNS /
-    FAIL are checked before PASS so a value line that pairs them (rare) errs toward
-    blocking; NOT_EVALUATED and anything unrecognized resolve to None (fail-open)."""
-    up = text.upper()
-    for token in ("CONCERNS", "FAIL", "WAIVED", "PASS"):
-        if token in up:
-            return token
-    return None
+# test-review's recommendation vocabulary, matched at the start of the value in this
+# order: "Request Changes" before "Approve" (which also covers "Approve with
+# Comments"), then "Block" / "Blocked".
+_REVIEW_VERDICTS = (
+    (r"request\s+changes?\b", "CONCERNS"),
+    (r"approved?\b", "PASS"),
+    (r"block(?:ed)?\b", "FAIL"),
+)
 
 
-def _review_token(line: str) -> str | None:
-    """Map the test-review report's recommendation vocabulary onto a gate verdict:
-    Block -> FAIL, Request Changes -> CONCERNS, Approve[/with Comments] -> PASS."""
-    low = line.lower()
-    if "block" in low:
-        return "FAIL"
-    if "request change" in low:
-        return "CONCERNS"
-    if "approve" in low:
-        return "PASS"
-    return None
+class GateResult(NamedTuple):
+    """One blocking gate's evaluation: the verdict read (or None), its outcome (see
+    the vocabulary above), and the report it came from (None without a verdict)."""
 
-
-def _scan_markdown(text: str, labels: tuple[str, ...], normalize) -> str | None:
-    """First *concrete* labeled line that yields a verdict. Lines carrying ``{}``
-    placeholders or ``|`` table syntax are skipped — they are template scaffolding,
-    not a generated decision — so a real artifact's value line is what's read."""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or "{" in line or "}" in line or "|" in line:
-            continue
-        if any(label in line.lower() for label in labels):
-            verdict = normalize(line)
-            if verdict is not None:
-                return verdict
-    return None
+    verdict: str | None
+    outcome: str
+    path: Path | None
 
 
 def _run_key(ctx: HookContext) -> str | None:
@@ -165,38 +172,52 @@ def _run_key(ctx: HookContext) -> str | None:
     return f"story-{key}"
 
 
-def _scoped_verdict(text: str) -> str | None:
-    """Read a current verdict at the start of its value, including no decision."""
-    match = re.match(r"(NOT_EVALUATED|CONCERNS|FAIL|WAIVED|PASS)\b", text.strip(" *`").upper())
+def _value(text: str) -> str:
+    """A label's value with emphasis and leading status icons stripped (``⚠️
+    CONCERNS`` -> ``CONCERNS``). A leading ``{`` or ``[`` survives, so a template
+    placeholder never reads as a verdict."""
+    return re.sub(r"^[^\w{\[]+", "", text.strip().strip("*` "))
+
+
+def _verdict(text: str) -> str | None:
+    """The gate verdict at the start of a value, including NOT_EVALUATED, or None."""
+    match = re.match(r"(NOT_EVALUATED|CONCERNS|FAIL|WAIVED|PASS)\b", _value(text).upper())
     return match[1] if match else None
 
 
-def _scoped_markdown(text: str, kind: str) -> str | None:
-    labels = {
-        "md_trace": ("gate decision",),
-        "md_nfr": ("gate status", "overall status"),
-        "md_review": ("recommendation",),
-    }
-    for label in labels[kind]:
-        pattern = rf"^\s*(?:#+\s+)?\**{label}\**\s*:\s*\**([^\n]+)"
+def _markdown_verdict(text: str, kind: str) -> str | None:
+    """The verdict on the first labeled line of a markdown gate report, by label
+    priority. The label may follow a heading, list or blockquote marker (``## ``,
+    ``- ``, ``* ``, ``> ``). A placeholder value (``{PASS | FAIL}``) is skipped; a
+    table row never matches, as it starts with ``|``; a value that merely contains
+    ``|`` (``CONCERNS | P1 72%``) is read."""
+    for label in _LABELS[kind]:
+        pattern = rf"^[ \t]*(?:[-*>][ \t]+)*(?:#+[ \t]+)?\**{label}\**[ \t]*:[ \t]*([^\n]+)"
         for match in re.finditer(pattern, text, re.IGNORECASE | re.MULTILINE):
-            value = match[1].strip()
-            if value.startswith("{") or "|" in value:
+            value = _value(match[1])
+            if not value or value.startswith("{"):
                 continue
-            if kind == "md_review":
-                value = value.lower().strip(" *`")
-                for recommendation, verdict in (
-                    ("request changes", "CONCERNS"),
-                    ("approve", "PASS"),
-                    ("block", "FAIL"),
-                ):
-                    if re.match(rf"{recommendation}\b", value):
-                        return verdict
+            if kind != "md_review":
+                verdict = _verdict(value)
             else:
-                verdict = _scoped_verdict(value)
-                if verdict is not None:
-                    return verdict
+                verdict = next(
+                    (v for word, v in _REVIEW_VERDICTS if re.match(word, value, re.IGNORECASE)),
+                    None,
+                )
+            if verdict is not None:
+                return verdict
     return None
+
+
+def _report_ref(path: Path, project: Path) -> str:
+    """``path`` relative to the project in posix form, or absolute (posix) when the
+    artifacts dir lies outside it."""
+    for base in (project, project.resolve()):
+        try:
+            return path.relative_to(base).as_posix()
+        except ValueError:
+            continue
+    return path.as_posix()
 
 
 class TeaPlugin(Plugin):
@@ -239,13 +260,15 @@ class TeaPlugin(Plugin):
     # --------------------------------------------------------- enforcement
 
     def on_pre_commit(self, ctx: "HookContext") -> None:
-        """Blocking-gate enforcement. For each gate an operator marked blocking,
-        parse its latest TEA artifact under the configured ``test_artifacts`` dir
-        and, on a FAIL/CONCERNS verdict, ``pause``-veto so the unit escalates for
-        human review instead of committing.
+        """Blocking-gate enforcement. For each gate an operator marked blocking (and
+        left enabled), read the report its gate session wrote during this visit
+        under the configured ``test_artifacts`` dir (see :meth:`_gate_verdict`) and,
+        on a FAIL/CONCERNS verdict, ``pause``-veto so the unit escalates for human
+        review instead of committing. Each blocking gate's verdict, outcome and
+        report path are recorded under ``ctx.shared["tea_gates"][story_key]``.
 
-        Fail-open throughout: a gate with no blocking flag, no artifact, or an
-        unparseable artifact contributes nothing. Only confidently-parsed
+        Fail-open throughout: a gate with no blocking flag, no fresh report, or an
+        unparseable or NOT_EVALUATED one contributes nothing. Only confidently-parsed
         blocking verdicts escalate. ``pre_commit`` honors only a ``pause`` veto
         (a COMMITTING task has no legal move to DEFERRED), which is the right
         "blocking gate failed" semantic — escalate-for-human."""
@@ -264,24 +287,29 @@ class TeaPlugin(Plugin):
         if not root:
             return  # fail-open: no tree to inspect
         project = Path(root)
+        # Config format only picks where reports live; it never picks which reports
+        # count (a central-TOML install may still run the flat-writing classic skills).
         current = self._current_artifacts_dir(project)
-        modern = current is not None
         artifacts_dir = current if current is not None else self._legacy_artifacts_dir(project)
         run_key = _run_key(ctx)
 
-        verdicts: dict[str, str] = {}
+        record: dict[str, dict[str, str | None]] = {}
         failed: list[tuple[str, str]] = []
         for gate in gates:
-            verdict = self._gate_verdict(gate, artifacts_dir, run_key, legacy=not modern)
-            if verdict is None or verdict == NOT_EVALUATED:
-                continue  # fail-open: missing / unparseable / not-evaluated
-            verdicts[gate] = verdict
-            if verdict in BLOCKING_VERDICTS:
-                failed.append((gate, verdict))
+            result = self._gate_verdict(gate, artifacts_dir, run_key, ctx.gate_started_at)
+            record[gate] = {
+                "verdict": result.verdict,
+                "outcome": result.outcome,
+                "report": None if result.path is None else _report_ref(result.path, project),
+            }
+            # fail-open: only an enforced FAIL/CONCERNS blocks; missing, stale,
+            # unparseable, no-scope and NOT_EVALUATED results never do.
+            if result.outcome in ENFORCED_OUTCOMES and result.verdict in BLOCKING_VERDICTS:
+                failed.append((gate, result.verdict))
 
-        if verdicts:
-            # breadcrumb for the operator / journal: what each gate decided.
-            ctx.shared.setdefault("tea_gates", {}).update(verdicts)
+        # breadcrumb for the operator / journal: what each blocking gate of this
+        # unit decided, and why (keyed per unit, so units never merge).
+        ctx.shared.setdefault("tea_gates", {})[ctx.story_key or ""] = record
         if failed:
             detail = ", ".join(f"{gate}={verdict}" for gate, verdict in failed)
             ctx.veto(
@@ -332,45 +360,68 @@ class TeaPlugin(Plugin):
         return root / value
 
     def _gate_verdict(
-        self, gate: str, artifacts_dir: Path, run_key: str | None, *, legacy: bool
-    ) -> str | None:
-        candidates = GATE_ARTIFACTS[gate]
-        if run_key is not None:
-            folder = artifacts_dir / GATE_FOLDERS[gate]
-            scoped = [
-                (kind, folder / f"{Path(name).stem}-{run_key}{Path(name).suffix}")
-                for kind, name in candidates
-            ]
-            present = [(kind, path) for kind, path in scoped if path.is_file()]
-            if present:
-                return self._first_verdict(present, scoped=True)
-        if legacy:
-            flat = [(kind, artifacts_dir / name) for kind, name in candidates]
-            return self._first_verdict(flat, scoped=False)
-        return None
+        self, gate: str, artifacts_dir: Path, run_key: str | None, started_at: float | None
+    ) -> GateResult:
+        """Evaluate one gate from the reports written during this gate visit.
 
-    def _first_verdict(self, candidates: list[tuple[str, Path]], *, scoped: bool) -> str | None:
+        Candidates, in order: the unit's scoped reports (``<folder>/<stem>-<key>``,
+        in ``GATE_ARTIFACTS`` order), then the ``system`` scoped reports (a sweep's
+        own key, or a story's fallback when TeA could not resolve its target), then
+        the flat legacy reports. A candidate counts only when its mtime is on or
+        after ``started_at - FRESH_SLACK_S``; the first counted report that yields a
+        verdict wins. With no stamp (``started_at`` None) every report counts, as
+        before stamps existed, and a verdict's outcome is ``unstamped``."""
+        candidates = self._candidates(gate, artifacts_dir, run_key)
+        threshold = None if started_at is None else started_at - FRESH_SLACK_S
+        exists = fresh = False
         for kind, path in candidates:
             try:
-                verdict = self._parse_artifact(kind, path, scoped=scoped)
+                info = path.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            exists = True
+            if threshold is not None and info.st_mtime < threshold:
+                continue
+            fresh = True
+            try:
+                verdict = self._parse_artifact(kind, path)
             except (OSError, ValueError, RecursionError):
                 continue
+            if verdict == NOT_EVALUATED:
+                return GateResult(verdict, "not_evaluated", path)
             if verdict is not None:
-                return verdict
-        return None
+                return GateResult(verdict, "read" if threshold is not None else "unstamped", path)
+        if fresh:
+            return GateResult(None, "unparseable", None)
+        if run_key is None:
+            return GateResult(None, "no_scope", None)
+        return GateResult(None, "stale" if exists else "missing", None)
 
-    def _parse_artifact(self, kind: str, path: Path, *, scoped: bool) -> str | None:
-        """Extract a gate verdict from one artifact, by kind."""
+    def _candidates(
+        self, gate: str, artifacts_dir: Path, run_key: str | None
+    ) -> list[tuple[str, Path]]:
+        names = GATE_ARTIFACTS[gate]
+        folder = artifacts_dir / GATE_FOLDERS[gate]
+        keys = [run_key] if run_key is not None and run_key != "system" else []
+        keys.append("system")
+        scoped = [
+            (kind, folder / f"{PurePath(name).stem}-{key}{PurePath(name).suffix}")
+            for key in keys
+            for kind, name in names
+        ]
+        return scoped + [(kind, artifacts_dir / name) for kind, name in names]
+
+    def _parse_artifact(self, kind: str, path: Path) -> str | None:
+        """Extract a gate verdict from one artifact, by kind. Scoped and flat reports
+        share one parser."""
         text = path.read_text(encoding="utf-8")
         if kind == "json":
             data = json.loads(text)
             if isinstance(data, dict):
                 raw = data.get("gate_status") or data.get("decision")
                 if isinstance(raw, str):
-                    return _scoped_verdict(raw) if scoped else _verdict_token(raw)
+                    return _verdict(raw)
             return None
-        if scoped:
-            return _scoped_markdown(text, kind)
-        if kind == "md_review":
-            return _scan_markdown(text, ("recommendation",), _review_token)
-        return _scan_markdown(text, _MD_LABELS[kind], lambda line: _verdict_token(line))
+        return _markdown_verdict(text, kind)

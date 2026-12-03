@@ -114,17 +114,28 @@ def write_gate_artifact(project, gate: str, verdict: str) -> None:
         raise ValueError(f"unknown gate {gate!r}")
 
 
+def gate_session(project, gate: str, verdict: str, captured: list):
+    """A gate session that writes its decision report during the gate visit, as a
+    real TEA gate session does (so the report is fresh against the engine's stamp)."""
+
+    def effect(spec):
+        write_gate_artifact(project, gate, verdict)
+        return workflow_effect(captured)(spec)
+
+    return effect
+
+
 def pre_commit_ctx(project, **fields):
     """A minimal pre_commit HookContext pointing at the project tree (isolation =
     none: worktree == repo root), for unit-testing ``on_pre_commit`` directly."""
     from bmad_loop.plugins.context import HookContext
 
+    fields.setdefault("story_key", "1-1-a")
+    fields.setdefault("shared", {})
     return HookContext(
         "pre_commit",
-        story_key="1-1-a",
         worktree=str(project.project),
         repo_root=str(project.project),
-        shared={},
         **fields,
     )
 
@@ -433,14 +444,13 @@ def test_blocking_gate_fail_escalates_even_when_review_skipped(project, monkeypa
     policy = tea_policy(nfr_blocking=True)
     reg = PluginRegistry.build(project.project, policy)
 
-    write_gate_artifact(project, "nfr", "FAIL")
     script = [
         dev_effect(project, "1-1-a", followup_review=False),
         workflow_effect([]),  # td
         workflow_effect([]),  # atdd
         workflow_effect([]),  # automate
         workflow_effect([]),  # trace
-        workflow_effect([]),  # nfr — its FAIL verdict artifact is on disk
+        gate_session(project, "nfr", "FAIL", []),  # nfr writes its FAIL report
         workflow_effect([]),  # review
     ]
     engine = make_engine(project, script, reg, policy)
@@ -554,8 +564,13 @@ def test_blocking_trace_gate_verdict_matrix(project, verdict, blocks):
         assert verdict in veto.reason
     else:
         assert not ctx.vetoed
-    # the parsed verdict is recorded as a breadcrumb either way.
-    assert ctx.shared["tea_gates"]["trace"] == verdict
+    # the parsed verdict is recorded as a per-unit breadcrumb either way (an
+    # unstamped context reads the report regardless of its age).
+    assert ctx.shared["tea_gates"]["1-1-a"]["trace"] == {
+        "verdict": verdict,
+        "outcome": "unstamped",
+        "report": "_bmad-output/test-artifacts/gate-decision.json",
+    }
 
 
 def test_blocking_nfr_markdown_gate_escalates(project):
@@ -633,7 +648,6 @@ def test_blocking_gate_escalates_at_commit(project, monkeypatch):
     install_tea(project)
     monkeypatch.chdir(project.project)
     write_sprint(project, {"epic-1": "backlog", "1-1-a": "ready-for-dev"})
-    write_gate_artifact(project, "trace", "FAIL")
     policy = tea_policy(trace_blocking=True)
     reg = PluginRegistry.build(project.project, policy)
 
@@ -644,7 +658,7 @@ def test_blocking_gate_escalates_at_commit(project, monkeypatch):
         workflow_effect(captured),  # atdd
         workflow_effect(captured),  # automate
         review_effect(project, "1-1-a", clean=True),
-        workflow_effect(captured),  # trace
+        gate_session(project, "trace", "FAIL", captured),  # writes its report fresh
         workflow_effect(captured),  # nfr
         workflow_effect(captured),  # review
     ]
@@ -729,7 +743,15 @@ def test_current_install_to_blocking_trace(project):
     summary = engine.run()
 
     assert summary.paused and summary.escalated == 1
-    assert engine.state.plugin_shared["tea_gates"] == {"trace": "FAIL"}
+    assert engine.state.plugin_shared["tea_gates"] == {
+        "1-1-a": {
+            "trace": {
+                "verdict": "FAIL",
+                "outcome": "read",  # the engine stamped the gate visit
+                "report": "current-reports/trace/gate-decision-story-spec-1-1-a.json",
+            }
+        }
+    }
 
 
 @pytest.mark.parametrize(
@@ -763,33 +785,9 @@ def test_current_scoped_verdict_wins_over_flat_report(project, gate, filename, c
     _tea_instance(**{f"{gate}_blocking": True}).on_pre_commit(ctx)
 
     assert ctx.resolved_veto().action == "pause"
-    assert ctx.shared["tea_gates"] == {gate: verdict}
-
-
-@pytest.mark.parametrize(
-    "current,verdict",
-    [
-        (None, None),
-        ('{"gate_status":"NOT_EVALUATED"}', None),
-        ('{"gate_status":"PASS"}', "PASS"),
-        ("broken JSON", None),
-    ],
-)
-def test_current_trace_ignores_stale_flat_and_other_scopes(project, current, verdict):
-    install_tea(project)
-    artifacts = install_current_tea(project)
-    fail = '{"gate_status":"FAIL"}'
-    write_gate_artifact(project, "trace", "FAIL")
-    write_report(artifacts, "gate-decision.json", fail)
-    write_report(artifacts, "trace/gate-decision-story-1-2-unrelated.json", fail)
-    write_report(artifacts, "trace/gate-decision-system.json", fail)
-    if current is not None:
-        write_report(artifacts, "trace/e2e-trace-summary-story-1-1-a.json", current)
-    ctx = pre_commit_ctx(project)
-    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
-
-    assert not ctx.vetoed
-    assert ctx.shared.get("tea_gates", {}).get("trace") == verdict
+    record = ctx.shared["tea_gates"]["1-1-a"][gate]
+    assert record["verdict"] == verdict
+    assert record["report"] == f"current-reports/{filename}"
 
 
 def test_disabled_gate_ignores_existing_report(project):
@@ -830,7 +828,7 @@ def test_ticket_scope_uses_bound_container(project, ref, entry, folder, epic_id,
     ctx = pre_commit_ctx(project, ticket=ticket, initiative="initiative-shop")
     _tea_instance(trace_blocking=True).on_pre_commit(ctx)
 
-    assert ctx.shared["tea_gates"] == {"trace": "FAIL"}
+    assert ctx.shared["tea_gates"]["1-1-a"]["trace"]["verdict"] == "FAIL"
     assert ctx.resolved_veto().action == "pause"
 
 
@@ -1090,3 +1088,263 @@ def test_gate_started_at_stamped_before_gate_workflows(project, monkeypatch):
     assert persisted == [stamp]  # the COMMITTING save carries it
     assert [c.gate_started_at for c in seen] == [stamp]
     assert seen[0].sweep_bundle is False
+
+
+# ============================================== fresh-only report selection
+# Only a report written during this gate visit (mtime >= gate_started_at, less
+# FRESH_SLACK_S) counts. Candidates per gate: the unit's scoped reports, then the
+# `system` scoped reports, then the flat legacy reports, whatever the config format.
+
+GATE_T = 1_700_000_000.0  # a fixed gate stamp; mtimes are set relative to it
+FRESH = GATE_T + 5
+STALE = GATE_T - 60
+
+FAIL_REPORT = {
+    "trace": ("gate-decision.json", '{"gate_status":"FAIL"}'),
+    "nfr": ("nfr-assessment.md", "**Gate Status:** FAIL"),
+    "review": ("test-review.md", "**Recommendation**: Block"),
+}
+
+
+def stamped_ctx(project, **fields):
+    return pre_commit_ctx(project, gate_started_at=GATE_T, **fields)
+
+
+def write_at(artifacts, filename, content, mtime):
+    write_report(artifacts, filename, content)
+    os.utime(artifacts / filename, (mtime, mtime))
+
+
+def scoped_name(gate, key):
+    name, _ = FAIL_REPORT[gate]
+    stem, suffix = os.path.splitext(name)
+    folder = {"trace": "trace", "nfr": "nfr", "review": "test-review"}[gate]
+    return f"{folder}/{stem}-{key}{suffix}"
+
+
+@pytest.mark.parametrize("scoped,flat,vetoed", [("FAIL", "PASS", True), ("PASS", "FAIL", False)])
+def test_fresh_scoped_beats_fresh_flat(project, scoped, flat, vetoed):
+    """Both reports are fresh: the unit's scoped report decides. Ablation: probe the
+    flat reports before the scoped ones and this FAILS."""
+    artifacts = install_current_tea(project)
+    write_at(artifacts, "gate-decision.json", f'{{"gate_status":"{flat}"}}', FRESH)
+    write_at(
+        artifacts, "trace/gate-decision-story-1-1-a.json", f'{{"gate_status":"{scoped}"}}', FRESH
+    )
+    ctx = stamped_ctx(project)
+    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
+
+    assert ctx.vetoed is vetoed
+    assert ctx.shared["tea_gates"]["1-1-a"]["trace"] == {
+        "verdict": scoped,
+        "outcome": "read",
+        "report": "current-reports/trace/gate-decision-story-1-1-a.json",
+    }
+
+
+def test_stale_same_unit_scoped_is_ignored(project):
+    """A FAIL the same unit's earlier attempt left behind (or a committed report)
+    predates this gate visit: it is stale and never blocks. Ablation: drop the mtime
+    check in `_gate_verdict` and this FAILS."""
+    artifacts = install_current_tea(project)
+    write_at(artifacts, "trace/gate-decision-story-1-1-a.json", '{"gate_status":"FAIL"}', STALE)
+    ctx = stamped_ctx(project)
+    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
+
+    assert not ctx.vetoed
+    assert ctx.shared["tea_gates"]["1-1-a"]["trace"] == {
+        "verdict": None,
+        "outcome": "stale",
+        "report": None,
+    }
+
+
+def test_fresh_report_within_slack_counts(project):
+    """A report up to FRESH_SLACK_S older than the stamp (coarse FAT/SMB mtimes)
+    still counts; one just past the slack does not."""
+    mod = _tea_module()
+    artifacts = install_current_tea(project)
+    name = "trace/gate-decision-story-1-1-a.json"
+    write_at(artifacts, name, '{"gate_status":"FAIL"}', GATE_T - mod.FRESH_SLACK_S)
+    ctx = stamped_ctx(project)
+    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
+    assert ctx.vetoed
+
+    write_at(artifacts, name, '{"gate_status":"FAIL"}', GATE_T - mod.FRESH_SLACK_S - 1)
+    ctx = stamped_ctx(project)
+    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
+    assert not ctx.vetoed
+
+
+def test_fresh_flat_enforced_with_central_toml(project):
+    """A BMAD 6.8 install has `[modules.tea]` in central TOML yet still runs the
+    classic `bmad-testarch-*` skills, which write flat reports. The config format
+    must not hide them: a fresh flat FAIL escalates."""
+    config = project.project / "_bmad" / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text(
+        '[modules.tea]\ntest_artifacts = "{project-root}/_bmad-output/test-artifacts"\n',
+        encoding="utf-8",
+    )
+    artifacts = project.project / "_bmad-output" / "test-artifacts"
+    write_at(artifacts, "gate-decision.json", '{"gate_status":"FAIL"}', FRESH)
+    write_at(artifacts, "traceability-matrix.md", "## Gate Decision: FAIL\n", FRESH)
+    ctx = stamped_ctx(project)
+    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
+
+    veto = ctx.resolved_veto()
+    assert veto is not None and veto.action == "pause" and "trace=FAIL" in veto.reason
+    assert ctx.shared["tea_gates"]["1-1-a"]["trace"] == {
+        "verdict": "FAIL",
+        "outcome": "read",
+        "report": "_bmad-output/test-artifacts/gate-decision.json",
+    }
+
+
+def test_sweep_reads_fresh_system_report(project):
+    """A sweep bundle has no story, so TeA keys its gate runs `system`: a fresh
+    `system` FAIL escalates the bundle. Ablation: drop the `system` candidates from
+    `_candidates` and this FAILS."""
+    artifacts = install_current_tea(project)
+    write_at(artifacts, "trace/gate-decision-system.json", '{"gate_status":"FAIL"}', FRESH)
+    ctx = stamped_ctx(project, sweep_bundle=True, story_key="dw-thing")
+    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
+
+    assert ctx.resolved_veto().action == "pause"
+    assert ctx.shared["tea_gates"] == {
+        "dw-thing": {
+            "trace": {
+                "verdict": "FAIL",
+                "outcome": "read",
+                "report": "current-reports/trace/gate-decision-system.json",
+            }
+        }
+    }
+
+
+def test_story_falls_back_to_fresh_system_report(project):
+    """TeA writes `system` when a run could not resolve its story target; a fresh
+    one stands in for the story's missing scoped report."""
+    artifacts = install_current_tea(project)
+    write_at(artifacts, "nfr/nfr-assessment-system.md", "**Gate Status:** CONCERNS", FRESH)
+    ctx = stamped_ctx(project)
+    _tea_instance(nfr_blocking=True).on_pre_commit(ctx)
+
+    assert ctx.resolved_veto().action == "pause"
+    record = ctx.shared["tea_gates"]["1-1-a"]["nfr"]
+    assert record["verdict"] == "CONCERNS"
+    assert record["report"] == "current-reports/nfr/nfr-assessment-system.md"
+
+
+@pytest.mark.parametrize("gate", ["trace", "nfr", "review"])
+def test_other_unit_fresh_scoped_never_read(project, gate):
+    """Another unit's report, however fresh, never decides this unit's gate."""
+    artifacts = install_current_tea(project)
+    _, content = FAIL_REPORT[gate]
+    write_at(artifacts, scoped_name(gate, "story-1-2-other"), content, FRESH)
+    ctx = stamped_ctx(project)
+    _tea_instance(**{f"{gate}_blocking": True}).on_pre_commit(ctx)
+
+    assert not ctx.vetoed
+    assert ctx.shared["tea_gates"]["1-1-a"][gate]["outcome"] == "missing"
+
+
+def test_unstamped_accepts_old_report(project):
+    """A COMMITTING resume of a run from before the gate stamp has no stamp: every
+    report counts regardless of age (the earlier behavior), recorded `unstamped`."""
+    artifacts = install_current_tea(project)
+    write_at(artifacts, "trace/gate-decision-story-1-1-a.json", '{"gate_status":"FAIL"}', STALE)
+    ctx = pre_commit_ctx(project)  # gate_started_at None
+    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
+
+    assert ctx.resolved_veto().action == "pause"
+    assert ctx.shared["tea_gates"]["1-1-a"]["trace"]["outcome"] == "unstamped"
+
+
+@pytest.mark.parametrize(
+    "files,fields,outcome",
+    [
+        ({}, {}, "missing"),
+        ({"trace/gate-decision-story-1-1-a.json": ('{"gate_status":"FAIL"}', STALE)}, {}, "stale"),
+        ({"trace/gate-decision-story-1-1-a.json": ("{ not json", FRESH)}, {}, "unparseable"),
+        (
+            {"trace/gate-decision-story-1-1-a.json": ('{"gate_status":"NOT_EVALUATED"}', FRESH)},
+            {},
+            "not_evaluated",
+        ),
+        ({"gate-decision.json": ('{"gate_status":"FAIL"}', STALE)}, {"unkeyed": True}, "no_scope"),
+    ],
+)
+def test_gate_outcome_never_blocks(project, files, fields, outcome):
+    """Every outcome but a read verdict is fail-open, and is still recorded."""
+    artifacts = install_current_tea(project)
+    for name, (content, mtime) in files.items():
+        write_at(artifacts, name, content, mtime)
+    extra = {}
+    if fields.get("unkeyed"):  # a ticket in a folder TeA has no key for
+        extra = {"ticket": _binding("x", "1", "elsewhere")}
+    ctx = stamped_ctx(project, **extra)
+    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
+
+    assert not ctx.vetoed
+    record = ctx.shared["tea_gates"]["1-1-a"]["trace"]
+    assert record["outcome"] == outcome
+    assert record["verdict"] == ("NOT_EVALUATED" if outcome == "not_evaluated" else None)
+
+
+def test_breadcrumb_is_per_unit_and_records_outcomes(project):
+    """Each unit's blocking gates land under its own story key (never merged across
+    units), with an entry for every blocking gate, not only those with a verdict."""
+    artifacts = install_current_tea(project)
+    write_at(artifacts, "trace/gate-decision-story-1-1-a.json", '{"gate_status":"FAIL"}', FRESH)
+    write_at(artifacts, "trace/gate-decision-story-1-2-b.json", '{"gate_status":"PASS"}', FRESH)
+    shared: dict = {}
+    plugin = _tea_instance(trace_blocking=True, nfr_blocking=True)
+    first = stamped_ctx(project, shared=shared)
+    plugin.on_pre_commit(first)
+    second = stamped_ctx(project, shared=shared, story_key="1-2-b")
+    plugin.on_pre_commit(second)
+
+    missing = {"verdict": None, "outcome": "missing", "report": None}
+    assert shared["tea_gates"] == {
+        "1-1-a": {
+            "trace": {
+                "verdict": "FAIL",
+                "outcome": "read",
+                "report": "current-reports/trace/gate-decision-story-1-1-a.json",
+            },
+            "nfr": missing,
+        },
+        "1-2-b": {
+            "trace": {
+                "verdict": "PASS",
+                "outcome": "read",
+                "report": "current-reports/trace/gate-decision-story-1-2-b.json",
+            },
+            "nfr": missing,
+        },
+    }
+    assert first.vetoed and not second.vetoed
+
+
+@pytest.mark.parametrize(
+    "kind,text,verdict",
+    [
+        ("md_trace", "- **Gate Decision:** FAIL", "FAIL"),
+        ("md_trace", "* **Gate Decision:** PASS", "PASS"),
+        ("md_trace", "### GATE DECISION: WAIVED", "WAIVED"),
+        ("md_nfr", "> **Gate Status:** CONCERNS", "CONCERNS"),
+        ("md_nfr", "**Gate Status:** CONCERNS | P1 72%", "CONCERNS"),
+        ("md_nfr", "**Overall Status:** ⚠️ CONCERNS (2/4 criteria met)", "CONCERNS"),
+        ("md_review", "**Recommendation**: Approve with Comments", "PASS"),
+        ("md_review", "**Recommendation**: Request Changes", "CONCERNS"),
+        ("md_review", "**Recommendation**: Blocked", "FAIL"),
+        ("md_review", "**Recommendation**: Block", "FAIL"),
+        ("md_review", "**Recommendation**: [Approve / Block]", None),
+        ("md_trace", "**Gate Decision:** {PASS | FAIL}", None),
+        ("md_nfr", "| **Gate Status** | FAIL |", None),
+        ("md_trace", "# Traceability Matrix & Gate Decision - Password reset", None),
+    ],
+)
+def test_markdown_verdict_parsing(kind, text, verdict):
+    assert _tea_module()._markdown_verdict(text, kind) == verdict
