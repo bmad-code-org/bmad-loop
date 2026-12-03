@@ -23,6 +23,7 @@ from conftest import (
     EpicSpec,
     FakeTicketTree,
     V7Layout,
+    assert_work_clock_invariants,
     git,
     run_tickets,
     scripted_verify_runner,
@@ -278,6 +279,7 @@ def test_refine_ticket_pauses(project_v7):
     assert persisted.tasks == {}
     assert [e["ref"] for e in _kinds(engine, "ticket-refine-pause")] == ["1.1"]
     assert adapter.sessions == []
+    assert_work_clock_invariants(load_state(engine.run_dir))
 
 
 def test_refined_plan_checkpoint_pauses_before_dispatch(project_v7):
@@ -1605,6 +1607,7 @@ def test_tickets_task_worked_time_recorded(project_v7, monkeypatch):
     task = load_state(engine.run_dir).tasks["1.1"]
     assert task.phase == Phase.DONE
     assert (task.worked_s, task.restart_worked_s, task.worked_since) == (42.0, 42.0, None)
+    assert_work_clock_invariants(load_state(engine.run_dir))
 
 
 def _reviews(layout: V7Layout, plan: Path):

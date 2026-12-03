@@ -312,3 +312,33 @@ def test_handoff_journal_is_pinned_to_the_finished_run_state(tmp_path, recorded)
         assert kinds == ["unit-replay-handoff"]
     else:
         assert kinds == ["journal-unpinned", "unit-replay-handoff"]
+
+
+def test_replay_task_worked_time_recorded(project, tmp_path, monkeypatch):
+    """A replay run's seeded task carries the finished run's worked time (a copy of
+    its task), and `Engine._finish_inflight` opens its clock for the reverify arm
+    WITHOUT a restart: the replay's own time adds to both figures, and the DONE
+    save closes it. ABLATION: drop the `_work_clock_open` at the top of the base
+    `_finish_inflight` per-task body and the replay adds nothing."""
+    from conftest import _WallClock, assert_work_clock_invariants
+    from test_engine_worktree import _mock_adapters, _replay_dirs, _resolve_finished
+
+    monkeypatch.setattr("bmad_loop.engine._wall_now", _WallClock(step=1.0))
+    engine, marker = _finished_kept_unit(project, tmp_path)
+    source = load_state(engine.run_dir).tasks[_KEY]
+    assert source.worked_s is not None and source.worked_s > 0
+    assert source.restart_worked_s is not None and source.worked_since is None
+    marker.write_text("up\n")
+    _mock_adapters(monkeypatch)
+
+    assert _resolve_finished(project, engine, "--story", _KEY, "--resume") == 0
+
+    [replay_dir] = _replay_dirs(engine)
+    replay = load_state(replay_dir)
+    task = replay.tasks[_KEY]
+    assert task.phase == Phase.DONE and task.worked_since is None
+    assert task.worked_s is not None and task.restart_worked_s is not None
+    gained = task.worked_s - source.worked_s
+    assert gained > 0
+    assert task.restart_worked_s - source.restart_worked_s == gained  # no restart
+    assert_work_clock_invariants(replay)

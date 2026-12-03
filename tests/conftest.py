@@ -3621,3 +3621,53 @@ def _reverify_run(tmp_path, *, phase="deferred", spec="live", env_fault_site=Non
     state.run_dir_identity = platform_util.root_identity_record(run_dir)
     save_state(run_dir, state)
     return run_dir, spec_path
+
+
+# --- worked-time clock: shared seam and cross-mode invariant guard ---------------
+#
+# Time is driven through `engine._wall_now` (never slept: Windows timer resolution),
+# from a fake epoch far past any real journal `ts`, so a real row can never pass for
+# a sign of life. `step` advances the clock by that much on every read, for flows
+# with no session to tick inside (a verify-only replay).
+
+_CLOCK_T0 = 5_000_000_000.0
+
+
+class _WallClock:
+    def __init__(self, step: float = 0.0) -> None:
+        self.now = _CLOCK_T0
+        self.step = step
+
+    def __call__(self) -> float:
+        now = self.now
+        self.now += self.step
+        return now
+
+    def tick(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def wall(monkeypatch) -> _WallClock:
+    clock = _WallClock()
+    monkeypatch.setattr("bmad_loop.engine._wall_now", clock)
+    return clock
+
+
+def assert_work_clock_invariants(state: RunState) -> None:
+    """The worked-time clock's cross-mode invariants over a persisted run state:
+    one unit at a time (at most one open clock), a terminal task's clock is closed,
+    the since-restart figure never exceeds the cumulative one, and the two are
+    tracked together (both None, or both set)."""
+    open_keys = [key for key, task in state.tasks.items() if task.worked_since is not None]
+    assert len(open_keys) <= 1, f"more than one open worked-time clock: {open_keys}"
+    for key, task in state.tasks.items():
+        if task.terminal:
+            assert task.worked_since is None, f"{key}: terminal ({task.phase}) with an open clock"
+        assert (task.worked_s is None) == (
+            task.restart_worked_s is None
+        ), f"{key}: worked_s={task.worked_s!r} but restart_worked_s={task.restart_worked_s!r}"
+        if task.worked_s is not None and task.restart_worked_s is not None:
+            assert (
+                task.restart_worked_s <= task.worked_s
+            ), f"{key}: restart_worked_s {task.restart_worked_s} > worked_s {task.worked_s}"

@@ -13041,6 +13041,13 @@ class Engine:
         if restart:
             task.clock_restart()
 
+    def _close_work_clock(self, task: StoryTask) -> None:
+        """Bank and close ``task``'s clock where the engine stops driving it while
+        it stays non-terminal (a terminal task closes at the next ``_save``).
+        Persisted by the caller's save; a no-op on a closed clock."""
+        if task.clock_is_open:
+            task.clock_close(_wall_now())
+
     def _close_work_clocks(self) -> bool:
         """Bank and close every open worked-time clock: the engine stops driving
         work (pause, stop, finish, unwind). Persisted by the caller's save; True

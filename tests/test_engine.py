@@ -18,6 +18,7 @@ from typing import NamedTuple
 
 import pytest
 from conftest import (
+    _CLOCK_T0,
     _FAIL,
     _OK,
     MARKER_IN_PROJECT,
@@ -29,8 +30,10 @@ from conftest import (
     _file_exists_cmd,
     _self_disarming_cmd,
     _spec_baseline,
+    _WallClock,
     _write_check_script,
     assert_multiline_notice_keeps_its_lines,
+    assert_work_clock_invariants,
     committing_crash_state,
     dev_effect,
     fault_locked_ledger_read,
@@ -16749,25 +16752,8 @@ def test_session_end_journals_parked_wait_s_present_only(project):
 # from a fake epoch far past any real journal `ts`, so a real row can never pass for
 # a sign of life.
 
-_CLOCK_T0 = 5_000_000_000.0
-
-
-class _WallClock:
-    def __init__(self) -> None:
-        self.now = _CLOCK_T0
-
-    def __call__(self) -> float:
-        return self.now
-
-    def tick(self, seconds: float) -> None:
-        self.now += seconds
-
-
-@pytest.fixture
-def wall(monkeypatch) -> _WallClock:
-    clock = _WallClock()
-    monkeypatch.setattr("bmad_loop.engine._wall_now", clock)
-    return clock
+# The `wall` fixture, `_WallClock` and `_CLOCK_T0` live in conftest (shared with the
+# sweep, worktree and replay clock tests).
 
 
 def _ticking(effect, wall: _WallClock, seconds: float, *, before=None, **result_fields):
@@ -16829,6 +16815,7 @@ def test_work_clock_opens_on_story_start_and_closes_at_done(project, wall):
         (100.0, 100.0),
         (150.0, 150.0),
     ]
+    assert_work_clock_invariants(load_state(engine.run_dir))
 
 
 def test_work_clock_banks_at_each_save(project, wall):
@@ -16884,6 +16871,7 @@ def test_work_clock_closes_on_pause_and_reopens_without_restart_on_carry_on_resu
     kinds = [e["kind"] for e in resumed.journal.entries()]
     assert "resume-review" in kinds and "resume-restart" not in kinds
     assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (130.0, 130.0, None)
+    assert_work_clock_invariants(load_state(resumed.run_dir))
 
 
 def test_work_clock_restart_resume_keeps_cumulative_zeroes_restart(project, wall):
@@ -16911,6 +16899,7 @@ def test_work_clock_restart_resume_keeps_cumulative_zeroes_restart(project, wall
     assert resumed.run().done == 1
     assert "resume-restart" in [e["kind"] for e in resumed.journal.entries()]
     assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (160.0, 60.0, None)
+    assert_work_clock_invariants(load_state(resumed.run_dir))
 
 
 def test_work_clock_excludes_quota_and_parked_waits(project, wall):
