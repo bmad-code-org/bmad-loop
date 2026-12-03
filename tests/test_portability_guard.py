@@ -1879,6 +1879,10 @@ JOURNAL_KINDS = frozenset(
         # sign of life (pre-resume journal `ts`, session heartbeat) to bank it to:
         # the open stretch is discarded. Carries only `story_key` (routed).
         "work-clock-discarded",
+        # An abort unwound a session (no `SessionResult` carries its waits) and the
+        # journal its wait spans live in could not be read: the waits stay in the
+        # worked time. Carries only `story_key` (routed).
+        "work-clock-waits-unread",
         "workflow-end",
         "workflow-start",
         # engine.py + runs.py (runs.py's writer is the constructor-inline spelling)

@@ -14836,6 +14836,38 @@ def test_quota_prompt_latch_ends_the_wait_parked(tmp_path, monkeypatch, subtype,
     assert _lifecycle_events(q.adapter, "quota-wait-cap") == []
 
 
+def test_permission_latch_ends_the_quota_wait_before_the_parked_notice_opens(tmp_path, monkeypatch):
+    """A permission prompt mid-wait ends the quota wait BEFORE the parked notice
+    opens and captures the pane for its auto-deny countdown, so the capture's
+    time lands on the parked timer alone and worked time never takes it out
+    twice.
+
+    Ablation: open the notice ahead of the latch exit and the 10 s capture runs
+    with the quota wait still open, reddening both assertions."""
+    q = _quota_adapter(tmp_path, monkeypatch, grace=120.0)
+    seen: list[list[str]] = []
+
+    def slow_capture(_handle):
+        seen.append([e["kind"] for e in q.adapter.journal.entries])
+        q.clock["mono"] += 10.0
+        q.clock["wall"] += 10.0
+        return None
+
+    monkeypatch.setattr(q.adapter, "_auto_deny_at", slow_capture)
+    result = _drive_quota(
+        q,
+        _quota_spec(tmp_path, cap_s=3600.0),
+        events={7: _hook_event("Notification", "permission_prompt")},
+        repaint=False,
+    )
+    assert seen and "quota-wait-ended" in seen[0]
+    kinds = [e["kind"] for e in q.adapter.journal.entries]
+    assert kinds.index("quota-wait-ended") < kinds.index("session-parked")
+    (ended,) = (e for e in q.adapter.journal.entries if e["kind"] == "quota-wait-ended")
+    assert result.quota_wait_s == ended["waited_s"]
+    assert result.parked_wait_s >= 10.0
+
+
 def test_idle_prompt_latch_does_not_end_the_wait(tmp_path, monkeypatch):
     """claude sends `idle_prompt` ~60 s after every finished turn, including the
     one the limit ended: that latch never ends a wait, so the held stall

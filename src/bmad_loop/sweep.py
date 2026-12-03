@@ -3633,7 +3633,7 @@ class SweepEngine(Engine):
         task.rearmed = False  # past rollback (only reached when not paused)
         task.phase = Phase.PENDING  # deliberate reset, not a normal transition
         # The work starts over: `worked_s` keeps every earlier attempt.
-        task.clock_restart()
+        self._work_clock_restart(task)
         return False
 
     # ------------------------------------------------------------ migration

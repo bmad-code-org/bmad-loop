@@ -46,6 +46,7 @@ from . import (
     skill_locate,
     ticketstore,
     verify,
+    waitspans,
 )
 from .adapters.base import CodingCLIAdapter, SessionResult, SessionSpec, SpecSnapshot
 from .bmadconfig import ProjectPaths
@@ -188,6 +189,16 @@ _wall_now = time.time
 _RESUME_PRELUDE_KINDS = frozenset(
     {"root-identity-recorded", "root-identity-rebound", "rearm-code-root-restamped"}
 )
+
+
+def _external_stop_row(entry: dict[str, Any]) -> bool:
+    """A row ``runs.stop_run`` writes from outside the engine: its own
+    ``run-stop`` with ``fallback`` set (the engine did not tear itself down) or a
+    ``run-stop-undelivered``. Neither shows the engine was alive when it landed."""
+    kind = entry.get("kind")
+    if kind == "run-stop-undelivered":
+        return True
+    return kind == "run-stop" and bool(entry.get("fallback"))
 
 
 def _newest_ts(entries: list[dict[str, Any]]) -> float | None:
@@ -2946,7 +2957,7 @@ class Engine:
                 task.rearmed = False  # past rollback (only reached when not paused)
                 task.phase = Phase.PENDING  # deliberate reset, not a normal transition
                 # The work starts over: `worked_s` keeps every earlier attempt.
-                task.clock_restart()
+                self._work_clock_restart(task)
                 self._save()
                 self._run_story(task)
             # a resumed story that just reached DONE gets the same post-story hook
@@ -10020,6 +10031,11 @@ class Engine:
                         )
                     else:
                         exc = sys.exc_info()[1]
+                        # No result carries this session's waits out: take them
+                        # from its journaled spans (read before this session-end
+                        # row closes them) ahead of the unwind's handler closing
+                        # the clock over the whole stretch.
+                        self._exclude_unwound_waits(task, task_id)
                         self.journal.append(
                             "session-end",
                             task_id=task_id,
@@ -13039,7 +13055,13 @@ class Engine:
                 other.clock_close(now)
         task.clock_open(now)
         if restart:
-            task.clock_restart()
+            task.clock_restart(now)
+
+    def _work_clock_restart(self, task: StoryTask) -> None:
+        """The work on ``task`` starts over now (a rolled-back re-drive): bank its
+        open stretch, then zero ``restart_worked_s``. Persisted by the caller's
+        save."""
+        task.clock_restart(_wall_now())
 
     def _close_work_clock(self, task: StoryTask) -> None:
         """Bank and close ``task``'s clock where the engine stops driving it while
@@ -13060,6 +13082,29 @@ class Engine:
                 closed = True
         return closed
 
+    def _exclude_unwound_waits(self, task: StoryTask, task_id: str) -> None:
+        """Leave a session's waits out of ``task``'s worked time when an abort
+        (``RunStopped``, ``KeyboardInterrupt``, a transport error) unwound
+        ``adapter.run`` and so no ``SessionResult`` carries ``quota_wait_s`` /
+        ``parked_wait_s``. The session's journaled wait spans
+        (:func:`waitspans.wait_spans`) stand in, clipped to the open stretch and
+        counted up to now, so a run stopped while parked on a human does not bank
+        the parked time. The open stretch is banked first, as on the returned
+        path. A no-op on a closed clock. An unreadable journal leaves the waits in
+        and journals ``work-clock-waits-unread`` so the overcount is visible."""
+        since = task.worked_since
+        if since is None:
+            return
+        try:
+            entries = self.journal.entries()
+        except (OSError, UnicodeDecodeError):
+            self.journal.append("work-clock-waits-unread", story_key=task.story_key)
+            return
+        now = _wall_now()
+        waited = waitspans.waited_within(waitspans.wait_spans(entries, {task_id}), since, now)
+        task.clock_bank(now)
+        task.clock_exclude(waited)
+
     def _recover_work_clocks(self) -> None:
         """Close the clocks a dead engine left open, at its last sign of life.
 
@@ -13071,7 +13116,11 @@ class Engine:
         CLI's own prelude rows skipped) or the newest ``heartbeat.json`` mtime
         among the task's sessions, whichever is later, never past now. With no
         such evidence the open stretch is discarded and journaled
-        (``work-clock-discarded``) so the degrade is visible."""
+        (``work-clock-discarded``) so the degrade is visible. The quota waits and
+        parked prompts the task's sessions journaled inside the recovered stretch
+        are left out (:func:`waitspans.wait_spans`), a wait still open at the death
+        counted up to the endpoint: no ``SessionResult`` ever returned to take them
+        out."""
         stale = [task for task in self.state.tasks.values() if task.clock_is_open]
         if not stale:
             return
@@ -13079,19 +13128,32 @@ class Engine:
         prior = self._journal_before_resume()
         journal_ts = _newest_ts(prior)
         for task in stale:
-            signs = [ts for ts in (journal_ts, self._last_heartbeat(task, prior)) if ts is not None]
+            session_ids = self._task_session_ids(task, prior)
+            heartbeat = self._last_heartbeat(session_ids)
+            signs = [ts for ts in (journal_ts, heartbeat) if ts is not None]
             if not signs:
                 task.clock_discard_open()
                 self.journal.append("work-clock-discarded", story_key=task.story_key)
                 continue
-            task.clock_close(min(now, max(signs)))
+            since = task.worked_since
+            end = min(now, max(signs))
+            waited = (
+                waitspans.waited_within(waitspans.wait_spans(prior, session_ids), since, end)
+                if since is not None
+                else 0.0
+            )
+            task.clock_close(end)
+            task.clock_exclude(waited)
         self._save()
 
     def _journal_before_resume(self) -> list[dict[str, Any]]:
         """The journal rows the dead engine (and everything before it) wrote: rows
         up to the last ``run-resume`` (every row when there is none), minus the
-        kinds the resuming CLI writes ahead of it. Empty when the journal cannot be
-        read; the caller then falls back to heartbeats or discards, visibly."""
+        kinds the resuming CLI writes ahead of it and the rows an external ``stop``
+        writes for an engine it could not reach (:func:`_external_stop_row`): an
+        operator stopping a dead run before resuming it is no sign that the engine
+        lived until then. Empty when the journal cannot be read; the caller then
+        falls back to heartbeats or discards, visibly."""
         try:
             entries = self.journal.entries()
         except (OSError, UnicodeDecodeError):
@@ -13105,21 +13167,27 @@ class Engine:
         return [
             entry
             for entry in entries[:cut]
-            if isinstance(entry, dict) and entry.get("kind") not in _RESUME_PRELUDE_KINDS
+            if isinstance(entry, dict)
+            and entry.get("kind") not in _RESUME_PRELUDE_KINDS
+            and not _external_stop_row(entry)
         ]
 
-    def _last_heartbeat(self, task: StoryTask, prior: list[dict[str, Any]]) -> float | None:
-        """The newest ``tasks/<task_id>/heartbeat.json`` mtime among ``task``'s
-        sessions (the adapter rewrites it every 30 s while a session runs), or
-        None when none can be stat'ed. The ids are the recorded sessions plus every
-        ``session-start`` the journal holds for the task: a session the engine died
-        inside never reached ``task.sessions``, and its heartbeat is the freshest."""
+    def _task_session_ids(self, task: StoryTask, prior: list[dict[str, Any]]) -> set[str]:
+        """``task``'s session ids: the recorded sessions plus every
+        ``session-start`` the journal holds for the task. A session the engine died
+        inside never reached ``task.sessions``, and it is the freshest."""
         task_ids = {record.task_id for record in task.sessions}
         for entry in prior:
             if entry.get("kind") == "session-start" and entry.get("story_key") == task.story_key:
                 task_id = entry.get("task_id")
                 if isinstance(task_id, str) and task_id:
                     task_ids.add(task_id)
+        return task_ids
+
+    def _last_heartbeat(self, task_ids: set[str]) -> float | None:
+        """The newest ``tasks/<task_id>/heartbeat.json`` mtime among ``task_ids``
+        (the adapter rewrites it every 30 s while a session runs), or None when
+        none can be stat'ed."""
         newest: float | None = None
         for task_id in task_ids:
             try:

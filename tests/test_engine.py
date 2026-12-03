@@ -16877,7 +16877,7 @@ def test_work_clock_closes_on_pause_and_reopens_without_restart_on_carry_on_resu
 def test_work_clock_restart_resume_keeps_cumulative_zeroes_restart(project, wall):
     """Escalate, re-arm, resume: the re-drive goes through `resume-restart`, so
     `worked_s` keeps the escalated attempt's time while `restart_worked_s` counts
-    only the re-drive. ABLATION: drop `task.clock_restart()` from the restart arm
+    only the re-drive. ABLATION: drop `self._work_clock_restart(task)` from the restart arm
     of `_finish_inflight` and `restart_worked_s` keeps the first attempt's 100 s."""
     write_sprint(project, {"1-1-a": "ready-for-dev"})
     engine, _ = make_engine(project, [_ticking(_critical(dev_effect(project, "1-1-a")), wall, 100)])
@@ -17004,6 +17004,98 @@ def test_work_clock_crash_without_evidence_discards_and_journals(project, wall):
     final = load_state(engine.run_dir).tasks["1-1-a"]
     # the re-drive went through resume-restart, so only the cumulative keeps the 10 s
     assert _clock(final) == (10.0, 0.0, None)
+
+
+def _append_task_row(run_dir: Path, ts: float, kind: str, task_id: str, **fields) -> None:
+    row = {"ts": ts, "kind": kind, "task_id": task_id, **fields}
+    with (run_dir / "journal.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+
+
+def test_work_clock_excludes_journaled_waits_when_a_stop_unwinds_the_session(project, wall):
+    """A hard stop that unwinds `adapter.run` while the session sits parked on a
+    human returns no `SessionResult` to carry `parked_wait_s`: the session's
+    journaled wait spans stand in, so only the 10 s of work is banked, not the
+    90 s parked. ABLATION: drop `_exclude_unwound_waits` from the abort arm of
+    `_run_session`'s finally and the stop handler banks all 100 s."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+
+    def parked_then_stopped(spec):
+        wall.tick(10)
+        # The adapter's row, stamped on the fake epoch the test clock runs on.
+        _append_task_row(engine.run_dir, wall.now, "session-parked", spec.task_id)
+        wall.tick(90)
+        raise RunStopped()
+
+    engine, _ = make_engine(project, [parked_then_stopped])
+    engine.run()
+    persisted = load_state(engine.run_dir)
+    assert persisted.stopped
+    assert _clock(persisted.tasks["1-1-a"]) == (10.0, 10.0, None)
+    assert_work_clock_invariants(persisted)
+
+
+def _crashed_engine(project):
+    """An engine that crashed in the post-session window of its dev session,
+    with its state then rewritten as a death that never unwound."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(project, [dev_effect(project, "1-1-a")])
+    original_emit = engine._emit
+
+    def crashing_emit(stage, *args, **kwargs):
+        if stage == "post_session":
+            raise RuntimeError("host died in the post-session window")
+        return original_emit(stage, *args, **kwargs)
+
+    engine._emit = crashing_emit
+    assert engine.run().crashed
+    task = _dead_engine_state(project, engine, worked_since=_CLOCK_T0)
+    return engine, task
+
+
+def test_work_clock_crash_leaves_journaled_waits_out_of_the_recovered_stretch(project, wall):
+    """A dead engine's open stretch is banked to its last sign of life less the
+    waits its sessions journaled inside it: a closed quota wait, and a park still
+    open at the death counted up to the endpoint. ABLATION: drop the
+    `clock_exclude` from `_recover_work_clocks` and the recovered stretch keeps
+    all 250 s."""
+    engine, task = _crashed_engine(project)
+    session = task.sessions[0].task_id
+    run_dir = engine.run_dir
+    _append_task_row(run_dir, _CLOCK_T0 - 500, "quota-wait-started", session)
+    _append_task_row(run_dir, _CLOCK_T0 + 20, "quota-wait-ended", session)
+    _append_task_row(run_dir, _CLOCK_T0 + 100, "session-parked", session)
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    heartbeat = run_dir / "tasks" / session / "heartbeat.json"
+    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    heartbeat.write_text("{}", encoding="utf-8")
+    os.utime(heartbeat, (_CLOCK_T0 + 250, _CLOCK_T0 + 250))
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    # 10 banked + 250 to the heartbeat, less 20 quota (from worked_since) and 150 parked
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (90.0, 90.0, None)
+
+
+def test_work_clock_crash_ignores_an_external_stop_as_a_sign_of_life(project, wall):
+    """The rows an external `stop` writes for an engine it could not reach (a
+    `run-stop` with `fallback`, a `run-stop-undelivered`) are no sign the engine
+    lived until then: an operator stopping a dead run before resuming it does not
+    credit the outage. ABLATION: drop `_external_stop_row` from
+    `_journal_before_resume` and the stretch runs to the 5500 s stop row."""
+    engine, _task = _crashed_engine(project)
+    run_dir = engine.run_dir
+    _append_raw_row(run_dir, _CLOCK_T0 + 100, "dev-decision")
+    with (run_dir / "journal.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": _CLOCK_T0 + 5000, "kind": "run-stop-undelivered"}) + "\n")
+        fh.write(json.dumps({"ts": _CLOCK_T0 + 5500, "kind": "run-stop", "fallback": True}) + "\n")
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
 
 
 def test_work_clock_single_open_invariant(project, wall):

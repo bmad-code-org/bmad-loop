@@ -3025,17 +3025,19 @@ class GenericAdapter(_ResultFileMixin, EnvFaultMixin, CodingCLIAdapter):
                         self._transcript_activity_key(transcript_path) if transcript_path else None
                     )
                     self._note_lifecycle(handle.task_id, "parked-signal", evidence=evidence)
+                    # A CLI now asking a human is no longer waiting on a reset
+                    # (DW-396): end the wait; the next stall expiry parks it.
+                    # An IdlePrompt never ends one. Ended BEFORE the parked
+                    # notice opens, so the notice's pane capture never runs on
+                    # both timers and worked time never takes it out twice.
+                    if quota.waiting and parked_kind in QUOTA_WAIT_BLOCKING_KINDS:
+                        self._end_quota_wait(handle, quota, "latch")
                     if parked_kind == "PermissionPrompt":
                         # The live parked notice (#855), opened (or re-emitted)
                         # on every PermissionPrompt latch; it observes only.
                         self._note_session_parked(
                             handle, notice, event.notification_type, transcript_path
                         )
-                    # A CLI now asking a human is no longer waiting on a reset
-                    # (DW-396): end the wait; the next stall expiry parks it.
-                    # An IdlePrompt never ends one.
-                    if quota.waiting and parked_kind in QUOTA_WAIT_BLOCKING_KINDS:
-                        self._end_quota_wait(handle, quota, "latch")
                 continue
             if event.event == "StopFailure":
                 # An API error ended the turn (#865): Claude Code fires this

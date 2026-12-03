@@ -45,6 +45,7 @@ from .. import (
     stories,
     ticketmodel,
     tickettree,
+    waitspans,
     worksource,
 )
 from ..gates import ATTENTION_FILE
@@ -810,53 +811,38 @@ def _idle_tool(journal_entries: list[dict[str, Any]], start: int, task_id: str) 
     return tool
 
 
-def _finite_stamp(raw: object) -> float | None:
-    """A journal field's finite numeric value, or None (absent, a bool, a
-    non-number, an overflow or a non-finite float)."""
-    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
-        return None
-    try:
-        stamp = float(raw)
-    except OverflowError:
-        return None
-    return stamp if math.isfinite(stamp) else None
-
-
 def _quota_wait(
     journal_entries: list[dict[str, Any]], start: int, task_id: str
-) -> tuple[float | None, str | None, tuple[tuple[float, float], ...]]:
-    """The open session's usage-limit quota waits (DW-396, #610): ``(since,
-    resets_at, ended)``. ``since`` and ``resets_at`` come from the last
-    `quota-wait-started` for `task_id` after index `start` — its journal `ts`
-    and its string `resets_at` (None when the wait line named no reset) — and
-    are both None when no wait is open: a later `quota-wait-ended` for the same
-    task closes it, and a wait can re-open after one ends, so the latest wins.
-    ``ended`` lists each closed wait as ``(ts, waited_s)``, the adapter's own
-    measure of that wait, for a row whose two fields are finite numbers. A
-    `quota-wait-started` without a finite numeric `ts` is skipped without
-    erasing an earlier open wait, as `_idle_since` skips a malformed stamp.
-    Never raises on a malformed entry."""
+) -> tuple[float | None, str | None]:
+    """The open session's usage-limit quota wait (DW-396, #610): ``(since,
+    resets_at)`` from the last `quota-wait-started` for `task_id` after index
+    `start` — its journal `ts` and its string `resets_at` (None when the wait
+    line named no reset) — or ``(None, None)`` when no wait is open: a later
+    `quota-wait-ended` for the same task closes it, and a wait can re-open
+    after one ends, so the latest wins. A `quota-wait-started` without a finite
+    numeric `ts` is skipped without erasing an earlier open wait, as
+    `_idle_since` skips a malformed stamp. Never raises on a malformed entry."""
     since: float | None = None
     resets: str | None = None
-    ended: list[tuple[float, float]] = []
     for entry in journal_entries[start + 1 :]:
         if str(entry.get("task_id")) != task_id:
             continue
         kind = entry.get("kind")
         if kind == "quota-wait-started":
-            stamp = _finite_stamp(entry.get("ts"))
-            if stamp is not None:
-                since = stamp
-                raw_resets = entry.get("resets_at")
-                resets = raw_resets if isinstance(raw_resets, str) and raw_resets else None
+            raw = entry.get("ts")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                try:
+                    stamp = float(raw)
+                except OverflowError:
+                    continue
+                if math.isfinite(stamp):
+                    since = stamp
+                    raw_resets = entry.get("resets_at")
+                    resets = raw_resets if isinstance(raw_resets, str) and raw_resets else None
         elif kind == "quota-wait-ended":
             since = None
             resets = None
-            ts = _finite_stamp(entry.get("ts"))
-            waited = _finite_stamp(entry.get("waited_s"))
-            if ts is not None and waited is not None:
-                ended.append((ts, waited))
-    return since, resets, tuple(ended)
+    return since, resets
 
 
 def active_task_id(run_dir: Path, journal_entries: list[dict[str, Any]]) -> str | None:
@@ -942,11 +928,10 @@ class ActiveAgent:
     # CLI sent none. The agent line shows it in place of the configured `model`
     # when set. APPENDED.
     reported_model: str | None = None
-    # The open session's closed usage-limit quota waits, each ``(ts, waited_s)``
-    # from a `quota-wait-ended` row: `ts` is when the wait ended, `waited_s` the
-    # adapter's measure of it. `live_work_stretch` takes them out of the task's
-    # live worked time. APPENDED.
-    quota_waits_ended: tuple[tuple[float, float], ...] = ()
+    # The open session's quota waits and parked prompts as wall spans
+    # `(start, end)`, `end` None while the wait is open (`waitspans.wait_spans`).
+    # `live_work_stretch` takes them out of the task's live worked time. APPENDED.
+    wait_spans: tuple[waitspans.Span, ...] = ()
 
 
 def live_work_stretch(task: StoryTask, key: str, agent: ActiveAgent | None, now: float) -> float:
@@ -956,24 +941,18 @@ def live_work_stretch(task: StoryTask, key: str, agent: ActiveAgent | None, now:
     RUNNING run: an open `worked_since` on any other run is one the engine
     never got to bank.
 
-    When `agent` is driving this task, the adapter-measured waits of its
-    session are left out, as the engine leaves them out when the session ends:
-    every closed quota wait that ended after `worked_since` (its `waited_s`,
-    capped at the part after `worked_since`), and an open quota wait or parked
-    prompt holds the stretch at its start. A clock stepped backward reads 0."""
+    When `agent` is driving this task, the waits of its session are left out,
+    as the engine leaves them out when the session ends: the part of each quota
+    wait and parked prompt span after `worked_since`, closed or still open, so
+    the figure neither jumps when a wait closes nor ticks while one is open. A
+    clock stepped backward reads 0."""
     since = task.worked_since
     if since is None:
         return 0.0
-    until = now
     waited = 0.0
     if agent is not None and agent.story_key == key:
-        for hold in (agent.quota_wait_since, agent.parked_since):
-            if hold is not None:
-                until = min(until, hold)
-        for ended_at, seconds in agent.quota_waits_ended:
-            if ended_at >= since:
-                waited += min(max(0.0, seconds), ended_at - since)
-    return max(0.0, until - since - waited)
+        waited = waitspans.waited_within(agent.wait_spans, since, now)
+    return max(0.0, now - since - waited)
 
 
 def _story_key_from_task_id(task_id: str, role: str) -> str:
@@ -1029,7 +1008,7 @@ def active_agent(
             name, model = resolved.name, resolved.model
         story_raw = entry.get("story_key")
         story_key = str(story_raw) if story_raw else _story_key_from_task_id(task_id, role)
-        quota_since, quota_resets, quota_ended = _quota_wait(journal_entries, start_index, task_id)
+        quota_since, quota_resets = _quota_wait(journal_entries, start_index, task_id)
         park = _parked_prompt(journal_entries, start_index, task_id)
         return ActiveAgent(
             task_id=task_id,
@@ -1045,7 +1024,7 @@ def active_agent(
             parked_auto_deny_at=park.auto_deny_at if park else None,
             parked_pane=park.pane if park else None,
             reported_model=_reported_model(journal_entries, start_index, task_id),
-            quota_waits_ended=quota_ended,
+            wait_spans=tuple(waitspans.wait_spans(journal_entries[start_index + 1 :], {task_id})),
         )
     except _MALFORMED_AGENT_FAULTS as e:
         return UnreadableAgent(error=f"malformed session-start or snapshot: {_describe(e)}")

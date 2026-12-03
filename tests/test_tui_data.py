@@ -2710,15 +2710,14 @@ def _worked_task(worked_since: float | None) -> StoryTask:
 
 
 def test_live_work_stretch_counts_the_open_stretch_less_session_waits():
-    """The live stretch is `now - worked_since` with the driving session's
-    adapter-measured waits left out: a closed quota wait's `waited_s` (capped at
-    the part after `worked_since`), and an open quota wait or parked prompt
-    holds the stretch at its start. Another task's session, or no open stretch,
-    adds nothing of its own; a clock stepped backward reads 0.
+    """The live stretch is `now - worked_since` with the driving session's quota
+    waits and parked prompts left out, each counted only after `worked_since`:
+    a closed wait takes its span out, and an open one holds the stretch at its
+    start. Another task's session, or no open stretch, adds nothing of its own;
+    a clock stepped backward reads 0.
 
-    ABLATION: drop the hold loop in `live_work_stretch` and the open-wait
-    assertions redden; drop the `quota_waits_ended` sum and the closed-wait one
-    does."""
+    ABLATION: drop the `waited_within` call in `live_work_stretch` and every
+    agent-bearing assertion reddens."""
     task = _worked_task(5000.0)
     start = _stamped_start()
     assert data.live_work_stretch(_worked_task(None), "1-1-alpha", None, 6000.0) == 0.0
@@ -2732,12 +2731,15 @@ def test_live_work_stretch_counts_the_open_stretch_less_session_waits():
     ]
     agent = data.active_agent([start, *closed], None)
     assert isinstance(agent, data.ActiveAgent)
-    assert agent.quota_waits_ended == ((5130.0, 30.0),)
+    assert agent.wait_spans == ((5100.0, 5130.0),)
     assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 970.0
     # the agent drives another task: none of its waits are this one's
     assert data.live_work_stretch(task, "2-2-beta", agent, 6000.0) == 1000.0
     # a wait that began before the bank counts only from worked_since
-    straddle = [{"kind": "quota-wait-ended", "task_id": t, "ts": 5010.0, "waited_s": 300.0}]
+    straddle = [
+        {"kind": "quota-wait-started", "task_id": t, "ts": 4700.0},
+        {"kind": "quota-wait-ended", "task_id": t, "ts": 5010.0, "waited_s": 310.0},
+    ]
     agent = data.active_agent([start, *straddle], None)
     assert isinstance(agent, data.ActiveAgent)
     assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 990.0
@@ -2751,12 +2753,35 @@ def test_live_work_stretch_counts_the_open_stretch_less_session_waits():
     assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 400.0
 
 
-def test_quota_wait_ended_skips_malformed_measures():
-    """A `quota-wait-ended` without a finite `ts` and `waited_s` still closes the
-    wait but adds no measure: a malformed row never raises or counts."""
+@pytest.mark.parametrize("closer", ["session-unparked", "parked-answered"])
+def test_live_work_stretch_keeps_out_a_closed_parked_prompt(closer):
+    """A parked prompt that closed (the adapter's `session-unparked`, or an
+    answer sent from the TUI) stays out of the live time: the figure does not
+    jump by the parked span once the prompt closes, and so agrees with the total
+    the engine banks when the session ends.
+
+    ABLATION: fold only quota waits into `wait_spans` and the 100 s park comes
+    back the moment it closes (1000 instead of 900)."""
+    task = _worked_task(5000.0)
     t = "1-1-alpha-dev-3"
-    for ts, waited in ((None, 5.0), (5100.0, "x"), (5100.0, float("nan")), (True, 5.0)):
-        row = {"kind": "quota-wait-ended", "task_id": t, "ts": ts, "waited_s": waited}
+    rows = [
+        _stamped_start(),
+        _parked(ts=5400.0),
+        {"kind": closer, "task_id": t, "ts": 5500.0},
+    ]
+    agent = data.active_agent(rows, None)
+    assert isinstance(agent, data.ActiveAgent)
+    assert agent.parked_since is None
+    assert agent.wait_spans == ((5400.0, 5500.0),)
+    assert data.live_work_stretch(task, "1-1-alpha", agent, 6000.0) == 900.0
+
+
+def test_wait_spans_skip_malformed_stamps():
+    """A wait row without a finite numeric `ts` is skipped by the span fold: a
+    malformed row never raises or counts."""
+    t = "1-1-alpha-dev-3"
+    for ts in (None, "x", float("nan"), True):
+        row = {"kind": "quota-wait-started", "task_id": t, "ts": ts}
         agent = data.active_agent([_stamped_start(), row], None)
         assert isinstance(agent, data.ActiveAgent)
-        assert agent.quota_waits_ended == ()
+        assert agent.wait_spans == ()

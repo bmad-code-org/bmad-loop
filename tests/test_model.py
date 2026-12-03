@@ -364,14 +364,29 @@ def test_story_task_clock_restart_keeps_cumulative():
     a restart."""
     task = StoryTask(story_key="1-1-a", epic=1)
     with pytest.raises(ValueError, match="never-opened"):
-        task.clock_restart()
+        task.clock_restart(0.0)
     task.clock_open(0.0)
     task.clock_close(50.0)
     task.clock_open(200.0)
-    task.clock_restart()
+    task.clock_restart(200.0)
     assert (task.worked_s, task.restart_worked_s) == (50.0, 0.0)
     task.clock_close(230.0)
     assert (task.worked_s, task.restart_worked_s, task.worked_since) == (80.0, 30.0, None)
+
+
+def test_story_task_clock_restart_banks_the_open_stretch_first():
+    """A restart on a clock already open banks the stretch up to the restart
+    before zeroing the fresh figure, so `restart_worked_s` never counts time from
+    before the restart; the cumulative keeps it.
+
+    ABLATION: drop the `clock_bank(now)` in `clock_restart` and the next bank
+    credits the restart figure with 40 s, the 20 s before the restart included."""
+    task = StoryTask(story_key="1-1-a", epic=1)
+    task.clock_open(100.0)
+    task.clock_restart(120.0)
+    assert (task.worked_s, task.restart_worked_s, task.worked_since) == (20.0, 0.0, 120.0)
+    task.clock_bank(140.0)
+    assert (task.worked_s, task.restart_worked_s) == (40.0, 20.0)
 
 
 @pytest.mark.parametrize("bad", [-5.0, float("nan"), float("inf"), float("-inf"), 0.0])
@@ -395,7 +410,7 @@ def test_story_task_clock_exclude_floors_at_zero():
     assert (task.worked_s, task.restart_worked_s) == (None, None)
     task.clock_open(0.0)
     task.clock_bank(100.0)
-    task.clock_restart()
+    task.clock_restart(100.0)
     task.clock_close(140.0)
     assert (task.worked_s, task.restart_worked_s) == (140.0, 40.0)
     task.clock_exclude(60.0)
@@ -442,7 +457,7 @@ def test_story_task_clock_fields_present_only_roundtrip():
     task = StoryTask(story_key="1-1-a", epic=1)
     task.clock_open(1000.0)
     task.clock_bank(1090.5)
-    task.clock_restart()
+    task.clock_restart(1090.5)
     task.clock_bank(1100.0)
     doc = json.loads(json.dumps(task.to_dict()))
     assert {k: doc[k] for k in _CLOCK_KEYS} == {

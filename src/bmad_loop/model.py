@@ -1083,13 +1083,15 @@ class StoryTask:
         self.clock_bank(now)
         self.worked_since = None
 
-    def clock_restart(self) -> None:
-        """The work started over: zero `restart_worked_s` only; the cumulative
-        `worked_s` keeps every earlier attempt. Call it right after `clock_open`,
-        so the open stretch then counts toward the fresh figure. Raises on a
+    def clock_restart(self, now: float) -> None:
+        """The work started over at wall epoch `now`: bank the open stretch up to
+        `now` (so time from before the restart stays out of the fresh figure),
+        then zero `restart_worked_s` only; the cumulative `worked_s` keeps every
+        earlier attempt. Call it right after `clock_open`. Raises on a
         never-opened clock (a wiring fault, not a state to tolerate)."""
         if self.worked_s is None:
             raise ValueError(f"story {self.story_key!r}: clock_restart on a never-opened clock")
+        self.clock_bank(now)
         self.restart_worked_s = 0.0
 
     def clock_exclude(self, seconds: float) -> None:
