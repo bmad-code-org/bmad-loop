@@ -72,6 +72,11 @@ def test_builtin_profiles_load():
     assert profiles["copilot"].usage_parser == "copilot-events"
     # agy 1.4.9 writes per-step counts into its transcript
     assert profiles["antigravity"].usage_parser == "antigravity-transcript"
+    # Cline uses file hooks; init writes executable scripts beside the JSON shim
+    assert "cline" in profiles
+    assert profiles["cline"].hooks.dialect == "cline-file-hooks"
+    assert profiles["cline"].bypass_args == ("--auto-approve", "true")
+    assert ".cline/hooks/TaskStart.sh" in profiles["cline"].seed_files
     # copilot confirms tool calls, file paths and URL fetches separately; an
     # unattended session needs all three bypassed, or a URL fetch parks it
     assert profiles["copilot"].bypass_args == (
@@ -289,7 +294,10 @@ def test_claude_maps_its_stop_failure_types():
     for name, prof in load_profiles().items():
         if name != "claude":
             assert prof.hooks.stop_failure_types == {}, name
-            assert "StopFailure" not in prof.hooks.events.values(), name
+            # Cline maps agent_error to StopFailure and forwards its message in
+            # error_details; other adapters have no StopFailure carrier.
+            if name != "cline":
+                assert "StopFailure" not in prof.hooks.events.values(), name
             assert prof.hooks.event_min_versions == {}, name
 
 
@@ -2262,6 +2270,10 @@ _PACKAGED_USER_SKILLS = {
             UserSkillRoot("~/.copilot/skills", ("COPILOT_HOME",)),
             UserSkillRoot("~/.agents/skills", ("COPILOT_HOME",)),
         ),
+    ),
+    "cline": UserSkillsSpec(
+        "unordered",
+        (UserSkillRoot("~/.cline/skills"), UserSkillRoot("~/.agents/skills")),
     ),
     "opencode-http": UserSkillsSpec(
         "project",

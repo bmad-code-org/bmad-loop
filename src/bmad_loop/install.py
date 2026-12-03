@@ -68,6 +68,7 @@ ANTIGRAVITY_HOOK_TIMEOUT_SEC = 60  # agy hook timeouts are seconds (default 30)
 # agy's .agents/hooks.json keys by hook NAME at the top level (not a "hooks"
 # wrapper); bmad-loop registers all its handlers under this single group.
 ANTIGRAVITY_HOOK_GROUP = "bmad-loop"
+CLINE_FILE_HOOKS = "cline-file-hooks"
 
 # The bmad-loop-* skills bundled in the wheel (bmad_loop/data/skills/, mapped from
 # the repo-root `skills/` at build time; see :func:`skills_root`) that
@@ -2672,6 +2673,26 @@ def _hook_command(project: Path, profile: CLIProfile, canonical_event: str) -> s
     return f"{get_process_host().shell_quote(str(_relay_executable()))} relay {canonical_event}"
 
 
+def _cline_hook_script(native: str, command: str) -> str:
+    """Executable Cline file hook that relays one native event.
+
+    Cline sends `taskId` and a workspace-root list, not bmad-loop's `session_id`
+    and `cwd`; jq maps both. Cline's `agent_error` carries a message object, so
+    it is copied to `error_details`, the field the relay forwards on StopFailure.
+    """
+    del native  # the filename carries the native event; the command carries the canonical one
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "payload=$(cat)\n"
+        "printf '%s' \"$payload\" | jq "
+        "'. + {sessionId: (.sessionId // .taskId // \"\"), "
+        "cwd: (.cwd // .workspaceRoots[0] // \"\"), "
+        "error_details: ((.error.message? // .error? // \"\") | tostring)}' "
+        f"| {command}\n"
+    )
+
+
 def _warn_unsafe_relay_path() -> None:
     """DW-346: print one advisory line when the relay executable ``init`` just
     registered carries shell metacharacters this host's hook quoting leaves
@@ -3549,6 +3570,22 @@ def _register_hooks(project: Path, profile: CLIProfile) -> int:
         atomic_write_text(
             config_path, json.dumps(config, indent=2) + "\n", require_writable_target=True
         )
+        if profile.hooks.dialect == CLINE_FILE_HOOKS:
+            hooks_dir = project / ".cline" / "hooks"
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+            for native_event, command in registrations.items():
+                if not native_event.isalnum():
+                    raise ProfileError(
+                        f"unsafe Cline hook event name {native_event!r}; expected alphanumeric"
+                    )
+                script = hooks_dir / f"{native_event}.sh"
+                atomic_write_text(
+                    script,
+                    _cline_hook_script(native_event, command),
+                    require_writable_target=True,
+                )
+                script.chmod(0o755)
+            print(f"  Cline hook scripts written: {hooks_dir}")
         print(f"  hooks registered ({profile.name}): {config_path}")
     else:
         print(f"  hooks already registered ({profile.name})")

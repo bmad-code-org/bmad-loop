@@ -76,6 +76,9 @@ HOOK_DIALECTS = {
     "gemini-settings-json",
     "copilot-settings-json",
     "antigravity-hooks-json",
+    # Cline discovers hooks as executable files in .cline/hooks/. init still
+    # writes a JSON registration shim for validate, then writes the scripts.
+    "cline-file-hooks",
     # hookless: the adapter observes completion itself (HTTP/SSE transport) —
     # no hook config is ever written, so config_path/events must stay empty.
     "none",
