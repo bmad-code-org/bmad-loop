@@ -21,17 +21,20 @@ control flow — there is no new abort path.
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     # Type-only, exactly as `model.py` imports `HookContext`: the concrete
-    # verifier record type belongs in the signature, but importing it for real
-    # would be this package's SECOND core import (after manifest.py ->
-    # platform_util) and would point `plugins/` at the engine's I/O layer. There
-    # is no cycle today — `verify` reaches deferredwork/bmadconfig/frontmatter/
-    # model/platform_util/policy/sprintstatus, none of which touch `plugins/` —
-    # so this is layering, not a workaround.
+    # core record types (`TicketBinding`, the verifier's `CommandResult`) belong
+    # in the signatures, but importing them for real would add core imports to
+    # this package (beyond manifest.py -> platform_util) and point `plugins/` at
+    # the engine's layers. There is no cycle today — `model` reaches only
+    # `mountpaths`, and `verify` reaches deferredwork/bmadconfig/frontmatter/model/
+    # platform_util/policy/sprintstatus, none of which touch `plugins/` — so this
+    # is layering, not a workaround.
+    from ..model import TicketBinding
     from ..verify import CommandResult
 
 # Veto actions, least to most conservative. `skip` drops the current unit and
@@ -39,6 +42,11 @@ if TYPE_CHECKING:
 # escalates (raises RunPaused). Severity orders a multi-plugin resolve.
 VETO_ACTIONS = ("skip", "defer", "pause")
 _VETO_SEVERITY = {"skip": 1, "defer": 2, "pause": 3}
+
+# A plugin note's code: a lowercase dotted/dashed token a journal reader can group
+# on (e.g. ``tea.trace.missing``). The detail is free text, bounded.
+_NOTE_CODE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+NOTE_DETAIL_MAX = 500
 
 # The mutable whitelist. A declarative hook's stdout `mutate` block and a python
 # hook may only assign these; everything else on the context is read-only.
@@ -51,6 +59,16 @@ MUTABLE_FIELDS = frozenset(
         "proposed_decision",
     }
 )
+
+
+@dataclass(frozen=True)
+class PluginNote:
+    """One observation an in-process plugin recorded with :meth:`HookContext.note`,
+    attributed to the plugin that was dispatching when it was made."""
+
+    plugin: str
+    code: str
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -86,6 +104,12 @@ class HookContext:
         branch: str | None = None,
         repo_root: str | None = None,
         run_dir: str | None = None,
+        project_dir: str | None = None,
+        spec_file: str | None = None,
+        ticket: TicketBinding | None = None,
+        initiative: str | None = None,
+        sweep_bundle: bool = False,
+        gate_started_at: float | None = None,
         agents: tuple[str, ...] = (),
         result_json: dict[str, Any] | None = None,
         session_status: str | None = None,
@@ -116,6 +140,12 @@ class HookContext:
         self._branch = branch
         self._repo_root = repo_root
         self._run_dir = run_dir
+        self._project_dir = project_dir
+        self._spec_file = spec_file
+        self._ticket = ticket
+        self._initiative = initiative
+        self._sweep_bundle = sweep_bundle
+        self._gate_started_at = gate_started_at
         # the agent ids of the CLIs that run in this unit's worktree (dev + review),
         # for a plugin that routes per-agent config (e.g. the engine's MCP routing).
         self._agents = tuple(agents)
@@ -165,6 +195,9 @@ class HookContext:
         # ctx.veto() can attribute the objection without the plugin passing a name)
         self._vetoes: list[Veto] = []
         self._current_plugin = ""
+        # notes recorded via ctx.note(), attributed like vetoes; the bus journals
+        # each plugin's notes as `plugin-note` when its python hook returns
+        self._notes: list[PluginNote] = []
 
     # ---------------------------------------------------------- read-only view
 
@@ -211,6 +244,37 @@ class HookContext:
     @property
     def run_dir(self) -> str | None:
         return self._run_dir
+
+    @property
+    def project_dir(self) -> str | None:
+        """The BMAD project directory in the checkout used for this stage."""
+        return self._project_dir
+
+    @property
+    def spec_file(self) -> str | None:
+        return self._spec_file
+
+    @property
+    def ticket(self) -> TicketBinding | None:
+        return self._ticket
+
+    @property
+    def initiative(self) -> str | None:
+        """The BMAD v7 initiative the run builds (``RunState.initiative``: the
+        child on a chained run), or None on a v6 run."""
+        return self._initiative
+
+    @property
+    def sweep_bundle(self) -> bool:
+        return self._sweep_bundle
+
+    @property
+    def gate_started_at(self) -> float | None:
+        """Wall-clock time (``time.time()``) this unit's ``pre_commit_gate``
+        workflows began, persisted on the task so a COMMITTING resume sees the
+        stamp of the gate pass that actually ran. None until the gate has been
+        stamped, including a task persisted before the stamp existed."""
+        return self._gate_started_at
 
     @property
     def agents(self) -> tuple[str, ...]:
@@ -388,6 +452,32 @@ class HookContext:
         """Bus-facing: record a veto synthesized from a declarative hook's exit
         code or stdout (the plugin id is already filled in)."""
         self._vetoes.append(veto)
+
+    # ------------------------------------------------------------ note surface
+
+    def note(self, code: str, detail: str = "") -> None:
+        """Plugin-facing: record an observation for the run journal. The bus
+        journals it as a ``plugin-note`` entry (``plugin``, ``stage``, ``code``,
+        ``detail``) once the dispatching plugin's python hook returns — or raises.
+
+        ``code`` is a machine-groupable token matching ``[a-z0-9][a-z0-9._-]*``
+        (else ``ValueError``); ``detail`` is free text, truncated to
+        ``NOTE_DETAIL_MAX`` (500) characters. A note never changes the run's
+        course; it exists so a degrade a plugin chose to tolerate is visible."""
+        if not isinstance(code, str) or _NOTE_CODE.fullmatch(code) is None:
+            raise ValueError(f"note code must match {_NOTE_CODE.pattern}: got {code!r}")
+        self._notes.append(
+            PluginNote(
+                plugin=self._current_plugin,
+                code=code,
+                detail=str(detail)[:NOTE_DETAIL_MAX],
+            )
+        )
+
+    @property
+    def notes(self) -> tuple[PluginNote, ...]:
+        """Every note recorded on this context so far, in order (bus-facing)."""
+        return tuple(self._notes)
 
     @property
     def vetoed(self) -> bool:

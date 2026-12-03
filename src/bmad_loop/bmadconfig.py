@@ -470,6 +470,24 @@ def _load_central(
     return merged
 
 
+def _load_central_detected(
+    project: Path, *, v7_layers: bool = False
+) -> tuple[dict[str, object] | None, BmadConfigError | None]:
+    """The merged central config with the era's layer choice, and the v6 fault that
+    was set aside (or None). `v7_layers` (a tickets caller on a v7 install) reads
+    v7's three layers up front. Otherwise the four v6 layers are read, and when one
+    of them is unusable on a project carrying the v7 marker, v7's three are read
+    instead — v7 never reads the v6-only ``_bmad/config.user.toml`` — and that fault
+    is returned for :func:`load_paths` to raise unless the project resolves as v7."""
+    try:
+        layers = V7_CENTRAL_LAYERS_REL if v7_layers else CENTRAL_LAYERS_REL
+        return _load_central(project, layers), None
+    except BmadConfigError as e:
+        if v7_layers or not _is_file(project / V7_MARKER_REL):
+            raise
+        return _load_central(project, V7_CENTRAL_LAYERS_REL), e
+
+
 def _core_value(central: dict[str, object], key: str) -> tuple[str, str] | None:
     """(value, origin) for the dotted `core.<key>` in a merged config, or None when
     unset. Present but unusable — `core` not a table, the value not a non-blank
@@ -513,6 +531,84 @@ def read_core_value(project: Path, key: str) -> tuple[str, str] | None:
     layer or a present value that is not a non-blank string."""
     central = _load_central(Path(project), V7_CENTRAL_LAYERS_REL)
     return None if central is None else _core_value(central, key)
+
+
+def _module_table(central: dict[str, object] | None, module: str) -> _Table | None:
+    """The merged ``[modules.<module>]`` table, or None when unset. ``modules`` or
+    ``modules.<module>`` present as a non-table raises, as `core` does in
+    :func:`_core_value`: a module never reads a scalar as "no settings"."""
+    if central is None:
+        return None
+    modules = central.get("modules")
+    if modules is None:
+        return None
+    if not isinstance(modules, _Table):
+        assert isinstance(modules, _Leaf)
+        raise BmadConfigError(
+            _diagnostic_text(
+                f"`modules` in {modules.layer} must be a table, got {type(modules.value).__name__}"
+            )
+        )
+    table = modules.get(module)
+    if table is None:
+        return None
+    if not isinstance(table, _Table):
+        assert isinstance(table, _Leaf)
+        raise BmadConfigError(
+            _diagnostic_text(
+                f"`modules.{module}` in {table.layer} must be a table, "
+                f"got {type(table.value).__name__}"
+            )
+        )
+    return table
+
+
+def _load_module_layers(project: Path) -> dict[str, object] | None:
+    """The merged central config a module's own skills read: v7's three layers on a
+    project carrying the v7 marker (v7 core and its modules never read the v6-only
+    ``_bmad/config.user.toml``, so a leftover one must not redirect a module value),
+    else the four v6 layers."""
+    project = Path(project)
+    central, _ = _load_central_detected(project, v7_layers=_is_file(project / V7_MARKER_REL))
+    return central
+
+
+def has_module(project: Path, module: str) -> bool:
+    """Whether the central config carries a ``[modules.<module>]`` table, over the
+    layers :func:`_load_module_layers` picks. Raises :class:`BmadConfigError` on an
+    unreadable layer or a non-table entry."""
+    return _module_table(_load_module_layers(project), module) is not None
+
+
+def read_module_value(project: Path, module: str, key: str) -> tuple[object, str] | None:
+    """(value, origin) for the dotted ``modules.<module>.<key>``, or None when unset.
+
+    The layers are the ones the module's own skills read (:func:`_load_module_layers`):
+    v7's three when the v7 marker is present, else the four v6 layers.
+    The value is returned as TOML parsed it; its type is the caller's to check.
+    Raises :class:`BmadConfigError` on an unreadable layer, on ``modules`` or
+    ``modules.<module>`` that is not a table, and on a key that is itself a table."""
+    table = _module_table(_load_module_layers(project), module)
+    if table is None:
+        return None
+    node = table.get(key)
+    if node is None:
+        return None
+    if isinstance(node, _Table):
+        layers = ", ".join(str(layer) for layer in node.layers)
+        raise BmadConfigError(
+            _diagnostic_text(f"`modules.{module}.{key}` in {layers} must be a value, got table")
+        )
+    assert isinstance(node, _Leaf)
+    return node.value, f"`modules.{module}.{key}` in {node.layer}"
+
+
+def resolve_config_path(raw: str, project: Path, origin: str) -> Path:
+    """A configured path string, expanded and canonicalized the way
+    :class:`ProjectPaths` members are: ``{project-root}`` expands to `project`, a
+    relative value joins onto `project`, and a spelling the OS cannot canonicalize
+    raises :class:`BmadConfigError` naming `origin`."""
+    return _resolve(raw, Path(project), origin)
 
 
 def active_initiative(project: Path) -> str | None:
@@ -631,14 +727,7 @@ def load_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
     # up front. An auto-detecting caller retries without it when the marker is present,
     # and its fault (`v6_fault`) still raises unless the project then resolves as v7.
     v7_layers = want_tickets and _is_file(marker)
-    v6_fault: BmadConfigError | None = None
-    try:
-        central = _load_central(project, V7_CENTRAL_LAYERS_REL if v7_layers else CENTRAL_LAYERS_REL)
-    except BmadConfigError as e:
-        if v7_layers or not _is_file(marker):
-            raise
-        v6_fault = e
-        central = _load_central(project, V7_CENTRAL_LAYERS_REL)
+    central, v6_fault = _load_central_detected(project, v7_layers=v7_layers)
     if central is None:
         # No TOML layer at all, so v7's required base layer is absent too: a v7
         # install (the marker, under tickets mode or with no legacy YAML to fall back

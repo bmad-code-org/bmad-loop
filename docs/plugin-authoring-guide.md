@@ -191,6 +191,9 @@ prompt = "/lint-sweep {story_key}"
 blocking = false           # true: a failed session defers the unit
 ```
 
+`prompt` expands `{story_key}`, `{unit_ref}`, `{run_id}` and `{scripts}` — see
+[Workflows](#workflows-provides).
+
 Declare `<name>_enabled` / `<name>_blocking` settings to let operators disable a
 step or flip its gate per run — see
 [Making a workflow configurable](#making-a-workflow-configurable).
@@ -316,6 +319,13 @@ declarative hook fails **open** by default (an error lets the run continue; only
 clean non-zero exit vetoes); set `fail_closed = true` to make any failure defer
 the unit. An in-process handler can opt into the same by setting `fail_closed =
 True` on its class.
+
+**Notes.** A Python handler that tolerates a degrade (a missing input, a check it
+could not run) should say so with `ctx.note(code, detail)` rather than fail
+silently. The bus journals each note as `plugin-note` (`plugin`, `stage`, `code`,
+`detail`) when the handler returns, in the order the notes were made. A handler
+that raises still has its earlier notes journalled, after its `plugin-error`
+record. Declarative hooks have no note channel.
 
 **Hard stops.** Declarative hooks (and the verify commands) run through a
 stop-aware runner. A hard `bmad-loop stop` that lands while a hook is running
@@ -446,6 +456,8 @@ The bus calls the handler for each stage you implement; you only mark the stages
 you handle, so the fast path holds for the rest.
 
 ```python
+from pathlib import Path
+
 from bmad_loop.plugins import Plugin
 
 class MyPlugin(Plugin):
@@ -453,12 +465,20 @@ class MyPlugin(Plugin):
 
     def on_pre_commit(self, ctx):
         ctx.proposed_commit_message = f"{ctx.proposed_commit_message}\n\nShipped-by: me"
+        if not (Path(ctx.project_dir) / "lint-report.json").is_file():
+            ctx.note("my-plugin.lint.missing", "no lint report; commit message only")
 ```
 
 Optionally override `validate(self, policy)` to **reject an incompatible config at
 startup** (raise `PluginError`) — e.g. a coupling between a plugin setting and a
 core policy field. This runs once before any stage; a raise fails the run fast
 (it is a deliberate config rejection, not isolated like a hook bug).
+
+When the check reads the project tree, override `validate_project(self, policy,
+project)` instead. It is the method the registry calls, and `project` is the run's
+selected BMAD project, never the process cwd. The default delegates to
+`validate(policy)`, so a plugin that overrides only `validate` keeps working. An
+override of `validate_project` must not be called back from `validate`.
 
 > **Don't do expensive or side-effecting work in `__init__`.** Construction
 > happens at registry-build time, and a raised exception there disables the
@@ -471,15 +491,36 @@ stage. It carries:
 
 - **Read-only facts** (properties, no setter): `run_id`, `story_key`, `epic`,
   `phase`, `attempt`, `role`, `worktree`, `branch`, `repo_root`, `run_dir`,
-  `agents`, `result_json` (a copy), `session_status`, `verify_reason`,
-  `decision_action`, `delivery_id`, `rollback_outcome`, `settings`. Observe
-  these; you can never rewrite history.
+  `project_dir`, `spec_file`, `ticket`, `initiative`, `sweep_bundle`,
+  `gate_started_at`, `agents`, `result_json` (a copy), `session_status`,
+  `verify_reason`, `decision_action`, `delivery_id`, `rollback_outcome`,
+  `settings`. Observe these; you can never rewrite history. The unit fields:
+  - `project_dir` — the BMAD project directory in the checkout this stage uses
+    (the unit's worktree under isolation).
+  - `spec_file` — the story's spec path, already anchored on the tree the task
+    recorded it in; `None` for a unit with no spec.
+  - `ticket` — tickets mode only: the unit's ticket binding (`ref`, `id`,
+    `epic_slug`, `epic_id`, `title`, `plan`, …); `None` otherwise.
+  - `initiative` — the BMAD v7 initiative the run builds (a chained run's child);
+    `None` on a v6 run.
+  - `sweep_bundle` — `True` when the unit is a deferred-work sweep bundle.
+  - `gate_started_at` — wall-clock time (`time.time()`) this unit's
+    `pre_commit_gate` workflows began, persisted so a resume sees the stamp of the
+    gate pass that ran; `None` before the gate. Compare it with a report's
+    `st_mtime` to tell a report this gate wrote from an older one.
 - **A mutable whitelist** — assign only these, and only where the stage allows:
   `proposed_prompt`, `proposed_env`, `proposed_feedback`,
   `proposed_commit_message`, `proposed_decision`.
 - **`ctx.shared`** — a free-form, JSON-serializable dict that **persists across
   stages** (the engine backs it with `RunState.plugin_shared`, so it survives
   pause/resume). Use it to carry state between your own hooks.
+- **`ctx.note(code, detail="")`** — record an observation in the run journal as a
+  `plugin-note` entry, attributed to your plugin and the stage. `code` is a token
+  matching `[a-z0-9][a-z0-9._-]*` (else `ValueError`), conventionally
+  `<plugin>.<what>.<outcome>`; keep it a constant, because diagnostics dumps ship
+  it as written. `detail` is free text, truncated to 500 characters, and dropped
+  from diagnostics dumps. A note never changes the run's course; use it so a
+  degrade your plugin tolerates (fail-open) is visible.
 
 **Veto** is `ctx.veto(action, reason)`, with `action`:
 
@@ -863,7 +904,10 @@ blocking = false           # true: a non-completed session defers the unit
 - **`role = "review"` keeps the review CLI in the skills preflight** when
   `[review] enabled = false`, which otherwise skips it. A workflow switched off with
   `<workflow-name>_enabled = false` does not count.
-- **`prompt`** expands `{story_key}`, `{run_id}`, and `{scripts}`.
+- **`prompt`** expands `{story_key}`, `{unit_ref}`, `{run_id}`, and `{scripts}`.
+  `{unit_ref}` names the unit the way every workflow of it should agree on: a
+  sweep bundle's or a ticket's unit key (a ticket's is its ref), a story's spec
+  path when it has one, otherwise its story key.
 - **The orchestrator appends two sections to what you write**, and appends them
   _after_ the session gates fire, so a `pre_workflow_session` / `pre_session`
   prompt rewrite cannot strip them: a **`## Sprint board`** prohibition — the

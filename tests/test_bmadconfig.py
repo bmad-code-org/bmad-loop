@@ -1440,6 +1440,157 @@ def test_broken_v6_user_layer_still_refuses_a_project_that_stays_v6(tmp_path: Pa
         bmadconfig.load_paths(root)
 
 
+def _module_project(tmp_path: Path) -> Path:
+    """A v6 central-TOML project (no v7 marker) with no `[modules.tea]` yet."""
+    root = tmp_path / "m"
+    root.mkdir()
+    _write_layer(root, 0, CENTRAL_TEAM_CONFIG)
+    return root
+
+
+def _append_layer(root: Path, index: int, text: str) -> None:
+    path = root / bmadconfig.CENTRAL_LAYERS_REL[index]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write("\n" + text)
+
+
+def test_read_module_value_unset_returns_none(tmp_path: Path) -> None:
+    root = _module_project(tmp_path)
+    assert bmadconfig.read_module_value(root, "tea", "test_artifacts") is None
+    _append_layer(root, 0, "[modules.tea]\nother = 1\n")
+    assert bmadconfig.read_module_value(root, "tea", "test_artifacts") is None
+    assert bmadconfig.has_module(root, "tea")
+    assert not bmadconfig.has_module(root, "bmm-nope")
+    # no central layer at all
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert bmadconfig.read_module_value(bare, "tea", "test_artifacts") is None
+    assert not bmadconfig.has_module(bare, "tea")
+
+
+def test_read_module_value_returns_value_and_origin(tmp_path: Path) -> None:
+    root = _module_project(tmp_path)
+    _append_layer(root, 0, '[modules.tea]\ntest_artifacts = "reports"\n')
+    value, origin = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "reports"
+    assert "`modules.tea.test_artifacts`" in origin
+    assert str(root / bmadconfig.CENTRAL_LAYERS_REL[0]) in origin
+    # the leaf comes back as TOML parsed it; the type check is the caller's
+    _append_layer(root, 2, "[modules.tea]\ntest_artifacts = 7\n")
+    assert (bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None,))[0] == 7
+
+
+def test_read_module_value_user_layer_wins(tmp_path: Path) -> None:
+    root = _module_project(tmp_path)
+    _append_layer(root, 0, '[modules.tea]\ntest_artifacts = "team"\n')
+    _append_layer(root, 2, '[modules.tea]\ntest_artifacts = "custom"\n')
+    _append_layer(root, 3, '[modules.tea]\ntest_artifacts = "mine"\n')
+    value, origin = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "mine"
+    assert str(root / bmadconfig.CENTRAL_LAYERS_REL[3]) in origin
+
+
+def test_read_module_value_modules_not_table_raises(tmp_path: Path) -> None:
+    """A scalar `modules` is a broken config, not "no module settings".
+
+    Ablation: return None for a non-table `modules` and this resolves cleanly."""
+    root = _module_project(tmp_path)
+    _write_layer(root, 3, 'modules = "tea"\n')
+    with pytest.raises(
+        bmadconfig.BmadConfigError, match=r"`modules` in .* must be a table, got str"
+    ):
+        bmadconfig.read_module_value(root, "tea", "test_artifacts")
+    with pytest.raises(bmadconfig.BmadConfigError, match="must be a table"):
+        bmadconfig.has_module(root, "tea")
+
+
+def test_read_module_value_module_not_table_raises(tmp_path: Path) -> None:
+    root = _module_project(tmp_path)
+    _append_layer(root, 0, "[modules]\ntea = 3\n")
+    with pytest.raises(
+        bmadconfig.BmadConfigError, match=r"`modules\.tea` in .* must be a table, got int"
+    ):
+        bmadconfig.read_module_value(root, "tea", "test_artifacts")
+
+
+def test_read_module_value_key_table_raises(tmp_path: Path) -> None:
+    root = _module_project(tmp_path)
+    _append_layer(root, 0, "[modules.tea.test_artifacts]\npath = 'x'\n")
+    with pytest.raises(bmadconfig.BmadConfigError, match="must be a value, got table"):
+        bmadconfig.read_module_value(root, "tea", "test_artifacts")
+
+
+def test_read_module_value_v6_config_user_toml_honored(tmp_path: Path) -> None:
+    """A v6 install reads all four layers, `_bmad/config.user.toml` included — the
+    layers `load_paths` reads for an auto-detecting caller."""
+    root = _module_project(tmp_path)
+    _append_layer(root, 0, '[modules.tea]\ntest_artifacts = "team"\n')
+    _write_layer(root, 1, '[modules.tea]\ntest_artifacts = "v6-user"\n')
+    value, origin = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "v6-user"
+    assert str(root / bmadconfig.CENTRAL_LAYERS_REL[1]) in origin
+
+
+def test_read_module_value_v7_ignores_readable_v6_user_layer(tmp_path: Path) -> None:
+    """On a v7 project a readable leftover `_bmad/config.user.toml` never redirects a
+    module value or invents a module table: v7 core and its modules (TeA 4.x) read
+    only v7's three layers. Without the marker the file is a live v6 layer again."""
+    root = _v7(tmp_path)
+    (root / "_bmad" / "config.user.toml").write_text(
+        '[modules.tea]\ntest_artifacts = "leftover"\n', encoding="utf-8"
+    )
+    assert bmadconfig.read_module_value(root, "tea", "test_artifacts") is None
+    assert bmadconfig.has_module(root, "tea") is False
+    _write_user_config(root, '[modules.tea]\ntest_artifacts = "v7-user"\n')
+    value, origin = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "v7-user"
+    assert str(root / V7_USER_CONFIG_REL) in origin
+    (root / bmadconfig.V7_MARKER_REL).unlink()
+    value, _ = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "v7-user"  # v6 layer order: custom/config.user.toml still wins
+    (root / V7_USER_CONFIG_REL).unlink()
+    value, _ = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "leftover"
+    assert bmadconfig.has_module(root, "tea") is True
+
+
+def test_read_module_value_v7_ignores_v6_user_layer(tmp_path: Path) -> None:
+    """On a v7 project a broken leftover `_bmad/config.user.toml` does not refuse the
+    read: v7's three layers, which never include it, are read up front. Without the
+    marker the same fault raises."""
+    root = _v7(tmp_path)
+    _write_user_config(root, '[modules.tea]\ntest_artifacts = "v7-user"\n')
+    (root / "_bmad" / "config.user.toml").write_text("not = [toml\n", encoding="utf-8")
+    value, origin = bmadconfig.read_module_value(root, "tea", "test_artifacts") or (None, "")
+    assert value == "v7-user"
+    assert str(root / V7_USER_CONFIG_REL) in origin
+    (root / bmadconfig.V7_MARKER_REL).unlink()
+    with pytest.raises(bmadconfig.BmadConfigError, match=r"config\.user\.toml"):
+        bmadconfig.read_module_value(root, "tea", "test_artifacts")
+
+
+def test_read_module_value_unreadable_layer_raises(tmp_path: Path) -> None:
+    """An unusable layer is an error, never "unset": the caller would otherwise fall
+    back to a default location the operator did not choose."""
+    root = _module_project(tmp_path)
+    _append_layer(root, 0, '[modules.tea]\ntest_artifacts = "team"\n')
+    (root / bmadconfig.CENTRAL_LAYERS_REL[2]).mkdir(parents=True)
+    with pytest.raises(bmadconfig.BmadConfigError, match="not a file"):
+        bmadconfig.read_module_value(root, "tea", "test_artifacts")
+    (root / bmadconfig.CENTRAL_LAYERS_REL[2]).rmdir()
+    _write_layer(root, 2, "not = [toml\n")
+    with pytest.raises(bmadconfig.BmadConfigError, match="invalid TOML"):
+        bmadconfig.read_module_value(root, "tea", "test_artifacts")
+
+
+def test_resolve_config_path_expands_and_canonicalizes(tmp_path: Path) -> None:
+    root = _module_project(tmp_path)
+    expected = (root / "out" / "reports").resolve()
+    assert bmadconfig.resolve_config_path("{project-root}/out/reports", root, "o") == expected
+    assert bmadconfig.resolve_config_path("out/reports", root, "o") == expected
+
+
 def test_core_reader_layers_and_strips(tmp_path: Path) -> None:
     root = _v7(tmp_path)
     (root / "_bmad" / "custom" / "config.toml").write_text(

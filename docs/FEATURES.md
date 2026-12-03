@@ -471,12 +471,14 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** A bundled, opt-in plugin that adds BMAD Test Architect (TEA) workflow sessions to every run and sweep. The steps are advisory by default; any of the three gate steps can be made blocking.
 - **Properties:**
   - The plugin is inert unless `"tea"` is in `[plugins] enabled`.
-  - With `require_tea` on (the default), a run fails at startup if `_bmad/tea/config.yaml` is missing.
-  - The plugin adds six TEA sessions: three after the dev phase and three just before every commit. Runs and sweep bundles get the same steps.
-  - If a gate set to `<gate>_blocking = true` returns FAIL or CONCERNS, the unit pauses for review instead of committing.
-  - Gates are advisory by default. A missing or unparseable gate artifact never blocks a commit.
+  - With `require_tea` on (the default), a run fails at startup unless the project has a `[modules.tea]` table in BMAD's central config or a classic `_bmad/tea/config.yaml`.
+  - The plugin adds six TEA sessions: three after the dev phase and three just before every commit. Runs and sweep bundles get the same steps, and all six name the unit the same way.
+  - A blocking gate reads only reports written since the unit's gate stage began: the unit's scoped report first, then a `system` report, then the classic flat files. A sweep bundle is enforced through a fresh `system` report.
+  - If an enabled gate set to `<gate>_blocking = true` reads FAIL or CONCERNS, the unit pauses for review instead of committing.
+  - A missing, stale, unparseable or NOT_EVALUATED gate report never blocks a commit, and each blocking gate's outcome is journaled as a `plugin-note`.
+  - A TEA config that cannot be read while a gate is blocking pauses the unit; the plugin stays enabled.
 - **Config:** `[plugins] enabled`, `[plugins.tea] require_tea`, `[plugins.tea] <step>_enabled`, `[plugins.tea] trace_blocking` / `nfr_blocking` / `review_blocking`
-- **Tested by:** `tests/test_plugin_tea.py`
+- **Tested by:** `tests/test_plugin_tea.py`, `tests/test_engine.py`, `tests/test_tickets_engine.py`
 - **Docs:** [TEA plugin guide](tea-plugin-guide.md), [How blocking gates work](tea-plugin-guide.md#escalate-on-gate-how-blocking-works), [Roadmap: TEA integration](ROADMAP.md#integrate-bmad-test-design--test-automation-runs-tea--testarch)
 
 ### Token budgets

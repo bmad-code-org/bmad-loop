@@ -638,6 +638,80 @@ def test_writer_dispatch_skips_a_bus_disabled_plugin():
 # ====================================================== engine integration
 
 
+def test_plugin_note_is_journaled_with_plugin_and_stage():
+    """`ctx.note()` lands in the journal as `plugin-note`, attributed to the plugin
+    that made it and the stage it ran at, in the order the notes were made.
+    Ablation: drop the note loop in `_dispatch_python` and this FAILS."""
+
+    class A(Plugin):
+        def on_pre_commit(self, c):
+            c.note("a.first", "one")
+            c.note("a.second")
+
+    class B(Plugin):
+        def on_pre_commit(self, c):
+            c.note("b.only", "two")
+
+    journal = _FakeJournal()
+    c = ctx("pre_commit")
+    HookBus(registry_of(py_plugin(A, "a"), py_plugin(B, "b")), journal).emit("pre_commit", c)
+
+    notes = [e for e in journal.entries if e["kind"] == "plugin-note"]
+    assert notes == [
+        {"kind": "plugin-note", "plugin": "a", "stage": "pre_commit", "code": "a.first",
+         "detail": "one"},
+        {"kind": "plugin-note", "plugin": "a", "stage": "pre_commit", "code": "a.second",
+         "detail": ""},
+        {"kind": "plugin-note", "plugin": "b", "stage": "pre_commit", "code": "b.only",
+         "detail": "two"},
+    ]  # fmt: skip
+    assert [n.plugin for n in c.notes] == ["a", "a", "b"]
+
+
+def test_plugin_note_journaled_when_hook_raises():
+    """A note made before the hook raised still reaches the journal, after the
+    `plugin-error` record."""
+
+    class Boom(Plugin):
+        def on_pre_story(self, c):
+            c.note("boom.before", "saw it")
+            raise RuntimeError("kaboom")
+
+    journal = _FakeJournal()
+    HookBus(registry_of(py_plugin(Boom, "boom")), journal).emit("pre_story", ctx())
+
+    assert journal.kinds() == ["plugin-error", "plugin-note"]
+    assert journal.entries[1] == {
+        "kind": "plugin-note",
+        "plugin": "boom",
+        "stage": "pre_story",
+        "code": "boom.before",
+        "detail": "saw it",
+    }
+
+
+@pytest.mark.parametrize("code", ["", "Tea.x", "-x", ".x", "a b", "a/b", "tea:x", "é"])
+def test_plugin_note_rejects_bad_code(code):
+    c = ctx()
+    with pytest.raises(ValueError, match="note code"):
+        c.note(code)
+    assert c.notes == ()
+
+
+def test_plugin_note_detail_truncated():
+    from bmad_loop.plugins.context import NOTE_DETAIL_MAX
+
+    journal = _FakeJournal()
+
+    class Long(Plugin):
+        def on_pre_story(self, c):
+            c.note("long.detail", "x" * (NOTE_DETAIL_MAX + 100))
+
+    HookBus(registry_of(py_plugin(Long)), journal).emit("pre_story", ctx())
+    assert NOTE_DETAIL_MAX == 500
+    assert journal.entries[0]["detail"] == "x" * 500
+
+
 class _FakeJournal:
     def __init__(self):
         self.entries: list[dict] = []

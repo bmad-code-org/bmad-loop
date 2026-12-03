@@ -1064,7 +1064,7 @@ class Engine:
         # let every in-process plugin reject an incompatible config at startup
         # (e.g. the Unity plugin's editor_mode↔scm.isolation coupling) so the run
         # fails fast rather than mid-unit.
-        self._registry.validate(policy)
+        self._registry.validate(policy, project=self.paths.project)
         # a hook from a plugin not declared `read_only` voids any reusable verify
         # pass before it runs (#1002 / DW-640); the callback only touches state.
         self._bus = HookBus(
@@ -3099,6 +3099,7 @@ class Engine:
         base: dict = {
             "run_id": self.state.run_id,
             "repo_root": str(self.paths.repo_root),
+            "project_dir": str(self.workspace.paths.project),
             "run_dir": str(self.run_dir),
             "shared": self.state.plugin_shared,
             # the dev + review CLI agent ids in this unit's worktree, for a plugin
@@ -3113,6 +3114,15 @@ class Engine:
                 attempt=task.attempt,
                 worktree=task.worktree_path or str(self.workspace.root),
                 branch=task.branch or None,
+                ticket=task.ticket,
+                # the run's own (pinned) initiative — a chained run's child — never
+                # the live config's, which a mid-run switch could change.
+                initiative=self.state.initiative or None,
+                # anchored like `_operator_spec_path`: `task.spec_file` is persisted
+                # relative to the mounted worktree under isolation.
+                spec_file=str(task_spec_path(task, self.state)) if task.spec_file else None,
+                sweep_bundle=bool(task.dw_ids),
+                gate_started_at=task.gate_started_at or None,
             )
         base.update(fields)
         return HookContext(stage, **base)
@@ -3204,6 +3214,16 @@ class Engine:
             env = dict(ctx.proposed_env)
         return prompt, env, ctx
 
+    def _unit_ref(self, task: StoryTask) -> str:
+        """The unit a workflow prompt's ``{unit_ref}`` names, so every workflow of one
+        unit (and the plugin hooks that read their reports) agree on its identity:
+        a sweep bundle and a ticket are their unit key (a ticket's is its ref), a
+        story with a spec is its spec path anchored on the tree the task recorded
+        it in (:func:`runs.task_spec_path`), and any other story is its key."""
+        if task.dw_ids or task.ticket is not None or not task.spec_file:
+            return task.story_key
+        return str(task_spec_path(task, self.state))
+
     def _run_workflows(self, stage: str, task: StoryTask, seq: int) -> bool:
         """Run every plugin-provided workflow bound to ``stage`` as an extra agent
         session through the generic ``_run_session`` path — the conservative form
@@ -3218,11 +3238,13 @@ class Engine:
         other, so token budgets and the transcript trail account for it."""
         if stage not in self._workflow_stages:
             return False
+        unit_ref = self._unit_ref(task)
         for lp, wf in self._registry.workflows_for(stage):
             prompt = (
                 lp.manifest.render(wf.prompt)
                 .replace("{story_key}", task.story_key)
                 .replace("{run_id}", self.state.run_id)
+                .replace("{unit_ref}", unit_ref)
             )
             self.journal.append(
                 "workflow-start",
@@ -5123,6 +5145,11 @@ class Engine:
         # advance(COMMITTING): the task is still DEV_VERIFY / REVIEW_VERIFY,
         # both of which may legally defer, so a blocking gate whose session
         # does not complete can unwind cleanly (COMMITTING cannot defer).
+        # Stamp the gate's start before any gate session runs: the pre_commit
+        # hook enforces only reports written on or after it. The COMMITTING
+        # save below persists it, so `_finalize_commit_phase` on a resume reads
+        # this stamp and never re-stamps (it never re-runs the gate either).
+        task.gate_started_at = time.time()
         if self._run_workflows("pre_commit_gate", task, task.review_cycle):
             return
         advance(task, Phase.COMMITTING)

@@ -265,6 +265,29 @@ def test_artifact_size_refusal_keeps_counts_but_drops_path_and_error():
     assert secret_path not in json.dumps(scrubbed)
 
 
+def test_plugin_note_keeps_its_code_and_drops_the_detail():
+    """A `plugin-note` keeps the plugin's token `code` and `stage`; its free-text
+    `detail` (a report path, a config error) is dropped to a presence marker."""
+    secret_path = "/home/canaryuser/AcmeSecret/_bmad/config.toml"
+    scrubbed = diagnostics._scrub_entry(
+        {
+            "kind": "plugin-note",
+            "plugin": "tea",
+            "stage": "pre_commit",
+            "code": "tea.config.unreadable",
+            "detail": f"cannot parse {secret_path}",
+        },
+        sanitize.Pseudonymizer(salt=b"fixed"),
+        {},
+        None,
+    )
+
+    assert scrubbed["code"] == "tea.config.unreadable"
+    assert scrubbed["stage"] == "pre_commit"
+    assert scrubbed["detail_present"] is True
+    assert secret_path not in json.dumps(scrubbed)
+
+
 def test_ticket_pick_journals_keep_tokens_but_drop_free_text():
     """The tickets pick's records keep the closed tokens (cause, stage, skip,
     phase, status), alias the ticket ref (it can be a plan's file name), and drop

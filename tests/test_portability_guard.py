@@ -596,6 +596,11 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # `session-model` (#859): `cli` is the session's CLI profile name, as on
     # `session-start-missing`. Kind-scoped because the name is generic.
     "session-model": frozenset({"cli"}),
+    # `plugin-note` (#1065): `code` is the note's token, held to
+    # `[a-z0-9][a-z0-9._-]*` by `HookContext.note` and a plugin-authored constant by
+    # contract (`tea.trace.missing`); anything run-specific goes in `detail`, a drop
+    # field. Kind-scoped because `code` is generic.
+    "plugin-note": frozenset({"code"}),
     "root-identity-recorded": frozenset({"dev", "ino"}),
     # DW-446: the `st_dev` a locked resume/re-arm re-bound (`old_dev` -> `dev`) under
     # a still-matching `ino` — integers only, kept for the same comparison.
@@ -1887,6 +1892,9 @@ JOURNAL_KINDS = frozenset(
         "plugin-hook-interrupted",
         # plugins/bus.py + plugins/registry.py
         "plugin-error",
+        # plugins/bus.py: an in-process plugin's `ctx.note(code, detail)` (#1065);
+        # carries `plugin`, `stage`, the token `code` and the free-text `detail`.
+        "plugin-note",
         # plugins/loader.py
         "plugin-skipped",
         # plugins/registry.py

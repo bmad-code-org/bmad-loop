@@ -3374,6 +3374,58 @@ def test_resume_committing_finishes_commit_to_done(project):
     assert "rollback-manual-required" not in kinds
 
 
+class _PreCommitSpyBus:
+    """Hook-bus double that binds only `pre_commit` and records its context."""
+
+    def __init__(self):
+        self.seen: list = []
+
+    def active(self, stage):
+        return stage == "pre_commit"
+
+    def emit(self, stage, ctx):
+        self.seen.append(ctx)
+        return ctx
+
+
+def test_gate_started_at_survives_committing_resume(project):
+    """The resume arm drives a persisted COMMITTING task through
+    `_finalize_commit_phase` without re-running the gate, so its pre_commit hook
+    must see the stamp the pre-crash gate pass persisted — never a fresh one,
+    which would postdate every report that pass wrote.
+
+    Ablation: drop `gate_started_at=` from `Engine._make_context`, or re-stamp in
+    `_finalize_commit_phase`, and this FAILS."""
+    engine, _ = make_engine(project, [])
+    committing_crash_state(project, engine)
+    stamp = 1764720000.5
+    engine.state.tasks["1-1-a"].gate_started_at = stamp
+    engine._save()  # as the COMMITTING save persists it
+
+    resumed, adapter = resume_engine(project, engine, [])
+    spy = _PreCommitSpyBus()
+    resumed._bus = spy
+    summary = resumed.run()
+
+    assert summary.done == 1 and not summary.paused
+    assert adapter.sessions == []  # the gate was not re-run
+    assert [ctx.gate_started_at for ctx in spy.seen] == [stamp]
+    assert load_state(resumed.run_dir).tasks["1-1-a"].gate_started_at == stamp
+
+
+def test_unstamped_committing_resume_hands_plugins_none(project):
+    """A COMMITTING task persisted before the stamp existed resumes with
+    `gate_started_at` None on the context (0.0 is "never stamped"), not epoch 0."""
+    engine, _ = make_engine(project, [])
+    committing_crash_state(project, engine)
+
+    resumed, _ = resume_engine(project, engine, [])
+    spy = _PreCommitSpyBus()
+    resumed._bus = spy
+    assert resumed.run().done == 1
+    assert [ctx.gate_started_at for ctx in spy.seen] == [None]
+
+
 def test_resume_committing_post_squash_still_one_commit(project):
     """The other #115 crash state: finalize_commit completed just before the
     death (squashed commit at HEAD, clean tree) but the DONE save never landed.
