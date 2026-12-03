@@ -121,28 +121,48 @@ def _scan_markdown(text: str, labels: tuple[str, ...], normalize) -> str | None:
 
 
 def _run_key(ctx: HookContext) -> str | None:
-    """Map Loop's bound unit to TEA's story identity."""
+    """Map Loop's bound unit to TeA's run key (its ``story-identity`` contract).
+
+    * A sweep bundle has no story: ``system``.
+    * A ticket is keyed by its own folder (``ticket.epic_slug``): an ``epic-*``
+      entry is ``<init>--e<epic_id>-s<id>`` (``<init>--<epic folder>-s<id>`` when
+      the initiative table does not number the epic), where ``<init>`` is the run's
+      initiative minus ``initiative-``; an ``initiative-*`` entry is
+      ``<folder minus initiative->--s<id>``; a ``backlog`` entry is
+      ``backlog--<leaf stem>``. Any other folder has no key.
+    * A story is its spec file's stem, or its story key with ``.`` -> ``-`` when it
+      has no spec.
+
+    Keys are never slugged; one carrying a path separator is refused (None), since
+    TeA would read it as a directory."""
     if ctx.sweep_bundle:
-        return None
+        return "system"
     ticket = ctx.ticket
     if ticket is None:
-        story_key = PurePath(ctx.spec_file).stem if ctx.spec_file else ctx.story_key
-        if not ctx.spec_file and story_key:
-            story_key = story_key.replace(".", "-")
-    elif ticket.epic_slug == "backlog":
-        story_key = f"backlog--{Path(ticket.ref).stem}"
-    elif ctx.initiative and ticket.id:
-        initiative = ctx.initiative.removeprefix("initiative-")
-        if ticket.epic_slug.startswith("epic-"):
-            epic = f"e{ticket.epic_id}" if ticket.epic_id else ticket.epic_slug
-            story_key = f"{initiative}--{epic}-s{ticket.id}"
+        if ctx.spec_file:
+            key = PurePath(ctx.spec_file).stem
         else:
-            story_key = f"{initiative}--s{ticket.id}"
+            key = (ctx.story_key or "").replace(".", "-")
+    elif not ticket.id and ticket.epic_slug != "backlog":
+        return None
+    elif ticket.epic_slug.startswith("epic-"):
+        initiative = (ctx.initiative or "").removeprefix("initiative-")
+        if not initiative:
+            return None
+        epic = f"e{ticket.epic_id}" if ticket.epic_id else ticket.epic_slug
+        key = f"{initiative}--{epic}-s{ticket.id}"
+    elif ticket.epic_slug.startswith("initiative-"):
+        container = ticket.epic_slug.removeprefix("initiative-")
+        if not container:
+            return None
+        key = f"{container}--s{ticket.id}"
+    elif ticket.epic_slug == "backlog":
+        key = f"backlog--{PurePath(ticket.ref).stem}"
     else:
         return None
-    if not story_key or "/" in story_key or "\\" in story_key:
+    if not key or "/" in key or "\\" in key:
         return None
-    return f"story-{story_key}"
+    return f"story-{key}"
 
 
 def _scoped_verdict(text: str) -> str | None:

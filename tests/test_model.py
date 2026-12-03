@@ -797,6 +797,19 @@ def test_salvage_refile_pending_defaults_false_for_legacy_state():
     assert StoryTask.from_dict(doc).salvage_refile_pending is False
 
 
+@pytest.mark.parametrize("stamp", [0.0, 1764720000.125])
+def test_gate_started_at_round_trips(stamp):
+    task = StoryTask(story_key="1-1-a", epic=1, gate_started_at=stamp)
+    restored = StoryTask.from_dict(json.loads(json.dumps(task.to_dict())))
+    assert restored.gate_started_at == stamp
+
+
+def test_gate_started_at_defaults_unstamped_for_legacy_state():
+    doc = StoryTask(story_key="1-1-a", epic=1, gate_started_at=5.0).to_dict()
+    del doc["gate_started_at"]  # state.json from before the stamp existed
+    assert StoryTask.from_dict(doc).gate_started_at == 0.0
+
+
 def test_migration_delivery_fields_round_trip():
     """DW-317: the completion identity, latch and replay counts survive state.json."""
     counts = {"converted": 2, "entries_now": 3, "open_now": 1}

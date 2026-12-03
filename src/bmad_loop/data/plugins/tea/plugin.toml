@@ -151,24 +151,26 @@ help = "true = a failing test-review gate escalates the unit at commit instead o
 
 # Prompts are CLI-agnostic: a natural-language intent plus the explicit TEA
 # workflow/skill name, phrased around the changes in the working tree for
-# {story_key} so they work for a single story AND a sweep bundle.
+# {unit_ref} so they work for a single story AND a sweep bundle. All six name the
+# unit the same way ({unit_ref}: a story's spec path, a ticket's ref, a sweep's
+# bundle key), so every TEA workflow of one unit writes under one TEA run key.
 
 [workflows.td]
 stage = "post_dev_phase"
 role = "dev"
-prompt = "Run the TEA Test Design workflow (skill `bmad-tea-test-design`, or legacy `bmad-testarch-test-design` if installed) for `{story_key}`. Produce a risk assessment and a risk-based coverage strategy for the changes currently in the working tree, and write the artifacts under TEA's configured test_artifacts directory. Do not modify production code."
+prompt = "Run the TEA Test Design workflow (skill `bmad-tea-test-design`, or legacy `bmad-testarch-test-design` if installed) for `{unit_ref}`. When this unit is a story or ticket, use it as the explicit story target. Produce a risk assessment and a risk-based coverage strategy for the changes currently in the working tree, and write the artifacts under TEA's configured test_artifacts directory. Do not modify production code."
 blocking = false
 
 [workflows.atdd]
 stage = "post_dev_phase"
 role = "dev"
-prompt = "Run the TEA ATDD workflow (red mode in `bmad-tea-automate`, or legacy `bmad-testarch-atdd` if installed) for `{story_key}`. Generate failing acceptance tests plus an implementation checklist covering the changes currently in the working tree, written under TEA's configured test_artifacts directory."
+prompt = "Run the TEA ATDD workflow (red mode in `bmad-tea-automate`, or legacy `bmad-testarch-atdd` if installed) for `{unit_ref}`. When this unit is a story or ticket, use it as the explicit story target. Generate failing acceptance tests plus an implementation checklist covering the changes currently in the working tree, written under TEA's configured test_artifacts directory."
 blocking = false
 
 [workflows.automate]
 stage = "post_dev_phase"
 role = "dev"
-prompt = "Run the TEA Test Automation workflow (skill `bmad-tea-automate`, or legacy `bmad-testarch-automate` if installed) for `{story_key}`. Generate prioritized API/E2E tests and fixtures for the changes currently in the working tree, plus a Definition-of-Done summary, under TEA's configured test_artifacts directory."
+prompt = "Run the TEA Test Automation workflow (skill `bmad-tea-automate`, or legacy `bmad-testarch-automate` if installed) for `{unit_ref}`. When this unit is a story or ticket, use it as the explicit story target. Generate prioritized API/E2E tests and fixtures for the changes currently in the working tree, plus a Definition-of-Done summary, under TEA's configured test_artifacts directory."
 blocking = false
 
 [workflows.trace]

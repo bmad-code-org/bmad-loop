@@ -395,6 +395,31 @@ def test_pre_commit_context_carries_the_anchored_spec_path(project):
     assert spec.parts[-len(Path(raw).parts) :] == Path(raw).parts
 
 
+def test_pre_commit_ctx_project_dir_is_worktree_mount(project):
+    """Under worktree isolation the pre_commit context's `project_dir` is the BMAD
+    project inside the unit's mounted worktree — where the gate sessions just
+    wrote their reports — never the main checkout.
+
+    ABLATION: drop `project_dir=` from `Engine._make_context`'s base and the
+    context carries None — this FAILS."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+    )
+    capture = _PreCommitCaptureBus(engine)
+    engine._bus = capture
+    assert engine.run().done == 1
+
+    assert len(capture.seen) == 1
+    live, _resumed, _raw = capture.seen[0]
+    assert live.project_dir is not None
+    mounted = Path(live.project_dir).resolve()
+    assert mounted.is_relative_to(Path(live.worktree).resolve())
+    assert mounted != project.project.resolve()
+    assert Path(live.spec_file).resolve().is_relative_to(mounted)  # the mount's own tree
+
+
 def test_isolated_verify_commands_execute_and_classify_in_the_unit_worktree(project, monkeypatch):
     """A relative dev command is rooted on the live isolated checkout.
 

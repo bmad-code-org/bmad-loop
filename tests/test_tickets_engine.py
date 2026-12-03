@@ -88,10 +88,12 @@ def make_engine(
     *,
     policy: Policy | None = None,
     script: list | None = None,
+    registry=None,
     **state_fields,
 ):
     """A TicketsEngine over ``layout`` reading ``tree``, pinned to the layout's
-    initiative as `runsetup.build_run_state` pins a tickets run."""
+    initiative as `runsetup.build_run_state` pins a tickets run. ``registry`` is an
+    optional plugin registry (default: none)."""
     paths = load_paths(layout.project, want_tickets=True)
     run_dir = layout.project / ".bmad-loop" / "runs" / "test-run"
     adapter = MockAdapter(list(script or []))
@@ -117,6 +119,7 @@ def make_engine(
         journal=Journal(run_dir),
         state=state,
         ticket_tree_factory=factory,
+        **({"registry": registry} if registry is not None else {}),
     )
     engine.tree_builds = built  # type: ignore[attr-defined]
     return engine, adapter
@@ -4647,3 +4650,95 @@ def test_verify_reuse_tickets_operator_park_gate_reuses(project_v7, monkeypatch)
     assert _kinds(engine, "verify-reuse-declined") == []
     assert reads == [(str(plan), "awaiting-operator", 0)]
     assert [(m.target, m.reason) for m in tree.marks] == [("blocked", "park")]
+
+
+# ----------------------------------------------- plugin context + TEA unit identity
+
+
+def _tea_run(layout: V7Layout, monkeypatch):
+    """Drive ticket 1.1 to DONE with the bundled TEA plugin injecting its six
+    workflows (review off, so the gates follow dev directly). Returns the engine,
+    the six workflow specs and every pre_commit HookContext the engine built."""
+    from bmad_loop.plugins import PluginRegistry
+    from bmad_loop.policy import PluginsPolicy
+
+    monkeypatch.chdir(layout.project)
+    tree = _tree(layout, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    policy = dataclasses.replace(
+        _policy(),
+        plugins=PluginsPolicy(enabled=("tea",), settings={"tea": {"require_tea": False}}),
+    )
+    registry = PluginRegistry.build(layout.project, policy)
+    workflows: list[SessionSpec] = []
+
+    def workflow(spec: SessionSpec) -> SessionResult:
+        workflows.append(spec)
+        return SessionResult(status="completed", result_json={})
+
+    engine, _ = make_engine(
+        layout,
+        tree,
+        policy=policy,
+        registry=registry,
+        script=[_builds(layout, tree, plan), *([workflow] * 6)],
+        max_stories=1,
+    )
+    seen: list = []
+    real = engine._make_context
+
+    def spy(stage, task, **fields):
+        ctx = real(stage, task, **fields)
+        if stage == "pre_commit":
+            seen.append(ctx)
+        return ctx
+
+    engine._make_context = spy
+    engine.run()
+    assert load_state(engine.run_dir).tasks["1.1"].phase == Phase.DONE
+    return engine, workflows, seen
+
+
+def _tea_module():
+    import importlib.util
+
+    from bmad_loop.plugins import get_plugin
+
+    path = os.path.join(get_plugin("tea").scripts_dir, "tea_plugin.py")
+    spec = importlib.util.spec_from_file_location("tea_plugin_tickets", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_pre_commit_ctx_carries_ticket_and_initiative(project_v7, monkeypatch):
+    """A ticket's pre_commit context carries its binding and the run's own
+    initiative (`RunState.initiative`), which TEA turns into the ticket's run key.
+    Ablation: drop `ticket=` or `initiative=` from `Engine._make_context` and this
+    FAILS."""
+    engine, _, seen = _tea_run(project_v7, monkeypatch)
+
+    assert len(seen) == 1
+    ctx = seen[0]
+    task = engine.state.tasks["1.1"]
+    assert task.ticket is not None
+    assert ctx.ticket == task.ticket
+    assert ctx.initiative == engine.state.initiative == project_v7.initiative
+    assert ctx.sweep_bundle is False
+    assert ctx.gate_started_at == task.gate_started_at > 0
+    initiative = project_v7.initiative.removeprefix("initiative-")
+    epic = f"e{task.ticket.epic_id}" if task.ticket.epic_id else task.ticket.epic_slug
+    assert _tea_module()._run_key(ctx) == f"story-{initiative}--{epic}-s1"
+
+
+def test_unit_ref_renders_in_all_six_tea_prompts_for_a_ticket(project_v7, monkeypatch):
+    """All six TEA workflows of a ticket name it by its ref — not its plan path —
+    so TeA resolves one ticket (and one run key) for the whole unit."""
+    _, workflows, _ = _tea_run(project_v7, monkeypatch)
+
+    assert len(workflows) == 6
+    for spec in workflows:
+        assert "for `1.1`." in spec.prompt, spec.task_id
+        assert "use it as the explicit story target" in spec.prompt, spec.task_id
+        assert "{unit_ref}" not in spec.prompt, spec.task_id

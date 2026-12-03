@@ -37,7 +37,7 @@ from conftest import (
 
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.engine import Engine
-from bmad_loop.journal import Journal
+from bmad_loop.journal import Journal, load_state
 from bmad_loop.model import RunState, TicketBinding, TokenUsage
 from bmad_loop.plugins import PluginError, PluginRegistry, get_plugin, load_plugins
 from bmad_loop.plugins.model import PluginManifest
@@ -832,3 +832,261 @@ def test_ticket_scope_uses_bound_container(project, ref, entry, folder, epic_id,
 
     assert ctx.shared["tea_gates"] == {"trace": "FAIL"}
     assert ctx.resolved_veto().action == "pause"
+
+
+# ================================================== unit identity + stamp (S2)
+
+
+def _tea_module():
+    path = os.path.join(get_plugin("tea").scripts_dir, "tea_plugin.py")
+    spec = importlib.util.spec_from_file_location("tea_plugin_run_key", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _binding(ref, entry, folder, epic_id=""):
+    return TicketBinding(
+        ref=ref,
+        id=entry,
+        epic_slug=folder,
+        epic_id=epic_id,
+        title="Ticket",
+        plan="",
+        risk="",
+        refined=False,
+        plan_checkpoint=False,
+        done_checkpoint=False,
+        hitl=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "fields,key",
+    [
+        pytest.param(
+            {"spec_file": str(Path("_bmad-output") / "impl" / "spec-1-1-a.md")},
+            "story-spec-1-1-a",
+            id="v6-spec-stem",
+        ),
+        pytest.param({"story_key": "1.2"}, "story-1-2", id="story-without-spec-dotted"),
+        pytest.param(
+            {"ticket": _binding("1.2", "2", "epic-checkout", "1"), "initiative": "initiative-shop"},
+            "story-shop--e1-s2",
+            id="epic-numbered",
+        ),
+        pytest.param(
+            {"ticket": _binding("CC2", "CC2", "epic-loyalty"), "initiative": "initiative-shop"},
+            "story-shop--epic-loyalty-sCC2",
+            id="epic-unnumbered",
+        ),
+        pytest.param(
+            # the key comes from the entry's own folder, never the run's initiative
+            {"ticket": _binding("6a", "6a", "initiative-mall"), "initiative": "initiative-shop"},
+            "story-mall--s6a",
+            id="initiative-entry-from-folder",
+        ),
+        pytest.param(
+            {"ticket": _binding("6a", "6a", "initiative-mall"), "initiative": None},
+            "story-mall--s6a",
+            id="initiative-entry-without-run-initiative",
+        ),
+        pytest.param(
+            {"ticket": _binding("story-coupon.md", "", "backlog")},
+            "story-backlog--story-coupon",
+            id="backlog",
+        ),
+        pytest.param({"sweep_bundle": True, "story_key": "dw-thing"}, "system", id="sweep"),
+        pytest.param(
+            {"ticket": _binding("1.2", "2", "epic-checkout", "1"), "initiative": None},
+            None,
+            id="epic-without-initiative",
+        ),
+        pytest.param(
+            {"ticket": _binding("9.1", "1", "archive"), "initiative": "initiative-shop"},
+            None,
+            id="unknown-slug",
+        ),
+        pytest.param({"story_key": "1/2"}, None, id="separator-slash"),
+        pytest.param({"story_key": "1\\2"}, None, id="separator-backslash"),
+        pytest.param(
+            {
+                "ticket": _binding("1.2", "a/b", "epic-checkout", "1"),
+                "initiative": "initiative-shop",
+            },
+            None,
+            id="separator-in-ticket-id",
+        ),
+    ],
+)
+def test_run_key_table(fields, key):
+    from bmad_loop.plugins.context import HookContext
+
+    fields = {"story_key": "1-1-a", **fields}
+    assert _tea_module()._run_key(HookContext("pre_commit", **fields)) == key
+
+
+def _six_prompts(captured) -> dict[str, str]:
+    by_name = {}
+    for spec in captured:
+        name = spec.task_id.rsplit("tea.", 1)[1].rsplit("-", 1)[0]
+        by_name[name] = spec.prompt
+    assert sorted(by_name) == sorted(DEV_STEPS + REVIEW_STEPS)
+    return by_name
+
+
+def _assert_unit_ref_in_all_six(captured, unit_ref):
+    for name, prompt in _six_prompts(captured).items():
+        assert f"for `{unit_ref}`." in prompt, name
+        assert "use it as the explicit story target" in prompt, name
+        assert "{unit_ref}" not in prompt and "{story_key}" not in prompt, name
+
+
+def test_unit_ref_renders_in_all_six_tea_prompts_for_a_story(project, monkeypatch):
+    """Every TEA workflow of one story names it the same way — its anchored spec
+    path — so td/atdd/automate and the gates resolve one TeA run key.
+    Ablation: give td/atdd/automate `{story_key}` again and this FAILS."""
+    from bmad_loop.runs import task_spec_path
+
+    install_tea(project)
+    monkeypatch.chdir(project.project)
+    write_sprint(project, {"epic-1": "backlog", "1-1-a": "ready-for-dev"})
+    policy = tea_policy()
+    reg = PluginRegistry.build(project.project, policy)
+    captured: list = []
+    script = [
+        dev_effect(project, "1-1-a"),
+        *(workflow_effect(captured) for _ in DEV_STEPS),
+        review_effect(project, "1-1-a", clean=True),
+        *(workflow_effect(captured) for _ in REVIEW_STEPS),
+    ]
+    engine = make_engine(project, script, reg, policy)
+    assert engine.run().done == 1
+
+    task = engine.state.tasks["1-1-a"]
+    spec = str(task_spec_path(task, engine.state))
+    assert PurePosixPath(Path(spec).as_posix()).name == "spec-1-1-a.md"
+    _assert_unit_ref_in_all_six(captured, spec)
+
+
+def _sweep_run(project, monkeypatch, captured, spy=None):
+    install_tea(project)
+    monkeypatch.chdir(project.project)
+    write_ledger(project, {"DW-1": "open"})
+    policy = tea_policy()
+    reg = PluginRegistry.build(project.project, policy)
+
+    from conftest import triage_effect
+
+    plan = {
+        "workflow": "deferred-sweep-triage",
+        "open_ids": ["DW-1"],
+        "already_resolved": [],
+        "bundles": [{"name": "thing", "dw_ids": ["DW-1"], "intent": "fix it"}],
+        "blocked": [],
+        "skip": [],
+        "decisions": [],
+        "escalations": [],
+    }
+    script = [
+        triage_effect(plan),
+        bundle_dev_effect(project, "thing", ["DW-1"]),
+        *(workflow_effect(captured) for _ in DEV_STEPS),
+        bundle_review_effect(project, "thing"),
+        *(workflow_effect(captured) for _ in REVIEW_STEPS),
+    ]
+    engine = make_sweep(project, script, reg, policy)
+    if spy is not None:
+        spy(engine)
+    assert not engine.run().paused
+    return engine
+
+
+def _capture_contexts(engine, seen: list, stage: str = "pre_commit"):
+    """Record every real HookContext the engine builds for ``stage``."""
+    real = engine._make_context
+
+    def spy(st, task, **fields):
+        ctx = real(st, task, **fields)
+        if st == stage:
+            seen.append(ctx)
+        return ctx
+
+    engine._make_context = spy
+
+
+def test_unit_ref_renders_in_all_six_tea_prompts_for_a_sweep(project, monkeypatch):
+    """A sweep bundle is named by its bundle key in all six prompts, never by the
+    spec its dev session wrote. Ablation: route a sweep with a spec to the spec
+    path in `Engine._unit_ref` and this FAILS."""
+    captured: list = []
+    engine = _sweep_run(project, monkeypatch, captured)
+    assert engine.state.tasks["dw-thing"].spec_file  # a spec exists, yet is not named
+    _assert_unit_ref_in_all_six(captured, "dw-thing")
+
+
+def test_pre_commit_ctx_marks_sweep_bundle(project, monkeypatch):
+    """The sweep's pre_commit context says it is a bundle (TEA keys it `system`)
+    and carries the persisted gate stamp. Ablation: drop `sweep_bundle=` from
+    `Engine._make_context` and this FAILS."""
+    seen: list = []
+    engine = _sweep_run(project, monkeypatch, [], lambda e: _capture_contexts(e, seen))
+    assert len(seen) == 1
+    ctx = seen[0]
+    assert ctx.sweep_bundle is True
+    assert ctx.story_key == "dw-thing"
+    assert ctx.ticket is None and ctx.initiative is None  # a v6 sandbox run
+    assert ctx.gate_started_at == engine.state.tasks["dw-thing"].gate_started_at > 0
+
+
+def test_gate_started_at_stamped_before_gate_workflows(project, monkeypatch):
+    """`Engine._commit` stamps `gate_started_at` before any pre_commit_gate session
+    runs, the COMMITTING save persists it, and the pre_commit context carries it,
+    so a report a gate session writes is never older than the stamp.
+    Ablation: move the stamp after `_run_workflows("pre_commit_gate", ...)` and
+    the stamp postdates the report — this FAILS."""
+    import time
+
+    install_tea(project)
+    monkeypatch.chdir(project.project)
+    write_sprint(project, {"epic-1": "backlog", "1-1-a": "ready-for-dev"})
+    policy = tea_policy(
+        td_enabled=False,
+        atdd_enabled=False,
+        automate_enabled=False,
+        nfr_enabled=False,
+        review_enabled=False,
+    )
+    reg = PluginRegistry.build(project.project, policy)
+    report = project.project / "trace-report.md"
+    seen_by_session: list = []
+
+    def trace_session(spec):
+        seen_by_session.append(engine.state.tasks["1-1-a"].gate_started_at)
+        # a margin past any coarse filesystem clock, so mtime >= stamp is exact
+        time.sleep(0.05)
+        report.write_text("report\n", encoding="utf-8")
+        return workflow_effect([])(spec)
+
+    before = time.time()
+    engine = make_engine(
+        project, [dev_effect(project, "1-1-a", followup_review=False), trace_session], reg, policy
+    )
+    persisted: list = []
+    finalize = engine._finalize_commit_phase
+
+    def at_committing(task):
+        persisted.append(load_state(engine.run_dir).tasks["1-1-a"].gate_started_at)
+        return finalize(task)
+
+    engine._finalize_commit_phase = at_committing
+    seen: list = []
+    _capture_contexts(engine, seen)
+    assert engine.run().done == 1
+
+    stamp = engine.state.tasks["1-1-a"].gate_started_at
+    assert before <= stamp <= report.stat().st_mtime
+    assert seen_by_session == [stamp]  # already stamped when the gate session ran
+    assert persisted == [stamp]  # the COMMITTING save carries it
+    assert [c.gate_started_at for c in seen] == [stamp]
+    assert seen[0].sweep_bundle is False

@@ -91,8 +91,9 @@ class HookContext:
         project_dir: str | None = None,
         spec_file: str | None = None,
         ticket: TicketBinding | None = None,
-        initiative: str = "",
+        initiative: str | None = None,
         sweep_bundle: bool = False,
+        gate_started_at: float | None = None,
         agents: tuple[str, ...] = (),
         result_json: dict[str, Any] | None = None,
         session_status: str | None = None,
@@ -128,6 +129,7 @@ class HookContext:
         self._ticket = ticket
         self._initiative = initiative
         self._sweep_bundle = sweep_bundle
+        self._gate_started_at = gate_started_at
         # the agent ids of the CLIs that run in this unit's worktree (dev + review),
         # for a plugin that routes per-agent config (e.g. the engine's MCP routing).
         self._agents = tuple(agents)
@@ -238,12 +240,22 @@ class HookContext:
         return self._ticket
 
     @property
-    def initiative(self) -> str:
+    def initiative(self) -> str | None:
+        """The BMAD v7 initiative the run builds (``RunState.initiative``: the
+        child on a chained run), or None on a v6 run."""
         return self._initiative
 
     @property
     def sweep_bundle(self) -> bool:
         return self._sweep_bundle
+
+    @property
+    def gate_started_at(self) -> float | None:
+        """Wall-clock time (``time.time()``) this unit's ``pre_commit_gate``
+        workflows began, persisted on the task so a COMMITTING resume sees the
+        stamp of the gate pass that actually ran. None until the gate has been
+        stamped, including a task persisted before the stamp existed."""
+        return self._gate_started_at
 
     @property
     def agents(self) -> tuple[str, ...]:

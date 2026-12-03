@@ -3115,11 +3115,14 @@ class Engine:
                 worktree=task.worktree_path or str(self.workspace.root),
                 branch=task.branch or None,
                 ticket=task.ticket,
-                initiative=self.paths.active_initiative,
+                # the run's own (pinned) initiative — a chained run's child — never
+                # the live config's, which a mid-run switch could change.
+                initiative=self.state.initiative or None,
                 # anchored like `_operator_spec_path`: `task.spec_file` is persisted
                 # relative to the mounted worktree under isolation.
                 spec_file=str(task_spec_path(task, self.state)) if task.spec_file else None,
                 sweep_bundle=bool(task.dw_ids),
+                gate_started_at=task.gate_started_at or None,
             )
         base.update(fields)
         return HookContext(stage, **base)
@@ -3211,6 +3214,16 @@ class Engine:
             env = dict(ctx.proposed_env)
         return prompt, env, ctx
 
+    def _unit_ref(self, task: StoryTask) -> str:
+        """The unit a workflow prompt's ``{unit_ref}`` names, so every workflow of one
+        unit (and the plugin hooks that read their reports) agree on its identity:
+        a sweep bundle and a ticket are their unit key (a ticket's is its ref), a
+        story with a spec is its spec path anchored on the tree the task recorded
+        it in (:func:`runs.task_spec_path`), and any other story is its key."""
+        if task.dw_ids or task.ticket is not None or not task.spec_file:
+            return task.story_key
+        return str(task_spec_path(task, self.state))
+
     def _run_workflows(self, stage: str, task: StoryTask, seq: int) -> bool:
         """Run every plugin-provided workflow bound to ``stage`` as an extra agent
         session through the generic ``_run_session`` path — the conservative form
@@ -3225,11 +3238,7 @@ class Engine:
         other, so token budgets and the transcript trail account for it."""
         if stage not in self._workflow_stages:
             return False
-        unit_ref = task.story_key
-        if task.ticket is not None:
-            unit_ref = task.ticket.ref
-        elif task.spec_file and not task.dw_ids:
-            unit_ref = task.spec_file
+        unit_ref = self._unit_ref(task)
         for lp, wf in self._registry.workflows_for(stage):
             prompt = (
                 lp.manifest.render(wf.prompt)
@@ -5136,6 +5145,11 @@ class Engine:
         # advance(COMMITTING): the task is still DEV_VERIFY / REVIEW_VERIFY,
         # both of which may legally defer, so a blocking gate whose session
         # does not complete can unwind cleanly (COMMITTING cannot defer).
+        # Stamp the gate's start before any gate session runs: the pre_commit
+        # hook enforces only reports written on or after it. The COMMITTING
+        # save below persists it, so `_finalize_commit_phase` on a resume reads
+        # this stamp and never re-stamps (it never re-runs the gate either).
+        task.gate_started_at = time.time()
         if self._run_workflows("pre_commit_gate", task, task.review_cycle):
             return
         advance(task, Phase.COMMITTING)
