@@ -152,6 +152,9 @@ breaking changes may land in a minor release.
   `validate` assumes.
 - Add a `{skill_dir}` profile prompt placeholder (the located skill folder); copilot's
   prompt uses it.
+- Add `ctx.note(code, detail)` for in-process plugins: each note is journaled as a
+  `plugin-note` entry (`plugin`, `stage`, `code`, `detail`), so a tolerated degrade is
+  visible. The TEA plugin notes every blocking gate's outcome (`tea.<gate>.<outcome>`).
 
 ### Changed
 
@@ -220,7 +223,12 @@ breaking changes may land in a minor release.
 
 ### Fixed
 
-- Recognize TOML-based TEA setup and enforce blocking gates from the current story or ticket's scoped reports.
+- TEA plugin: recognize TEA 4.x setup (`[modules.tea]` in BMAD's central config) and
+  enforce blocking gates from the unit's scoped reports, counting only reports written
+  during this gate visit. Enforce sweep bundles through a fresh `system` report, keep
+  enforcing the flat reports classic `bmad-testarch-*` skills write, seed the `bmod-tea`
+  knowledge skill into worktrees, and pause the unit on an unreadable TEA config instead
+  of disabling the plugin (#1065).
 - Strip leading dashes from task window names. A task id whose last 40 characters
   start with `-` was passed to `new-window -n` as an option, so psmux created no window
   and the session read as crashed with an empty log (#1061).

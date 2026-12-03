@@ -88,8 +88,8 @@ reliable enough to trust unattended.
 
 The bundled, **experimental** `tea` plugin (`[plugins] enabled = ["tea"]`, see the
 [TEA plugin guide](tea-plugin-guide.md)) wires the BMAD Test Architect (TEA) suite —
-`bmad-testarch-test-design`, `-automate`, `-atdd`, `-nfr`, `-trace`, `-test-review`, and the
-`bmad-tea` agent — into every run and sweep as **advisory-by-default** quality steps (the three
+`bmad-tea-test-design`, `-automate` (including ATDD red mode), `-nfr`, `-trace`, `-test-review`
+(or the classic `bmad-testarch-*` skills), and the `bmad-tea` agent — into every run and sweep as **advisory-by-default** quality steps (the three
 gate steps can be flipped to blocking). It's experimental: the workflows ride the generic
 `[workflows.<name>]` session-injection layer rather than being first-class orchestrated runs.
 
