@@ -1514,7 +1514,9 @@ def test_version_error_of_a_backend_that_keeps_no_record_is_none():
 
 
 class _RecordRun:
-    """Stand-in for subprocess.run that records the argv and kwargs of the one spawn."""
+    """Stand-in for subprocess.run that records the argv and kwargs of the last
+    spawn. A new-window answers a window id, as the real one does: one that
+    prints none raises (see test_new_window_without_an_id_raises)."""
 
     def __init__(self):
         self.argv: list = []
@@ -1523,7 +1525,8 @@ class _RecordRun:
     def __call__(self, argv, **kwargs):
         self.argv = argv
         self.kwargs = kwargs
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        out = "@1 %1\n" if "new-window" in argv[:3] else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
 
 
 def test_run_tmux_forces_utf8_output_and_inherits_env(monkeypatch):
@@ -1776,6 +1779,60 @@ def test_new_window_posix_argv_byte_identical(monkeypatch, tmp_path):
         "sh",
         "cmd",
     ]
+
+
+_NO_ID_STDOUTS = pytest.mark.parametrize(
+    "stdout", ["", "\n", "nonsense %9\n"], ids=["empty", "newline", "non-id"]
+)
+
+
+@_NO_ID_STDOUTS
+def test_new_window_without_an_id_raises(monkeypatch, tmp_path, stdout):
+    """A new-window that exits 0 but prints no ``@`` window id created no window
+    (psmux reads a ``-``-leading ``-n`` value as an option, #1061). It raises
+    before any pane bookkeeping or select, so no caller ever holds "" — an id
+    that later reads as a crashed session. The session is watched, so a
+    select-window would follow a success.
+
+    Ablation (performed): drop the _require_window_id call and this returns
+    "" / "nonsense" with a select-window sent."""
+    seen: list[list[str]] = []
+
+    def fake(argv, **_k):
+        seen.append(argv)
+        if argv[2] == "display-message":
+            return subprocess.CompletedProcess(argv, 0, stdout="1\n", stderr="")
+        out = stdout if argv[2] == "new-window" else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(tmux_base.subprocess, "run", fake)
+    mux = TmuxMultiplexer()
+    with pytest.raises(
+        tmux_base.TmuxError, match=r"new-window -n '-abc' in session 's' exited 0 but"
+    ):
+        mux.new_window("s", "-abc", tmp_path, {}, "cmd")
+    assert [argv[2] for argv in seen] == ["display-message", "new-window"]
+    assert mux._launched_panes() == {}
+
+
+@_NO_ID_STDOUTS
+def test_new_parked_window_without_an_id_raises(monkeypatch, tmp_path, stdout):
+    """The parked window keeps the same contract: no ``@`` id, no window, raise.
+
+    Ablation (performed): drop the _require_window_id call and this returns the
+    raw stdout."""
+    seen: list[list[str]] = []
+
+    def fake(argv, **_k):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(tmux_base.subprocess, "run", fake)
+    with pytest.raises(
+        tmux_base.TmuxError, match=r"new-window -n 'run-x' in session 'ctl' exited 0 but"
+    ):
+        TmuxMultiplexer().new_parked_window("ctl", "run-x", tmp_path, ["echo"], "%3")
+    assert [argv[2] for argv in seen] == ["new-window"]
 
 
 @pytest.mark.parametrize(

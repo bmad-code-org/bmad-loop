@@ -627,7 +627,7 @@ class BaseTmuxBackend(TerminalMultiplexer):
         # it is selected below.
         launch = self._window_launch(env, command)
         watched = (self._session_clients(session) or 0) > 0
-        window_id, _, pane_id = self._tmux(
+        raw = self._tmux(
             "new-window",
             "-d",
             "-t",
@@ -640,7 +640,9 @@ class BaseTmuxBackend(TerminalMultiplexer):
             "-F",
             "#{window_id} #{pane_id}",
             *launch,
-        ).partition(" ")
+        )
+        window_id, _, pane_id = raw.partition(" ")
+        self._require_window_id(window_id, raw, session, name)
         panes = self._launched_panes()
         if pane_id.startswith("%"):
             panes[window_id] = pane_id
@@ -696,7 +698,7 @@ class BaseTmuxBackend(TerminalMultiplexer):
             f'{self._ECHO} "{PARKED_BANNER.format(ec="$ec")}"; '
             f"{self._PARK}; {self._parked_trailer(return_opt)}"
         )
-        return self._tmux(
+        window_id = self._tmux(
             "new-window",
             "-d",
             "-P",
@@ -710,6 +712,22 @@ class BaseTmuxBackend(TerminalMultiplexer):
             str(cwd),
             *self._shell_wrap(source),
         )
+        self._require_window_id(window_id, window_id, session, name)
+        return window_id
+
+    def _require_window_id(self, window_id: str, raw: str, session: str, name: str) -> None:
+        """Raise unless a ``new-window -P`` printed a window id. A non-zero exit
+        already raised in :meth:`_tmux`; this is the exit-0 case. psmux reads a
+        ``-n`` value that starts with ``-`` as an option, exits 0, prints
+        nothing and creates no window (#1061). Any such silent exit 0 would
+        otherwise hand the caller ``""``, a window id that later reads as a
+        crashed session. The message claims only that creation is unconfirmed:
+        a dropped reply can also exit 0 empty after a window was made."""
+        if not window_id.startswith("@"):
+            raise TmuxError(
+                f"{self._BINARY} new-window -n {name!r} in session {session!r} exited 0 "
+                f"but printed no window id ({raw!r}); window creation could not be confirmed"
+            )
 
     def list_window_ids(self, session: str) -> list[str]:
         # display-message -t <dead-window> exits 0 with empty output, so list the

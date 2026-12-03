@@ -47,6 +47,7 @@ from bmad_loop.adapters.profile import (
     get_profile,
     toml_basic_string,
 )
+from bmad_loop.adapters.tmux_backend import TmuxMultiplexer
 from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.journal import TASK_CYCLE_ARTIFACTS, Journal
 from bmad_loop.model import TokenUsage
@@ -6263,6 +6264,34 @@ def test_start_session_refuses_unconfined_task_id_without_side_effects(tmp_path,
     assert ensure_calls == []
     assert mux.windows == []
     assert mux.piped == []
+
+
+def test_run_raises_when_new_window_creates_no_window(tmp_path, monkeypatch):
+    """A tmux-family new-window that exits 0 and prints no window id (psmux with
+    a `-`-leading `-n` value, #1061) raises out of adapter.run, before any pane
+    pin or pipe-pane, instead of handing the engine "" to watch as a crashed
+    session. The engine's handling of that raise is pinned in test_engine
+    (test_window_launch_failure_crashes_the_run_instead_of_a_no_work_pause).
+
+    Ablation (performed): drop tmux_base's _require_window_id call and run()
+    goes on to pin and pipe window "" instead of raising."""
+    verbs: list[str] = []
+
+    def fake(argv, **_k):
+        verbs.append(argv[2])
+        out = "0\n" if argv[2] == "display-message" else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(tmux_base.subprocess, "run", fake)
+    monkeypatch.setattr(tmux_base.shutil, "which", lambda name: f"/usr/bin/{name}")
+    adapter = make_adapter(tmp_path, mux=TmuxMultiplexer())
+    adapter._ensure_session = lambda: None
+    spec = make_spec(tmp_path, task_id="3-2-aaaaaa-a-bbbbbbbbb-c-dd-eeeeeee-ff-ggggggg-dev-1")
+
+    with pytest.raises(tmux_base.TmuxError, match="exited 0 but printed no window id"):
+        adapter.run(spec)
+
+    assert verbs == ["display-message", "new-window"]
 
 
 def test_start_session_refuses_symlinked_task_directory_without_side_effects(tmp_path):
