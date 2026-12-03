@@ -21,6 +21,7 @@ control flow — there is no new abort path.
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -42,6 +43,11 @@ if TYPE_CHECKING:
 VETO_ACTIONS = ("skip", "defer", "pause")
 _VETO_SEVERITY = {"skip": 1, "defer": 2, "pause": 3}
 
+# A plugin note's code: a lowercase dotted/dashed token a journal reader can group
+# on (e.g. ``tea.trace.missing``). The detail is free text, bounded.
+_NOTE_CODE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+NOTE_DETAIL_MAX = 500
+
 # The mutable whitelist. A declarative hook's stdout `mutate` block and a python
 # hook may only assign these; everything else on the context is read-only.
 MUTABLE_FIELDS = frozenset(
@@ -53,6 +59,16 @@ MUTABLE_FIELDS = frozenset(
         "proposed_decision",
     }
 )
+
+
+@dataclass(frozen=True)
+class PluginNote:
+    """One observation an in-process plugin recorded with :meth:`HookContext.note`,
+    attributed to the plugin that was dispatching when it was made."""
+
+    plugin: str
+    code: str
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -179,6 +195,9 @@ class HookContext:
         # ctx.veto() can attribute the objection without the plugin passing a name)
         self._vetoes: list[Veto] = []
         self._current_plugin = ""
+        # notes recorded via ctx.note(), attributed like vetoes; the bus journals
+        # each plugin's notes as `plugin-note` when its python hook returns
+        self._notes: list[PluginNote] = []
 
     # ---------------------------------------------------------- read-only view
 
@@ -433,6 +452,32 @@ class HookContext:
         """Bus-facing: record a veto synthesized from a declarative hook's exit
         code or stdout (the plugin id is already filled in)."""
         self._vetoes.append(veto)
+
+    # ------------------------------------------------------------ note surface
+
+    def note(self, code: str, detail: str = "") -> None:
+        """Plugin-facing: record an observation for the run journal. The bus
+        journals it as a ``plugin-note`` entry (``plugin``, ``stage``, ``code``,
+        ``detail``) once the dispatching plugin's python hook returns — or raises.
+
+        ``code`` is a machine-groupable token matching ``[a-z0-9][a-z0-9._-]*``
+        (else ``ValueError``); ``detail`` is free text, truncated to
+        ``NOTE_DETAIL_MAX`` (500) characters. A note never changes the run's
+        course; it exists so a degrade a plugin chose to tolerate is visible."""
+        if not isinstance(code, str) or _NOTE_CODE.fullmatch(code) is None:
+            raise ValueError(f"note code must match {_NOTE_CODE.pattern}: got {code!r}")
+        self._notes.append(
+            PluginNote(
+                plugin=self._current_plugin,
+                code=code,
+                detail=str(detail)[:NOTE_DETAIL_MAX],
+            )
+        )
+
+    @property
+    def notes(self) -> tuple[PluginNote, ...]:
+        """Every note recorded on this context so far, in order (bus-facing)."""
+        return tuple(self._notes)
 
     @property
     def vetoed(self) -> bool:

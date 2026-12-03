@@ -289,8 +289,17 @@ class HookBus:
         return False
 
     def _dispatch_python(self, lp: LoadedPlugin, stage: str, ctx: HookContext) -> None:
+        """Run one in-process plugin's hook, isolating any ``Exception`` it raises
+        (journalled as ``plugin-error``; the instance is disabled for the run).
+
+        Every note the plugin recorded with ``ctx.note()`` during this call is
+        journalled as a ``plugin-note`` entry when the call ends, in the order the
+        notes were made — on a raise too, so a hook's observations survive its
+        failure. On a raise the ``plugin-error`` record comes first and the notes
+        follow it."""
         instance = lp.instance
         ctx._current_plugin = lp.name
+        first_note = len(ctx.notes)
         try:
             instance.hook(stage, ctx)  # type: ignore[union-attr]
         except Exception as e:  # isolate plugin failures; never BaseException
@@ -301,6 +310,15 @@ class HookBus:
             if getattr(instance, "fail_closed", False):
                 ctx.add_veto(Veto("defer", f"plugin {lp.name!r} hook {stage} raised: {e}", lp.name))
         finally:
+            for note in ctx.notes[first_note:]:
+                if note.plugin == lp.name:
+                    self._log(
+                        "plugin-note",
+                        plugin=lp.name,
+                        stage=stage,
+                        code=note.code,
+                        detail=note.detail,
+                    )
             ctx._current_plugin = ""
 
     def _log(self, kind: str, **fields: Any) -> None:

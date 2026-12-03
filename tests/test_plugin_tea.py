@@ -1292,6 +1292,113 @@ def test_gate_outcome_never_blocks(project, files, fields, outcome):
     assert record["verdict"] == ("NOT_EVALUATED" if outcome == "not_evaluated" else None)
 
 
+# ================================================ visibility (plugin notes)
+
+
+@pytest.mark.parametrize(
+    "files,fields,outcome,verdict,report",
+    [
+        (
+            {"trace/gate-decision-story-1-1-a.json": ('{"gate_status":"FAIL"}', FRESH)},
+            {},
+            "read",
+            "FAIL",
+            "current-reports/trace/gate-decision-story-1-1-a.json",
+        ),
+        ({}, {}, "missing", None, None),
+        (
+            {"trace/gate-decision-story-1-1-a.json": ('{"gate_status":"FAIL"}', STALE)},
+            {},
+            "stale",
+            None,
+            None,
+        ),
+        (
+            {"trace/gate-decision-story-1-1-a.json": ('{"gate_status":"NOT_EVALUATED"}', FRESH)},
+            {},
+            "not_evaluated",
+            "NOT_EVALUATED",
+            "current-reports/trace/gate-decision-story-1-1-a.json",
+        ),
+        (
+            {"gate-decision.json": ('{"gate_status":"FAIL"}', STALE)},
+            {"unkeyed": True},
+            "no_scope",
+            None,
+            None,
+        ),
+    ],
+)
+def test_each_blocking_gate_outcome_is_noted(project, files, fields, outcome, verdict, report):
+    """Every blocking gate leaves one note naming its outcome, so a gate that
+    failed open is visible in the journal, not only one that blocked. A
+    non-blocking gate leaves none. Ablation: drop the `ctx.note` in the gate loop
+    and this FAILS."""
+    artifacts = install_current_tea(project)
+    for name, (content, mtime) in files.items():
+        write_at(artifacts, name, content, mtime)
+    extra = {}
+    if fields.get("unkeyed"):  # a ticket in a folder TeA has no key for
+        extra = {"ticket": _binding("x", "1", "elsewhere")}
+    ctx = stamped_ctx(project, **extra)
+    _tea_instance(trace_blocking=True).on_pre_commit(ctx)
+
+    assert [(n.code, n.detail) for n in ctx.notes] == [
+        (f"tea.trace.{outcome}", f"verdict={verdict or '-'} report={report or '-'}")
+    ]
+
+
+def _tea_bus(journal, **settings):
+    """The bundled TEA plugin behind a real ``HookBus``, so a raised hook would be
+    isolated (and the plugin disabled) exactly as in a run."""
+    from bmad_loop.plugins import HookBus
+    from bmad_loop.plugins.model import LoadedPlugin
+
+    tea = _tea_instance(**settings)
+    return HookBus(PluginRegistry([LoadedPlugin(manifest=tea.manifest, instance=tea)]), journal)
+
+
+def test_config_fault_pauses_and_plugin_stays_enabled(project):
+    """A TEA config that cannot be read on a blocking gate pauses the unit and
+    notes `tea.config.unreadable` instead of raising — a raise would make the bus
+    disable TEA for the rest of the run, leaving every later gate unenforced. Once
+    the file is fixed, the next visit still enforces a FAIL. Ablation: drop the
+    config-fault `except` in `on_pre_commit` and this FAILS."""
+
+    class _Journal:
+        def __init__(self):
+            self.entries: list[dict] = []
+
+        def append(self, kind, **fields):
+            self.entries.append({"kind": kind, **fields})
+
+    journal = _Journal()
+    bus = _tea_bus(journal, trace_blocking=True)
+    config = project.project / "_bmad" / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text("[modules.tea\ntest_artifacts = \n", encoding="utf-8")
+
+    first = stamped_ctx(project)
+    bus.emit("pre_commit", first)
+    veto = first.resolved_veto()
+    assert veto is not None and veto.action == "pause" and veto.plugin_id == "tea"
+    assert veto.reason.startswith("TEA config unreadable: ")
+    kinds = [e["kind"] for e in journal.entries]
+    assert "plugin-error" not in kinds
+    assert [(e["plugin"], e["code"]) for e in journal.entries if e["kind"] == "plugin-note"] == [
+        ("tea", "tea.config.unreadable")
+    ]
+
+    artifacts = install_current_tea(project)
+    write_at(artifacts, "trace/gate-decision-story-1-1-a.json", '{"gate_status":"FAIL"}', FRESH)
+    journal.entries.clear()
+    second = stamped_ctx(project)
+    bus.emit("pre_commit", second)
+    veto = second.resolved_veto()
+    assert veto is not None and veto.action == "pause" and "trace=FAIL" in veto.reason
+    assert [e["code"] for e in journal.entries if e["kind"] == "plugin-note"] == ["tea.trace.read"]
+
+
 def test_breadcrumb_is_per_unit_and_records_outcomes(project):
     """Each unit's blocking gates land under its own story key (never merged across
     units), with an entry for every blocking gate, not only those with a verdict."""

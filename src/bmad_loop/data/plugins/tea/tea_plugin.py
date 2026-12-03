@@ -32,7 +32,11 @@ Enforcement is **fail-open by design**: if a gate has no blocking flag, no fresh
 artifact, or an artifact that can't be parsed into a known verdict, the commit is
 never blocked. An unknown format must never wrongly stop a commit — only a
 confidently-parsed FAIL/CONCERNS on an operator-marked-blocking gate escalates.
-Every blocking gate's outcome is recorded per unit in ``ctx.shared["tea_gates"]``.
+Every blocking gate's outcome is recorded per unit in ``ctx.shared["tea_gates"]``
+and noted to the run journal (``plugin-note``, code ``tea.<gate>.<outcome>``). A
+TEA config that cannot be read while a gate is blocking pauses the unit
+(``tea.config.unreadable``): the reports cannot even be located, so failing open
+there would be silent.
 """
 
 from __future__ import annotations
@@ -228,7 +232,8 @@ class TeaPlugin(Plugin):
     # a readiness failure is a deliberate config rejection raised from validate()
     # (fails the run fast), not an isolated hook crash — so fail_closed stays off.
     # Enforcement (on_pre_commit) is fail-open too: a parse failure must never
-    # wrongly block, so a raised handler isolating out is the safe outcome.
+    # wrongly block. A config fault on a blocking gate is caught and paused, never
+    # raised, so the bus does not disable the plugin over it.
     fail_closed = False
 
     # ----------------------------------------------------------- validation
@@ -267,9 +272,15 @@ class TeaPlugin(Plugin):
         review instead of committing. Each blocking gate's verdict, outcome and
         report path are recorded under ``ctx.shared["tea_gates"][story_key]``.
 
+        Each blocking gate's outcome is also noted (``ctx.note``, journalled as a
+        ``plugin-note`` with code ``tea.<gate>.<outcome>``), so a gate that fails
+        open is visible in the run journal.
+
         Fail-open throughout: a gate with no blocking flag, no fresh report, or an
         unparseable or NOT_EVALUATED one contributes nothing. Only confidently-parsed
-        blocking verdicts escalate. ``pre_commit`` honors only a ``pause`` veto
+        blocking verdicts escalate. The one exception is a config fault: when the
+        TEA config cannot be read, the reports cannot be located at all, so the unit
+        pauses (note ``tea.config.unreadable``) instead of the hook raising. ``pre_commit`` honors only a ``pause`` veto
         (a COMMITTING task has no legal move to DEFERRED), which is the right
         "blocking gate failed" semantic — escalate-for-human."""
         gates = [
@@ -289,19 +300,32 @@ class TeaPlugin(Plugin):
         project = Path(root)
         # Config format only picks where reports live; it never picks which reports
         # count (a central-TOML install may still run the flat-writing classic skills).
-        current = self._current_artifacts_dir(project)
-        artifacts_dir = current if current is not None else self._legacy_artifacts_dir(project)
+        try:
+            current = self._current_artifacts_dir(project)
+            artifacts_dir = current if current is not None else self._legacy_artifacts_dir(project)
+        except (BmadConfigError, OSError) as error:
+            # A blocking gate whose reports cannot be located is not "no report":
+            # pause the unit (fail loud) rather than raise, which would make the bus
+            # disable the plugin for the rest of the run.
+            ctx.note("tea.config.unreadable", str(error))
+            ctx.veto(
+                "pause",
+                f"TEA config unreadable: {error}. Fix the TEA configuration "
+                "(`[modules.tea]` in _bmad/config.toml), then resume the run.",
+            )
+            return
         run_key = _run_key(ctx)
 
         record: dict[str, dict[str, str | None]] = {}
         failed: list[tuple[str, str]] = []
         for gate in gates:
             result = self._gate_verdict(gate, artifacts_dir, run_key, ctx.gate_started_at)
-            record[gate] = {
-                "verdict": result.verdict,
-                "outcome": result.outcome,
-                "report": None if result.path is None else _report_ref(result.path, project),
-            }
+            report = None if result.path is None else _report_ref(result.path, project)
+            record[gate] = {"verdict": result.verdict, "outcome": result.outcome, "report": report}
+            ctx.note(
+                f"tea.{gate}.{result.outcome}",
+                f"verdict={result.verdict or '-'} report={report or '-'}",
+            )
             # fail-open: only an enforced FAIL/CONCERNS blocks; missing, stale,
             # unparseable, no-scope and NOT_EVALUATED results never do.
             if result.outcome in ENFORCED_OUTCOMES and result.verdict in BLOCKING_VERDICTS:
