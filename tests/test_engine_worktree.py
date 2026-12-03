@@ -347,6 +347,54 @@ def test_worktree_happy_path_merges_to_target(project):
     assert "worktree-teardown-degraded" not in kinds
 
 
+class _PreCommitCaptureBus:
+    """Hook-bus double recording the real `pre_commit` context the engine builds,
+    plus the context the same engine builds for the task as a resume reads it back
+    off disk (`StoryTask.to_dict`/`from_dict`), while the unit's worktree is live."""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.seen: list[tuple[object, object, str | None]] = []
+
+    def active(self, stage):
+        return stage == "pre_commit"
+
+    def emit(self, stage, ctx):
+        engine = self.engine
+        task = engine.state.tasks[ctx.story_key]
+        resumed = StoryTask.from_dict(task.to_dict(engine.state.mount_project(task)))
+        self.seen.append((ctx, engine._make_context(stage, resumed), resumed.spec_file))
+        return ctx
+
+
+def test_pre_commit_context_carries_the_anchored_spec_path(project):
+    """Plugins get the task's spec anchored on the tree it was recorded against
+    (`runs.task_spec_path`), never the raw persisted spelling: under worktree
+    isolation a resumed task's `spec_file` is mount-relative, so a plugin reading
+    the raw value against its cwd would open the main checkout's copy.
+
+    ABLATION: pass `spec_file=task.spec_file` in `Engine._make_context` and the
+    resumed context carries the relative spelling."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+    )
+    capture = _PreCommitCaptureBus(engine)
+    engine._bus = capture
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused
+    assert len(capture.seen) == 1
+    live, resumed, raw = capture.seen[0]
+    assert raw and not Path(raw).is_absolute()  # the persisted spelling is mount-relative
+    assert resumed.spec_file == live.spec_file
+    spec = Path(resumed.spec_file)
+    assert spec.is_absolute()
+    assert spec.is_relative_to(Path(live.worktree))
+    assert spec.parts[-len(Path(raw).parts) :] == Path(raw).parts
+
+
 def test_isolated_verify_commands_execute_and_classify_in_the_unit_worktree(project, monkeypatch):
     """A relative dev command is rooted on the live isolated checkout.
 

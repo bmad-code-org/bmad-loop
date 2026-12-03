@@ -133,6 +133,12 @@ seed_globs = [
     ".agents/skills/bmad-t*", # codex / cursor compiled skill home
     ".gemini/skills/bmad-t*", # gemini compiled skill home
     ".agent/skills/bmad-t*",  # generic agent compiled skill home
+    # TEA's knowledge + contracts skill: TeA workflow skills read
+    # `{skill-root}/../bmod-tea/knowledge`, so it must sit beside them.
+    ".claude/skills/bmod-tea",
+    ".agents/skills/bmod-tea",
+    ".gemini/skills/bmod-tea",
+    ".agent/skills/bmod-tea",
 ]
 ```
 

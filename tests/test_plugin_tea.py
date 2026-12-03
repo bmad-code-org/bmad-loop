@@ -23,7 +23,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from conftest import (
@@ -246,23 +246,83 @@ def test_tea_is_trust_gated():
 # ============================================================ readiness gate
 
 
-def test_readiness_raises_when_tea_absent(project, monkeypatch):
+def test_readiness_raises_when_tea_absent(project):
     # no _bmad/tea/config.yaml in the project + require_tea on -> fail fast.
-    monkeypatch.chdir(project.project)
     with pytest.raises(PluginError, match="not .*installed"):
-        _tea_instance(require_tea=True).validate(Policy())
+        _tea_instance(require_tea=True).validate_project(Policy(), project.project)
 
 
-def test_readiness_passes_when_tea_present(project, monkeypatch):
+def test_readiness_passes_when_tea_present(project):
     install_tea(project)
-    monkeypatch.chdir(project.project)
-    _tea_instance(require_tea=True).validate(Policy())  # no raise
+    _tea_instance(require_tea=True).validate_project(Policy(), project.project)  # no raise
 
 
-def test_readiness_skipped_when_require_tea_false(project, monkeypatch):
+def test_readiness_skipped_when_require_tea_false(project):
     # TEA absent, but the gate is disabled -> validate is a no-op.
-    monkeypatch.chdir(project.project)
-    _tea_instance(require_tea=False).validate(Policy())  # no raise
+    _tea_instance(require_tea=False).validate_project(Policy(), project.project)  # no raise
+
+
+def test_validate_project_reads_selected_project_not_cwd(project, tmp_path, monkeypatch):
+    """The readiness gate probes the project it is handed, never the process cwd: a
+    run launched from elsewhere (`--project`) still sees the selected install."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    install_current_tea(project)
+    _tea_instance(require_tea=True).validate_project(Policy(), project.project)  # no raise
+    # and an install in cwd does not stand in for a selected project that has none
+    (project.project / "_bmad" / "config.toml").unlink()
+    (project.project / "_bmad" / "custom" / "config.toml").unlink()
+    (project.project / "_bmad" / "custom" / "config.user.toml").unlink()
+    (elsewhere / "_bmad" / "tea").mkdir(parents=True)
+    (elsewhere / "_bmad" / "tea" / "config.yaml").write_text(
+        "test_artifacts: x\n", encoding="utf-8"
+    )
+    with pytest.raises(PluginError, match="not .*installed"):
+        _tea_instance(require_tea=True).validate_project(Policy(), project.project)
+
+
+def test_validate_project_accepts_modules_tea_table_without_key(project):
+    """A `[modules.tea]` table that leaves `test_artifacts` unset is a current install
+    on TEA's default location, not a missing one."""
+    config = project.project / "_bmad" / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text("[modules.tea]\nother = 1\n", encoding="utf-8")
+    _tea_instance(require_tea=True).validate_project(Policy(), project.project)  # no raise
+
+
+@pytest.mark.parametrize("value", ['""', '"   "'])
+def test_validate_rejects_blank_test_artifacts(project, value):
+    config = project.project / "_bmad" / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text(f"[modules.tea]\ntest_artifacts = {value}\n", encoding="utf-8")
+    with pytest.raises(PluginError, match="modules.tea.test_artifacts.*must not be empty"):
+        _tea_instance(require_tea=True).validate_project(Policy(), project.project)
+
+
+@pytest.mark.parametrize("value", ["42", "true", '["a"]'])
+def test_validate_rejects_non_string_test_artifacts(project, value):
+    config = project.project / "_bmad" / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text(f"[modules.tea]\ntest_artifacts = {value}\n", encoding="utf-8")
+    with pytest.raises(PluginError, match="modules.tea.test_artifacts.*must be a string"):
+        _tea_instance(require_tea=True).validate_project(Policy(), project.project)
+
+
+def test_seed_globs_include_bmod_tea():
+    """TeA skills read their knowledge from `{skill-root}/../bmod-tea/knowledge`, so
+    every compiled-skill home that seeds the workflow skills seeds `bmod-tea` too."""
+    globs = get_plugin("tea").seed_globs
+    for home in (".claude", ".agents", ".gemini", ".agent"):
+        assert str(PurePosixPath(home, "skills", "bmod-tea")) in globs
+
+
+def test_registry_validate_requires_project():
+    """`PluginRegistry.validate` has no cwd fallback: a caller that forgets the
+    project fails at the call, not by validating whatever directory it runs in."""
+    reg = PluginRegistry.build(policy=tea_policy())
+    with pytest.raises(TypeError, match="project"):
+        reg.validate(Policy())  # type: ignore[call-arg]
 
 
 def test_engine_construction_fails_fast_without_tea(project, monkeypatch):

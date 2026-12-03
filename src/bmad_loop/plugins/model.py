@@ -252,7 +252,12 @@ class Plugin:
         run fails fast rather than being isolated out. The default is a no-op."""
 
     def validate_project(self, policy: Any, project: Path) -> None:
-        """Validate with the selected BMAD project, even when launched from elsewhere."""
+        """Self-validate against the run policy and the selected BMAD ``project`` —
+        the one ``PluginRegistry.validate`` calls. Override this when the check reads
+        the project tree: ``project`` is the run's project, never the process cwd.
+        The default delegates to :meth:`validate`, so a plugin that overrides only
+        ``validate`` keeps working unchanged; an override here must not call back
+        into ``validate_project`` from ``validate``."""
         self.validate(policy)
 
     def hook(self, stage: str, ctx: "HookContext") -> None:

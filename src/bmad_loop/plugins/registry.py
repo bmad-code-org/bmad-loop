@@ -525,14 +525,13 @@ class PluginRegistry:
             dict.fromkeys(g for lp in self._active_for_seeds() for g in lp.manifest.seed_globs)
         )
 
-    def validate(self, policy, *, project: Path | None = None) -> None:
+    def validate(self, policy, *, project: Path) -> None:
         """Let every constructed in-process plugin self-validate against the run
-        policy (``Plugin.validate``). A plugin raises to reject an incompatible
-        config; the registry lets it propagate so the run fails fast at startup."""
+        policy and the selected BMAD ``project`` (``Plugin.validate_project``). A
+        plugin raises to reject an incompatible config; the registry lets it
+        propagate so the run fails fast at startup. ``project`` is required: a
+        plugin probing the project must never fall back to the process cwd, which
+        is not the project when bmad-loop is launched with ``--project``."""
         for lp in self._loaded:
-            if lp.instance is None:
-                continue
-            if project is None:
-                lp.instance.validate(policy)
-            else:
+            if lp.instance is not None:
                 lp.instance.validate_project(policy, project)

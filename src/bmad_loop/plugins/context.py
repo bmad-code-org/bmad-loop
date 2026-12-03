@@ -26,12 +26,13 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     # Type-only, exactly as `model.py` imports `HookContext`: the concrete
-    # verifier record type belongs in the signature, but importing it for real
-    # would be this package's SECOND core import (after manifest.py ->
-    # platform_util) and would point `plugins/` at the engine's I/O layer. There
-    # is no cycle today — `verify` reaches deferredwork/bmadconfig/frontmatter/
-    # model/platform_util/policy/sprintstatus, none of which touch `plugins/` —
-    # so this is layering, not a workaround.
+    # core record types (`TicketBinding`, the verifier's `CommandResult`) belong
+    # in the signatures, but importing them for real would add core imports to
+    # this package (beyond manifest.py -> platform_util) and point `plugins/` at
+    # the engine's layers. There is no cycle today — `model` reaches only
+    # `mountpaths`, and `verify` reaches deferredwork/bmadconfig/frontmatter/model/
+    # platform_util/policy/sprintstatus, none of which touch `plugins/` — so this
+    # is layering, not a workaround.
     from ..model import TicketBinding
     from ..verify import CommandResult
 

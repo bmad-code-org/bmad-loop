@@ -206,6 +206,33 @@ def test_validate_with_project_accepts_valid_coupling(tmp_path):
     assert doc.validate(schemas, project=tmp_path) is None
 
 
+def test_validate_with_project_probes_that_project_not_cwd(tmp_path, monkeypatch):
+    """The settings screen validates plugins against the project it edits, the way
+    the engine does at startup: TEA's readiness gate reads `project`, never the
+    process cwd. A TEA install in cwd must not satisfy a project that has none, and
+    a project that has one validates from anywhere.
+
+    ABLATION: drop `project=project` from the `.validate(pol, ...)` call in
+    `PolicyDoc.validate` and the call raises TypeError (the registry requires it)."""
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    cwd = tmp_path / "cwd"
+    (cwd / "_bmad" / "tea").mkdir(parents=True)
+    (cwd / "_bmad" / "tea" / "config.yaml").write_text("test_artifacts: x\n", encoding="utf-8")
+    monkeypatch.chdir(cwd)
+    schemas = {"tea": load_plugins()["tea"].settings}
+    doc = PolicyDoc.load(tmp_path / "missing.toml")
+    doc.set("plugins", "enabled", ["tea"])
+    error = doc.validate(schemas, project=selected)
+    assert error is not None and "not installed" in error
+    assert str(selected) in error
+
+    (selected / "_bmad").mkdir()
+    (selected / "_bmad" / "config.toml").write_text("[modules.tea]\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)  # no TEA here either way
+    assert doc.validate(schemas, project=selected) is None
+
+
 def test_validate_survives_an_undecodable_plugin_manifest(tmp_path):
     """The consumer half of `plugins/loader.py`'s read guard, and the reason that
     guard is not loader hygiene. `validate(project=...)` degrades on

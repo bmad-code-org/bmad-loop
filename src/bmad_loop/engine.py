@@ -3116,7 +3116,9 @@ class Engine:
                 branch=task.branch or None,
                 ticket=task.ticket,
                 initiative=self.paths.active_initiative,
-                spec_file=task.spec_file,
+                # anchored like `_operator_spec_path`: `task.spec_file` is persisted
+                # relative to the mounted worktree under isolation.
+                spec_file=str(task_spec_path(task, self.state)) if task.spec_file else None,
                 sweep_bundle=bool(task.dw_ids),
             )
         base.update(fields)

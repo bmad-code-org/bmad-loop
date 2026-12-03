@@ -6,7 +6,7 @@ workflow-overlay convention (``<name>_enabled`` / ``<name>_blocking``) turns the
 per-step settings into enable/blocking switches with no code. This module owns
 the two things that need logic:
 
-  * the **readiness gate** (``validate``) — fail the run fast, with an actionable
+  * the **readiness gate** (``validate_project``) — fail the run fast, with an actionable
     remediation message, when ``require_tea`` is on but the project has no TEA
     install, so an operator who enabled the plugin without installing TEA learns
     immediately instead of watching every injected session flail.
@@ -30,10 +30,15 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
-from bmad_loop.bmadconfig import BmadConfigError, read_module_config
+from bmad_loop.bmadconfig import (
+    BmadConfigError,
+    has_module,
+    read_module_value,
+    resolve_config_path,
+)
 from bmad_loop.plugins.model import Plugin, PluginError
 
 if TYPE_CHECKING:
@@ -121,7 +126,7 @@ def _run_key(ctx: HookContext) -> str | None:
         return None
     ticket = ctx.ticket
     if ticket is None:
-        story_key = Path(ctx.spec_file).stem if ctx.spec_file else ctx.story_key
+        story_key = PurePath(ctx.spec_file).stem if ctx.spec_file else ctx.story_key
         if not ctx.spec_file and story_key:
             story_key = story_key.replace(".", "-")
     elif ticket.epic_slug == "backlog":
@@ -187,24 +192,25 @@ class TeaPlugin(Plugin):
 
     # ----------------------------------------------------------- validation
 
-    def validate(self, policy: Any) -> None:
-        self.validate_project(policy, Path.cwd())
-
     def validate_project(self, policy: Any, project: Path) -> None:
-        """Accept current central TEA setup or a legacy module install."""
+        """Readiness gate: with ``require_tea`` on, refuse to start unless TEA is set
+        up in the selected project — a ``[modules.tea]`` table in BMAD's central
+        config (its ``test_artifacts`` must resolve) or a legacy
+        ``_bmad/tea/config.yaml``. Raising here propagates through
+        ``registry.validate`` so the run fails fast at startup rather than launching
+        sessions that each invoke a missing workflow."""
         if not self._require_tea():
             return
         try:
-            modern = read_module_config(project, "tea")
-            if modern is not None:
-                self._current_artifacts_dir(project, modern)
+            if self._current_artifacts_dir(project) is not None:
                 return
         except BmadConfigError as error:
             raise PluginError(f"plugin 'tea': {error}") from error
         if not (project / LEGACY_CONFIG).is_file():
             raise PluginError(
                 "plugin 'tea': the Test Architect Enterprise (TEA) module is not "
-                f"installed in this project (missing [modules.tea] in {project / '_bmad/config.toml'} "
+                f"installed in this project (missing [modules.tea] in "
+                f"{project / '_bmad' / 'config.toml'} "
                 f"and legacy {project / LEGACY_CONFIG}). Install the TEA skills and run "
                 "`bmad setup tea`, or set require_tea = false under [plugins.tea] "
                 "in .bmad-loop/policy.toml."
@@ -238,18 +244,15 @@ class TeaPlugin(Plugin):
         if not root:
             return  # fail-open: no tree to inspect
         project = Path(root)
-        modern = read_module_config(project, "tea")
-        artifacts_dir = (
-            self._current_artifacts_dir(project, modern)
-            if modern is not None
-            else self._legacy_artifacts_dir(project)
-        )
+        current = self._current_artifacts_dir(project)
+        modern = current is not None
+        artifacts_dir = current if current is not None else self._legacy_artifacts_dir(project)
         run_key = _run_key(ctx)
 
         verdicts: dict[str, str] = {}
         failed: list[tuple[str, str]] = []
         for gate in gates:
-            verdict = self._gate_verdict(gate, artifacts_dir, run_key, legacy=modern is None)
+            verdict = self._gate_verdict(gate, artifacts_dir, run_key, legacy=not modern)
             if verdict is None or verdict == NOT_EVALUATED:
                 continue  # fail-open: missing / unparseable / not-evaluated
             verdicts[gate] = verdict
@@ -273,11 +276,24 @@ class TeaPlugin(Plugin):
     def _require_tea(self) -> bool:
         return bool(self.settings.get("require_tea", True))
 
-    def _current_artifacts_dir(self, root: Path, config: dict[str, object]) -> Path:
-        value = config.get("test_artifacts", DEFAULT_ARTIFACTS)
-        if not isinstance(value, str) or not value.strip() or "\0" in value:
-            raise BmadConfigError("`modules.tea.test_artifacts` must be a non-empty path")
-        return root / value.replace("{project-root}", str(root))
+    def _current_artifacts_dir(self, project: Path) -> Path | None:
+        """TEA's ``test_artifacts`` dir from BMAD's central config, canonicalized, or
+        None when the project has no ``[modules.tea]`` (a legacy or absent install).
+        An unset key under a present table is TEA's installer default. Raises
+        :class:`BmadConfigError` on an unreadable layer or a value that is not a
+        non-blank string."""
+        hit = read_module_value(project, "tea", "test_artifacts")
+        if hit is None:
+            if not has_module(project, "tea"):
+                return None
+            raw, origin = DEFAULT_ARTIFACTS, "the default `modules.tea.test_artifacts`"
+        else:
+            raw, origin = hit
+        if not isinstance(raw, str):
+            raise BmadConfigError(f"{origin} must be a string, got {type(raw).__name__}")
+        if not raw.strip():
+            raise BmadConfigError(f"{origin} must not be empty")
+        return resolve_config_path(raw, project, origin)
 
     def _legacy_artifacts_dir(self, root: Path) -> Path:
         """Preserve classic YAML path and token handling."""
@@ -317,7 +333,7 @@ class TeaPlugin(Plugin):
         for kind, path in candidates:
             try:
                 verdict = self._parse_artifact(kind, path, scoped=scoped)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 continue
             if verdict is not None:
                 return verdict

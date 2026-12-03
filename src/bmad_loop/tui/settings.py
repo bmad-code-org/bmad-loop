@@ -127,7 +127,7 @@ class PolicyDoc:
             try:
                 PluginRegistry.build(
                     project, pol, grants=grants if grants is not None else GrantSet.empty()
-                ).validate(pol)
+                ).validate(pol, project=project)
             except (policy_mod.PolicyError, PluginError) as e:
                 return str(e)
         return None
