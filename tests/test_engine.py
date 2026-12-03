@@ -17118,6 +17118,27 @@ def test_work_clock_crash_skips_an_aborted_resume_as_a_sign_of_life(project, wal
     assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
 
 
+def test_work_clock_crash_skips_malformed_journal_rows(project, wall):
+    """A row whose `kind` is not a string, or whose `ts` is an integer too large
+    for a float, is skipped by crash recovery instead of failing it: the resume
+    still banks the dead engine's stretch to its last well-formed row.
+    ABLATION: drop the string-kind guard from `_journal_before_resume` (TypeError
+    on the unhashable kind) or read `ts` with a bare `float()` in `_newest_ts`
+    (OverflowError), and the resume records a crash instead of finishing."""
+    engine, _task = _crashed_engine(project)
+    run_dir = engine.run_dir
+    _append_raw_row(run_dir, _CLOCK_T0 + 100, "dev-decision")
+    with (run_dir / "journal.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": _CLOCK_T0 + 5000, "kind": []}) + "\n")
+        fh.write(json.dumps({"ts": 10**400, "kind": "dev-decision"}) + "\n")
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
+
+
 def test_work_clock_crash_ends_an_earlier_deaths_open_wait_at_its_resume(project, wall):
     """A park an earlier dead engine left open (no closer was ever written) ends at
     the `run-resume` that followed that death: it does not clip over the stretch a

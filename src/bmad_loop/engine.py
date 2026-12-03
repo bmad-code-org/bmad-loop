@@ -12,7 +12,6 @@ import contextlib
 import contextvars
 import functools
 import hashlib
-import math
 import os
 import re
 import shutil
@@ -205,11 +204,8 @@ def _newest_ts(entries: list[dict[str, Any]]) -> float | None:
     """The newest finite journal ``ts`` in ``entries``, or None when none holds one."""
     newest: float | None = None
     for entry in entries:
-        ts = entry.get("ts")
-        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
-            continue
-        value = float(ts)
-        if math.isfinite(value) and (newest is None or value > newest):
+        value = waitspans.stamp(entry.get("ts"))
+        if value is not None and (newest is None or value > newest):
             newest = value
     return newest
 
@@ -13156,7 +13152,8 @@ class Engine:
         failed before its engine started (its ``run-resume`` followed by
         ``resume-aborted``, ``cli._restore_aborted_resume``) is cut away too, with
         every row after it: no engine ran then, so neither its rows nor the CLI
-        rows that followed are a sign of life. Empty when the journal cannot be
+        rows that followed are a sign of life. A row without a string ``kind`` is
+        dropped. Empty when the journal cannot be
         read; the caller then falls back to heartbeats or discards, visibly."""
         try:
             entries = self.journal.entries()
@@ -13174,6 +13171,7 @@ class Engine:
             entry
             for entry in entries[:cut]
             if isinstance(entry, dict)
+            and isinstance(entry.get("kind"), str)
             and entry.get("kind") not in _RESUME_PRELUDE_KINDS
             and not _external_stop_row(entry)
         ]

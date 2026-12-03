@@ -32,7 +32,9 @@ _SESSION_BOUNDS = frozenset({"session-start", "session-end"})
 _RUN_BOUNDS = frozenset({"run-resume"})
 
 
-def _stamp(raw: Any) -> float | None:
+def stamp(raw: Any) -> float | None:
+    """A journal ``ts`` as finite epoch seconds, or None for anything else: a bool,
+    a non-number, a non-finite float, or an integer too large for a float."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
     try:
@@ -65,7 +67,7 @@ def wait_spans(entries: Iterable[object], task_ids: Collection[str]) -> list[Spa
         kind = entry.get("kind")
         if not isinstance(kind, str):
             continue
-        ts = _stamp(entry.get("ts"))
+        ts = stamp(entry.get("ts"))
         if ts is None:
             continue
         if kind in _RUN_BOUNDS:
