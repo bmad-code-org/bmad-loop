@@ -17098,6 +17098,48 @@ def test_work_clock_crash_ignores_an_external_stop_as_a_sign_of_life(project, wa
     assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
 
 
+def test_work_clock_crash_skips_an_aborted_resume_as_a_sign_of_life(project, wall):
+    """A resume that failed before its engine started (its `run-resume`, the CLI
+    rows after it, then `resume-aborted`) is no sign the dead engine lived until
+    then: the next successful resume cuts back past it, and the stretch ends at
+    the dead engine's own last row. ABLATION: drop the walk-back loop from
+    `_journal_before_resume` and the stretch runs to the 5200 s `resume-aborted`."""
+    engine, _task = _crashed_engine(project)
+    run_dir = engine.run_dir
+    _append_raw_row(run_dir, _CLOCK_T0 + 100, "dev-decision")
+    _append_raw_row(run_dir, _CLOCK_T0 + 5000, "run-resume")
+    _append_raw_row(run_dir, _CLOCK_T0 + 5100, "bypass-dropped")
+    _append_raw_row(run_dir, _CLOCK_T0 + 5200, "resume-aborted")
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
+
+
+def test_work_clock_crash_ends_an_earlier_deaths_open_wait_at_its_resume(project, wall):
+    """A park an earlier dead engine left open (no closer was ever written) ends at
+    the `run-resume` that followed that death: it does not clip over the stretch a
+    later session of the same story worked, so a second recovery banks that
+    stretch whole. ABLATION: drop the `run-resume` close from
+    `waitspans.wait_spans` and the open park eats the 100 s stretch."""
+    engine, task = _crashed_engine(project)
+    session = task.sessions[0].task_id
+    run_dir = engine.run_dir
+    # the earlier death: parked at -500, resumed (and recovered) at -400
+    _append_task_row(run_dir, _CLOCK_T0 - 500, "session-parked", session)
+    _append_raw_row(run_dir, _CLOCK_T0 - 400, "run-resume")
+    # the stretch this recovery banks: opened at T0, last sign of life at +100
+    _append_raw_row(run_dir, _CLOCK_T0 + 100, "dev-decision")
+    _append_raw_row(run_dir, _CLOCK_T0 + 6000, "run-resume")
+    wall.tick(10_000)
+
+    resumed, _ = resume_engine(project, engine, [review_effect(project, "1-1-a", clean=True)])
+    assert resumed.run().done == 1
+    assert _clock(load_state(resumed.run_dir).tasks["1-1-a"]) == (110.0, 110.0, None)
+
+
 def test_work_clock_single_open_invariant(project, wall):
     """One unit at a time: opening a clock banks and closes any other, so no
     persisted state ever holds two open clocks. ABLATION: drop the close-others

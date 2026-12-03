@@ -13148,22 +13148,28 @@ class Engine:
 
     def _journal_before_resume(self) -> list[dict[str, Any]]:
         """The journal rows the dead engine (and everything before it) wrote: rows
-        up to the last ``run-resume`` (every row when there is none), minus the
-        kinds the resuming CLI writes ahead of it and the rows an external ``stop``
-        writes for an engine it could not reach (:func:`_external_stop_row`): an
-        operator stopping a dead run before resuming it is no sign that the engine
-        lived until then. Empty when the journal cannot be read; the caller then
-        falls back to heartbeats or discards, visibly."""
+        up to the ``run-resume`` that started this engine's attempt (every row when
+        there is none), minus the kinds the resuming CLI writes ahead of it and the
+        rows an external ``stop`` writes for an engine it could not reach
+        (:func:`_external_stop_row`): an operator stopping a dead run before
+        resuming it is no sign that the engine lived until then. A resume that
+        failed before its engine started (its ``run-resume`` followed by
+        ``resume-aborted``, ``cli._restore_aborted_resume``) is cut away too, with
+        every row after it: no engine ran then, so neither its rows nor the CLI
+        rows that followed are a sign of life. Empty when the journal cannot be
+        read; the caller then falls back to heartbeats or discards, visibly."""
         try:
             entries = self.journal.entries()
         except (OSError, UnicodeDecodeError):
             return []
-        cut = len(entries)
-        for index in range(len(entries) - 1, -1, -1):
-            entry = entries[index]
-            if isinstance(entry, dict) and entry.get("kind") == "run-resume":
-                cut = index
-                break
+        kinds = [entry.get("kind") if isinstance(entry, dict) else None for entry in entries]
+        resumes = [index for index, kind in enumerate(kinds) if kind == "run-resume"]
+        cut = resumes.pop() if resumes else len(entries)
+        # Walk back over the aborted attempts just before this one: a segment from
+        # an earlier `run-resume` up to the cut that holds a `resume-aborted`
+        # never reached an engine, so the cut moves to its `run-resume`.
+        while resumes and "resume-aborted" in kinds[resumes[-1] : cut]:
+            cut = resumes.pop()
         return [
             entry
             for entry in entries[:cut]

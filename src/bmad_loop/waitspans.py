@@ -13,8 +13,8 @@ column. All of them read the same spans. Plain stdlib, like `parked`.
 from __future__ import annotations
 
 import math
-from collections.abc import Collection
-from typing import Any
+from collections.abc import Collection, Iterable
+from typing import Any, cast
 
 from .parked import PARK_CLOSERS
 
@@ -25,6 +25,11 @@ Span = tuple[float, float | None]
 # either one closes whatever the task id still has open (a session the adapter never
 # got to close a wait for, say an engine that died parked).
 _SESSION_BOUNDS = frozenset({"session-start", "session-end"})
+# A row that ends every session at once: a resume starts a fresh engine, which never
+# re-adopts a live session, so whatever the previous engine left open (it died parked
+# or in a quota wait, with no closer written) ends there. Without it a dead session's
+# open wait would clip over the stretch a later session of the same story worked.
+_RUN_BOUNDS = frozenset({"run-resume"})
 
 
 def _stamp(raw: Any) -> float | None:
@@ -37,13 +42,14 @@ def _stamp(raw: Any) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def wait_spans(entries: list[dict[str, Any]], task_ids: Collection[str]) -> list[Span]:
+def wait_spans(entries: Iterable[object], task_ids: Collection[str]) -> list[Span]:
     """The quota waits and parked prompts the journal records for `task_ids`, in
     journal order, as wall spans. A wait opens at its first open row (a repeat
     `session-parked` re-emit keeps the start) and ends at its closer, or at the
-    task id's next `session-start` / `session-end`. A wait still open after the
-    last row comes back with `end` None. Rows without a finite `ts`, or for other
-    task ids, are skipped. Never raises on a malformed entry."""
+    task id's next `session-start` / `session-end`, or at the next `run-resume`
+    for any task id. A wait still open after the last row comes back with `end`
+    None. Rows that are not objects, without a string `kind` or a finite `ts`, or
+    for other task ids, are skipped. Never raises on a malformed entry."""
     open_at: dict[tuple[str, str], float] = {}
     spans: list[Span] = []
 
@@ -52,14 +58,23 @@ def wait_spans(entries: list[dict[str, Any]], task_ids: Collection[str]) -> list
         if start is not None:
             spans.append((start, at))
 
-    for entry in entries:
-        task_id = entry.get("task_id")
-        if not isinstance(task_id, str) or task_id not in task_ids:
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        entry = cast("dict[str, Any]", raw)
+        kind = entry.get("kind")
+        if not isinstance(kind, str):
             continue
         ts = _stamp(entry.get("ts"))
         if ts is None:
             continue
-        kind = entry.get("kind")
+        if kind in _RUN_BOUNDS:
+            for key in list(open_at):
+                close(key, ts)
+            continue
+        task_id = entry.get("task_id")
+        if not isinstance(task_id, str) or task_id not in task_ids:
+            continue
         if kind == "quota-wait-started":
             open_at.setdefault((task_id, "quota"), ts)
         elif kind == "quota-wait-ended":

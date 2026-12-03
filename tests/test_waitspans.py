@@ -63,6 +63,45 @@ def test_wait_spans_session_bounds_close_and_other_tasks_are_skipped():
     assert wait_spans(entries, set()) == []
 
 
+def test_wait_spans_run_resume_closes_every_open_wait():
+    """A `run-resume` (no task id) ends whatever any task id still has open: the
+    engine that left it open died, and a resumed engine never re-adopts a live
+    session. Without it a dead session's park would clip over the stretch a
+    later session of the same story works.
+
+    ABLATION: drop `_RUN_BOUNDS` handling and both waits come back open."""
+    other = "1-1-a-dev-2"
+    entries = [
+        _row("session-parked", 100.0),
+        _row("quota-wait-started", 105.0, task_id=other),
+        {"kind": "run-resume", "ts": 150.0},
+        _row("session-start", 200.0, task_id=other),
+        _row("session-parked", 210.0, task_id=other),
+    ]
+    assert wait_spans(entries, {T, other}) == [(100.0, 150.0), (105.0, 150.0), (210.0, None)]
+
+
+def test_wait_spans_skips_rows_that_are_not_objects_or_have_no_string_kind():
+    """`Journal.entries()` returns whatever each line decodes to: a `null`, a list
+    or a scalar row, or a `kind` that is not a string, is skipped without raising
+    and the valid rows around it still fold.
+
+    ABLATION: drop the `isinstance(raw, dict)` guard and the `None` row raises
+    `AttributeError`; drop the string-`kind` guard and `kind=[]` raises
+    `TypeError` (unhashable)."""
+    entries: list[object] = [
+        _row("session-parked", 100.0),
+        None,
+        [1, 2],
+        "session-unparked",
+        7,
+        _row([], 110.0),
+        {"kind": {"a": 1}, "ts": 115.0, "task_id": T},
+        _row("session-unparked", 120.0),
+    ]
+    assert wait_spans(entries, {T}) == [(100.0, 120.0)]
+
+
 @pytest.mark.parametrize(
     ("spans", "lo", "hi", "expected"),
     [
