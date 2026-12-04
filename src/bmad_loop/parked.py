@@ -10,12 +10,17 @@ the core path importing the TUI's pyte/rich dependencies.
 
 The open-session scoping lives here too: a park belongs to a session only from
 its `session-start` onward, so a park left behind by an earlier session with a
-reused task id never reads as the current one's.
+reused task id never reads as the current one's. That fold is per run journal:
+an engine runs at most one coding-CLI session at a time. A parallel fan-out
+spreads its sessions over one journal per worker run, so the set of open
+sessions across a coordinator and its workers is taken across runs
+(:func:`open_sessions_by_run`), never by merging journals into one fold.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -65,6 +70,28 @@ def open_session_start_indexed(
             open_entry = None
             open_index = -1
     return open_entry, open_index
+
+
+def open_sessions_by_run(
+    journals: Mapping[str, Sequence[dict[str, Any]]],
+) -> dict[str, tuple[dict[str, Any], int]]:
+    """The open session of each run, keyed by run id: :func:`open_session_start_indexed`
+    applied to each run's own journal entries, keeping only the runs with a
+    session open, in input order.
+
+    Each engine (a coordinator, and each of its worker runs) runs at most one
+    coding-CLI session at a time, so the per-journal fold's "last start wins" is
+    sound within one run. The set is taken ACROSS runs and never by folding the
+    journals together: with interleaved starts from several runs, one fold would
+    let a later start shadow another run's still-open session, and a start whose
+    run crashed before its end would have no later end of its own to close it —
+    it would read as open forever, or hide the live sessions behind it."""
+    out: dict[str, tuple[dict[str, Any], int]] = {}
+    for run_id, entries in journals.items():
+        entry, index = open_session_start_indexed(list(entries))
+        if entry is not None:
+            out[run_id] = (entry, index)
+    return out
 
 
 def _finite(raw: object) -> float | None:

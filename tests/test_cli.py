@@ -2251,6 +2251,11 @@ def test_status_json_for_a_sweep_run_is_unchanged(project, capsys):
         "adapters",
         "sweeps_refused",
         "tickets",
+        "max_parallel",
+        "in_flight",
+        "draining",
+        "worker_of",
+        "worker_slot",
         "tasks",
     }
     # the tickets-mode object is additive and null outside a tickets run
@@ -3090,6 +3095,8 @@ def test_list_json_emits_pure_document(project, capsys):
         "started_at": "2026-01-01T00:00:00",
         "status": "finished",
         "paused_stage": "",
+        "worker_of": None,
+        "worker_slot": None,
     }
     assert second == {
         "ref": runs.short_ref("20260102-000000-bbbb"),
@@ -3098,6 +3105,8 @@ def test_list_json_emits_pure_document(project, capsys):
         "started_at": "2026-01-02T00:00:00",
         "status": "stopped",
         "paused_stage": "",
+        "worker_of": None,
+        "worker_slot": None,
     }
 
 
@@ -29994,3 +30003,322 @@ def test_resolve_epic_close_finds_the_skill_in_a_user_root(project, capsys, monk
     policy.write_text(policy.read_text(encoding="utf-8") + USER_ROOTS_ON, encoding="utf-8")
     _resolve_epic_interactive(project, "--resume")
     assert dirs == [str(skill.parent)], capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# parallel fan-out surfaces: status / list / attach --story
+
+
+_PARENT_RID = "20260101-000000-aaaa"
+_WORKER_A = "20260101-000001-c1c1"
+_WORKER_B = "20260101-000002-c2c2"
+
+
+def _worker_record(run_id, *, slot, seq, state="running"):
+    return {
+        "run_id": run_id,
+        "slot": slot,
+        "pid": 40000 + slot,
+        "dispatch_seq": seq,
+        "dispatch_base": f"{seq:040x}",
+        "state": state,
+        "detail": None,
+    }
+
+
+def _make_parallel_run(project, *, run_id=_PARENT_RID, workers=None, **state_kwargs):
+    """A finished coordinator run whose snapshot pins `[scm] max_parallel = 2`
+    and whose `workers` records are fabricated directly (no real run has
+    workers until the clamp lifts)."""
+    from bmad_loop.journal import save_state
+    from bmad_loop.model import Phase, RunState, StoryTask
+
+    run_dir = project.project / ".bmad-loop" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    tasks = {
+        key: StoryTask(story_key=key, epic=0, phase=Phase.PENDING)
+        for key in ("1-1-login", "1-2-logout", "1-3-profile")
+    }
+    if workers is None:
+        workers = {
+            "1-1-login": _worker_record(_WORKER_A, slot=1, seq=2),
+            "1-2-logout": _worker_record(_WORKER_B, slot=2, seq=1),
+        }
+    kwargs = {
+        "started_at": "2026-01-01T00:00:00",
+        "finished": True,
+        "policy_snapshot": {"scm": {"max_parallel": 2}},
+        **state_kwargs,
+    }
+    save_state(
+        run_dir,
+        RunState(
+            run_id=run_id,
+            project=str(project.project),
+            tasks=tasks,
+            workers=workers,
+            **kwargs,
+        ),
+    )
+    return run_dir
+
+
+def test_status_json_projects_parallel_workers_additively(project, capsys):
+    _make_parallel_run(project)
+
+    doc = _status_json(project, capsys)
+    assert doc["schema_version"] == cli.STATUS_SCHEMA_VERSION == 1
+    assert doc["max_parallel"] == 2
+    # dispatch order (seq 1 before seq 2), not dict order
+    assert doc["in_flight"] == ["1-2-logout", "1-1-login"]
+    assert doc["draining"] is None
+    assert doc["worker_of"] is None
+    assert doc["worker_slot"] is None
+    by_key = {t["story_key"]: t for t in doc["tasks"]}
+    assert by_key["1-1-login"]["worker"] == {
+        "slot": 1,
+        "run_id": _WORKER_A,
+        "dispatch_seq": 2,
+        "dispatch_base": f"{2:040x}",
+        "state": "running",
+    }
+    assert by_key["1-2-logout"]["worker"] == {
+        "slot": 2,
+        "run_id": _WORKER_B,
+        "dispatch_seq": 1,
+        "dispatch_base": f"{1:040x}",
+        "state": "running",
+    }
+    assert by_key["1-3-profile"]["worker"] is None
+
+
+def test_status_json_serial_run_has_parallel_defaults(project, capsys):
+    from bmad_loop.model import Phase, StoryTask
+
+    task = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DONE)
+    _make_run_with_tokens(project, {"1-1-login": task}, weight=0.1)
+
+    doc = _status_json(project, capsys)
+    assert doc["max_parallel"] == 1
+    assert doc["in_flight"] == []
+    assert doc["draining"] is None
+    assert doc["worker_of"] is None
+    assert doc["worker_slot"] is None
+    assert all(t["worker"] is None for t in doc["tasks"])
+
+
+def test_status_json_worker_run_names_its_parent(project, capsys):
+    _make_parallel_run(
+        project,
+        run_id=_WORKER_A,
+        workers={},
+        worker_of=_PARENT_RID,
+        worker_slot=1,
+        policy_snapshot={},
+    )
+
+    doc = _status_json(project, capsys, _WORKER_A)
+    assert doc["run_id"] == _WORKER_A
+    assert doc["worker_of"] == _PARENT_RID
+    assert doc["worker_slot"] == 1
+    assert doc["in_flight"] == []
+
+
+def test_status_json_reports_draining(project, capsys):
+    drain = {
+        "reason": "pause",
+        "trigger_unit": "1-1-login",
+        "stage": "escalation",
+        "pause_reason": "story 1-1-login escalated",
+        "reset_at": None,
+        "limit_class": None,
+    }
+    _make_parallel_run(project, draining=drain)
+
+    doc = _status_json(project, capsys)
+    assert doc["draining"] == drain
+
+
+def test_status_text_shows_parallel_and_worker_suffix(project, capsys):
+    from bmad_loop import runs
+
+    drain = {"reason": "usage-limit", "trigger_unit": "1-2-logout"}
+    _make_parallel_run(project, draining=drain)
+
+    assert cli.main(["status", "--project", str(project.project)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1] == "status: finished"
+    assert lines[2] == "parallel: 2/2 in flight — 1-2-logout, 1-1-login"
+    assert lines[3] == "draining: usage-limit (triggered by 1-2-logout) — admitting no new units"
+    rows = {line.split()[0]: line for line in lines if "×" in line}
+    assert rows["1-1-login"].endswith(f"[slot 1 {runs.short_ref(_WORKER_A)} running]")
+    assert rows["1-2-logout"].endswith(f"[slot 2 {runs.short_ref(_WORKER_B)} running]")
+    assert "[slot" not in rows["1-3-profile"]
+
+
+def test_status_text_worker_run_names_its_parent(project, capsys):
+    _make_parallel_run(
+        project,
+        run_id=_WORKER_A,
+        workers={},
+        worker_of=_PARENT_RID,
+        worker_slot=1,
+        policy_snapshot={},
+    )
+
+    assert cli.main(["status", "--project", str(project.project), _WORKER_A]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1] == f"worker of run {_PARENT_RID} (slot 1)"
+    assert lines[2] == "status: finished"
+
+
+def test_status_text_serial_run_has_no_parallel_line(project, capsys):
+    from bmad_loop.model import Phase, StoryTask
+
+    task = StoryTask(story_key="1-1-login", epic=1, phase=Phase.DONE)
+    _make_run_with_tokens(project, {"1-1-login": task}, weight=0.1)
+
+    assert cli.main(["status", "--project", str(project.project)]) == 0
+    out = capsys.readouterr().out
+    assert "parallel:" not in out
+    assert "draining:" not in out
+    assert "worker of run" not in out
+    assert "[slot" not in out
+
+
+def test_list_json_carries_worker_of(project, capsys):
+    _make_list_run(project, _PARENT_RID, started_at="2026-01-01T00:00:00", finished=True)
+    _make_list_run(
+        project,
+        _WORKER_A,
+        started_at="2026-01-01T00:00:01",
+        finished=True,
+        worker_of=_PARENT_RID,
+        worker_slot=2,
+    )
+
+    doc = _list_json(project, capsys)
+    parent, worker = doc["runs"]  # flat, oldest first
+    assert (parent["worker_of"], parent["worker_slot"]) == (None, None)
+    assert (worker["worker_of"], worker["worker_slot"]) == (_PARENT_RID, 2)
+
+
+def test_list_nests_worker_runs_under_their_parent(project, capsys):
+    from bmad_loop import runs
+
+    unrelated = "20260101-000003-dddd"
+    _make_list_run(project, _PARENT_RID, started_at="2026-01-01T00:00:00", finished=True)
+    _make_list_run(
+        project,
+        _WORKER_A,
+        started_at="2026-01-01T00:00:01",
+        finished=True,
+        worker_of=_PARENT_RID,
+        worker_slot=1,
+    )
+    _make_list_run(project, unrelated, started_at="2026-01-01T00:00:03", finished=True)
+
+    assert cli.main(["list", "--project", str(project.project)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1:] == [
+        f"{runs.short_ref(_PARENT_RID):6} {'story':6} {'finished':10} {_PARENT_RID}",
+        f"{runs.short_ref(_WORKER_A):6} {'story':6} {'finished':10}"
+        f"   └ {_WORKER_A} (worker slot 1)",
+        f"{runs.short_ref(unrelated):6} {'story':6} {'finished':10} {unrelated}",
+    ]
+
+
+def test_list_prints_an_orphan_worker_at_top_level(project, capsys):
+    from bmad_loop import runs
+
+    gone_parent = "20251231-000000-ffff"
+    _make_list_run(
+        project,
+        _WORKER_A,
+        started_at="2026-01-01T00:00:01",
+        finished=True,
+        worker_of=gone_parent,
+        worker_slot=1,
+    )
+
+    assert cli.main(["list", "--project", str(project.project)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1:] == [
+        f"{runs.short_ref(_WORKER_A):6} {'story':6} {'finished':10} {_WORKER_A}"
+        f" (worker of {gone_parent})",
+    ]
+
+
+def _capture_attach(monkeypatch):
+    from bmad_loop.tui import launch
+
+    seen: list[str] = []
+
+    def plan(proj, rid, **_kw):
+        seen.append(rid)
+        return (["tmux", "attach", "-t", f"=bmad-loop-{rid}"], None), 0
+
+    monkeypatch.setattr(launch, "attach_plan", plan)
+    monkeypatch.setattr(launch, "set_return_pane", lambda w, p: None)
+    monkeypatch.setattr(cli.subprocess, "call", lambda argv: 0)
+    return seen
+
+
+def _make_worker_run(project, run_id, parent=_PARENT_RID, slot=1):
+    return _make_list_run(
+        project,
+        run_id,
+        started_at="2026-01-01T00:00:05",
+        finished=True,
+        worker_of=parent,
+        worker_slot=slot,
+    )
+
+
+def test_attach_story_resolves_the_worker_run(project, monkeypatch):
+    _make_parallel_run(project)
+    _make_worker_run(project, _WORKER_A, slot=1)
+    _make_worker_run(project, _WORKER_B, slot=2)  # the newest dir is a worker
+    seen = _capture_attach(monkeypatch)
+
+    # no run ref: the newest NON-worker run is the parent, whose record names A
+    assert cli.main(["attach", "--project", str(project.project), "--story", "1-1-login"]) == 0
+    assert seen == [_WORKER_A]
+
+
+def test_attach_story_window_name_collision_lands_in_each_workers_session(project, monkeypatch):
+    from bmad_loop import runs
+
+    suffix = "-shared-tail-" + "x" * 40
+    key_a, key_b = "1-1" + suffix, "1-2" + suffix
+    assert runs.task_window_name(key_a) == runs.task_window_name(key_b)
+    _make_parallel_run(
+        project,
+        workers={
+            key_a: _worker_record(_WORKER_A, slot=1, seq=1),
+            key_b: _worker_record(_WORKER_B, slot=2, seq=2),
+        },
+    )
+    _make_worker_run(project, _WORKER_A, slot=1)
+    _make_worker_run(project, _WORKER_B, slot=2)
+    seen = _capture_attach(monkeypatch)
+
+    for key in (key_a, key_b):
+        assert (
+            cli.main(["attach", "--project", str(project.project), "--story", key, _PARENT_RID])
+            == 0
+        )
+    assert seen == [_WORKER_A, _WORKER_B]
+    assert runs.session_name(seen[0]) != runs.session_name(seen[1])
+
+
+def test_attach_story_refuses_a_story_without_a_worker(project, monkeypatch, capsys):
+    _make_parallel_run(project)
+    seen = _capture_attach(monkeypatch)
+
+    rc = cli.main(
+        ["attach", "--project", str(project.project), "--story", "1-3-profile", _PARENT_RID]
+    )
+    assert rc == 1
+    assert f"run {_PARENT_RID} has no worker run for story '1-3-profile'" in capsys.readouterr().err
+    assert seen == []

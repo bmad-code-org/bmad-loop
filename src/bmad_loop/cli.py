@@ -10693,6 +10693,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
     kind = f" [{state.run_type}]" if state.run_type != "story" else ""
     print(f"run {state.run_id}{kind}  started {state.started_at}")
+    if state.worker_of:
+        print(f"worker of run {state.worker_of} (slot {state.worker_slot})")
     if state.finished:
         print("status: finished")
     elif state.paused:
@@ -10701,6 +10703,18 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("status: in progress — graceful stop pending (will stop after the current item)")
     else:
         print("status: in progress (or interrupted)")
+    # Parallel fan-out: printed only for a coordinator (max_parallel > 1 or any
+    # worker record) or a drain, so a serial run's text is unchanged.
+    max_parallel = state.max_parallel_snapshot()
+    if max_parallel > 1 or state.workers:
+        in_flight = state.in_flight_keys()
+        keys = f" — {', '.join(in_flight)}" if in_flight else ""
+        print(f"parallel: {len(in_flight)}/{max_parallel} in flight{keys}")
+    if state.draining:
+        print(
+            f"draining: {state.draining.get('reason')} "
+            f"(triggered by {state.draining.get('trigger_unit')}) — admitting no new units"
+        )
     # #958: a story left escalated behind a run that reads as not paused — the
     # same predicate as resolve's admission, so the hint never names a refusal.
     for key in cleared_pause_escalation_keys(state):
@@ -10728,6 +10742,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         extra = task.defer_reason or task.commit_sha or ""
         if task.preserve_ref:
             extra = f"{extra} [{task.preserve_ref}]".lstrip()
+        worker = state.workers.get(key)
+        if worker is not None:
+            # the coordinator's record of the worker run building this unit
+            rid = worker.get("run_id")
+            ref = runs.short_ref(rid) if isinstance(rid, str) else str(rid)
+            extra = f"{extra} [slot {worker.get('slot')} {ref} {worker.get('state')}]".lstrip()
         # The story's uncharged usage-limit relaunches (#959), only when nonzero
         # — why dev×N / review×N can exceed their caps. Same `↻N` glyph and
         # nonzero gate as the TUI counter cell (tui/screens/dashboard.py
@@ -10774,8 +10794,17 @@ def cmd_list(args: argparse.Namespace) -> int:
             print("no runs found")
         return 0
     print(f"{'REF':6} {'TYPE':6} {'STATUS':10} RUN ID")
-    for ri in infos:
-        print(f"{runs.short_ref(ri.run_id):6} {ri.run_type:6} {ri.status:10} {ri.run_id}")
+    for top, children in runs.nest_worker_runs(infos):
+        # an orphan worker (its coordinator is not listed) stays top level
+        orphan = f" (worker of {top.worker_of})" if top.worker_of else ""
+        print(
+            f"{runs.short_ref(top.run_id):6} {top.run_type:6} {top.status:10} {top.run_id}{orphan}"
+        )
+        for ri in children:
+            print(
+                f"{runs.short_ref(ri.run_id):6} {ri.run_type:6} {ri.status:10}"
+                f"   └ {ri.run_id} (worker slot {ri.worker_slot})"
+            )
     return 0
 
 
@@ -10861,6 +10890,23 @@ def cmd_attach(args: argparse.Namespace) -> int:
         print("no runs found", file=sys.stderr)
         _note_superseded_ctl_for_attach(project, "a run's window may be there")
         return 1
+    story = getattr(args, "story", None)
+    if story:
+        # A parallel run's unit builds in its own worker run (own session):
+        # resolve it from the coordinator's worker record, then attach there.
+        try:
+            state = load_state(run_dir)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(
+                f"run {run_dir.name}: cannot read its state: {type(e).__name__}: {e}",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            run_dir = runs.worker_run_for_story(project, state, story)
+        except runs.RunRefError as e:
+            print(str(e), file=sys.stderr)
+            return 1
     # A ctl listing that could not be read is said, then the attach carries on
     # to the agent session rather than failing on a window it could not check.
     ctl_faults: list[str] = []
@@ -10881,7 +10927,13 @@ def cmd_attach(args: argparse.Namespace) -> int:
         if not ctl_faults:
             # Not after a ctl fault: "nothing to attach" would claim the
             # unchecked ctl window absent (#750). The warning above stands.
-            print(f"nothing to attach for run {run_dir.name}", file=sys.stderr)
+            if story:
+                print(
+                    f"nothing to attach for story {story} (worker run {run_dir.name})",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"nothing to attach for run {run_dir.name}", file=sys.stderr)
             _note_superseded_ctl_for_attach(project)
         return 1
     argv, return_window = plan
@@ -12620,6 +12672,11 @@ def main(argv: list[str] | None = None) -> int:
 
     attach_p = add("attach", cmd_attach, "tmux attach to a run's session")
     attach_p.add_argument("run_id", nargs="?")
+    attach_p.add_argument(
+        "--story",
+        metavar="KEY",
+        help="attach to the worker run building this story in a parallel run",
+    )
 
     stop_p = add("stop", cmd_stop, "stop a live run (engine + agent session)")
     stop_p.add_argument("run_id")
