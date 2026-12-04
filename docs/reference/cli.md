@@ -12,15 +12,15 @@ Every `bmad-loop` subcommand, its options, its `--json` document, the process ex
 
 `resume`, `resolve`, `status`, `attach`, `stop`, `delete`, `archive` and `diagnose` take a `run_id` that may be partial. A run's short ref is the segment after the last `-` of its id (`bmad-loop list` prints it).
 
-| Ref                 | Resolves to                                                                               |
-| ------------------- | ----------------------------------------------------------------------------------------- |
-| exact run id        | that run                                                                                  |
-| partial             | the one run whose short ref starts with it, or whose full id ends with it                 |
-| empty               | refused (`empty run ref`)                                                                 |
-| no match            | `no such run: <ref>`, exit 1                                                              |
-| several matches     | `ambiguous run ref '<ref>' matches N runs:` plus each id, exit 1                          |
-| omitted             | `status`, `attach`, `diagnose` only: the newest run; `no runs found` and exit 1 when none |
-| unreadable run list | refused, naming the fault, when the unreadable entries could change the answer            |
+| Ref                 | Resolves to                                                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| exact run id        | that run                                                                                                                    |
+| partial             | the one run whose short ref starts with it, or whose full id ends with it                                                   |
+| empty               | refused (`empty run ref`)                                                                                                   |
+| no match            | `no such run: <ref>`, exit 1                                                                                                |
+| several matches     | `ambiguous run ref '<ref>' matches N runs:` plus each id, exit 1                                                            |
+| omitted             | `status`, `attach`, `diagnose` only: the newest run that is not a parallel worker run; `no runs found` and exit 1 when none |
+| unreadable run list | refused, naming the fault, when the unreadable entries could change the answer                                              |
 
 `clean --keep RUN_ID` is the exception: it compares full run ids exactly.
 
@@ -350,11 +350,12 @@ JSON: [`diagnose --json`](#diagnose---json).
 Attaches the terminal to a run through the selected multiplexer backend.
 
 ```text
-bmad-loop attach [--project PROJECT] [run_id]
+bmad-loop attach [--project PROJECT] [--story KEY] [run_id]
 ```
 
 - Attaches to the run's control window when a sweep is waiting on a decision or no agent session is live; otherwise to the live agent session, selecting its task window first (task windows open detached): the window named for the journal's open session, else the session's highest-index window.
 - Exits 1 with `nothing to attach for run <id>` when there is no target; otherwise exits with the multiplexer client's exit code.
+- `--story KEY` attaches to the worker run the run (a parallel coordinator) dispatched for that story instead, resolved from the coordinator's worker record, then follows the same rules on that worker run. It exits 1 when the run's state cannot be read, when the run has no worker run for the story, when the record names no valid run id, or when the worker run's `state.json` is gone.
 
 ### `stop`
 
@@ -544,28 +545,32 @@ Each row: `name`, `origin`, `path` (POSIX path from the code root), `surface` (`
 | `runs`          | array       | one entry per run, oldest first                                          |
 | `listing_fault` | str \| null | what could not be read; when set, an empty `runs` means "could not list" |
 
-Each run: `ref`, `run_id`, `run_type` (`?` when `state.json` is unreadable), `started_at`, `status`, `paused_stage` (`""` unless paused).
+Each run: `ref`, `run_id`, `run_type` (`?` when `state.json` is unreadable), `started_at`, `status`, `paused_stage` (`""` unless paused), `worker_of` (the coordinator run id of a parallel worker run, else null) and `worker_slot` (its 1-based slot, else null). The list stays flat; the text listing nests each worker run under its coordinator.
 
 ### `status --json`
 
 Built from the run's `state.json`.
 
-| Field                                               | Type           | Meaning                                                                |
-| --------------------------------------------------- | -------------- | ---------------------------------------------------------------------- |
-| `run_id`, `run_type`, `source`, `started_at`        | str            | run identity                                                           |
-| `status`                                            | str            | `finished`, `paused`, `crashed`, `stopped` or `in-progress`            |
-| `finished`, `stopped`, `crashed`                    | bool           | raw flags                                                              |
-| `graceful_stop_pending`                             | bool           | a graceful stop request is pending and the engine is not dead          |
-| `crash_error`                                       | str \| null    | crash message                                                          |
-| `paused_stage`, `paused_reason`, `paused_story_key` | str \| null    | pause context                                                          |
-| `cache_read_weight`                                 | number         | cache-read token weight from the run's policy snapshot                 |
-| `tokens`                                            | object         | `{raw, weighted}` run totals                                           |
-| `adapters`                                          | object \| null | `{dev, review, triage, retro: {name, model}}` from the policy snapshot |
-| `sweeps_refused`                                    | object         | auto-sweep trigger → refusal reason; `{}` when none                    |
-| `tickets`                                           | object \| null | tickets runs only, below; null for every other source                  |
-| `tasks`                                             | array          | one entry per story                                                    |
+| Field                                               | Type                     | Meaning                                                                                                                                             |
+| --------------------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run_id`, `run_type`, `source`, `started_at`        | str                      | run identity                                                                                                                                        |
+| `status`                                            | str                      | `finished`, `paused`, `crashed`, `stopped` or `in-progress`                                                                                         |
+| `finished`, `stopped`, `crashed`                    | bool                     | raw flags                                                                                                                                           |
+| `graceful_stop_pending`                             | bool                     | a graceful stop request is pending and the engine is not dead                                                                                       |
+| `crash_error`                                       | str \| null              | crash message                                                                                                                                       |
+| `paused_stage`, `paused_reason`, `paused_story_key` | str \| null              | pause context                                                                                                                                       |
+| `cache_read_weight`                                 | number                   | cache-read token weight from the run's policy snapshot                                                                                              |
+| `tokens`                                            | object                   | `{raw, weighted}` run totals                                                                                                                        |
+| `adapters`                                          | object \| null           | `{dev, review, triage, retro: {name, model}}` from the policy snapshot                                                                              |
+| `sweeps_refused`                                    | object                   | auto-sweep trigger → refusal reason; `{}` when none                                                                                                 |
+| `tickets`                                           | object \| null           | tickets runs only, below; null for every other source                                                                                               |
+| `max_parallel`                                      | int                      | `[scm] max_parallel` from the run's policy snapshot; 1 for a serial run                                                                             |
+| `in_flight`                                         | array                    | story keys whose worker run is still building, in dispatch order; `[]` when none                                                                    |
+| `draining`                                          | object \| null           | the drain record (`reason`, `trigger_unit`, …) while the coordinator admits no new units, kept on the pause or stop it settles into; null otherwise |
+| `worker_of`, `worker_slot`                          | str \| null, int \| null | the coordinator run id and 1-based slot when this run is a worker run; null otherwise                                                               |
+| `tasks`                                             | array                    | one entry per story                                                                                                                                 |
 
-Each task: `story_key`, `epic`, `phase`, `attempt`, `review_cycle`, `dev_usage_relaunches` and `review_usage_relaunches` (int: the uncharged usage-limit relaunches counted inside `attempt` and `review_cycle`, which is why either can exceed its cap), `tokens` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `raw`, `weighted`), `worked_s`, `restart_worked_s` and `worked_since` (below), `commit_sha`, `defer_reason`, `preserve_ref`, `followup_review_recommended` (bool: the build session recommended a follow-up review), `adapters_used` (`{role: {name, model}}`), `ticket` (object or null, below).
+Each task: `story_key`, `epic`, `phase`, `attempt`, `review_cycle`, `dev_usage_relaunches` and `review_usage_relaunches` (int: the uncharged usage-limit relaunches counted inside `attempt` and `review_cycle`, which is why either can exceed its cap), `tokens` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `raw`, `weighted`), `worked_s`, `restart_worked_s` and `worked_since` (below), `commit_sha`, `defer_reason`, `preserve_ref`, `followup_review_recommended` (bool: the build session recommended a follow-up review), `adapters_used` (`{role: {name, model}}`), `ticket` (object or null, below), `worker` (object or null, below).
 
 `worked_s` and `restart_worked_s` (number or null) are the seconds the engine banked working the task: across every attempt, and since the work last started over. They leave out pauses, stops, usage-limit waits and parked permission prompts, and count wall time, so host sleep during a live session counts. `worked_since` (number or null) is the epoch seconds at which the stretch the engine is timing now began, null while none is open; a running stretch is not in the two totals until the engine banks it. All three are null for a task whose run recorded no worked time.
 
@@ -578,6 +583,8 @@ Each task: `story_key`, `epic`, `phase`, `attempt`, `review_cycle`, `dev_usage_r
 `tickets` (run level): `initiative` and `initiative_folder` (the pinned initiative), `parent_initiative` (the parent initiative whose child the run builds, or null), `epic_filter` (the `--epic` slug, or null), `store_topology` (`{layout, placement, versioning, store_root, store_repo}`, or null when none was recorded), `epic_closures` (epic slug → recorded closure verdict) and `epic_closures_acked` (epic slugs whose closure pause was resumed past).
 
 `ticket` (per task): `ref`, `id`, `epic_slug`, `epic_id`, `title`, `plan` (the absolute plan path recorded at the pick), `done_pending` (bool: a shared-store `done` mark is still owed), `park_pending` (the owed park's reason, or null) and `commit_pending` (bool: under `mark_done = "never"`, the store-repository commit of the `built` plan is still owed). It is null for a task with no ticket. A plan's live status is not part of the document, because it is not in `state.json`; the text board reads it.
+
+`worker` (per task): the coordinator's record of the worker run building the unit, copied from the run's own `state.json`: `slot`, `run_id`, `dispatch_seq`, `dispatch_base` and `state` (`running`, `built`, `deferred`, `paused`, `dead`, `stopped` or `integrated`). It is null for a task with no worker run, which is every task of a serial run. The worker run's own state is not read: run `status --json` on `worker.run_id` for it. `paused_story_key` still names the story the pause names.
 
 Both objects are additive, so the schema version stays 1. Tickets pause stages (`ticket-hitl`, `ticket-refine`, `ticket-tree`) are new values of `paused_stage`, an open string; tickets runs also pause at `plan-checkpoint`, `story-checkpoint`, `epic-boundary`, `escalation` and `story-gate`.
 

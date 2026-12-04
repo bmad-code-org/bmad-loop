@@ -2152,6 +2152,19 @@ class RunState:
                 pass
         return 0.1
 
+    def max_parallel_snapshot(self) -> int:
+        """The run's ``[scm] max_parallel`` from its persisted policy snapshot; 1
+        (serial) when the snapshot predates the field or holds anything but an
+        int >= 1. The snapshot is the value the engine enforces (re-stamped at
+        every engine start, as for :meth:`cache_read_weight`), so read-model
+        surfaces project it without importing Policy."""
+        scm: object = self.policy_snapshot.get("scm")
+        if isinstance(scm, dict):
+            value: object = cast("dict[str, object]", scm).get("max_parallel")
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+                return value
+        return 1
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,

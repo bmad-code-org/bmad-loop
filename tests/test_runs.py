@@ -283,6 +283,75 @@ def test_latest_run_dir(tmp_path):
     assert runs.latest_run_dir(tmp_path) == (newest, None)
 
 
+def test_latest_run_dir_skips_worker_runs(tmp_path):
+    """A parallel worker run is never the default pick: status/attach/diagnose
+    with no ref land on the coordinator even when a worker dir is newest."""
+    parent = _make_state_run(tmp_path, "20260610-090000-aaaa", finished=True)
+    _make_state_run(
+        tmp_path, "20260610-090001-bbbb", finished=True, worker_of=parent.name, worker_slot=1
+    )
+    assert runs.latest_run_dir(tmp_path) == (parent, None)
+
+
+def test_latest_run_dir_keeps_an_unparsable_newest_run(tmp_path):
+    """An unparsable newest header stays the pick, so the caller's load_state
+    reports the fault instead of this pick hiding it behind an older run."""
+    _make_state_run(tmp_path, "20260610-090000-aaaa", finished=True)
+    broken = _make_run(tmp_path, "20260610-090001-bbbb", with_state=False)
+    (broken / "state.json").write_text("{not json", encoding="utf-8")
+    assert runs.latest_run_dir(tmp_path) == (broken, None)
+
+
+def _info(run_id, worker_of="", slot=None):
+    return runs.RunInfo(
+        run_id, Path(run_id), "story", "", runs.FINISHED, worker_of=worker_of, worker_slot=slot
+    )
+
+
+def test_nest_worker_runs_groups_children_and_keeps_orphans():
+    parent = _info("p")
+    w1 = _info("w1", worker_of="p", slot=1)
+    other = _info("o")
+    w2 = _info("w2", worker_of="p", slot=2)
+    orphan = _info("w3", worker_of="gone", slot=1)
+    nested = runs.nest_worker_runs([parent, w1, other, w2, orphan])
+    assert nested == [(parent, [w1, w2]), (other, []), (orphan, [])]
+
+
+@pytest.mark.parametrize(
+    ("record", "message"),
+    [
+        (None, "run 20260610-090000-aaaa has no worker run for story '1-1-a'"),
+        (
+            {"run_id": "../escape", "state": "running"},
+            "run 20260610-090000-aaaa: the worker record of story '1-1-a' names no valid run id",
+        ),
+        (
+            {"run_id": 7, "state": "running"},
+            "run 20260610-090000-aaaa: the worker record of story '1-1-a' names no valid run id",
+        ),
+        (
+            {"run_id": "20260610-090001-bbbb", "state": "running"},
+            "worker run 20260610-090001-bbbb of story '1-1-a' is gone (no state.json)",
+        ),
+    ],
+)
+def test_worker_run_for_story_refusals(tmp_path, record, message):
+    state = RunState(run_id="20260610-090000-aaaa", project=str(tmp_path), started_at="now")
+    if record is not None:
+        state.workers["1-1-a"] = record
+    with pytest.raises(runs.RunRefError) as excinfo:
+        runs.worker_run_for_story(tmp_path, state, "1-1-a")
+    assert str(excinfo.value) == message
+
+
+def test_worker_run_for_story_returns_the_worker_dir(tmp_path):
+    worker = _make_state_run(tmp_path, "20260610-090001-bbbb", finished=True)
+    state = RunState(run_id="20260610-090000-aaaa", project=str(tmp_path), started_at="now")
+    state.workers["1-1-a"] = {"run_id": worker.name, "state": "running"}
+    assert runs.worker_run_for_story(tmp_path, state, "1-1-a") == worker
+
+
 def test_new_run_id_format():
     assert re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{4}", runs.new_run_id())
 

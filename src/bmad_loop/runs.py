@@ -408,9 +408,19 @@ def all_run_dirs(project: Path) -> list[Path] | None:
 def latest_run_dir(project: Path) -> tuple[Path | None, str | None]:
     """``(newest run dir or None, fault)`` — :func:`list_run_dirs`' fault passed
     through, since "newest" over an incomplete listing is only the newest
-    readable one, and ``None`` with a fault is "could not list", not "no runs"."""
+    readable one, and ``None`` with a fault is "could not list", not "no runs".
+
+    A parallel fan-out worker run (its state names ``worker_of``) is never the
+    default pick, so ``status``, ``attach`` and ``diagnose`` without a run ref
+    land on the coordinator. A run whose header does not parse stays a
+    candidate: the caller's ``load_state`` then reports the fault rather than
+    this pick hiding it behind an older run."""
     candidates, fault = list_run_dirs(project)
-    return (candidates[-1] if candidates else None), fault
+    for run_dir in reversed(candidates):
+        header = _read_header(run_dir / STATE_FILE)
+        if header is None or not header[7]:
+            return run_dir, fault
+    return None, fault
 
 
 def write_named_pid(pidfile: Path, pid: int) -> None:
@@ -1674,11 +1684,85 @@ class RunInfo:
     status: str
     paused_stage: str = ""  # RunState.paused_stage when PAUSED, else ""; drives the badge
     stopping: bool = False  # a graceful stop is pending (control file present) while RUNNING
+    # parallel fan-out: the coordinator run id of a worker run ("" otherwise),
+    # and its 1-based slot (None otherwise)
+    worker_of: str = ""
+    worker_slot: int | None = None
 
 
-# state.json path -> (stat sig, header fields tuple)
-_HeaderFields = tuple[str, str, bool, bool, bool, bool, str]
+# state.json path -> (stat sig, header fields tuple): run_type, started_at,
+# finished, paused, stopped, crashed, paused_stage, worker_of, worker_slot
+_HeaderFields = tuple[str, str, bool, bool, bool, bool, str, str, int | None]
 _header_cache: dict[Path, tuple[_StatSig, _HeaderFields]] = {}
+
+
+def _read_header(state_path: Path) -> _HeaderFields | None:
+    """The state.json header fields :func:`discover_runs` and
+    :func:`latest_run_dir` read, cached on stat; None when the file does not
+    read or parse (transient: the engine writes atomically)."""
+    sig = _stat_sig(state_path)
+    cached = _header_cache.get(state_path)
+    if sig is not None and cached is not None and cached[0] == sig:
+        return cached[1]
+    try:
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+        slot = doc.get("worker_slot")
+        header: _HeaderFields = (
+            str(doc.get("run_type", "story")),
+            str(doc.get("started_at", "")),
+            bool(doc.get("finished", False)),
+            doc.get("paused_reason") is not None,
+            bool(doc.get("stopped", False)),
+            bool(doc.get("crashed", False)),
+            str(doc.get("paused_stage") or ""),
+            str(doc.get("worker_of") or ""),
+            slot if isinstance(slot, int) and not isinstance(slot, bool) else None,
+        )
+    # ValueError covers JSONDecodeError and non-UTF-8 bytes; AttributeError a
+    # document that is not an object. latest_run_dir reads this header too, so
+    # a damaged file must read as "unparsed", never raise.
+    except (OSError, ValueError, AttributeError):
+        return None
+    if sig is not None:
+        _header_cache[state_path] = (sig, header)
+    return header
+
+
+def nest_worker_runs(infos: list[RunInfo]) -> list[tuple[RunInfo, list[RunInfo]]]:
+    """Group a run listing for display: the top-level runs in input order, each
+    with the worker runs whose ``worker_of`` names it, in input order. A worker
+    whose coordinator is not listed (archived, cleaned) is an orphan and stays a
+    top-level entry with no children, so nothing listed is ever dropped."""
+    listed = {ri.run_id for ri in infos}
+    children: dict[str, list[RunInfo]] = {}
+    for ri in infos:
+        if ri.worker_of and ri.worker_of in listed and ri.worker_of != ri.run_id:
+            children.setdefault(ri.worker_of, []).append(ri)
+    out: list[tuple[RunInfo, list[RunInfo]]] = []
+    for ri in infos:
+        if ri.worker_of and ri.worker_of in listed and ri.worker_of != ri.run_id:
+            continue
+        out.append((ri, children.get(ri.run_id, [])))
+    return out
+
+
+def worker_run_for_story(project: Path, state: RunState, story_key: str) -> Path:
+    """The run dir of the worker run ``state``'s coordinator dispatched for
+    ``story_key``, from its ``workers`` record. Raises :class:`RunRefError` when
+    there is no record, the record names no parsable run id, or that run's dir
+    holds no state.json any more."""
+    record = state.workers.get(story_key)
+    if record is None:
+        raise RunRefError(f"run {state.run_id} has no worker run for story '{story_key}'")
+    rid = record.get("run_id")
+    if not isinstance(rid, str) or not is_parsable_run_id(rid):
+        raise RunRefError(
+            f"run {state.run_id}: the worker record of story '{story_key}' names no valid run id"
+        )
+    run_dir = run_dir_for(project, rid)
+    if not is_run(run_dir):
+        raise RunRefError(f"worker run {rid} of story '{story_key}' is gone (no state.json)")
+    return run_dir
 
 
 def discover_runs(project: Path) -> tuple[list[RunInfo], str | None]:
@@ -1694,29 +1778,21 @@ def discover_runs(project: Path) -> tuple[list[RunInfo], str | None]:
     out: list[RunInfo] = []
     run_dirs, fault = list_run_dirs(project)
     for run_dir in run_dirs:
-        state_path = run_dir / STATE_FILE
-        sig = _stat_sig(state_path)
-        cached = _header_cache.get(state_path)
-        if sig is not None and cached is not None and cached[0] == sig:
-            run_type, started_at, finished, paused, stopped, crashed, paused_stage = cached[1]
-        else:
-            try:
-                doc = json.loads(state_path.read_text(encoding="utf-8"))
-                run_type = str(doc.get("run_type", "story"))
-                started_at = str(doc.get("started_at", ""))
-                finished = bool(doc.get("finished", False))
-                paused = doc.get("paused_reason") is not None
-                stopped = bool(doc.get("stopped", False))
-                crashed = bool(doc.get("crashed", False))
-                paused_stage = str(doc.get("paused_stage") or "")
-            except (OSError, json.JSONDecodeError):
-                out.append(RunInfo(run_dir.name, run_dir, "?", "", UNKNOWN))
-                continue
-            if sig is not None:
-                _header_cache[state_path] = (
-                    sig,
-                    (run_type, started_at, finished, paused, stopped, crashed, paused_stage),
-                )
+        header = _read_header(run_dir / STATE_FILE)
+        if header is None:
+            out.append(RunInfo(run_dir.name, run_dir, "?", "", UNKNOWN))
+            continue
+        (
+            run_type,
+            started_at,
+            finished,
+            paused,
+            stopped,
+            crashed,
+            paused_stage,
+            worker_of,
+            worker_slot,
+        ) = header
         status = _classify(finished, paused, stopped, crashed, run_dir)
         # paused_stage is advisory: only meaningful while the run is actually PAUSED
         # (a resumed run keeps the last stage in state until it re-pauses/finishes).
@@ -1727,7 +1803,19 @@ def discover_runs(project: Path) -> tuple[list[RunInfo], str | None]:
         # boundary, so a lingering file on an already-concluded run is not "stopping":
         # STOPPED/FINISHED/CRASHED classify before liveness, so they never read UNKNOWN.
         stopping = status in (RUNNING, UNKNOWN) and (run_dir / STOP_REQUEST_FILE).is_file()
-        out.append(RunInfo(run_dir.name, run_dir, run_type, started_at, status, stage, stopping))
+        out.append(
+            RunInfo(
+                run_dir.name,
+                run_dir,
+                run_type,
+                started_at,
+                status,
+                stage,
+                stopping,
+                worker_of,
+                worker_slot,
+            )
+        )
     return out, fault
 
 
