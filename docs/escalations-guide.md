@@ -364,11 +364,11 @@ To recover:
 | merge in progress not started by this run | `MERGE_HEAD` appeared during the merge; nothing changed                                                                                                                                  | finish (`git commit`) or `git merge --abort`                                                                                                                    |
 | other git error                           | not classified                                                                                                                                                                           | `git status`; git's text names the cause                                                                                                                        |
 
-Four pauses resume directly instead of escalating:
+Four pauses resume directly instead of escalating. The first two are also asked before a deferred unit's harvest carry and before a resume replays a unit's writes into the main checkout:
 
 - `merge-target-not-checked-out`: the main checkout is not on the target branch. `git checkout <target>`, then `bmad-loop resume <run-id>`.
 - `merge-target-mid-merge`: the main checkout has a merge in progress that this run did not start (`MERGE_HEAD` exists). It is left untouched. Finish it (`git commit`) or abandon it (`git merge --abort`), then `bmad-loop resume <run-id>`.
-- `integration-lock-timeout`: another run held the repository's integration lock longer than `[scm] integration_lock_timeout_min`. Nothing was merged. Once the other run's merge-back finishes, `bmad-loop resume <run-id>`; raise the setting to wait longer.
+- `integration-lock-timeout`: another run held the repository's integration lock longer than `[scm] integration_lock_timeout_min`. Nothing was merged. Once the other run's merge-back finishes, `bmad-loop resume <run-id>`; raise the setting to wait longer. A hard `bmad-loop stop` during the wait stops the run at once (`integration-lock-interrupted`).
 - A failed snapshot before the pre-flight cleanup of a sweep bundle: leave the named paths exactly as they are, fix the fault, then `bmad-loop resume <run-id>`.
 
 Untracked strays, and tracked files changed only in the working tree, do not block a merge (`merge-target-tolerated`). If the pre-flight restored one of your edits, the journal entry `merge-target-preserved` names its `ref` and `paths`: get it back with `git show <ref>:<path>` before `scm.preserve_keep` prunes the ref.

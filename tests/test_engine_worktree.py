@@ -5453,6 +5453,331 @@ def test_configured_target_checkout_waits_for_the_integration_lock(project, monk
     assert len(_rows(engine, "integration-lock-wait")) == 1
 
 
+def test_hard_stop_while_waiting_for_the_integration_lock_stops_the_run(project, monkeypatch):
+    """A hard `bmad-loop stop` that lands while this run waits for another run's
+    integration lock stops the run then and there (`run-stop` via the control
+    file, an `integration-lock-interrupted` row), with nothing merged and the
+    unit intact: task DONE, worktree mounted. It does NOT sit out the wait — on
+    Windows the control file is the only stop channel, and a wait that ignored it
+    would outlast `stop`'s grace period and be force-killed. Once the lock is
+    free, a plain resume merges with zero sessions.
+
+    The request is lodged as `integration_guard` reads the wait's timeout, i.e.
+    after the dev session's own stop checks, so only the lock's poll can see it;
+    the 30s timeout is long enough that a loop not asking would time out and
+    pause, never stop.
+
+    Ablation, performed: drop the `if stop_pending():` arm from
+    `integrationlock.integration_lock`'s contended poll and the run sits out the
+    whole 30s, then pauses on `integration-lock-timeout` instead of stopping."""
+    monkeypatch.setattr("bmad_loop.engine.kill_session", lambda rid: None)
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(project, [wt_dev_effect(project, "1-1-a", followup_review=False)])
+    lodged: list[str] = []
+
+    def stop_lands_as_the_wait_begins() -> float:
+        # `runs.stop_run`'s control file, lodged the way it writes a hard request
+        (engine.run_dir / runs.STOP_REQUEST_FILE).write_text(
+            '{"requested_at": "2026-12-04T00:00:00", "mode": "hard"}', encoding="utf-8"
+        )
+        lodged.append("hard")
+        return 30.0
+
+    monkeypatch.setattr(
+        engine._worktree_flow, "_integration_lock_timeout_s", stop_lands_as_the_wait_begins
+    )
+
+    with _hold_integration_lock(project):
+        summary = engine.run()
+
+    assert lodged == ["hard"]  # premise: the only wait was the merge-back's
+    saved = load_state(engine.run_dir)
+    assert saved.stopped and not saved.finished and not summary.crashed
+    assert not summary.paused and not saved.paused_reason
+    (stop,) = _rows(engine, "run-stop")
+    assert stop["via"] == "stop-request"
+    (interrupted,) = _rows(engine, "integration-lock-interrupted")
+    assert interrupted["story_key"] == "1-1-a"
+    assert _rows(engine, "integration-lock-timeout") == []
+    assert "stop-request-discarded" not in journal_kinds(engine)  # honored, not stale
+    assert not (engine.run_dir / runs.STOP_REQUEST_FILE).exists()  # consumed
+    task = saved.tasks["1-1-a"]
+    assert task.phase == Phase.DONE
+    assert task.worktree_path and Path(task.worktree_path).is_dir()
+    assert branch_exists(project.project, task.branch)
+    assert "unit-merged" not in journal_kinds(engine)
+    assert "change for 1-1-a" not in (project.project / "src.txt").read_text()
+
+    resumed, adapter = resume_engine(project, engine)
+    summary = resumed.run()
+
+    assert summary.done == 1 and not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert "change for 1-1-a" in (project.project / "src.txt").read_text()
+
+
+def test_landed_unit_carry_replay_pauses_while_the_main_checkout_is_off_its_target(
+    project, monkeypatch
+):
+    """A unit whose merge LANDED before the host died replays only its ledger carry
+    on resume — `_merge_local`, and with it the two target checks it opens with, is
+    skipped. The carry still writes into the main checkout, so the replay asks
+    `require_integration_target` itself: the operator checked out another branch
+    meanwhile, so the resume pauses (`merge-target-not-checked-out`) with nothing
+    written there and the latch still armed. Once the target is back, a plain
+    resume carries it.
+
+    Ablation, performed: drop the `require_integration_target` call at the top of
+    `_replay_unlatched_ledger_carries`'s guarded body and the resume finishes
+    (done, not paused) with the carry run against the checkout of `elsewhere`."""
+    ignore_before_commit(project, "deferred-work.md")
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a", followup_review=False, deferred=[_HARVEST_CARRY])],
+    )
+
+    def crash_before_carry(_task: StoryTask) -> None:
+        raise RuntimeError("host died after merge and teardown")
+
+    # an instance attribute: the WorktreeFlow callback looks the method up late
+    monkeypatch.setattr(engine, "_carry_isolated_ledger_writes", crash_before_carry)
+    assert engine.run().crashed
+    crashed = load_state(engine.run_dir).tasks["1-1-a"]
+    assert crashed.phase == Phase.DONE and crashed.harvested_deferrals
+    assert not crashed.isolated_ledger_carried
+    assert "unit-merged" in journal_kinds(engine)  # premise: the merge already landed
+    assert engine.state.target_branch == "main"
+
+    git(project.project, "checkout", "-q", "-b", "elsewhere")
+    elsewhere_head = rev_parse_head(project.project)
+
+    resumed, adapter = resume_engine(project, engine)
+    summary = resumed.run()
+
+    assert summary.paused and not summary.crashed and adapter.sessions == []
+    (row,) = _rows(resumed, "merge-target-not-checked-out")
+    assert row["story_key"] == "1-1-a"
+    assert row["target_branch"] == "main" and row["checked_out_branch"] == "elsewhere"
+    assert "`git checkout main`" in (resumed.state.paused_reason or "")
+    assert not project.deferred_work.exists()  # nothing carried into `elsewhere`
+    assert current_branch(project.project) == "elsewhere"
+    assert rev_parse_head(project.project) == elsewhere_head
+    paused = load_state(resumed.run_dir).tasks["1-1-a"]
+    assert paused.phase == Phase.DONE and paused.harvested_deferrals
+    assert not paused.isolated_ledger_carried
+
+    git(project.project, "checkout", "-q", "main")
+    final, adapter = resume_engine(project, resumed)
+    summary = final.run()
+
+    assert summary.done == 1 and not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert [entry.title for entry in _main_harvest_entries(project)] == [_HARVEST_CARRY["summary"]]
+    assert load_state(final.run_dir).tasks["1-1-a"].isolated_ledger_carried
+
+
+def test_deferred_carry_replay_pauses_on_a_foreign_merge_and_leaves_it_intact(project, tmp_path):
+    """A DEFERRED unit whose harvest carry was owed when the host died replays that
+    carry on resume, under the integration lock and outside `_merge_local`. The
+    operator has a `git merge --no-commit` in progress in the main checkout, which
+    the carry would write its ledger row into — so the replay asks
+    `require_integration_target` first: it pauses with `merge-target-mid-merge`,
+    the foreign merge exactly as it was, no ledger written and the commit intent
+    still latched. Once the operator aborts that merge, the replay carries it.
+
+    Ablation, performed: drop the `require_integration_target` call ahead of the
+    deferred carry in `_replay_unlatched_ledger_carries` and no pause comes — the
+    carry appends into the operator's half-done merge and its commit dies on
+    git's `cannot do a partial commit during a merge` (`GitError`)."""
+    from bmad_loop.engine import RunPaused
+
+    project.deferred_work.parent.mkdir(parents=True, exist_ok=True)
+    project.deferred_work.write_text("# Deferred Work\n", encoding="utf-8")
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    side = tmp_path / "side-wt"
+    verify.worktree_add(project.project, side, "side", "main")
+    (side / "side.txt").write_text("side\n")
+    git(side, "add", "-A")
+    git(side, "commit", "-q", "-m", "side work")
+    side_sha = git(side, "rev-parse", "HEAD")
+    verify.worktree_remove(project.project, side, force=True)
+
+    engine, _ = make_engine(project, [])
+    engine.state.target_branch = "main"
+    task = StoryTask(
+        story_key="1-1-a",
+        epic=1,
+        phase=Phase.DEFERRED,
+        worktree_path=str(engine.run_dir / "worktrees" / "1-1-a"),
+        commit_sha=rev_parse_head(project.project),
+        branch="bmad-loop/test-run/1-1-a",
+        harvested_deferrals=[_harvest_record()],
+        harvest_carry_commit_pending=True,
+    )
+    engine.state.tasks[task.story_key] = task
+    save_state(engine.run_dir, engine.state)
+    git(project.project, "merge", "--no-ff", "--no-commit", "side")
+    head = rev_parse_head(project.project)
+
+    resumed, _ = resume_engine(project, engine)
+    with pytest.raises(RunPaused, match="did not start"):
+        resumed._replay_unlatched_ledger_carries()
+
+    (row,) = _rows(resumed, "merge-target-mid-merge")
+    assert row["story_key"] == "1-1-a" and row["branch"] == task.branch
+    assert git(project.project, "rev-parse", "MERGE_HEAD") == side_sha  # left intact
+    assert rev_parse_head(project.project) == head  # nothing committed
+    assert _main_harvest_entries(project) == []  # nothing appended
+    assert _harvest_carry_events(resumed) == []
+    assert load_state(resumed.run_dir).tasks["1-1-a"].harvest_carry_commit_pending is True
+
+    git(project.project, "merge", "--abort")
+    final, _ = resume_engine(project, resumed)
+    final._replay_unlatched_ledger_carries()
+
+    assert [entry.title for entry in _main_harvest_entries(project)] == [_HARVEST_CARRY["summary"]]
+    assert load_state(final.run_dir).tasks["1-1-a"].harvest_carry_commit_pending is False
+    assert "carry harvested findings from 1-1-a" in git(project.project, "log", "-1", "--format=%s")
+
+
+def test_isolated_defer_carry_pauses_while_the_main_checkout_is_off_its_target(project):
+    """An isolated unit that defers with a harvest carries it into the main checkout
+    before the terminal save — a write outside `_merge_local`, so `_defer` asks
+    `require_integration_target` itself. The operator checked out another branch
+    during the last review pass: the defer pauses (`merge-target-not-checked-out`)
+    short of DEFERRED, nothing carried. Once the target is back, a plain resume
+    re-enters the defer (`resume-defer`) and carries the harvest, zero sessions.
+
+    Ablation, performed: drop the `require_integration_target` call in `_defer`'s
+    isolated arm and the first run defers straight through, carrying the harvest
+    into the checkout of `elsewhere`."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    last_review = wt_review_effect(project, "1-1-a", clean=False, patched=1)
+
+    def last_review_then_operator_checkout(spec):
+        result = last_review(spec)
+        git(project.project, "checkout", "-q", "-b", "elsewhere")
+        return result
+
+    script = [wt_dev_effect(project, "1-1-a", deferred=[_HARVEST_CARRY])]
+    script += [wt_review_effect(project, "1-1-a", clean=False, patched=1) for _ in range(2)]
+    script += [last_review_then_operator_checkout]
+    engine, _ = make_engine(project, script, policy=wt_policy(keep_failed=False, limits=_NO_DAMP))
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed and summary.deferred == 0
+    (row,) = _rows(engine, "merge-target-not-checked-out")
+    assert row["story_key"] == "1-1-a" and row["checked_out_branch"] == "elsewhere"
+    task = load_state(engine.run_dir).tasks["1-1-a"]
+    assert task.phase != Phase.DEFERRED and task.harvested_deferrals
+    assert "story-deferred" not in journal_kinds(engine)
+    assert _harvest_carry_events(engine) == []
+    assert not project.deferred_work.exists()  # nothing carried into `elsewhere`
+    elsewhere_head = rev_parse_head(project.project)
+    assert git(project.project, "rev-parse", "main") == elsewhere_head  # no commit there
+
+    git(project.project, "checkout", "-q", "main")
+    resumed, adapter = resume_engine(project, engine)
+    summary = resumed.run()
+
+    assert summary.deferred == 1 and not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert "resume-defer" in journal_kinds(resumed)
+    assert load_state(resumed.run_dir).tasks["1-1-a"].phase == Phase.DEFERRED
+    assert [entry.title for entry in _main_harvest_entries(project)] == [_HARVEST_CARRY["summary"]]
+    assert git(project.project, "rev-parse", "elsewhere") == elsewhere_head
+
+
+def test_isolated_defer_without_a_harvest_never_waits_on_the_integration_lock(project, monkeypatch):
+    """An isolated unit that defers with nothing harvested writes nothing into the
+    main checkout — its carry is a no-op — so `_defer` takes the cross-run
+    integration lock only when there is a harvest to carry. While another run
+    holds the lock the unit still reaches DEFERRED, with no wait and no pause.
+
+    Ablation, performed: drop the `if task.harvested_deferrals:` gate in `_defer`'s
+    isolated arm and the defer waits on the held lock (`integration-lock-wait`),
+    then pauses on its timeout instead of deferring."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project, _defer_script(project, "1-1-a"), policy=wt_policy(limits=_NO_DAMP)
+    )
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+
+    with _hold_integration_lock(project):
+        summary = engine.run()
+
+    assert summary.deferred == 1 and not summary.paused and not summary.crashed
+    task = engine.state.tasks["1-1-a"]
+    assert task.phase == Phase.DEFERRED and not task.harvested_deferrals
+    assert _rows(engine, "integration-lock-wait") == []
+    assert _rows(engine, "integration-lock-timeout") == []
+    assert "story-deferred" in journal_kinds(engine)
+
+
+def test_no_payload_unit_paused_before_its_merge_lands_on_resume(project, monkeypatch):
+    """A stories-mode isolated unit records no carry payload at all — no board
+    advance, no harvest, no closes. When its integration paused BEFORE merging
+    (here: another run held the integration lock past the timeout), its code lives
+    only on the unit branch. The replay filter still replays it while its landing
+    is owed (commit recorded, no `unit-merged` row, mount on disk): a plain resume
+    merges it with zero sessions, rather than skipping it and letting run-end GC
+    force-delete the branch holding the work.
+
+    Ablation, performed: drop the landing-owed clause from
+    `_replay_unlatched_ledger_carries`'s filter and the resume never merges the
+    unit — the work never reaches the target."""
+    from test_stories_engine import (
+        _stories_policy,
+        entry,
+    )
+    from test_stories_engine import make_engine as make_stories_engine
+    from test_stories_engine import resume_engine as resume_stories_engine
+    from test_stories_engine import (
+        setup_stories,
+        stories_dev_effect,
+    )
+
+    setup_stories(project, [entry("1")])
+    engine, _ = make_stories_engine(
+        project,
+        [stories_dev_effect()],
+        policy=_stories_policy(scm=ScmPolicy(isolation="worktree")),
+    )
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+
+    with _hold_integration_lock(project):
+        summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "another run is integrating" in (engine.state.paused_reason or "")
+    task = load_state(engine.run_dir).tasks["1"]
+    assert task.phase == Phase.DONE and task.commit_sha
+    assert task.worktree_path and Path(task.worktree_path).is_dir()
+    # premise: every carry payload the filter names is empty — only the owed
+    # landing can make the replay take this unit
+    assert not (
+        task.harvested_deferrals
+        or task.bundle_closes_intended
+        or task.story_closes_intended
+        or task.board_advance_intended
+        or task.dw_ids
+        or task.ticket_done_pending
+        or task.ticket_park_pending
+        or task.ticket_commit_pending
+    )
+    assert "unit-merged" not in journal_kinds(engine)
+    assert "work for 1" not in (project.project / "src.txt").read_text()
+
+    resumed, adapter = resume_stories_engine(project, engine, [])
+    summary = resumed.run()
+
+    assert summary.done == 1 and not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert "unit-merged" in journal_kinds(resumed)
+    assert "work for 1" in (project.project / "src.txt").read_text()
+
+
 def test_worktree_merge_conflict_escalates_and_keeps_branch(project):
     """A unit whose ff-only merge can't fast-forward (target diverged) escalates
     cleanly without an illegal DONE->ESCALATED transition, keeping its branch."""

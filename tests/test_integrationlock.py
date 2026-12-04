@@ -8,7 +8,10 @@ reaped in `finally`."""
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
+import os
 import subprocess
 import sys
 import time
@@ -213,3 +216,87 @@ def test_store_commit_lock_is_a_different_file(project, tmp_path):
         p.write_text("store write\n", encoding="utf-8")
         result = ticketstore.StoreCommitter(repo, repo).commit("1-1-a", [p], "chore: store write")
     assert result.sha and result.foreign == ()
+
+
+def test_unreadable_utf8_holder_record_degrades_to_a_reason(project):
+    """A holder record of invalid UTF-8 raises `UnicodeDecodeError` — a
+    ValueError, not an OSError — from the read itself. It must degrade to a
+    `holder_unread` reason like any other unreadable record.
+
+    Ablation: narrow `_read_holder`'s read arm back to `except OSError` and the
+    decode error escapes."""
+    lock = lock_path(project.project)
+    lock.with_name(integrationlock.HOLDER_NAME).write_bytes(b"\xff\xfe{not utf-8")
+    holder, unread = integrationlock._read_holder(lock)
+    assert holder is None
+    assert unread is not None and unread.startswith("UnicodeDecodeError")
+
+
+def _refuse_acquire(monkeypatch, err: int, calls: list[int]) -> None:
+    @contextlib.contextmanager
+    def refusing(path, *, blocking=True):
+        calls.append(err)
+        raise platform_util.LockUnavailableError(err, os.strerror(err), str(path))
+        yield  # pragma: no cover - generator shape only
+
+    monkeypatch.setattr(platform_util, "file_lock", refusing)
+
+
+def test_acquisition_fault_propagates_without_waiting(project, tmp_path, monkeypatch):
+    """A non-contention acquisition fault (ENOLCK) recurs on every poll: it
+    propagates on the first attempt instead of being waited on as a holder and
+    reported as a timeout naming nobody.
+
+    Ablation: drop the `_CONTENTION_ERRNOS` check and this times out instead."""
+    calls: list[int] = []
+    _refuse_acquire(monkeypatch, errno.ENOLCK, calls)
+    journal = Journal(tmp_path / "j")
+    with pytest.raises(platform_util.LockUnavailableError) as ei:
+        with integration_lock(project.project, journal=journal, timeout_s=5):
+            pytest.fail("acquired a lock whose acquisition faulted")
+    assert ei.value.errno == errno.ENOLCK
+    assert calls == [errno.ENOLCK]
+    assert journal.entries() == []
+
+
+def test_contention_errno_is_polled_until_the_timeout(project, tmp_path, monkeypatch):
+    calls: list[int] = []
+    _refuse_acquire(monkeypatch, errno.EWOULDBLOCK, calls)
+    journal = Journal(tmp_path / "j")
+    with pytest.raises(IntegrationLockTimeout):
+        with integration_lock(project.project, journal=journal, timeout_s=0.2):
+            pytest.fail("acquired a held lock")
+    assert len(calls) > 1
+    assert _kinds(journal.entries()) == ["integration-lock-wait", "integration-lock-timeout"]
+
+
+def test_hard_stop_request_interrupts_a_contended_wait(project, tmp_path):
+    """A Windows engine is stopped only through `stop-request.json`; a wait that
+    never asked the stop channel would outlast `stop`'s grace period and be
+    force-killed. A pending hard stop ends the wait with
+    `IntegrationLockInterrupted` well before the timeout.
+
+    Ablation: drop the `stop_pending()` check and this raises
+    `IntegrationLockTimeout` instead."""
+    repo = project.project
+    holder = _Holder(repo, tmp_path)
+    try:
+        holder.wait_ready()
+        journal = Journal(tmp_path / "waiter")
+        with pytest.raises(integrationlock.IntegrationLockInterrupted):
+            with integration_lock(repo, journal=journal, timeout_s=0.5, should_stop=lambda: True):
+                pytest.fail("acquired a lock another process holds")
+        rows = journal.entries()
+    finally:
+        holder.finish()
+    assert _kinds(rows) == ["integration-lock-wait", "integration-lock-interrupted"]
+
+
+def test_stop_channel_is_not_asked_when_uncontended(project, tmp_path):
+    """An uncontended acquire never consults the stop channel: a stop pending
+    while this run integrates unopposed is the caller's to honor at its own
+    boundaries, not a reason to refuse a free lock."""
+    journal = Journal(tmp_path / "j")
+    with integration_lock(project.project, journal=journal, timeout_s=1, should_stop=lambda: True):
+        pass
+    assert journal.entries() == []
