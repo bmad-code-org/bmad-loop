@@ -1986,6 +1986,31 @@ def test_artifact_publication_state_round_trips_and_releases_with_mount():
     assert loaded.integration_attempt is None
 
 
+def test_candidate_integration_state_round_trips_and_only_the_candidate_releases():
+    """`dispatch_base` and `integration_candidate` survive `to_dict`/`from_dict`
+    (through JSON); a legacy record without the keys loads both as None; releasing
+    the mount drops the candidate (it was composed for that mount's commit) but
+    keeps `dispatch_base`, the dispatch fact a later worker pin relies on."""
+    legacy = StoryTask.from_dict({"story_key": "s", "epic": 0, "phase": "pending"})
+    assert legacy.dispatch_base is None and legacy.integration_candidate is None
+    task = StoryTask(story_key="s", epic=0)
+    task.dispatch_base = "a" * 40
+    task.integration_candidate = {
+        "target_before": "b" * 40,
+        "candidate_sha": "c" * 40,
+        "composed_at": 1_700_000_000.5,
+        "verify": "skipped",
+        "verify_ok": None,
+    }
+    loaded = StoryTask.from_dict(json.loads(json.dumps(task.to_dict())))
+    assert loaded.dispatch_base == "a" * 40
+    assert loaded.integration_candidate == task.integration_candidate
+    assert loaded.integration_candidate is not task.integration_candidate
+    loaded.release_mount_owned_state()
+    assert loaded.integration_candidate is None
+    assert loaded.dispatch_base == "a" * 40
+
+
 # ------------------------------------ the artifact-only receipt's snapshot (DW-273)
 
 

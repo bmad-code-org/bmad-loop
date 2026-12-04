@@ -7006,6 +7006,16 @@ def worktree_add(
         raise GitError(f"git worktree add {path} ({branch} from {base}) failed: {out}")
 
 
+def worktree_add_detached(repo: Path, path: Path, revision: str) -> None:
+    """Mount a DETACHED worktree at `path` (which must not exist) on `revision`.
+
+    No branch is checked out, so it never contends with the target branch the main
+    checkout holds — the integration candidate composes there."""
+    rc, out = _git(repo, "worktree", "add", "--detach", str(path), revision)
+    if rc != 0:
+        raise GitError(f"git worktree add --detach {path} {revision} failed: {out}")
+
+
 def checkout_branch(repo: Path, name: str) -> None:
     """Switch the repo's checkout to `name`. Requires a clean tree."""
     rc, out = _git(repo, "checkout", name)

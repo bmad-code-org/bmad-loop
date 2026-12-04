@@ -680,6 +680,9 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # rides the by-name benign row.
     "integration-lock-wait": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
     "integration-lock-timeout": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
+    # worktree_flow.py candidate integration: where the move was seen (`compose`
+    # or `advance`), a fixed enum. Kind-scoped because `at` is generic.
+    "target-moved": frozenset({"at"}),
 }
 
 # Every OTHER field name journalled today: a declared inventory, not a per-name
@@ -2504,6 +2507,11 @@ JOURNAL_KINDS = frozenset(
         # worktree_flow.py
         "accepted-spec-delivery-unreachable",
         "accepted-spec-write-unreachable",
+        # candidate integration: the composed candidate, the target's advance to
+        # it, and a target head that moved under a unit being integrated.
+        "candidate-advanced",
+        "candidate-composed",
+        "target-moved",
         "isolated-ledger-writes-uncarried",
         "isolation-flip-orphan-preserved",
         "merge-preflight-refused",

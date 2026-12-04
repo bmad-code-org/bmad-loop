@@ -752,6 +752,18 @@ class StoryTask:
     # Git's reflog action; ``old_revision``/``new_revision`` are filled from that
     # ref update after it is observed.  None is legacy/no active integration.
     integration_attempt: dict[str, Any] | None = None
+    # The target SHA the unit's worktree was cut from. Stamped once, only while
+    # None, by `WorktreeFlow.run_isolated` and never re-stamped per attempt
+    # (contrast ``baseline_commit``, which every dev attempt re-stamps). NOT cleared
+    # by `release_mount_owned_state`: it is the dispatch fact a later worker pin
+    # relies on, and a re-cut at a newer target keeping the older base is only
+    # conservative.
+    dispatch_base: str | None = None
+    # The last composed integration candidate
+    # ``{target_before, candidate_sha, composed_at, verify, verify_ok}``. Saved
+    # before the target moves (write-ahead), so a replay can tell a landed
+    # candidate from an unlanded one. Its worktree path is derived, never stored.
+    integration_candidate: dict[str, Any] | None = None
     spec_file: str | None = None
     # The spec owned by the current/last dispatched dev attempt. Unlike
     # ``spec_file`` (the accepted/result artifact), this is bound before launch
@@ -1182,6 +1194,8 @@ class StoryTask:
             "artifact_payload": deepcopy(self.artifact_payload),
             "artifact_publication_complete": self.artifact_publication_complete,
             "integration_attempt": deepcopy(self.integration_attempt),
+            "dispatch_base": self.dispatch_base,
+            "integration_candidate": deepcopy(self.integration_candidate),
             "spec_file": self._serialized_worktree_path(self.spec_file, mount_project),
             "dispatched_spec_file": self._serialized_worktree_path(
                 self.dispatched_spec_file, mount_project
@@ -1325,6 +1339,9 @@ class StoryTask:
         self.artifact_payload = None
         self.artifact_publication_complete = False
         self.integration_attempt = None
+        # The candidate was composed for this mount's commit; `dispatch_base` is a
+        # dispatch fact and survives.
+        self.integration_candidate = None
         self.baseline_commit = None
         self.baseline_untracked = None
         self.baseline_artifacts = None
@@ -1495,6 +1512,8 @@ class StoryTask:
             artifact_payload=deepcopy(d.get("artifact_payload")),
             artifact_publication_complete=bool(d.get("artifact_publication_complete", False)),
             integration_attempt=deepcopy(d.get("integration_attempt")),
+            dispatch_base=(str(d["dispatch_base"]) if d.get("dispatch_base") else None),
+            integration_candidate=deepcopy(d.get("integration_candidate")),
             spec_file=d.get("spec_file"),
             dispatched_spec_file=d.get("dispatched_spec_file"),
             dispatched_spec_snapshot=dispatched_spec_snapshot,
