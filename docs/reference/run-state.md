@@ -66,6 +66,8 @@ Each project gets a subtree keyed by the first 16 hex characters of the SHA-256 
 ├── verify/                     verifier stdout/stderr streams the journal points at
 ├── worktrees/                  per-story git worktrees ([scm] isolation = "worktree")
 ├── candidates/<unit>/          composed integration candidates (detached worktrees; kept when integration escalates)
+├── workers/<ticket>.log        parallel tickets runs: each worker run's process output
+├── worker-outcome.json         worker runs: the unit's outcome for the parent run
 ├── stop-request.json           pending stop request (see Stopping a run)
 ├── ATTENTION                   human-readable alerts appended by gates
 ├── crash.txt                   traceback of an unexpected engine exception
@@ -163,6 +165,12 @@ Before a review session, a repair dev session or a dev retry after a rollback, a
 
 A gitignored, external, store-held or unchanged ledger journals nothing. The task records these commits in `state.json` as `bookkeeping_ledger` (`baseline`, `added`, `shas`), saved before each commit and ignored once `baseline_commit` moves. A rollback, including the reset of a story restarted on resume, restores a ledger they added. The one exception is a restart reset where the ledger is already gone or unreadable and the last recorded commit's copy cannot be read either: the reset journals `ledger-restart-capture-failed` (`story_key`, `error`) and restores nothing. The attempt-preserve step leaves out a commit that the record names and that touches only the ledger. If that check fails, the step journals `attempt-preserve-filter-failed` (`story_key`, `error`) and preserves the whole range.
 
+### Worker runs
+
+A tickets run with `[scm] max_parallel` above 1 builds each ticket in a worker run: an ordinary run directory under `.bmad-loop/runs/<worker-run-id>/`, with its own state, journal, sessions and worktree. Its `state.json` records `worker_of` (the parent run id) and `worker_slot`; the parent records each worker in `workers` (keyed by ticket: run id, slot, pid, `dispatch_seq`, `dispatch_base`, state) and, while it admits nothing new, the drain in `draining`. A worker writes `worker-outcome.json` after its last state save; once its ticket is built, the parent adopts the unit and moves its worktree under the parent's `worktrees/`.
+
+`bmad-loop list` nests worker runs under their parent (`list --json` stays flat, with `worker_of` / `worker_slot`). The TUI run list shows only the parent. Commands that default to the newest run skip worker runs.
+
 ## Task directory
 
 `tasks/<task_id>/` is created per agent session. The task id is `<story_key>-<part>-<n>`, where `part` is `dev`, `review`, `triage` or a workflow label and `n` is the attempt or review cycle; a re-armed story adds `-g<generation>`.
@@ -195,12 +203,12 @@ A run id is `YYYYMMDD-HHMMSS-<4 hex>` in local time, for example `20261012-01152
 
 ## Multiplexer sessions
 
-| Object          | Name                                                                                                                                        |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| agent session   | `bmad-loop-<run-id>`, one per run, tagged with the project key (`@bmad_project`); multiplexer-driven adapters only (opencode runs none)     |
-| agent window    | one per agent session, named after the task id (its last 40 characters, leading dashes stripped); its pane is piped to `logs/<task_id>.log` |
-| control session | `bmad-loop-ctl`; on psmux one per project registry. A `bmad-loop-ctl-<16 hex>` session also counts as one, but nothing launches into it     |
-| control window  | `<kind>-<run-id>`, where `kind` is `run`, `sweep`, `resume` or `resolve`; opened by the TUI, parks after the command exits                  |
+| Object          | Name                                                                                                                                                                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| agent session   | `bmad-loop-<run-id>`, one per run (each worker run has its own), tagged with the project key (`@bmad_project`); multiplexer-driven adapters only (opencode runs none) |
+| agent window    | one per agent session, named after the task id (its last 40 characters, leading dashes stripped); its pane is piped to `logs/<task_id>.log`                           |
+| control session | `bmad-loop-ctl`; on psmux one per project registry. A `bmad-loop-ctl-<16 hex>` session also counts as one, but nothing launches into it                               |
+| control window  | `<kind>-<run-id>`, where `kind` is `run`, `sweep`, `resume` or `resolve`; opened by the TUI, parks after the command exits                                            |
 
 Teardown:
 
@@ -240,6 +248,7 @@ Both stop modes write `stop-request.json` (`{"requested_at": …, "mode": "hard"
 | Auto-sweeps      | —                                                                                       | suppressed                                                                        |
 | End state        | `stopped`, resumable                                                                    | `stopped`, resumable from the next item                                           |
 
+- A parallel tickets run drains on a graceful stop: it admits nothing new, its running worker runs finish, and their tickets land in dispatch order before it stops. A hard stop also stops every running worker run; `bmad-loop stop` does the same for a parent whose engine has already died.
 - `stop --cancel-graceful` removes a pending request of either mode.
 - `resume` discards any pending request before restarting the engine.
 - The engine treats SIGTERM and SIGINT (Ctrl+C in its terminal) as a hard stop. On native Windows it ignores console Ctrl+C / Ctrl+Break; use `bmad-loop stop`.
@@ -259,6 +268,7 @@ Both stop modes write `stop-request.json` (`{"requested_at": …, "mode": "hard"
 - Retention: concluded runs are counted oldest first; all but the newest `[cleanup] run_retention` (or `clean --retain N`) are past retention. When `retention_days` is above 0, a run must also be older than that many days.
 - Unverifiable engine liveness produces a warning; it does not block.
 - A sweep run holding ledger closes whose code never landed (or one that cannot be checked for them) is never archived, deleted, trimmed or worktree-reconciled by `clean`, `delete` or `archive`: `bmad-loop resume <run>` lands or reopens them first.
+- A worker run is held while its parent run is unfinished (or its state unreadable): `clean` reports it (`held by coordinator run <id>`) and leaves it untouched. Once the parent finishes or is gone, a worker run is eligible like any other run. Composed candidates under `candidates/` are removed when their unit lands, kept when it escalates, and trimmed with the run.
 - `[cleanup] auto_clean_on_finish` makes each `run` and `sweep` start by tearing down worktrees left under finished runs.
 
 See the [`[cleanup]` settings](configuration.md#cleanup).

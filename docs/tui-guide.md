@@ -60,11 +60,14 @@ The TUI never runs an engine in-process.
   can read failures. Quitting or crashing the TUI does not touch them. The
   engine drives its agents in a separate `bmad-loop-<run-id>` session, torn down
   when the run finishes unless `[adapter] cleanup_session_on_finish = false`.
+  In a parallel tickets run each worker run is a detached process with no
+  control window, driving its agents in its own `bmad-loop-<worker-run-id>` session.
   Attach and stop only reach control windows tagged with this project.
 - **Observer.** The dashboard reads only the files in
   `.bmad-loop/runs/<run-id>/`: `state.json`, `journal.jsonl`,
   `logs/<task-id>.log`, `ATTENTION`, `engine.pid`, and `stop-request.json`
-  while a stop is pending. It polls the selected run
+  while a stop is pending, plus the `state.json`, `journal.jsonl` and `logs/` of
+  each worker run a parallel run has in flight. It polls the selected run
   every second, and the run list, sprint status and deferred-work ledger every 3
   seconds, re-parsing only files that changed. Runs started from a plain shell
   show up identically; the TUI has no privileged channel. See the
@@ -115,7 +118,8 @@ glyph, see [Status reference](#status-reference)), `run` (the id), `type`
 `story`, `spec`, `epic`, `gate`, `esc`, `env`), or `⏹ stop` when a stop request
 is pending. When any run is paused waiting for a human, the pane title shows
 **`⚑ N need attention`**. The newest run is selected on first load, and a run
-you launch is selected immediately, before its directory exists.
+you launch is selected immediately, before its directory exists. A parallel
+run's worker runs have no row of their own: their parent's row stands for them.
 
 #### Sprint tree (middle)
 
@@ -225,6 +229,11 @@ passed, or `· auto-deny time unknown` when no countdown was read. Between sessi
 agent line shows the run's configured adapters from its policy snapshot. A run with no snapshot shows no agent line;
 an unreadable session identity shows `agent unreadable — <fault>`.
 
+When more than one agent is live (a parallel tickets run), the agent line becomes
+`agents N live`, followed by one line per agent, `<story>: <name> · <model> · <role>`,
+each with its own idle, quota-wait or parked note; the parent's own session comes
+first, then the workers in slot order.
+
 Situational banners below that:
 
 - `⏸ paused [<stage>] — <reason>`, then `press p to review · e to resume`: the
@@ -290,7 +299,9 @@ One row per story (or sweep bundle and triage task) in the selected run:
   ANSI colors, under a dim `— <task-id>.log —` header (suffixed
   `(pinned — esc to follow)` after a journal jump). The active task is the last
   `session-start` without a matching `session-end` (else the newest log), and
-  the tab follows the engine to the next session. Only the last 256 KB of a
+  the tab follows the engine to the next session. When the run has no open
+  session of its own but a worker run does, the tab follows the lowest-slot
+  live worker's log instead. Only the last 256 KB of a
   large log is read on first open. A session that ran a fullscreen
   (alt-screen) TUI shows a yellow note that the pane holds only the final
   frame, with the full transcript's path when known. When the log's session is
@@ -585,11 +596,13 @@ pick-time pause shows only the ref.
 
 `a` picks its target in this order:
 
-1. **A sweep waiting on a decision, or no live agent session**: the run's
+1. **A parallel run with no live session of its own, whose Log tab follows a
+   worker**: that worker run's `bmad-loop-<worker-run-id>` session, when it is live.
+2. **A sweep waiting on a decision, or no live agent session**: the run's
    orchestrator window in the control session (only runs launched from the TUI
    have one).
-2. **A live agent session**: the run's `bmad-loop-<run-id>` session.
-3. **Neither**: a warning that there is nothing to attach to.
+3. **A live agent session**: the run's `bmad-loop-<run-id>` session.
+4. **None of these**: a warning that there is nothing to attach to.
 
 Inside tmux, attach switches your client and the TUI keeps running. Outside
 tmux, the TUI suspends, attaches, and comes back when you detach (`ctrl-b d`).
@@ -617,7 +630,8 @@ The banner clears once the sweep journals its next event. Sweeps launched
 When a session waits on a permission prompt, the header shows it and the Log tab leads
 with the parked note. `Y` approves and `N` denies it, without attaching. They show in the
 footer and the palette only while the selected run's log session is parked and its
-profile declares `[parked_answers]` (the shipped `claude` profile does).
+profile declares `[parked_answers]` (the shipped `claude` profile does). When the Log
+tab follows a worker run, the answer goes to that worker's session.
 
 Before any key goes out, the answer re-checks that:
 

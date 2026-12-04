@@ -28,7 +28,7 @@ Operator overrides read by the orchestrator:
 
 Other `BMAD_LOOP_*` names are not operator settings:
 
-- Session protocol (`BMAD_LOOP_RUN_DIR`, `BMAD_LOOP_TASK_ID`, `BMAD_LOOP_EVENTS_DIR`, …) — the orchestrator sets these in each session it launches and overwrites any value you export.
+- Session protocol (`BMAD_LOOP_RUN_DIR`, `BMAD_LOOP_TASK_ID`, `BMAD_LOOP_EVENTS_DIR`, …) — the orchestrator sets these in each session it launches and overwrites any value you export. `BMAD_LOOP_SLOT` and `BMAD_LOOP_SLOTS` (a worker's 1-based slot and the slot count) are set in each session and `[verify]` command of a parallel tickets run's worker runs.
 - Plugin hook environment (`BMAD_LOOP_STAGE`, `BMAD_LOOP_SETTING_<KEY>`, …) — see [declarative hooks](../plugin-authoring-guide.md#declarative-hooks).
 - Unity plugin (`BMAD_LOOP_UNITY_*`, `BMAD_LOOP_ENGINE_*`) — see the [Unity plugin env-var reference](../game-engine-mcp-guide.md#full-env-var-reference-unity-plugin).
 

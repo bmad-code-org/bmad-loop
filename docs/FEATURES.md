@@ -323,15 +323,24 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 
 ### Parallel units
 
-- **Stability:** planned
-- **Description:** Running several units at once, each in its own worktree, with merge-back serialized. The config key exists and is validated, but runs execute one unit at a time.
+- **Stability:** experimental
+- **Description:** In tickets mode under worktree isolation, up to `[scm] max_parallel` tickets build at once, each in its own worker run, worktree and multiplexer session, and land on the target one at a time in dispatch order.
 - **Properties:**
-  - `[scm] max_parallel` accepts integers ≥ 1; 0 or less fails policy load.
-  - Any value above 1 is clamped to 1, so units always run and merge back one at a time.
-  - The key is hidden from the TUI settings editor and from the configuration reference until the scheduler lands.
-- **Config:** `[scm] max_parallel`
-- **Tested by:** `tests/test_policy.py`, `tests/test_settings_schema.py`
-- **Docs:** [Roadmap: parallel unit execution](ROADMAP.md#parallel-unit-execution-scm-max_parallel)
+  - Above 1, policy load refuses the value unless `isolation = "worktree"`, `branch_per = "story"`, `merge_strategy` is `merge` or `squash`, and `[stories] source = "tickets"`.
+  - Above 1, `run --spec` exits 2, `run` on a parent initiative exits 1, and `resume` or `resolve` of a sprint, stories or chained-child run exits 1.
+  - A ticket is admitted only once its `after` prerequisites have landed on the target; a ticket of another epic waits until nothing is pending integration.
+  - Tickets are admitted in build order; a hitl, refine or plan-checkpoint ticket stops new admissions while running tickets finish, then pauses the run as a serial run would.
+  - Landing follows dispatch order, never completion order: a finished ticket waits behind an earlier one still building.
+  - Each unit is composed on the current target in a separate candidate worktree, and `[verify]` reruns there only when the target moved (`[scm] verify_candidate`).
+  - The target advances by fast-forward only, under a lock every bmad-loop run of the repository shares (`[scm] integration_lock_timeout_min`).
+  - A conflict or a failing composed `[verify]` keeps the branch and the candidate and escalates.
+  - A worker pause, a usage limit, a policy change or a graceful stop drains: nothing new is admitted, running tickets finish, then the run pauses (`worker-drain`) or stops. A hard stop stops every worker run.
+  - A worker run's sessions and `[verify]` commands get `BMAD_LOOP_SLOT` (1-based) and `BMAD_LOOP_SLOTS`.
+  - `max_parallel = 1` (the default) builds one ticket at a time, as before.
+  - Sweeps run one bundle at a time.
+- **Config:** `[scm] max_parallel`, `[scm] verify_candidate`, `[scm] integration_lock_timeout_min`; `bmad-loop attach <run-id> --story KEY`
+- **Tested by:** `tests/test_policy.py`, `tests/test_cli.py`, `tests/test_tickets_e2e.py`, `tests/test_coordinator.py`, `tests/test_coordinator_engine.py`, `tests/test_coordinator_io.py`, `tests/test_workerrun.py`, `tests/test_integrationlock.py`, `tests/test_engine_worktree.py`, `tests/test_tickets_source.py`, `tests/test_runs.py`, `tests/test_cleanup.py`, `tests/test_tui_data.py`, `tests/test_tui_app.py`
+- **Docs:** [Running tickets in parallel](tickets-guide.md#running-tickets-in-parallel), [[scm] settings](reference/configuration.md#scm)
 
 ## Agents & platforms
 
