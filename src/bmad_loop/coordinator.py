@@ -15,6 +15,18 @@ persisted in ``RunState.workers`` keyed by story key. Its ``state`` moves
 ``running`` → (``built`` | ``deferred`` | ``paused`` | ``dead``) once the worker
 exits, and a built/deferred unit becomes ``integrated`` once the lane retires
 it. ``stopped`` is a worker the coordinator stopped.
+
+A *drain* (:class:`Drain`, persisted as ``RunState.draining``) is how the
+coordinator stops without cancelling work: it admits nothing more, lets every
+running worker reach its built or terminal boundary, adopts and persists each
+outcome, integrates what the lane can in dispatch order (a paused worker's
+placeholder at the lane head holds everything behind it), then pauses or
+stops. Its triggers are a worker run that paused or died, a pause raised by
+the coordinator's own lane step, a graceful stop request, and a config-digest
+drift. :func:`merge_drain` keeps the strongest (``pause`` == ``usage-limit`` ==
+``policy-drift`` > ``stop``; a tie keeps the first, so the first pause cause
+names the pause and a second usage-limited worker never pauses the run again),
+and :func:`drain_pause` words the one pause it settles into.
 """
 
 from __future__ import annotations
@@ -22,6 +34,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, cast, get_args
+
+from .escalation import USAGE_LIMIT_REASON_PREFIX
+from .model import PAUSE_WORKER_DRAIN
 
 WorkerState = Literal["running", "built", "deferred", "paused", "dead", "stopped", "integrated"]
 WORKER_STATES: Final[frozenset[str]] = frozenset(get_args(WorkerState))
@@ -151,3 +166,131 @@ def worker_state_from_observation(
     if paused:
         return "paused"
     return "dead"
+
+
+DrainReason = Literal["pause", "usage-limit", "stop", "policy-drift"]
+DRAIN_REASONS: Final[frozenset[str]] = frozenset(get_args(DrainReason))
+
+_DRAIN_PRIORITY: Final[Mapping[str, int]] = {
+    "pause": 1,
+    "usage-limit": 1,
+    "policy-drift": 1,
+    "stop": 0,
+}
+
+
+@dataclass(frozen=True)
+class Drain:
+    """A coordinator drain in progress (``RunState.draining``): why it started
+    (``reason``) and the unit whose event started it (``trigger_unit``, "" for a
+    stop request or a config drift). A drain raised by the coordinator's own lane
+    step carries that pause's ``stage``/``pause_reason`` verbatim, re-raised once
+    the drain settles; ``pause_reason`` alone (no ``stage``) is the policy-drift
+    cause. ``reset_at``/``limit_class`` are a usage-limit pause's facts."""
+
+    reason: DrainReason
+    trigger_unit: str
+    stage: str = ""
+    pause_reason: str = ""
+    reset_at: str | None = None
+    limit_class: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reason": self.reason,
+            "trigger_unit": self.trigger_unit,
+            "stage": self.stage,
+            "pause_reason": self.pause_reason,
+            "reset_at": self.reset_at,
+            "limit_class": self.limit_class,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> Drain:
+        """Rehydrate a persisted drain; an unknown ``reason`` reads as ``pause``
+        (the strongest: a drain the coordinator cannot classify must not finish)."""
+        raw = d.get("reason")
+        reason: DrainReason = (
+            cast(DrainReason, raw) if isinstance(raw, str) and raw in DRAIN_REASONS else "pause"
+        )
+        return cls(
+            reason=reason,
+            trigger_unit=str(d.get("trigger_unit") or ""),
+            stage=str(d.get("stage") or ""),
+            pause_reason=str(d.get("pause_reason") or ""),
+            reset_at=_opt_str(d.get("reset_at")),
+            limit_class=_opt_str(d.get("limit_class")),
+        )
+
+
+def _opt_str(raw: object) -> str | None:
+    return raw if isinstance(raw, str) and raw else None
+
+
+def merge_drain(current: Drain | None, incoming: Drain) -> Drain:
+    """The drain that stands once ``incoming`` arrives: ``incoming`` wins only
+    when its priority is strictly higher (``pause`` == ``usage-limit`` ==
+    ``policy-drift`` > ``stop``), so a tie keeps the first cause — the run-wide
+    usage-limit latch, and why a graceful stop never downgrades a pause."""
+    if current is None:
+        return incoming
+    if _DRAIN_PRIORITY[incoming.reason] > _DRAIN_PRIORITY[current.reason]:
+        return incoming
+    return current
+
+
+_BLOCKING: Final[frozenset[str]] = frozenset({"paused", "dead", "stopped"})
+
+
+def _dispatch_order(records: Mapping[str, WorkerRecord]) -> list[WorkerRecord]:
+    return sorted(
+        records.values(),
+        key=lambda r: (r.dispatch_seq is None, r.dispatch_seq or 0, r.story_key),
+    )
+
+
+def drain_pause(
+    drain: Drain, workers: Mapping[str, WorkerRecord], *, parent_run_id: str
+) -> tuple[str, str, str]:
+    """``(reason, stage, story_key)`` of the pause a settled ``drain`` raises.
+
+    A drain raised by the coordinator's own lane step (``stage`` set) re-raises
+    its pause verbatim. Any other pauses at ``worker-drain``: the reason lists
+    every paused, dead or stopped worker run in dispatch order with its remedy —
+    ``bmad-loop resolve <run>`` for a paused one (its escalation stays in its
+    own run), a re-dispatch by ``bmad-loop resume <parent>`` for a dead or
+    stopped one — then the built units still waiting behind them, and ends with
+    ``bmad-loop resume <parent>``. A usage-limit drain's reason starts with
+    :data:`~bmad_loop.escalation.USAGE_LIMIT_REASON_PREFIX`; a policy drift's
+    leads with its cause. ``story_key`` is the trigger unit, else the first
+    blocking worker's, else ""."""
+    if drain.stage:
+        return drain.pause_reason, drain.stage, drain.trigger_unit
+    ordered = _dispatch_order(workers)
+    blocking = [r for r in ordered if r.state in _BLOCKING]
+    parts: list[str] = []
+    for r in blocking:
+        what = f"worker run {r.run_id} for {r.story_key}"
+        detail = f": {r.detail}" if r.detail else ""
+        if r.state == "paused":
+            parts.append(f"{what} paused{detail} — bmad-loop resolve {r.run_id}")
+        else:
+            verb = "died" if r.state == "dead" else "was stopped"
+            parts.append(
+                f"{what} {verb}{detail} — bmad-loop resume {parent_run_id} re-dispatches it"
+            )
+    waiting = [r.story_key for r in ordered if r.state in _SETTLED]
+    if waiting:
+        parts.append("built and waiting behind them: " + ", ".join(waiting))
+    lead = ""
+    if drain.reason == "usage-limit":
+        lead = USAGE_LIMIT_REASON_PREFIX
+    elif drain.reason == "policy-drift" and drain.pause_reason:
+        lead = f"{drain.pause_reason}; "
+    if drain.reason == "policy-drift":
+        tail = f"restore them, then bmad-loop resume {parent_run_id}"
+    else:
+        tail = f"then bmad-loop resume {parent_run_id}"
+    body = "; ".join(parts) if parts else "worker runs drained"
+    key = drain.trigger_unit or (blocking[0].story_key if blocking else "")
+    return f"{lead}{body}; {tail}", PAUSE_WORKER_DRAIN, key

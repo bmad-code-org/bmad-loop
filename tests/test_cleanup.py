@@ -304,6 +304,25 @@ def test_reconcile_stale_worktrees_spares_a_held_worker(project):
     assert [p.name for p in handled] == ["u"] and fault is None
 
 
+def test_finished_parents_candidate_worktree_is_reclaimed(project):
+    """A finished coordinator's integration candidate (`<run>/candidates/<key>`,
+    a git worktree like a unit mount) is torn down by the stale-worktree
+    reconcile, and "candidates" is heavy scaffolding the trim reclaims."""
+    repo = project.project
+    coord = _state_run(repo, _COORD, source="tickets", finished=True)
+    cand = coord / "candidates" / "1.1"
+    cand.parent.mkdir(parents=True)
+    verify.worktree_add(repo, cand, "cb", "main")
+    assert verify.worktree_is_registered(repo, cand), "premise: a registered candidate"
+
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+
+    assert not cand.exists()
+    assert not verify.worktree_is_registered(repo, cand)
+    assert [p.name for p in handled] == ["1.1"] and fault is None
+    assert "candidates" in runs._HEAVY_RUN_ENTRIES
+
+
 # ------------------------------------------------------------- retention
 
 
@@ -1543,3 +1562,27 @@ def test_cmd_clean_text_reports_a_held_run_inside_retention_as_untouched(
     line = next(ln for ln in err.splitlines() if ln.startswith(f"run {engine.run_dir.name}:"))
     assert "DW-1" in line and line.endswith("— left untouched")
     assert wt.is_dir() and heavy.is_dir()
+
+
+def test_clean_reports_and_keeps_a_held_worker_run(project, capsys):
+    """`clean` leaves a finished worker run whose coordinator is unfinished
+    whole — its BUILT worktree is what the coordinator integrates from — and
+    says why on stderr rather than keeping it silently.
+
+    Ablation (performed): drop the `elif runs.worker_held(run_dir):` arm in
+    `cmd_clean` -> the run still fell to `protected` via `reclaimable`, but the
+    "held by coordinator run" line was never printed and this FAILED."""
+    install_bmad_config(project)
+    repo = project.project
+    _state_run(repo, _COORD, source="tickets")
+    worker = _state_run(repo, _WORKER, finished=True, worker_of=_COORD)
+    wt = worker / "worktrees" / "u"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "wb", "main")
+
+    rc = cli.cmd_clean(_clean_args(repo))
+
+    assert rc == 0
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert worker.is_dir()
+    assert f"held by coordinator run {_COORD}" in capsys.readouterr().err

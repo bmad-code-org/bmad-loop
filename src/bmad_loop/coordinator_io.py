@@ -15,6 +15,15 @@ its worktree is ``git worktree move``d under the coordinator's run dir and its
 task is copied, re-homed, into the coordinator's state, where the integration
 lane lands it in dispatch order. The worker's ``state.json`` is never written;
 its journal gets one ``worker-handoff`` pointer.
+
+:func:`stop_worker_runs` is the hard-stop fan-out: a coordinator's own hard
+stop (`TicketsEngine._fan_out_hard_stop`, ahead of its session teardown) and
+``bmad-loop stop`` of a coordinator (for the live workers of a parent that is
+already dead) both stop each worker run through ``runs.stop_run``. A graceful
+stop never reaches a worker: the coordinator drains instead. Cleanup needs no
+code here: a worker run is spared by ``runs.worker_held`` while its coordinator
+is unfinished, and the coordinator's ``candidates/`` and adopted ``worktrees/``
+lie under its own run dir, which ``runs.reconcile_orphan_worktrees`` covers.
 """
 
 from __future__ import annotations
@@ -23,6 +32,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Protocol
@@ -136,6 +146,38 @@ class ProcessWorkerSpawner:
 
     def stop(self, run_dir: Path) -> str:
         return "stopped" if runs.stop_run(run_dir) else "already-finished"
+
+
+def stop_worker_runs(
+    project: Path,
+    state: RunState,
+    *,
+    spawner: WorkerSpawner,
+    keys: Iterable[str] | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """Stop the worker runs of the coordinator ``state`` named by ``keys``
+    (default: every running record) through ``spawner.stop``, one at a time, so
+    one that cannot be stopped never spares the rest. A stopped worker's record
+    is marked ``stopped`` in ``state`` (saving it is the caller's call); a failed stop leaves
+    it as it was. Returns ``(story_key, run_id, outcome, error)`` per worker:
+    ``outcome`` is the spawner's token (``stopped`` | ``already-finished``) or
+    ``error``, with the error text in ``error``."""
+    from .process_host import ProcessHostError
+
+    out: list[tuple[str, str, str, str | None]] = []
+    for key in list(keys) if keys is not None else state.in_flight_keys():
+        record = state.workers.get(key)
+        if record is None:
+            continue
+        run_id = str(record.get("run_id", ""))
+        try:
+            outcome = spawner.stop(runs.run_dir_for(project, run_id))
+        except (runs.StopRunError, ProcessHostError, OSError) as e:
+            out.append((key, run_id, "error", str(e)))
+            continue
+        state.workers[key] = {**record, "state": "stopped"}
+        out.append((key, run_id, outcome, None))
+    return out
 
 
 def worker_log_path(parent_run_dir: Path, story_key: str) -> Path:

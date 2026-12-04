@@ -1614,6 +1614,13 @@ def _workers_from(raw: object) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _draining_from(raw: object) -> dict[str, Any] | None:
+    """Rehydrate `RunState.draining`: a mapping, else None (legacy or malformed)."""
+    if not isinstance(raw, dict):
+        return None
+    return {str(k): v for k, v in cast(dict[object, Any], raw).items()}
+
+
 def _optional_str(raw: object) -> str | None:
     """Rehydrate a present-only `RunState` worker pin string: absent or empty
     is None (an ordinary run); anything else is its text."""
@@ -2010,6 +2017,11 @@ class RunState:
     # dispatch_base, state, detail). Empty on every other run; legacy state
     # reads back empty.
     workers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Parallel fan-out only: the coordinator's drain in progress
+    # (`coordinator.Drain.to_dict`: reason, trigger_unit, stage, pause_reason,
+    # reset_at, limit_class), None when not draining. Persisted so a crashed
+    # coordinator does not forget it; cleared by the next resume.
+    draining: dict[str, Any] | None = None
     tasks: dict[str, StoryTask] = field(default_factory=dict)
 
     @property
@@ -2196,6 +2208,7 @@ class RunState:
             "integration_queue": list(self.integration_queue),
             "integration_cursor": int(self.integration_cursor),
             "workers": {k: dict(v) for k, v in self.workers.items()},
+            "draining": dict(self.draining) if self.draining is not None else None,
             "tasks": {k: t.to_dict(self.mount_project(t)) for k, t in self.tasks.items()},
         }
 
@@ -2258,6 +2271,7 @@ class RunState:
             integration_queue=[str(k) for k in d.get("integration_queue", [])],
             integration_cursor=_integration_cursor_from(d.get("integration_cursor", 0)),
             workers=_workers_from(d.get("workers")),
+            draining=_draining_from(d.get("draining")),
             tasks={k: StoryTask.from_dict(t) for k, t in d.get("tasks", {}).items()},
         )
 
