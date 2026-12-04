@@ -331,7 +331,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - A ticket is admitted only once its `after` prerequisites have landed on the target; a ticket of another epic waits until nothing is pending integration.
   - Tickets are admitted in build order; a hitl, refine or plan-checkpoint ticket stops new admissions while running tickets finish, then pauses the run as a serial run would.
   - Landing follows dispatch order, never completion order: a finished ticket waits behind an earlier one still building.
-  - Each unit is composed on the current target in a separate candidate worktree, and `[verify]` reruns there only when the target moved (`[scm] verify_candidate`).
+  - Each unit is composed on the current target in a separate candidate worktree; by default `[verify]` reruns there only when the target moved since the unit was cut or the candidate's tree differs from the unit's commit (`[scm] verify_candidate`, also `always` or `never`).
   - The target advances by fast-forward only, under a lock every bmad-loop run of the repository shares (`[scm] integration_lock_timeout_min`).
   - A conflict or a failing composed `[verify]` keeps the branch and the candidate and escalates.
   - A worker pause, a usage limit, a policy change or a graceful stop drains: nothing new is admitted, running tickets finish, then the run pauses (`worker-drain`) or stops. A hard stop stops every worker run.
