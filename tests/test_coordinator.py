@@ -14,11 +14,15 @@ from bmad_loop.coordinator import (
     WORKER_STATES,
     Drain,
     WorkerRecord,
+    coordination_config_ok,
     drain_pause,
     free_slot,
     merge_drain,
     pending_integration_keys,
     settle_after_lane,
+    stranded_parallel_reason,
+    unsettled_parallel_state,
+    unsettled_parallel_units,
     worker_state_from_observation,
 )
 from bmad_loop.escalation import USAGE_LIMIT_REASON_PREFIX
@@ -304,3 +308,60 @@ def test_drain_pause_policy_drift_leads_with_its_cause():
     assert reason.startswith("policy changed; ")
     assert "restore them, then bmad-loop resume P" in reason
     assert (stage, key) == (model.PAUSE_WORKER_DRAIN, "")
+
+
+# ------------------------------------------------ leftover parallel state
+
+
+def _persisted(**states: str) -> dict[str, dict]:
+    return {k: _rec(k, seq=i + 1, state=st).to_dict() for i, (k, st) in enumerate(states.items())}
+
+
+@pytest.mark.parametrize(
+    ("workers", "queue", "units"),
+    [
+        # never dispatched a worker: a sequential run's own queue is not parallel state
+        ({}, [], []),
+        ({}, ["1.1"], []),
+        # every worker landed, the lane empty: nothing left to coordinate
+        (_persisted(**{"1.1": "integrated", "1.2": "integrated"}), [], []),
+        # queued units first (dispatch order), then other unsettled records by key
+        (_persisted(**{"1.1": "running", "1.2": "built"}), ["1.1", "1.2"], ["1.1", "1.2"]),
+        (
+            _persisted(**{"1.3": "paused", "1.1": "integrated", "1.2": "built"}),
+            ["1.2"],
+            ["1.2", "1.3"],
+        ),
+        (_persisted(**{"1.2": "stopped", "1.1": "dead"}), [], ["1.1", "1.2"]),
+        # a queued key with every record integrated still needs the lane
+        (_persisted(**{"1.1": "integrated"}), ["1.1"], ["1.1"]),
+    ],
+)
+def test_unsettled_parallel_units(workers, queue, units):
+    assert unsettled_parallel_units(workers, queue) == units
+    assert unsettled_parallel_state(workers, queue) is bool(units)
+
+
+@pytest.mark.parametrize(
+    ("isolation", "branch_per", "merge_strategy", "ok"),
+    [
+        ("worktree", "story", "merge", True),
+        ("worktree", "story", "squash", True),
+        ("worktree", "story", "ff", False),
+        ("worktree", "run", "merge", False),
+        ("none", "story", "merge", False),
+    ],
+)
+def test_coordination_config_ok(isolation, branch_per, merge_strategy, ok):
+    assert (
+        coordination_config_ok(
+            isolation=isolation, branch_per=branch_per, merge_strategy=merge_strategy
+        )
+        is ok
+    )
+
+
+def test_stranded_parallel_reason_names_the_units_and_the_settings_to_restore():
+    reason = stranded_parallel_reason("r1", ["1.2", "1.3"])
+    assert reason.startswith("run r1: its parallel units 1.2, 1.3 are not landed yet")
+    assert 'isolation = "worktree"' in reason and 'branch_per = "story"' in reason
