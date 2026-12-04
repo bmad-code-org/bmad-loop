@@ -90,6 +90,7 @@ from .install import (
 from .model import Phase
 from .mountpaths import rebased_project
 from .platform_util import atomic_write_text, filesystem_type, root_identity_record
+from .statemachine import advance
 from .workspace import (
     UnitWorkspace,
     Workspace,
@@ -2661,11 +2662,18 @@ class WorktreeFlow:
             located=ends.relative is not None,
         )
 
-    def run_isolated(self, task: StoryTask, drive: Callable[[StoryTask], None]) -> None:
-        """Run one unit's `drive` body in a fresh per-unit worktree, then merge
-        it back into the target branch. `drive` either returns (DONE/DEFERRED →
-        integrate) or raises RunPaused (spec-approval gate / escalation → leave
-        the worktree mounted for resume/inspection, integration skipped)."""
+    def run_isolated(
+        self, task: StoryTask, drive: Callable[[StoryTask], None]
+    ) -> UnitWorkspace | None:
+        """The drive half of an isolated unit: run its `drive` body in a fresh
+        per-unit worktree and return the still-mounted workspace. `drive` either
+        returns, leaving the unit BUILT (committed in its worktree, awaiting
+        integration) or DEFERRED, or raises RunPaused (spec-approval gate /
+        escalation → the worktree stays mounted for resume/inspection). Nothing
+        is merged or torn down here: `Engine._land_driven_unit` integrates the
+        returned unit (merge-back for BUILT, teardown for DEFERRED). Returns None
+        when the worktree could not be opened: the unit is already DEFERRED and
+        persisted, with nothing mounted to integrate."""
         # A sprint run can accept an absolute spec in the main checkout before
         # isolation is enabled. Convert only that canonical project-local accepted
         # artifact to the portable spelling the new mount can own. This must happen
@@ -2726,7 +2734,7 @@ class WorktreeFlow:
             gates.notify(
                 self.policy, self.run_dir, f"worktree open failed: {task.story_key}", str(e)
             )
-            return
+            return None
         task.worktree_path = str(unit.path)
         # Stamped once: a restart re-cut keeps the first dispatch's base.
         if task.dispatch_base is None and unit.dispatch_base:
@@ -3088,9 +3096,9 @@ class WorktreeFlow:
             self._emit("pre_worktree_teardown", task)
             self._emit("post_worktree_teardown", task)
             self._workspace_set(prev)
-        # reached only on a normal return (DONE or DEFERRED); a RunPaused from the
+        # reached only on a normal return (BUILT or DEFERRED); a RunPaused from the
         # spec gate or an escalation propagates past here, leaving the worktree up.
-        self.integrate_unit(task, unit)
+        return unit
 
     def _exclude_degraded(self, story_key: str, msg: str) -> None:
         """The git-add shield was owed for this unit's worktree and did not happen.
@@ -3125,7 +3133,10 @@ class WorktreeFlow:
         # commit on a torn-down unit branch would lose finished work over an
         # obligation that lives outside the repo entirely. The human's remaining
         # actions are recorded in the registry, not in this worktree.
-        if task.phase in (Phase.DONE, Phase.AWAITING_OPERATOR):
+        # BUILT is the live arm: the unit committed in its worktree and lands here.
+        # DONE / AWAITING_OPERATOR stay for state persisted before BUILT existed,
+        # when the landing phase was saved ahead of the merge.
+        if task.phase in (Phase.BUILT, Phase.DONE, Phase.AWAITING_OPERATOR):
             # Merge the unit branch into the target branch locally. We open PRs
             # ourselves by hand once the branch has landed; the orchestrator only
             # commits the worktree onto the selected target. The whole landing —
@@ -3134,15 +3145,21 @@ class WorktreeFlow:
             # into.
             with self.integration_guard(task):
                 self.merge_local(task, unit)
+                # The code is on the target: the unit reaches its landing phase,
+                # persisted by the post-carry save below.
+                if task.phase is Phase.BUILT:
+                    advance(task, task.landing_phase)
                 # Engine-authored ledger writes normally ride the unit commit, but a
                 # gitignored ledger is omitted by finalize_commit's `git add -A` and
                 # would otherwise disappear with successful teardown. Carry only after
                 # merge: a tracked ledger reaches the target through the merge first,
                 # where Engine's all-status provenance scan can deduplicate it.
                 self._carry_isolated_ledger_writes(task)
-                # Phase is already terminal and persisted before integration, so make
-                # the carry completion durable here. Engine replays an unlatched carry
-                # after a crash in the merge-to-carry window.
+                # The phase was persisted BUILT before integration and became the
+                # landing phase just above, so make it and the carry completion
+                # durable here. A host loss between the merge and this save leaves
+                # BUILT with a `unit-merged` row, and a crash after it an unlatched
+                # carry: Engine's resume replay completes either.
                 task.isolated_ledger_carried = True
                 self._save()
                 # The unit's code is on the target now: make the writes the engine
@@ -5837,13 +5854,14 @@ class WorktreeFlow:
 
         An in-flight unit's code has not landed, so ``reopen_unlanded_close`` undoes
         the writes that assumed it would (a sweep bundle's close in a shared-store
-        ledger, DW-569) before the phase is set. A task already terminal is left
-        alone: the resume replay reaches :meth:`reopen_unit` for a DONE unit whose
-        merge may already have landed, so its landing is unknown here.
+        ledger, DW-569) before the phase is set. A task already settled (terminal,
+        or BUILT) is left alone: the resume replay reaches :meth:`reopen_unit` for
+        a BUILT or DONE unit whose merge may already have landed, so its landing is
+        unknown here.
         :meth:`keep_branch_and_escalate`, which knows its DONE unit did not land,
         makes that call itself.
         """
-        if not task.terminal:
+        if not task.settled:
             self._reopen_unlanded_close(task)
         task.phase = Phase.ESCALATED
         task.adopt_pending = False  # an escalation spends any adoption (DW-386)

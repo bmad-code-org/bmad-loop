@@ -357,6 +357,115 @@ def test_worktree_happy_path_merges_to_target(project):
     assert "worktree-teardown-degraded" not in kinds
 
 
+def test_isolated_two_story_run_journal_order_is_unchanged(project):
+    """The max_parallel=1 regression-equivalence proof for the build/integrate
+    split: a clean story then a parking story, run isolated, journal exactly the
+    rows they journalled before the split, in the same order. The literal list
+    was captured on the pre-split engine; the split adds no live-path row."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev", "1-2-b": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [
+            wt_dev_effect(project, "1-1-a"),
+            wt_review_effect(project, "1-1-a", clean=True),
+            wt_dev_effect(
+                project,
+                "1-2-b",
+                final_status="awaiting-operator",
+                operator_actions=["publish the DNS record"],
+                followup_review=False,
+            ),
+        ],
+    )
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed
+    assert engine.state.tasks["1-1-a"].phase == Phase.DONE
+    assert engine.state.tasks["1-2-b"].phase == Phase.AWAITING_OPERATOR
+    assert journal_kinds(engine) == [
+        "target-branch",
+        "story-start",
+        "worktree-opened",
+        "session-start",
+        "session-end",
+        "dev-decision",
+        "session-start",
+        "session-end",
+        "review-result",
+        "story-done",
+        "candidate-composed",
+        "candidate-verify",
+        "unit-merge-started",
+        "candidate-advanced",
+        "unit-merged",
+        "board-advance-carried",
+        "story-start",
+        "worktree-opened",
+        "session-start",
+        "session-end",
+        "spec-reconcile-skipped-status",
+        "dev-decision",
+        "review-skipped-awaiting-operator",
+        "story-awaiting-operator",
+        "candidate-composed",
+        "candidate-verify",
+        "unit-merge-started",
+        "candidate-advanced",
+        "unit-merged",
+        "board-advance-carried",
+        "retro-run-end-skipped",
+        "run-complete",
+    ]
+    # dispatch order is stamped once per story, and the lane drained in it
+    assert engine.state.tasks["1-1-a"].dispatch_seq == 1
+    assert engine.state.tasks["1-2-b"].dispatch_seq == 2
+    assert engine.state.integration_queue == []
+    assert engine.state.integration_cursor == 2
+
+
+class _LandingPhaseCaptureBus:
+    """Hook-bus double recording, at each stage around a unit's commit and
+    integration, the phase the plugin context reports beside the task's own."""
+
+    STAGES = ("post_commit", "pre_worktree_teardown", "pre_integrate")
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.seen: list[tuple[str, str, Phase]] = []
+
+    def active(self, stage):
+        return stage in self.STAGES
+
+    def emit(self, stage, ctx):
+        task = self.engine.state.tasks[ctx.story_key]
+        self.seen.append((stage, ctx.phase, task.phase))
+        return ctx
+
+
+def test_plugins_see_the_landing_phase_while_built(project):
+    """BUILT is orchestrator-internal: from post_commit through pre_integrate a
+    plugin reads the phase it read before the build/integrate split (`done`),
+    while the task itself waits BUILT for integration.
+
+    Ablation: report `str(task.phase)` in `Engine._make_context` and the context
+    carries `built` — this FAILS."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+    )
+    capture = _LandingPhaseCaptureBus(engine)
+    engine._bus = capture
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused
+    assert capture.seen == [
+        ("post_commit", "done", Phase.BUILT),
+        ("pre_worktree_teardown", "done", Phase.BUILT),
+        ("pre_integrate", "done", Phase.BUILT),
+    ]
+
+
 class _PreCommitCaptureBus:
     """Hook-bus double recording the real `pre_commit` context the engine builds,
     plus the context the same engine builds for the task as a resume reads it back
@@ -5006,7 +5115,7 @@ def test_host_loss_after_merge_before_evidence_replays_gitignored_harvest(
 
     crashed = load_state(engine.run_dir).tasks["1-1-a"]
     landed_head = rev_parse_head(project.project)
-    assert crashed.phase == Phase.DONE and not crashed.isolated_ledger_carried
+    assert crashed.phase == Phase.BUILT and not crashed.isolated_ledger_carried
     assert crashed.dw_ids == [] and crashed.integration_attempt is None
     assert "change for 1-1-a" in (project.project / "src.txt").read_text()
     assert Path(crashed.worktree_path).is_dir()
@@ -5105,7 +5214,7 @@ def test_host_loss_before_candidate_advance_recomposes_with_the_durable_strategy
         engine.run()
 
     crashed = load_state(engine.run_dir).tasks["1-1-a"]
-    assert crashed.phase == Phase.DONE and crashed.integration_candidate is not None
+    assert crashed.phase == Phase.BUILT and crashed.integration_candidate is not None
     assert rev_parse_head(project.project) == pre_run_head  # nothing landed
     assert "unit-merge-started" in journal_kinds(engine)
     assert "candidate-advanced" not in journal_kinds(engine)
@@ -5459,7 +5568,7 @@ def test_integration_waits_for_another_runs_lock_then_pauses_and_resume_merges(
     reason = engine.state.paused_reason or ""
     assert "another run is integrating" in reason
     assert "conflict" not in reason.lower()
-    assert task.phase == Phase.DONE
+    assert task.phase == Phase.BUILT
     assert task.worktree_path and Path(task.worktree_path).is_dir()
     assert "unit-merged" not in journal_kinds(engine)
     (wait,) = _rows(engine, "integration-lock-wait")
@@ -5506,7 +5615,7 @@ def test_merge_pauses_on_a_foreign_merge_and_leaves_it_intact(project, tmp_path)
     (row,) = _rows(engine, "merge-target-mid-merge")
     assert row["story_key"] == "1-1-a" and row["branch"] == task.branch
     assert git(project.project, "rev-parse", "MERGE_HEAD") == side_sha
-    assert task.phase == Phase.DONE
+    assert task.phase == Phase.BUILT
     assert "unit-merged" not in journal_kinds(engine)
     assert "did not start" in (engine.state.paused_reason or "")
 
@@ -10512,12 +10621,12 @@ def test_board_advance_carried_twice_by_a_crash_before_its_latch_is_a_no_op(proj
         ("awaiting-operator", Phase.AWAITING_OPERATOR, ["publish the DNS record"]),
     ],
 )
-def test_unmerged_terminal_unit_is_re_merged_once_on_resume(project, final_status, phase, actions):
-    """DW-385: a unit saved DONE before its merge started is merged on resume.
+def test_unmerged_built_unit_is_re_merged_once_on_resume(project, final_status, phase, actions):
+    """DW-385: a unit saved BUILT before its merge started is merged on resume.
 
-    `_finalize_commit_phase` persists DONE, then `integrate_unit` merges. A host
-    lost between the two leaves a finished commit on the still-mounted unit branch
-    and no `unit-merge-started` row. The replay used to skip it (only a bundle
+    `_finalize_commit_phase` persists BUILT, then `integrate_unit` merges and moves
+    it to its landing phase. A host lost between the two leaves a finished commit
+    on the still-mounted unit branch and no `unit-merge-started` row. The replay used to skip it (only a bundle
     integrated there), and the resumed run's GC then force-discarded the worktree
     AND the branch, stranding the work. The resume now runs the first-integration
     merge from `commit_sha`, then the board carry.
@@ -10547,7 +10656,8 @@ def test_unmerged_terminal_unit_is_re_merged_once_on_resume(project, final_statu
 
     assert engine.run().crashed
     crashed = load_state(engine.run_dir).tasks["1-1-a"]
-    assert crashed.phase == phase and not crashed.isolated_ledger_carried
+    assert crashed.phase == Phase.BUILT and crashed.landing_phase == phase
+    assert not crashed.isolated_ledger_carried
     assert crashed.commit_sha and crashed.board_advance_intended == final_status
     assert Path(crashed.worktree_path).is_dir()
     kinds = journal_kinds(engine)
@@ -10581,7 +10691,7 @@ def test_unmerged_terminal_unit_is_re_merged_once_on_resume(project, final_statu
 def test_unmerged_terminal_unit_with_a_removed_worktree_escalates_on_resume(project):
     """DW-385's re-merge needs the unit mounted: `merge_local` checks the unit HEAD
     still equals `commit_sha` before merging it. A worktree removed by hand in the
-    DONE-before-merge window cannot be checked, so the resume escalates naming it —
+    BUILT-before-merge window cannot be checked, so the resume escalates naming it —
     never merges unverified bytes, never carries onto a target the unit did not
     reach, and leaves the branch holding the commit for the operator.
     """
@@ -13218,7 +13328,7 @@ def test_replay_run_pauses_while_the_main_checkout_is_off_its_target(
     replay = load_state(replay_dir)
     a = replay.tasks["1-1-a"]
     assert not replay.finished and replay.paused_stage == PAUSE_ESCALATION
-    assert a.phase == Phase.DONE and Path(a.worktree_path).is_dir()
+    assert a.phase == Phase.BUILT and Path(a.worktree_path).is_dir()
     assert "change for 1-1-a" not in (project.project / "src.txt").read_text()
     rows = Journal(replay_dir).entries()
     assert "unit-merged" not in [e["kind"] for e in rows]

@@ -50,9 +50,18 @@ TRANSITIONS: dict[Phase, frozenset[Phase]] = {
     ),
     # AWAITING_OPERATOR: a story owing human-only external actions parks on the
     # NORMAL commit path — the work commits, then the final phase is chosen by
-    # whether the task carries operator_actions. Reachable only from COMMITTING
-    # precisely so a park can never skip the gates/commit a DONE story clears.
-    Phase.COMMITTING: frozenset({Phase.DONE, Phase.ESCALATED, Phase.AWAITING_OPERATOR}),
+    # whether the task carries operator_actions (`StoryTask.landing_phase`).
+    # Reachable from COMMITTING (in place) or BUILT (isolated, after
+    # integration), and BUILT is reachable only from COMMITTING, so a park can
+    # never skip the gates/commit a DONE story clears.
+    Phase.COMMITTING: frozenset(
+        {Phase.DONE, Phase.ESCALATED, Phase.AWAITING_OPERATOR, Phase.BUILT}
+    ),
+    # BUILT: an isolated unit committed in its worktree; the integration lane
+    # merges it onto the target and moves it to its landing phase. ESCALATED is
+    # listed for completeness: a failed merge-back escalates it directly
+    # (`WorktreeFlow.keep_branch_and_escalate`).
+    Phase.BUILT: frozenset({Phase.DONE, Phase.AWAITING_OPERATOR, Phase.ESCALATED}),
     Phase.TRIAGE_RUNNING: frozenset({Phase.TRIAGE_VERIFY}),
     # TRIAGE_RUNNING: invalid triage output retries with feedback, like DEV_VERIFY
     Phase.TRIAGE_VERIFY: frozenset(

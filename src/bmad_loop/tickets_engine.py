@@ -1186,7 +1186,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                     )
                     setattr(task, name, str(live))
         for task in self.state.tasks.values():
-            if not task.terminal:
+            if not task.settled:
                 self._gate_stale_binding(task)
         super()._finish_inflight()
 
