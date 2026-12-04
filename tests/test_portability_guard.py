@@ -356,6 +356,11 @@ REFUSAL_HELPER_DEFS = {
     # test_run_refuses_an_enabled_ungranted_project_plugin and
     # test_resume_refuses_a_mismatched_plugin_before_any_side_effect
     ("cli.py", "_reject_plugin_trust"),
+    # #229: resume/resolve of a non-tickets or chained run under max_parallel > 1;
+    # test_cli.py test_resume_refuses_a_non_tickets_run_under_max_parallel,
+    # test_resolve_config_refusal_refuses_a_non_tickets_run_under_max_parallel and
+    # test_reject_parallel_source_refuses_a_chained_child_run_only
+    ("cli.py", "_reject_parallel_source"),
     ("cli.py", "_reject_under_floor_git"),
     ("engine.py", "_refuse_gated_story"),
     # #770: a prompt skill that a pre_session hook's env hid from the CLI or swapped
