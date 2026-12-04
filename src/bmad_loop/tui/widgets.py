@@ -164,6 +164,64 @@ def _format_reset(value: str) -> str:
     return at.astimezone().strftime("%a %H:%M")
 
 
+def _append_live_agent(text: Text, agent: data.ActiveAgent, prefix: str) -> None:
+    """One live agent's line: ``prefix`` (dim), then its name, model and stage
+    role, then the parked / quota-wait / idle notice that outranks the others."""
+    text.append(prefix, style="dim")
+    text.append(agent.name, style="bold cyan")
+    # The CLI-reported model (#859) when the hook sent one, else the
+    # configured one (omitted when "", the CLI default).
+    shown_model = agent.reported_model if agent.reported_model is not None else agent.model
+    if shown_model:
+        text.append(f" · {shown_model}", style="cyan")
+    if agent.role:
+        text.append(f" · {agent.role}", style="dim")
+    if agent.parked_since is not None:
+        # The CLI is parked on a permission prompt (#855): nothing moves
+        # until someone answers it or the CLI's own countdown denies it,
+        # so this outranks the quota and idle notices. The countdown is
+        # the CLI's parsed deadline; one already past is clamped to
+        # `auto-deny due` (the deny lands on the CLI's next repaint), and
+        # a prompt whose countdown was never parsed says so rather than
+        # implying it waits forever.
+        text.append(
+            " · parked on permission prompt" f" {_format_age(time.time() - agent.parked_since)}",
+            style="yellow",
+        )
+        if agent.parked_auto_deny_at is None:
+            text.append(" · auto-deny time unknown", style="yellow")
+        else:
+            remaining = agent.parked_auto_deny_at - time.time()
+            if remaining <= 0:
+                text.append(" · auto-deny due", style="yellow")
+            else:
+                text.append(f" · auto-denies in {format_clock(remaining)}", style="yellow")
+    elif agent.quota_wait_since is not None:
+        # A usage-limit quota wait is open (DW-396): the CLI is waiting
+        # out a usage-window reset it continues from by itself, with the
+        # session timeout frozen. Its transcript sits still by design, so
+        # this replaces the idle notice — the session is neither idle
+        # nor stuck. `· resets <time>` names the parsed reset (#610).
+        text.append(
+            f" · quota wait {_format_age(time.time() - agent.quota_wait_since)}",
+            style="yellow",
+        )
+        if agent.quota_resets_at:
+            text.append(f" · resets {_format_reset(agent.quota_resets_at)}", style="yellow")
+    elif agent.idle_since is not None:
+        # The transcript has sat still past the stall grace (#680): the
+        # pane may still be repainting a spinner, so this is the one
+        # surface that separates a session working from one parked in a
+        # tool call. Yellow, not red — it is a notice, not a verdict, and
+        # nothing bounds the stretch. `· in <tool>` names the unanswered
+        # tool call the silence is waiting on (a running tool and a hung
+        # one look alike, so it says which to suspect); `none` — the turn
+        # is over — adds nothing, and `unknown` means the read failed.
+        text.append(f" · idle {_format_age(time.time() - agent.idle_since)}", style="yellow")
+        if agent.idle_tool and agent.idle_tool != "none":
+            text.append(f" · in {agent.idle_tool}", style="yellow")
+
+
 class RunHeader(Static):
     """One-glance summary of the selected run, or the empty-state hint."""
 
@@ -199,8 +257,11 @@ class RunHeader(Static):
         agent: data.ActiveAgent | data.UnreadableAgent | None = None,
         state_fault: str | None = None,
         read_faults: tuple[str, ...] = (),
+        agents: tuple[data.ActiveAgent | data.UnreadableAgent, ...] = (),
     ) -> None:
-        """``state_fault`` (DW-472) marks the state shown as the last good read of a
+        """``agents`` (#229) lists every live agent when a parallel run has more
+        than one, which then replaces the single ``agent`` line.
+        ``state_fault`` (DW-472) marks the state shown as the last good read of a
         state.json that no longer parses; ``read_faults`` (DW-475) are the other
         run-dir files the poll could not read this tick, each already a sentence."""
         text = Text()
@@ -249,7 +310,18 @@ class RunHeader(Static):
         text.append(f"  {weighted:,} tokens ({raw:,} raw)", style="dim")
 
         # The agent line: who is driving (or, when idle, who is configured to).
-        if isinstance(agent, data.UnreadableAgent):
+        if len(agents) > 1:
+            # A parallel coordinator (#229): one line per live agent, its own and
+            # each in-flight worker run's, keyed by the story it drives.
+            text.append(f"\nagents {len(agents)} live", style="dim")
+            for each in agents:
+                if isinstance(each, data.UnreadableAgent):
+                    text.append(
+                        f"\n  agent unreadable — {each.error} (run {each.run_id})", style="yellow"
+                    )
+                else:
+                    _append_live_agent(text, each, f"\n  {each.story_key}: ")
+        elif isinstance(agent, data.UnreadableAgent):
             # A session is open but its identity could not be derived (DW-474): say
             # so, rather than fall through to the configured-agents line, which is
             # what "no session open" looks like.
@@ -257,62 +329,7 @@ class RunHeader(Static):
             text.append(f" — {agent.error}", style="dim")
         elif agent is not None:
             # A session is open: show the live agent, its model and stage role.
-            text.append("\nagent ", style="dim")
-            text.append(agent.name, style="bold cyan")
-            # The CLI-reported model (#859) when the hook sent one, else the
-            # configured one (omitted when "", the CLI default).
-            shown_model = agent.reported_model if agent.reported_model is not None else agent.model
-            if shown_model:
-                text.append(f" · {shown_model}", style="cyan")
-            if agent.role:
-                text.append(f" · {agent.role}", style="dim")
-            if agent.parked_since is not None:
-                # The CLI is parked on a permission prompt (#855): nothing moves
-                # until someone answers it or the CLI's own countdown denies it,
-                # so this outranks the quota and idle notices. The countdown is
-                # the CLI's parsed deadline; one already past is clamped to
-                # `auto-deny due` (the deny lands on the CLI's next repaint), and
-                # a prompt whose countdown was never parsed says so rather than
-                # implying it waits forever.
-                text.append(
-                    " · parked on permission prompt"
-                    f" {_format_age(time.time() - agent.parked_since)}",
-                    style="yellow",
-                )
-                if agent.parked_auto_deny_at is None:
-                    text.append(" · auto-deny time unknown", style="yellow")
-                else:
-                    remaining = agent.parked_auto_deny_at - time.time()
-                    if remaining <= 0:
-                        text.append(" · auto-deny due", style="yellow")
-                    else:
-                        text.append(f" · auto-denies in {format_clock(remaining)}", style="yellow")
-            elif agent.quota_wait_since is not None:
-                # A usage-limit quota wait is open (DW-396): the CLI is waiting
-                # out a usage-window reset it continues from by itself, with the
-                # session timeout frozen. Its transcript sits still by design, so
-                # this replaces the idle notice — the session is neither idle
-                # nor stuck. `· resets <time>` names the parsed reset (#610).
-                text.append(
-                    f" · quota wait {_format_age(time.time() - agent.quota_wait_since)}",
-                    style="yellow",
-                )
-                if agent.quota_resets_at:
-                    text.append(f" · resets {_format_reset(agent.quota_resets_at)}", style="yellow")
-            elif agent.idle_since is not None:
-                # The transcript has sat still past the stall grace (#680): the
-                # pane may still be repainting a spinner, so this is the one
-                # surface that separates a session working from one parked in a
-                # tool call. Yellow, not red — it is a notice, not a verdict, and
-                # nothing bounds the stretch. `· in <tool>` names the unanswered
-                # tool call the silence is waiting on (a running tool and a hung
-                # one look alike, so it says which to suspect); `none` — the turn
-                # is over — adds nothing, and `unknown` means the read failed.
-                text.append(
-                    f" · idle {_format_age(time.time() - agent.idle_since)}", style="yellow"
-                )
-                if agent.idle_tool and agent.idle_tool != "none":
-                    text.append(f" · in {agent.idle_tool}", style="yellow")
+            _append_live_agent(text, agent, "\nagent ")
         else:
             # No session open: show the configured adapters from the run's policy
             # snapshot. Skip the line entirely when the snapshot can't be rebuilt

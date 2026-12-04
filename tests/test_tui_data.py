@@ -954,6 +954,145 @@ def test_active_agent_labeled_session_peels_story_key():
     assert (agent.name, agent.model) == ("codex", "gpt-5")
 
 
+_PARENT_RID = "20260101-000000-aaaa"
+_WORKER_A = "20260101-000001-c1c1"
+_WORKER_B = "20260101-000002-c2c2"
+
+
+def _start(task_id, story_key, adapter):
+    return {
+        "kind": "session-start",
+        "task_id": task_id,
+        "role": "dev",
+        "adapter": adapter,
+        "model": "",
+        "story_key": story_key,
+    }
+
+
+def _worker_poll(run_id, story_key, entries, *, slot, status=data.RUNNING):
+    return data.WorkerPoll(
+        story_key=story_key,
+        slot=slot,
+        run_id=run_id,
+        run_dir=Path(run_id),
+        status=status,
+        state=None,
+        entries=entries,
+    )
+
+
+def test_active_agents_lists_parent_then_workers_by_slot():
+    parent = [_start("1-0-root-dev-1", "1-0-root", "claude")]
+    polls = [
+        _worker_poll(
+            _WORKER_A, "1-1-alpha", [_start("1-1-alpha-dev-1", "1-1-alpha", "codex")], slot=1
+        ),
+        _worker_poll(
+            _WORKER_B, "1-2-beta", [_start("1-2-beta-dev-1", "1-2-beta", "gemini")], slot=2
+        ),
+    ]
+    agents = data.active_agents(_PARENT_RID, parent, None, True, polls)
+    assert [(a.run_id, a.story_key, a.name) for a in agents] == [
+        (_PARENT_RID, "1-0-root", "claude"),
+        (_WORKER_A, "1-1-alpha", "codex"),
+        (_WORKER_B, "1-2-beta", "gemini"),
+    ]
+    # The parent counts only while its engine is live.
+    agents = data.active_agents(_PARENT_RID, parent, None, False, polls)
+    assert [a.run_id for a in agents] == [_WORKER_A, _WORKER_B]
+    # No workers: the one agent `active_agent` answers, stamped with the run.
+    assert data.active_agents(_PARENT_RID, parent, None, True, []) == (
+        dataclasses.replace(data.active_agent(parent, None), run_id=_PARENT_RID),
+    )
+
+
+def test_active_agents_skips_ended_and_dead_worker_sessions():
+    ended = [
+        _start("1-1-alpha-dev-1", "1-1-alpha", "codex"),
+        {"kind": "session-end", "task_id": "1-1-alpha-dev-1"},
+    ]
+    open_start = [_start("1-2-beta-dev-1", "1-2-beta", "gemini")]
+    polls = [
+        _worker_poll(_WORKER_A, "1-1-alpha", ended, slot=1),
+        _worker_poll(_WORKER_B, "1-2-beta", open_start, slot=2, status=data.INTERRUPTED),
+        _worker_poll("20260101-000003-c3c3", "1-3-gamma", open_start, slot=3, status=data.UNKNOWN),
+        # an unstamped start in a worker whose state (so snapshot) is unread: no
+        # identity to show, so `active_agent` answers None and it is left out
+        _worker_poll(
+            "20260101-000004-c4c4",
+            "1-4-delta",
+            [{"kind": "session-start", "task_id": "1-4-delta-dev-1", "role": "dev"}],
+            slot=4,
+        ),
+    ]
+    agents = data.active_agents(_PARENT_RID, [], None, True, polls)
+    # The ended session and the dead worker's stale start are both dropped; an
+    # UNKNOWN-liveness worker is honored, as the parent is.
+    assert [a.run_id for a in agents] == ["20260101-000003-c3c3"]
+
+
+def _save_run(root: Path, run_id: str, **kwargs) -> Path:
+    run_dir = root / RUNS_DIR / run_id
+    save_state(run_dir, RunState(run_id=run_id, project=str(root), started_at="t", **kwargs))
+    return run_dir
+
+
+def _record(run_id, *, slot, seq, state="running"):
+    return {"run_id": run_id, "slot": slot, "dispatch_seq": seq, "state": state}
+
+
+def test_worker_tails_drop_runs_that_left_flight_and_report_unreadable_state(tmp_path, monkeypatch):
+    from bmad_loop import runs as runs_mod
+
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    monkeypatch.setattr(runs_mod, "liveness", lambda run_dir: "alive")
+    a_dir = _save_run(tmp_path, _WORKER_A, worker_of=_PARENT_RID, worker_slot=2)
+    b_dir = _save_run(tmp_path, _WORKER_B, worker_of=_PARENT_RID, worker_slot=1)
+    (a_dir / "journal.jsonl").write_text(
+        json.dumps(_start("1-1-alpha-dev-1", "1-1-alpha", "codex")) + "\n", encoding="utf-8"
+    )
+    parent = RunState(
+        run_id=_PARENT_RID,
+        project=str(tmp_path),
+        started_at="t",
+        workers={
+            # dispatch order puts A first; the poll orders by slot instead
+            "1-1-alpha": _record(_WORKER_A, slot=2, seq=1),
+            "1-2-beta": _record(_WORKER_B, slot=1, seq=2),
+        },
+    )
+    tails = data.WorkerTails(500)
+    polls = tails.poll(tmp_path, parent)
+    assert [(p.run_id, p.slot, p.status) for p in polls] == [
+        (_WORKER_B, 1, data.RUNNING),
+        (_WORKER_A, 2, data.RUNNING),
+    ]
+    assert polls[1].entries == [_start("1-1-alpha-dev-1", "1-1-alpha", "codex")]
+    assert tails.faults == ()
+
+    # B's state.json goes bad: kept as state=None, its fault surfaced once confirmed.
+    (b_dir / "state.json").write_text("{not json", encoding="utf-8")
+    tails2 = data.WorkerTails(500)
+    for _ in range(2):
+        polls = tails2.poll(tmp_path, parent)
+    by_run = {p.run_id: p for p in polls}
+    assert by_run[_WORKER_B].state is None
+    assert by_run[_WORKER_B].status == data.UNKNOWN
+    assert any(_WORKER_B in f and "state.json unreadable" in f for f in tails2.faults)
+
+    # A leaves flight: its tail is dropped and it is polled no more.
+    parent.workers["1-1-alpha"]["state"] = "built"
+    polls = tails.poll(tmp_path, parent)
+    assert [p.run_id for p in polls] == [_WORKER_B]
+    assert _WORKER_A not in tails._tails
+
+    # A running record that names no valid run id is a fault, never "no worker".
+    parent.workers["1-3-gamma"] = _record("../escape", slot=3, seq=3)
+    tails.poll(tmp_path, parent)
+    assert any("1-3-gamma" in f and "no valid run id" in f for f in tails.faults)
+
+
 def _stamped_start(task_id="1-1-alpha-dev-3"):
     return {
         "kind": "session-start",
