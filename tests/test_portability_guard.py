@@ -1010,6 +1010,8 @@ JOURNAL_BENIGN_FIELDS = frozenset(
         "parked",
         "parked_evidence",
         "phase",
+        # `integration-held`: the lane head's phase value, a closed `Phase` string.
+        "head_phase",
         "pid",
         "platform",
         "plugin",
@@ -1736,6 +1738,10 @@ JOURNAL_KINDS = frozenset(
         "integration-lock-timeout",
         "integration-lock-interrupted",
         "integration-lock-holder-unwritten",
+        # engine.py `_journal_lane_hold`: built units wait behind an unfinished
+        # integration-lane head. `waiting` aliases as story keys (kind-scoped);
+        # `head`, a story key, rides the by-name `head` alias (commit namespace).
+        "integration-held",
         # DW-523. A dispatch-site `environment` pause whose resume re-probe passed
         # (`env-fault-cleared`, from `Engine._take_env_dispatch_pause`), and the
         # no-rollback dev re-dispatch that follows (`resume-env-dispatch`, from

@@ -4302,12 +4302,16 @@ def test_crash_before_merge_back_replays_merge_then_marks(project_v7_store_repo,
     monkeypatch.undo()
     _marking_tree(tree, plan, monkeypatch)
     at_mark = _landed_marks(tree, main, monkeypatch)
-    _resume(engine, tree).run()
+    resumed = _resume(engine, tree)
+    resumed.run()
 
     task = load_state(engine.run_dir).tasks["1.1"]
     assert [(m.target, m.outcome) for m in tree.marks] == [("done", "written")]
     assert at_mark == [(verify.rev_parse_head(main), True)]
     assert task.ticket_done_pending is False and _plan_status(plan) == "done"
+    # the replay pass integrated it, exactly once
+    assert len(_kinds(resumed, "resume-integrate")) == 1
+    assert len(_kinds(resumed, "unit-merged")) == 1
 
 
 def test_isolated_ticket_journal_order_is_unchanged(project_v7_store_repo, monkeypatch):

@@ -549,6 +549,8 @@ _JOURNAL_KIND_KEYLIST_FIELDS: dict[str, dict[str, str]] = {
     # waiting on a prerequisite (`waiting`, and per prerequisite `waiting_child`),
     # or waited on (`waiting_on`), aliased in the `initiative` namespace the
     # kind-scoped `parent`/`*_child` rows use.
+    # `integration-held`: the built story keys waiting behind the lane head.
+    "integration-held": {"waiting": "story"},
     "initiative-chain-next": {"passed_over": "initiative"},
     "initiative-chain-end": {
         "passed_over": "initiative",
@@ -1276,7 +1278,10 @@ def _scrub_entry(
         elif k in kind_keylists:
             if isinstance(v, list):
                 ns = kind_keylists[k]
-                out[k] = [pseudo.alias(x, ns=ns) for x in v]
+                out[k] = [
+                    pseudo.alias(x, ns=ns, epic=epic_by_key.get(str(x)) if ns == "story" else None)
+                    for x in v
+                ]
             else:
                 out[f"{k}_present"] = v is not None and v != ""
         elif k in kind_countlists:

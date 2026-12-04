@@ -1174,6 +1174,10 @@ class Engine:
         # per gate by `_review_verify_gate`.
         self._review_reuse_eligible = False
         self._review_verify_reused = False
+        # The (head, waiting) pair `_integration_lane_step` last journaled as
+        # `integration-held`. In-memory dedupe on purpose: a restarted engine may
+        # journal the same hold once more.
+        self._lane_held_last: tuple[str, tuple[str, ...]] | None = None
         # Per-unit worktree isolation + integration flow (issue #244 F-3/F-9a).
         # Built from narrow deps + engine callbacks; the same-name Engine._* worktree
         # methods below delegate to it. `emit` is late-bound (a lambda, not the bound
@@ -1402,7 +1406,9 @@ class Engine:
                     raise RunStopped(via="stop-request")
                 # GC first: it can pause (a pinned-config edit, DW-368, or an
                 # unpublished bundle source), and a run recorded finished refuses
-                # `bmad-loop resume`, the very remedy the pause names.
+                # `bmad-loop resume`, the very remedy the pause names. A BUILT unit
+                # must integrate (or pause) before GC, which skips it silently.
+                self._require_integration_drained()
                 self._gc_run_worktrees()
                 # Never stamp `finished` over an unresolved escalation (DW-386). A
                 # `resume` past an ESCALATED task skips it and can drain the queue, but
@@ -1768,15 +1774,63 @@ class Engine:
             if task is not None and task.phase is Phase.BUILT:
                 self._integrate_unit(task, (built or {}).get(key) or self._reopen_unit(task))
             elif task is not None and not task.terminal:
+                self._journal_lane_hold(key, task, queue)
                 return retired
             queue.pop(0)
             retired.append(key)
+            self._lane_held_last = None
             if task is not None:
                 self.state.integration_cursor = max(
                     self.state.integration_cursor, task.dispatch_seq or 0
                 )
             self._save()
         return retired
+
+    def _journal_lane_hold(self, head: str, task: StoryTask, queue: list[str]) -> None:
+        """Journal `integration-held` when built units wait behind an unfinished
+        lane head, once per distinct (head, waiting) set. Silent when nothing
+        built waits, which is always the case at one unit at a time."""
+        waiting = tuple(
+            k
+            for k in queue[1:]
+            if (other := self.state.tasks.get(k)) is not None and other.phase is Phase.BUILT
+        )
+        if not waiting or (head, waiting) == self._lane_held_last:
+            return
+        self.journal.append(
+            "integration-held", head=head, head_phase=str(task.phase), waiting=list(waiting)
+        )
+        self._lane_held_last = (head, waiting)
+
+    def _require_integration_drained(self) -> None:
+        """Integrate every BUILT unit before a clean finish, or pause naming it.
+
+        Run-end GC would otherwise skip a BUILT unit silently (it matches neither
+        `gc_run_worktrees` arm: not landed, not terminal), and the run would be
+        stamped finished over unintegrated work. Each BUILT task is first
+        (re)queued in dispatch order, a backstop for a unit missing from the
+        queue; one lane step then integrates any BUILT head and retires stale
+        terminal entries. A BUILT unit still waiting behind an unfinished head
+        pauses the run (`PAUSE_ESCALATION`) so `resume` integrates it."""
+        for task in list(self.state.tasks.values()):
+            if task.phase is Phase.BUILT:
+                self._record_dispatch(task)
+                self._enqueue_for_integration(task)
+        self._integration_lane_step()
+        queue = self.state.integration_queue
+        built = [k for k, t in self.state.tasks.items() if t.phase is Phase.BUILT]
+        if not built:
+            return
+        key = next((k for k in queue if k in built), built[0])
+        head = queue[0] if queue else key
+        ahead = f": {head!r} ahead of it in dispatch order is unfinished" if head != key else ""
+        self._save()
+        raise RunPaused(
+            f"unit {key!r} is built but not integrated{ahead}; "
+            f"`bmad-loop resume {self.state.run_id}` integrates it",
+            PAUSE_ESCALATION,
+            key,
+        )
 
     def _land_driven_unit(self, task: StoryTask, unit: UnitWorkspace) -> None:
         """Land a unit whose drive just returned with its workspace mounted. A
