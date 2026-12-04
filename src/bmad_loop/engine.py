@@ -1201,6 +1201,7 @@ class Engine:
             workspace_set=lambda ws: setattr(self, "workspace", ws),
             unit_branch_epic=lambda task: self._unit_branch_epic(task),
             sprint_board=lambda: self._has_sprint_board(),
+            verify_candidate=lambda task, cwd: self._verify_integration_candidate(task, cwd),
         )
         # Attempt rollback + recovery-ref preservation flow (issue #244 PR 2/2).
         # Same narrow-deps + engine-callbacks pattern as _worktree_flow: `emit` is
@@ -7408,6 +7409,30 @@ class Engine:
         if outcome.ok and sequence is not None and before is not None:
             self._mint_verify_reuse(task, verification_stage, exclude, before, outcome, records)
         return outcome, records
+
+    def _verify_integration_candidate(self, task: StoryTask, cwd: Path) -> VerifyOutcome:
+        """Run ``[verify] commands`` on a unit's composed integration candidate at
+        ``cwd`` (`WorktreeFlow._prepare_candidate`) and classify the result.
+
+        The environment preflight probes the candidate root first; the command
+        results are journalled under the ``candidate`` verification stage, and a
+        hard stop that cut the pass short raises ``RunStopped`` before anything
+        decides on it. Deterministic subprocesses only, never a session. It mints
+        and voids no verify-reuse token and emits no ``post_dev_verify``: the
+        candidate is integration scaffolding, not a dev or review pass."""
+        if verify.preflight_required(self.policy):
+            probe = self._run_environment_probes(task, site="verify:candidate", root=cwd)
+            if not probe.ok:
+                return verify.environment_preflight_outcome(probe)
+        results = tuple(verify.run_verify_commands(self.policy, cwd))
+        self._journal_verify_command_results(task, "candidate", results)
+        self._stop_if_verify_interrupted(results)
+        return verify.verify_command_results_outcome(
+            list(results),
+            cwd,
+            env_fault_rc=self.policy.verify.env_fault_rc,
+            command_timeout_min=self.policy.verify.command_timeout_min,
+        )
 
     def _verify_reuse_supported(self) -> bool:
         """Whether this mode's skip-review gates may reuse a green pass

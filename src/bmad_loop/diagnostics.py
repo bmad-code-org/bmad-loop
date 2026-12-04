@@ -312,6 +312,11 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
         "candidate": "commit",
     },
     "target-moved": {"target": "branch", "expected": "commit"},
+    "candidate-verify": {
+        "target_before": "commit",
+        "dispatch_base": "commit",
+        "candidate": "commit",
+    },
     # The replay's refusal of an ordinary unit's bare `unit-merged` row: the unit's
     # commit and the target `head` it was checked against (`head` is routed by name).
     "unit-merged-unverified": {"target": "branch", "commit_sha": "commit"},
