@@ -45,6 +45,19 @@ holds uncommitted changes the run does not own pauses at ``ticket-tree``
 (:meth:`TicketsEngine._gate_dirty_initiative`): the unit's commit stages the
 whole tree.
 
+With ``[scm] max_parallel > 1`` (worktree isolation, a branch per story, a non-ff
+merge; never in a worker, replay or chained run) the run is a parallel
+*coordinator* (:meth:`TicketsEngine._coordinate`): each admitted ticket is built
+by its own worker run (`workerrun`, spawned through `coordinator_io`), and the
+coordinator adopts each built unit and integrates it itself, in dispatch order,
+through the integration lane. It admits on two paths: with nothing pending, the
+sequential pick (epic-boundary gate, run end and every pick-time pause
+included); with units pending and a slot free, the ready set
+(:meth:`~bmad_loop.tickets_source.TicketsWorkSource.ready`), which holds a
+ticket behind a pending prerequisite or of another epic. Epic boundaries, the
+run-end retrospective and pick-time pauses are thereby met only at zero in
+flight.
+
 Checkpoints follow upstream's contract through the checkpoint mixin. A refined
 ``plan_checkpoint`` ticket's story-file approval is the resume of its pick-time
 pause (:func:`~bmad_loop.tickets_source.approve_paused_story_file`); an unrefined
@@ -99,14 +112,35 @@ import hashlib
 import re
 import stat
 import time
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, NoReturn, Protocol
+from typing import Any, Final, NoReturn, Protocol
 
-from . import deferredwork, gates, skill_locate, ticketlayout, ticketstore, verify
+from . import deferredwork, gates, runs, skill_locate, ticketlayout, ticketstore, verify, workerrun
 from .adapters.base import SessionResult, SpecSnapshot
 from .checkpoints import CheckpointFlags, CheckpointFlowMixin
+from .coordinator import (
+    HOLD_DRAINING,
+    HOLD_MAX_STORIES,
+    HOLD_PICK_HALT,
+    HOLD_PICK_PAUSE,
+    HOLD_POLICY_DRIFT,
+    WorkerRecord,
+    free_slot,
+    pending_integration_keys,
+    settle_after_lane,
+    worker_state_from_observation,
+)
+from .coordinator_io import (
+    ProcessWorkerSpawner,
+    WorkerAdoptionError,
+    WorkerHandle,
+    WorkerSpawner,
+    WorkerSpawnRequest,
+    adopt_worker_unit,
+    worker_log_path,
+)
 from .engine import (
     RETRO_SKILL,
     RETRO_VERDICT_UNKNOWN,
@@ -126,6 +160,7 @@ from .model import (
     PAUSE_SPEC_APPROVAL,
     PAUSE_STORY_GATE,
     PAUSE_TICKET_TREE,
+    PAUSE_WORKER_DRAIN,
     Phase,
     RunState,
     StoryTask,
@@ -159,6 +194,7 @@ from .tickets_source import (
     HALT_REFINE,
     NOTE_FOREIGN_ACTIVE,
     RISK_HIGH,
+    SKIP_EMPTY,
     SKIP_PARKED,
     Dispatch,
     EpicBoundary,
@@ -342,9 +378,27 @@ class _TicketPlanWriter:
         self._engine._route_plan(task, target_status)
 
 
+COORDINATOR_TICK_S: Final = 2.0
+"""Seconds a parallel coordinator sleeps between ticks (`TicketsEngine._coordinate`)."""
+
+_POLICY_DRIFT_REASON: Final = "policy or profiles changed mid-run (config digest mismatch)"
+
+
+def _live_config_digest(project: Path) -> str:
+    from .runsetup import live_config_digest
+
+    return live_config_digest(project)
+
+
 class TicketsEngine(CheckpointFlowMixin, Engine):
     def __init__(
-        self, *args: Any, ticket_tree_factory: TicketTreeFactory | None = None, **kwargs: Any
+        self,
+        *args: Any,
+        ticket_tree_factory: TicketTreeFactory | None = None,
+        worker_spawner: WorkerSpawner | None = None,
+        coordinator_sleep: Callable[[float], None] = time.sleep,
+        digest_probe: Callable[[], str] | None = None,
+        **kwargs: Any,
     ):
         # `--epic`/`--story` select by epic slug and ticket ref here, not by the
         # sprint E-S grammar, so keep them out of the base's selector parse (the
@@ -385,6 +439,20 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         super().__init__(*args, **kwargs)
         # pin the mode so resume/resolve rebuild a TicketsEngine without policy.
         self.state.source = SOURCE_TICKETS
+        # Parallel coordinator only (`_coordinating`): the worker-run seam, the
+        # tick sleep, and the config-drift probe (a fresh digest of the on-disk
+        # config, compared with the run's trusted one before each admission).
+        self._worker_spawner: WorkerSpawner = worker_spawner or ProcessWorkerSpawner()
+        self._coordinator_sleep = coordinator_sleep
+        self._digest_probe: Callable[[], str] = digest_probe or (
+            lambda: _live_config_digest(self.paths.project)
+        )
+        # story key -> handle of a worker this process started (in memory only).
+        self._worker_handles: dict[str, WorkerHandle] = {}
+        # (ticket, hold reason) already journaled as `admission-held`.
+        self._admission_noted: set[tuple[str, str]] = set()
+        # Latched once the config digest drifted: nothing more is admitted.
+        self._policy_drifted = False
 
     # ------------------------------------------------------------------ tree
 
@@ -423,6 +491,365 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         source = self.source
         assert isinstance(source, TicketsWorkSource)
         return source
+
+    # ----------------------------------------------------------- coordinator
+
+    @property
+    def _coordinating(self) -> bool:
+        """Whether this run fans tickets out to worker runs: ``max_parallel > 1``
+        under worktree isolation, one branch per story and a non-ff merge, in an
+        ordinary run (not a worker, a replay or a chained child). Otherwise
+        `_loop` is the sequential base loop."""
+        scm = self.policy.scm
+        return (
+            scm.max_parallel > 1
+            and scm.isolation == "worktree"
+            and scm.branch_per == "story"
+            and scm.merge_strategy != "ff"
+            and self.state.worker_of is None
+            and not self.state.replay_of
+            and not self.state.parent_initiative
+        )
+
+    def _loop(self) -> None:
+        if not self._coordinating:
+            return super()._loop()
+        self._finish_inflight()
+        self._clear_accept_baseline()
+        self._coordinate()
+
+    def _inflight_owned_elsewhere(self, task: StoryTask) -> bool:
+        """A coordinator's placeholder for a unit a worker run still holds
+        (running, paused, dead or stopped) is that worker's to finish, never
+        `_finish_inflight`'s."""
+        record = self.state.workers.get(task.story_key)
+        return record is not None and record.get("state") not in (
+            "built",
+            "deferred",
+            "integrated",
+        )
+
+    def _worker_records(self) -> dict[str, WorkerRecord]:
+        return {k: WorkerRecord.from_dict(k, v) for k, v in self.state.workers.items()}
+
+    def _put_worker(self, record: WorkerRecord) -> None:
+        self.state.workers[record.story_key] = record.to_dict()
+
+    def _coordinate(self) -> None:
+        """The parallel coordinator's loop. Each tick, in order: honor a stop
+        request; poll the running worker runs, adopting each BUILT or DEFERRED
+        unit whose worker exited; drain the integration lane in dispatch order
+        (`_after_story` for every unit it retires); then admit.
+
+        Admission has two paths. With nothing pending (no worker running, the
+        lane empty) it is the sequential pick, epic-boundary gate and run end
+        included, and the picked ticket goes to a worker. With units pending
+        and a slot free it admits the ready set
+        (:meth:`TicketsWorkSource.ready`): no ticket behind a pending
+        prerequisite and none of another epic, so epic boundaries, the run-end
+        retrospective and a pick-time pause are all met at zero in flight. A
+        paused or dead worker run, or a config-digest drift, stops admission;
+        once nothing runs and the lane stalls, the run pauses at
+        ``worker-drain`` naming the worker run and its remedy."""
+        while True:
+            self._check_stop_request()
+            self._poll_workers()
+            progressed = self._drain_lane()
+            records = self._worker_records()
+            failed = sorted(
+                (r for r in records.values() if r.state in ("paused", "dead")),
+                key=lambda r: (r.dispatch_seq is None, r.dispatch_seq or 0, r.story_key),
+            )
+            running = self.state.in_flight_keys()
+            if failed:
+                self._note_hold(failed[0].story_key, HOLD_DRAINING)
+                if not running and not progressed:
+                    self._pause_worker_failed(failed[0])
+            elif self._policy_drifted or (
+                self._admission_wanted(records) and self._config_drifted()
+            ):
+                self._note_hold("", HOLD_POLICY_DRIFT)
+                if not running and not self.state.integration_queue:
+                    self._save()
+                    raise RunPaused(
+                        f"{_POLICY_DRIFT_REASON}; restore them, then "
+                        f"bmad-loop resume {self.state.run_id}",
+                        PAUSE_WORKER_DRAIN,
+                        None,
+                    )
+            elif self._admit():
+                return
+            self._coordinator_sleep(COORDINATOR_TICK_S)
+
+    def _admission_wanted(self, records: Mapping[str, WorkerRecord]) -> bool:
+        """Whether this tick would try to admit: nothing pending, or a slot free."""
+        if not self.state.in_flight_keys() and not self.state.integration_queue:
+            return True
+        return free_slot(records, self.policy.scm.max_parallel) is not None
+
+    def _config_drifted(self) -> bool:
+        """Probe the on-disk config digest against the run's trusted one (the
+        out-of-tree pin, else state's), latching a mismatch. A probe that raises
+        counts as drift: a worker launched now would refuse the same way."""
+        pinned, _fault = runs.read_trusted_config_digest(self.paths.project, self.state.run_id)
+        trusted = self.state.trusted_config_digest if pinned is None else pinned
+        try:
+            live = self._digest_probe()
+        except Exception:  # noqa: BLE001 — an unreadable config is drift, fail closed
+            live = None
+        if live != trusted:
+            self._policy_drifted = True
+        return self._policy_drifted
+
+    def _note_hold(self, key: str, reason: str, **fields: Any) -> None:
+        """Journal `admission-held` once per (ticket, reason) per process."""
+        if (key, reason) in self._admission_noted:
+            return
+        self._admission_noted.add((key, reason))
+        self.journal.append("admission-held", story_key=key or None, reason=reason, **fields)
+
+    def _pause_worker_failed(self, record: WorkerRecord) -> NoReturn:
+        self._save()
+        if self._policy_drifted:
+            raise RunPaused(
+                f"{_POLICY_DRIFT_REASON}: worker run {record.run_id} for "
+                f"{record.story_key} stopped ({record.detail}); restore them, then "
+                f"bmad-loop resume {self.state.run_id}",
+                PAUSE_WORKER_DRAIN,
+                record.story_key,
+            )
+        raise RunPaused(
+            f"worker run {record.run_id} for {record.story_key} stopped: {record.detail} — "
+            f"resolve it with bmad-loop resolve {record.run_id} (or resume it), then "
+            f"bmad-loop resume {self.state.run_id}",
+            PAUSE_WORKER_DRAIN,
+            record.story_key,
+        )
+
+    def _poll_workers(self) -> None:
+        """Observe every running worker run once. An exited worker is classified
+        from its ``worker-outcome.json`` (never its exit code): a BUILT or
+        DEFERRED unit is adopted (`adopt_worker_unit`) into ``state.tasks``; a
+        paused or outcome-less one keeps its reason in the record's ``detail``.
+        An unreadable outcome or a refused adoption pauses at ``worker-drain``."""
+        for key in self.state.in_flight_keys():
+            record = WorkerRecord.from_dict(key, self.state.workers[key])
+            run_dir = runs.run_dir_for(self.paths.project, record.run_id)
+            liveness = self._worker_spawner.liveness(run_dir, self._worker_handles.get(key))
+            outcome: dict[str, Any] | None = None
+            if liveness == "dead":
+                try:
+                    outcome = workerrun.read_worker_outcome(run_dir)
+                except workerrun.WorkerOutcomeError as e:
+                    self._save()
+                    raise RunPaused(
+                        f"worker run {record.run_id} for {key} left an unreadable "
+                        f"worker-outcome.json ({e}); inspect it, then "
+                        f"bmad-loop resume {self.state.run_id}",
+                        PAUSE_WORKER_DRAIN,
+                        key,
+                    ) from e
+            phase = outcome.get("phase") if outcome is not None else None
+            pause = outcome.get("pause") if outcome is not None else None
+            state = worker_state_from_observation(
+                outcome_phase=phase if isinstance(phase, str) else None,
+                paused=isinstance(pause, dict),
+                liveness=liveness,
+            )
+            if state == "running":
+                continue
+            detail = ""
+            if state in ("built", "deferred"):
+                try:
+                    task = adopt_worker_unit(
+                        project=self.paths.project,
+                        parent_run_dir=self.run_dir,
+                        parent_run_id=self.state.run_id,
+                        worker_run_dir=run_dir,
+                        story_key=key,
+                        dispatch_seq=record.dispatch_seq,
+                        dispatch_base=record.dispatch_base,
+                    )
+                except WorkerAdoptionError as e:
+                    self._save()
+                    raise RunPaused(
+                        f"worker run {record.run_id} for {key}: its unit cannot be "
+                        f"adopted ({e}); bmad-loop resume {self.state.run_id} retries",
+                        PAUSE_WORKER_DRAIN,
+                        key,
+                    ) from e
+                self.state.tasks[key] = task
+            elif state == "paused":
+                assert isinstance(pause, dict)
+                detail = str(pause.get("reason") or "paused")
+            elif outcome is None:
+                detail = f"worker run {record.run_id} exited without an outcome"
+                if self._config_drifted():
+                    detail += f" ({_POLICY_DRIFT_REASON})"
+            else:
+                detail = f"worker run {record.run_id} ended in phase {phase or 'none'}"
+            self._put_worker(replace(record, state=state, detail=detail))
+            self._worker_handles.pop(key, None)
+            self.journal.append(
+                "worker-finished",
+                story_key=key,
+                run_id=record.run_id,
+                outcome=state,
+                phase=phase if isinstance(phase, str) else None,
+                commit_sha=(outcome or {}).get("commit_sha"),
+            )
+            self._save()
+
+    def _drain_lane(self) -> bool:
+        """Step the integration lane until it makes no progress, running
+        `_after_story` for every unit it retires (except an escalated one), as
+        `Engine._loop` does after each story; then settle the worker records.
+        Returns whether anything was retired."""
+        progressed = False
+        while True:
+            retired = self._integration_lane_step()
+            if not retired:
+                break
+            progressed = True
+            for key in retired:
+                task = self.state.tasks.get(key)
+                if task is not None and task.phase is not Phase.ESCALATED:
+                    self._after_story(task)
+        settled = {
+            k: r.to_dict()
+            for k, r in settle_after_lane(
+                self._worker_records(),
+                self.state.integration_queue,
+                self.state.integration_cursor,
+            ).items()
+        }
+        if settled != self.state.workers:
+            self.state.workers = settled
+            self._save()
+        return progressed
+
+    def _admit(self) -> bool:
+        """One admission round; True when the run has nothing left to do (the
+        sequential path's max-stories stop or run end)."""
+        records = self._worker_records()
+        max_parallel = self.policy.scm.max_parallel
+        if not self.state.in_flight_keys() and not self.state.integration_queue:
+            if self.max_stories is not None and self._dispatched_count() >= self.max_stories:
+                self.journal.append("max-stories-reached", count=self._dispatched_count())
+                self._run_end_retrospective()
+                return True
+            self._emit("pre_pick_next")
+            story = self._pick_next()
+            self._emit("post_pick_next", story_key=(story.key if story is not None else None))
+            if story is None:
+                self._run_end_retrospective()
+                self._maybe_auto_sweep("run-end", "run-end")
+                return True
+            self._refuse_gated_story(story.key)
+            if self.state.current_epic is not None and story.epic != self.state.current_epic:
+                self._epic_boundary(self.state.current_epic, story.epic)
+            self.state.current_epic = story.epic
+            self._dispatch_worker(story.key)
+            return False
+        free = max_parallel - len(self.state.in_flight_keys())
+        if free <= 0 or free_slot(records, max_parallel) is None:
+            return False
+        limit = free
+        if self.max_stories is not None:
+            limit = min(limit, self.max_stories - self._dispatched_count())
+            if limit <= 0:
+                self._note_hold("", HOLD_MAX_STORIES)
+                return False
+        pending = pending_integration_keys(
+            self.state.integration_queue, self.state.integration_cursor
+        )
+        barrier = frozenset(
+            task.ticket.epic_slug
+            for key in pending
+            if (task := self.state.tasks.get(key)) is not None and task.ticket is not None
+        )
+        ready = self._tickets_source.ready(
+            self._phases(), pending=pending, barrier_epics=barrier, limit=limit
+        )
+        self._journal_pick_notes(ready.notes)
+        for label, reason in ready.held:
+            self._note_hold(label, reason)
+        stop = ready.stop
+        if isinstance(stop, Halt):
+            self._note_hold(stop.key, HOLD_PICK_HALT, cause=stop.cause)
+        elif isinstance(stop, Skip) and stop.reason != SKIP_EMPTY:
+            self._note_hold("", HOLD_PICK_HALT, cause=stop.reason)
+        for decision in ready.dispatches:
+            try:
+                self._dispatch_ref(decision)
+                self._refuse_gated_story(decision.ref)
+            except RunPaused as p:
+                # Not a pause while units are pending: the ticket waits, and the
+                # sequential pick at zero pending meets the same gate for real.
+                self._picked.pop(decision.ref, None)
+                self._note_hold(decision.ref, HOLD_PICK_PAUSE, stage=p.stage)
+                break
+            self._dispatch_worker(decision.ref)
+        return False
+
+    def _dispatch_worker(self, key: str) -> None:
+        """Register ``key``'s placeholder task (PENDING, its binding and the
+        target tip as its dispatch base), stamp its dispatch order and enqueue it
+        (`_record_dispatch`), record a running worker in a free slot, save, then
+        start the worker run and record its pid. No work clock opens here: the
+        worker run owns the unit's."""
+        max_parallel = self.policy.scm.max_parallel
+        slot = free_slot(self._worker_records(), max_parallel)
+        if slot is None:
+            raise RuntimeError(f"no free worker slot for {key} (max_parallel {max_parallel})")
+        base = verify.rev_parse_revision(self.paths.repo_root, self.state.target_branch or "HEAD")
+        task = StoryTask(story_key=key, epic=0)
+        task.ticket = self._picked.pop(key, None)
+        task.dispatch_base = base
+        self.state.tasks[key] = task
+        self._record_dispatch(task)
+        record = WorkerRecord(
+            story_key=key,
+            run_id=self._new_worker_run_id(),
+            slot=slot,
+            pid=0,
+            dispatch_seq=task.dispatch_seq,
+            dispatch_base=base,
+            state="running",
+        )
+        self._put_worker(record)
+        self._save()
+        handle = self._worker_spawner.spawn(
+            WorkerSpawnRequest(
+                project=self.paths.project,
+                parent_run_id=self.state.run_id,
+                unit=key,
+                base=base,
+                run_id=record.run_id,
+                slot=slot,
+                slots=max_parallel,
+                log_path=worker_log_path(self.run_dir, key),
+            )
+        )
+        self._worker_handles[key] = handle
+        self._put_worker(replace(record, pid=handle.pid))
+        self._save()
+        self.journal.append(
+            "worker-dispatched",
+            story_key=key,
+            run_id=record.run_id,
+            slot=slot,
+            dispatch_seq=task.dispatch_seq,
+            dispatch_base=base,
+        )
+
+    def _new_worker_run_id(self) -> str:
+        """A fresh run id no run dir and no recorded worker already uses."""
+        taken = {str(r.get("run_id", "")) for r in self.state.workers.values()}
+        while True:
+            run_id = runs.new_run_id()
+            if run_id not in taken and not runs.run_dir_for(self.paths.project, run_id).exists():
+                return run_id
 
     # --------------------------------------------------------------- picking
 

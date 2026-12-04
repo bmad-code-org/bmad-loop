@@ -7,6 +7,7 @@ Real-spawn budget: none. Every view is built in memory (`conftest.ticket_row`,
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import replace
 from pathlib import Path
 
@@ -616,6 +617,129 @@ def test_ticket_binding_from_find(tmp_path: Path):
     assert (binding.refined, binding.plan_checkpoint, binding.risk) == (True, True, "high")
 
 
+# ------------------------------------------------------------- the ready set
+
+# Cart and checkout with no gate between them: the barrier, not `gated_by`, is
+# what holds a checkout ticket in these cases.
+UNGATED = (_epic(CART, "1"), _epic(CHECKOUT, "2"))
+
+
+def _ready(views, phases=None, *, pending=frozenset(), barrier=frozenset(), limit=2):
+    next_view, status_view = views
+    return ts.decide_ready(
+        next_view,
+        status_view,
+        phases or {},
+        {},
+        (),
+        pending=frozenset(pending),
+        barrier_epics=frozenset(barrier),
+        limit=limit,
+    )
+
+
+def test_decide_ready_admits_independent_rows_up_to_the_limit():
+    """Rows with nothing pending are picked in build order until ``limit``; the
+    limit, not a halt, ends the pick (``stop`` None)."""
+    views = _views(start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3")))
+
+    ready = _ready(views, limit=2)
+    assert [d.ref for d in ready.dispatches] == ["1.1", "1.2"]
+    assert (ready.held, ready.stop) == ((), None)
+
+    ready = _ready(views, limit=1)
+    assert [d.ref for d in ready.dispatches] == ["1.1"]
+    assert ready.stop is None
+
+
+def test_decide_ready_limit_zero_admits_nothing():
+    ready = _ready(_views(start=(ticket_row("1.1"),)), limit=0)
+    assert (ready.dispatches, ready.stop) == ((), None)
+
+
+def test_decide_ready_exhausted_rows_stop_at_the_pick_skip():
+    """Fewer candidates than the limit: the pick after the last dispatch is the
+    stop, and a just-dispatched row is never dispatched twice."""
+    views = _views(start=(ticket_row("1.1"),), epics=(_epic(CART, "1", status="done"),))
+    ready = _ready(views, limit=3)
+    assert [d.ref for d in ready.dispatches] == ["1.1"]
+    assert isinstance(ready.stop, ts.Skip) and ready.stop.reason == ts.SKIP_EMPTY
+
+
+@pytest.mark.parametrize(
+    ("dependent", "prereq"),
+    [
+        pytest.param(ticket_row("1.2", after=("1",)), _done("1.1"), id="bare-id-sibling"),
+        pytest.param(
+            ticket_row("2.1", epic=CHECKOUT, after=("1.1",)), _done("1.1"), id="cross-epic-ref"
+        ),
+    ],
+)
+def test_decide_ready_holds_a_row_whose_prerequisite_is_pending(dependent, prereq):
+    """An ``after`` naming a dispatched-but-not-integrated unit holds the row,
+    whether it names a sibling by bare id (resolved within its epic through the
+    status view) or another epic's ticket by ref; with nothing pending it is
+    admitted. Ablation (performed): drop the pending filter in `decide_ready` and
+    the held row is dispatched — this FAILS."""
+    other = ticket_row("1.3")
+    views = _views(start=(dependent, other), others=(prereq,), epics=UNGATED)
+
+    ready = _ready(views, pending={"1.1"}, limit=2)
+    assert ready.held == ((dependent.ref, ts.HOLD_PREREQUISITE_PENDING),)
+    assert dependent.ref not in [d.ref for d in ready.dispatches]
+    assert [d.ref for d in ready.dispatches] == ["1.3"]
+
+    ready = _ready(views, pending=frozenset(), limit=2)
+    assert ready.held == ()
+    assert dependent.ref in [d.ref for d in ready.dispatches]
+
+
+def test_decide_ready_bare_id_resolves_within_its_own_epic():
+    """A bare ``after`` id names the sibling in the row's own epic: checkout's
+    ``after: [1]`` is ``2.1``, so a pending cart ``1.1`` does not hold it."""
+    dependent = ticket_row("2.2", epic=CHECKOUT, after=("1",))
+    views = _views(
+        start=(dependent,),
+        others=(_done("1.1"), ticket_row("2.1", epic=CHECKOUT, status="done")),
+        epics=UNGATED,
+    )
+    assert [d.ref for d in _ready(views, pending={"1.1"}).dispatches] == ["2.2"]
+    ready = _ready(views, pending={"2.1"})
+    assert (ready.dispatches, ready.held) == ((), (("2.2", ts.HOLD_PREREQUISITE_PENDING),))
+
+
+def test_decide_ready_epic_barrier_holds_another_epics_row():
+    """While units of an epic are pending, only that epic's candidates are
+    admitted: a checkout row waits for the cart units to integrate. Ablation
+    (performed): drop the barrier filter in `decide_ready` and ``2.1`` is
+    dispatched — this FAILS."""
+    views = _views(start=(ticket_row("1.2"), ticket_row("2.1", epic=CHECKOUT)), epics=UNGATED)
+
+    ready = _ready(views, pending={"1.1"}, barrier={CART}, limit=2)
+    assert [d.ref for d in ready.dispatches] == ["1.2"]
+    assert ready.held == (("2.1", ts.HOLD_EPIC_BARRIER),)
+
+    ready = _ready(views, limit=2)
+    assert [d.ref for d in ready.dispatches] == ["1.2", "2.1"]
+
+
+@pytest.mark.parametrize(
+    ("row", "cause"),
+    [
+        pytest.param(ticket_row("1.2", hitl=True), ts.HALT_HITL, id="hitl"),
+        pytest.param(ticket_row("1.2", type="bug", refine=True), ts.HALT_REFINE, id="refine"),
+    ],
+)
+def test_decide_ready_stops_at_the_first_halt(row, cause):
+    """A halting candidate after one dispatch ends the pick at that halt; nothing
+    past it is admitted though the limit has room."""
+    views = _views(start=(ticket_row("1.1"), row, ticket_row("1.3")))
+    ready = _ready(views, limit=3)
+    assert [d.ref for d in ready.dispatches] == ["1.1"]
+    assert isinstance(ready.stop, ts.Halt), ready.stop
+    assert (ready.stop.cause, ready.stop.key) == (cause, "1.2")
+
+
 # --------------------------------------------------------------- the source
 
 
@@ -962,3 +1086,41 @@ def test_epic_close_target(source, run_type, stage, key, closures, committed, ex
     assert got == expected
     if isinstance(got, ts.EpicCloseTarget):
         assert got.rejected is (got.verdict == "rejected")
+
+
+@pytest.mark.parametrize(
+    ("fault", "cause"),
+    [
+        (TicketsCrashed("tickets.py died"), ts.HALT_TREE_FAULT),
+        (TicketsPinMismatch("shop", "other"), ts.HALT_PIN_MISMATCH),
+    ],
+)
+def test_source_ready_tree_fault_stops_without_dispatches(tmp_path: Path, fault, cause):
+    """A tree that cannot be read stops the ready set at the same halt `decide`
+    answers, with nothing admitted or held."""
+    tree = FakeTicketTree.from_rows(tmp_path, ready_to_start=(ticket_row("1.1"),))
+    tree.faults["next"] = fault
+
+    ready = _source(tree).ready({}, pending=frozenset(), barrier_epics=frozenset(), limit=2)
+
+    assert (ready.dispatches, ready.held, ready.notes) == ((), (), ())
+    assert isinstance(ready.stop, ts.Halt)
+    assert (ready.stop.cause, ready.stop.stage, ready.stop.key) == (cause, PAUSE_TICKET_TREE, "")
+    assert fault.kind in ready.stop.detail
+
+
+def test_source_ready_reads_the_tree_and_runs_no_gate(tmp_path: Path):
+    """`ready` takes no epic-boundary gate (a coordinator reaches it only through
+    the sequential pick) and reads only ``next`` and ``status``."""
+    assert "gate" not in inspect.signature(ts.TicketsWorkSource.ready).parameters
+    tree = FakeTicketTree.from_rows(
+        tmp_path,
+        ready_to_start=(ticket_row("1.2", after=("1",)), ticket_row("1.3")),
+        others=(ticket_row("1.1", status="built"),),
+    )
+
+    ready = _source(tree).ready({}, pending=frozenset({"1.1"}), barrier_epics=frozenset(), limit=2)
+
+    assert [d.ref for d in ready.dispatches] == ["1.3"]
+    assert ready.held == (("1.2", ts.HOLD_PREREQUISITE_PENDING),)
+    assert {call[0] for call in tree.calls} <= {"next", "status"}

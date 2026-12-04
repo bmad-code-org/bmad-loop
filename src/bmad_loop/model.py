@@ -86,6 +86,10 @@ PAUSE_ENVIRONMENT = "environment"
 PAUSE_TICKET_HITL = "ticket-hitl"
 PAUSE_TICKET_REFINE = "ticket-refine"
 PAUSE_TICKET_TREE = "ticket-tree"
+# Parallel fan-out only: a coordinator pause caused by one of its worker runs (a
+# worker that paused, died without an outcome, or whose outcome or unit could not
+# be adopted); its reason names that worker run and its remedy.
+PAUSE_WORKER_DRAIN = "worker-drain"
 
 # Where an environment fault was detected (DW-523), as recorded in
 # `StoryTask.env_fault_site`. A CLOSED vocabulary: `verify:<role>` — a verify
@@ -1598,6 +1602,18 @@ def _integration_cursor_from(raw: object) -> int:
     return 0
 
 
+def _workers_from(raw: object) -> dict[str, dict[str, Any]]:
+    """Rehydrate `RunState.workers`: a mapping of story key to record mapping;
+    anything else (legacy state, a malformed entry) reads back empty / dropped."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for key, record in cast(dict[object, object], raw).items():
+        if isinstance(record, dict):
+            out[str(key)] = {str(k): v for k, v in cast(dict[object, Any], record).items()}
+    return out
+
+
 def _optional_str(raw: object) -> str | None:
     """Rehydrate a present-only `RunState` worker pin string: absent or empty
     is None (an ordinary run); anything else is its text."""
@@ -1989,6 +2005,11 @@ class RunState:
     # back empty / 0.
     integration_queue: list[str] = field(default_factory=list)
     integration_cursor: int = 0
+    # Parallel fan-out only: a COORDINATOR run's worker runs, keyed by story key
+    # (`coordinator.WorkerRecord.to_dict` shapes: run_id, slot, pid, dispatch_seq,
+    # dispatch_base, state, detail). Empty on every other run; legacy state
+    # reads back empty.
+    workers: dict[str, dict[str, Any]] = field(default_factory=dict)
     tasks: dict[str, StoryTask] = field(default_factory=dict)
 
     @property
@@ -2084,6 +2105,22 @@ class RunState:
         self.crashed = snapshot.crashed
         self.crash_error = snapshot.crash_error
 
+    def in_flight_keys(self) -> list[str]:
+        """The story keys of this coordinator's worker runs still building: every
+        `workers` record whose ``state`` is ``running``, in record
+        ``dispatch_seq`` order (a missing or non-int seq sorts last), then key.
+        The one definition of "in flight"."""
+        running: list[tuple[int, int, str]] = []
+        for key, record in self.workers.items():
+            if record.get("state") != "running":
+                continue
+            seq: object = record.get("dispatch_seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                running.append((0, seq, key))
+            else:
+                running.append((1, 0, key))
+        return [key for _, _, key in sorted(running)]
+
     def cache_read_weight(self) -> float:
         """The run's cache-read weight from its persisted policy snapshot; the
         product default (policy.LimitsPolicy.cache_read_weight = 0.1) when the
@@ -2158,6 +2195,7 @@ class RunState:
             "plugin_shared": self.plugin_shared,
             "integration_queue": list(self.integration_queue),
             "integration_cursor": int(self.integration_cursor),
+            "workers": {k: dict(v) for k, v in self.workers.items()},
             "tasks": {k: t.to_dict(self.mount_project(t)) for k, t in self.tasks.items()},
         }
 
@@ -2219,6 +2257,7 @@ class RunState:
             plugin_shared=dict(d.get("plugin_shared", {})),
             integration_queue=[str(k) for k in d.get("integration_queue", [])],
             integration_cursor=_integration_cursor_from(d.get("integration_cursor", 0)),
+            workers=_workers_from(d.get("workers")),
             tasks={k: StoryTask.from_dict(t) for k, t in d.get("tasks", {}).items()},
         )
 

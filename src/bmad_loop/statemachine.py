@@ -9,7 +9,8 @@ when its caller opts in explicitly (:func:`check_board_regression`).
 ``tickettree.TicketTree.mark`` makes names a :data:`PlanWriteReason`, and
 :func:`check_plan_transition` decides it. :func:`check_initiative_close` decides
 the one write bmad-loop makes to a child initiative's own file
-(``tickettree.TicketTree.mark_initiative_done``).
+(``tickettree.TicketTree.mark_initiative_done``). :func:`check_worker_adoption`
+decides which worker-run units a parallel coordinator may adopt.
 """
 
 from __future__ import annotations
@@ -83,6 +84,23 @@ def advance(task: StoryTask, to: Phase) -> None:
             f"{task.story_key}: {task.phase} -> {to} (allowed: {sorted(allowed)})"
         )
     task.phase = to
+
+
+ADOPTABLE_WORKER_PHASES: Final = frozenset({Phase.BUILT, Phase.DEFERRED})
+"""The phases in which a parallel coordinator adopts a worker run's unit."""
+
+
+def check_worker_adoption(story_key: str, phase: Phase) -> None:
+    """Allow a coordinator to replace its PENDING placeholder for ``story_key``
+    with a worker run's task only in :data:`ADOPTABLE_WORKER_PHASES`: a BUILT
+    unit the coordinator's integration lane lands, or a DEFERRED one it retires.
+    An escalated or paused worker unit stays owned by its own run (it is
+    resolved and resumed there), so any other phase raises
+    :class:`IllegalTransition`."""
+    if phase not in ADOPTABLE_WORKER_PHASES:
+        raise IllegalTransition(
+            f"{story_key}: a worker unit is adopted only when built or deferred, not {phase}"
+        )
 
 
 # The sprint-board regressions `sprintstatus.advance` may perform on explicit
