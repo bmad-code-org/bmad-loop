@@ -24781,6 +24781,175 @@ def test_sweep_inflight_bundle_with_reverify_latch_escalates(project):
     assert "resume-restart" not in journal and "rollback-auto" not in journal
 
 
+_TARGET_MOVED = "main checkout left the run's target while waiting for the integration lock"
+
+
+def _interrupt_defer_carry(monkeypatch, fault: str, times: int = 1) -> None:
+    """Interrupt the isolated defer's harvest carry ``times`` times, between
+    `_defer` recording its reason and the terminal advance. ``pause`` is the
+    target check under the integration lock pausing (the shape a lock timeout
+    leaves too: a `RunPaused` before any write); ``commit`` is the carry's own
+    commit failing after the append, which crashes the run."""
+    left = [times]
+    if fault == "pause":
+        real_require = worktree_flow_mod.WorktreeFlow.require_integration_target
+
+        def require(self, task):
+            if task.defer_reason is not None and left[0] > 0:
+                left[0] -= 1
+                self._pause(_TARGET_MOVED, task.story_key)
+            return real_require(self, task)
+
+        monkeypatch.setattr(worktree_flow_mod.WorktreeFlow, "require_integration_target", require)
+        return
+    real_commit = verify.commit_paths
+
+    def commit(*args, **kwargs):
+        message = str(args[1]) if len(args) > 1 else str(kwargs.get("message", ""))
+        if message.startswith("chore(deferred-work): carry harvested findings") and left[0]:
+            left[0] -= 1
+            raise verify.GitError("commit hook rejects deferred carry")
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "commit_paths", commit)
+
+
+def _run_to_interrupted_defer(project, monkeypatch, fault: str, *, keep_failed: bool, times=1):
+    """An isolated bundle whose dev attempt harvests a finding and then fails
+    verify (one attempt), so it defers — and the defer's harvest carry is
+    interrupted. Returns the engine and the pre-terminal task off disk."""
+    write_ledger(project, {"DW-1": "open"})  # tracked: the carry commits it
+    policy = Policy(
+        gates=GatesPolicy(mode="none"),
+        notify=QUIET,
+        scm=ScmPolicy(isolation="worktree", keep_failed=keep_failed),
+        verify=VerifyPolicy(commands=("exit 1",)),
+        limits=LimitsPolicy(max_dev_attempts=1),
+    )
+    engine, adapter = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project, deferred=[_BUNDLE_HARVEST])],
+        policy=policy,
+    )
+    _interrupt_defer_carry(monkeypatch, fault, times)
+
+    summary = engine.run()
+
+    if fault == "pause":
+        assert summary.paused and not summary.crashed
+        assert engine.state.paused_stage == PAUSE_ESCALATION
+        assert _TARGET_MOVED in summary.paused_reason
+    else:
+        assert summary.crashed
+    assert [session.role for session in adapter.sessions] == ["triage", "dev"]
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    assert task.phase == Phase.DEV_VERIFY  # pre-terminal: the defer never advanced
+    assert task.defer_reason
+    assert [d["title"] for d in task.harvested_deferrals] == [_BUNDLE_HARVEST["summary"]]
+    assert task.worktree_path and Path(task.worktree_path).is_dir()
+    kinds = journal_kinds(engine)
+    assert "story-deferred" not in kinds and "unit-closed" not in kinds
+    return engine, task
+
+
+def _harvested_titles(project) -> list[str]:
+    return [entry.title for entry in ledger_entries(project).values()]
+
+
+@pytest.mark.parametrize("keep_failed", [False, True])
+@pytest.mark.parametrize("fault", ["pause", "commit"])
+def test_sweep_interrupted_bundle_defer_resumes_the_defer_with_its_harvest(
+    project, monkeypatch, fault, keep_failed
+):
+    """An isolated bundle's defer records its reason, then carries the harvested
+    findings into the main checkout under the integration lock BEFORE its
+    terminal advance. A pause there (the target check, a lock timeout) or a carry
+    commit fault leaves the bundle pre-terminal with `defer_reason`, the harvest
+    and the mount. The resume finishes that recorded defer, as the base engine's
+    `resume-defer` arm does: no new dev session, the finding filed in the MAIN
+    ledger, the unit closed per `keep_failed` like any other defer.
+
+    Ablation, performed: drop the `mounted and task.defer_reason` arm in
+    `SweepEngine._recover_inflight_bundle` and every row reds — the restart arm
+    discards the mount and dispatches a fresh dev session whose attempt clears the
+    harvest, so the finding never reaches the main ledger."""
+    engine, failed = _run_to_interrupted_defer(project, monkeypatch, fault, keep_failed=keep_failed)
+    if fault == "pause":  # paused before any write
+        assert _BUNDLE_HARVEST["summary"] not in _harvested_titles(project)
+    else:  # appended, then its commit failed
+        assert failed.harvest_carry_commit_pending is True
+        assert _harvested_titles(project).count(_BUNDLE_HARVEST["summary"]) == 1
+
+    monkeypatch.undo()
+    resumed, adapter = resume_sweep(project, engine, [])
+    summary = resumed.run()
+
+    assert not summary.crashed and not summary.paused
+    assert adapter.sessions == []  # the recorded decision finishes; no fresh attempt
+    kinds = journal_kinds(resumed)
+    assert "resume-defer" in kinds
+    assert "resume-restart" not in kinds
+    assert kinds.index("resume-defer") < kinds.index("story-deferred")
+    restored = load_state(resumed.run_dir).tasks["dw-fix"]
+    assert restored.phase == Phase.DEFERRED
+    assert restored.defer_reason == failed.defer_reason
+    assert not restored.harvest_carry_commit_pending
+    entries = ledger_entries(project)
+    assert entries["DW-1"].open  # a defer never closes its bundle's ids
+    assert _harvested_titles(project).count(_BUNDLE_HARVEST["summary"]) == 1
+    assert git(project.project, "status", "--porcelain", "--", ledger_rel(project)) == ""
+    [closed] = _records(resumed, "unit-closed")
+    assert closed["kept"] is keep_failed
+    mount = Path(failed.worktree_path)
+    listed = [path.resolve() for path in verify.worktree_list(project.project)]
+    if keep_failed:
+        assert mount.is_dir() and mount.resolve() in listed
+    else:
+        assert not mount.exists()
+        assert listed == [project.project.resolve()]
+        assert not verify.branch_exists(project.project, failed.branch)
+
+
+def test_sweep_interrupted_bundle_defer_pausing_again_keeps_its_intent(project, monkeypatch):
+    """The resumed defer pauses at the same carry again: the pause propagates
+    before the terminal advance, so the bundle stays pre-terminal with its reason,
+    harvest and mount for the next resume — which then finishes it. No resume
+    dispatches a session.
+
+    Ablation, performed: drop the `resume-defer` arm in
+    `SweepEngine._recover_inflight_bundle` and this reds on the first resume (a
+    fresh dev session is dispatched instead of the pause)."""
+    engine, failed = _run_to_interrupted_defer(
+        project, monkeypatch, "pause", keep_failed=False, times=2
+    )
+
+    again, adapter = resume_sweep(project, engine, [])
+    summary = again.run()
+
+    assert summary.paused and not summary.crashed
+    assert _TARGET_MOVED in summary.paused_reason
+    assert adapter.sessions == []
+    assert "resume-defer" in journal_kinds(again)
+    held = load_state(again.run_dir).tasks["dw-fix"]
+    assert held.phase == failed.phase
+    assert held.defer_reason == failed.defer_reason
+    assert held.harvested_deferrals == failed.harvested_deferrals
+    assert held.worktree_path == failed.worktree_path
+    assert Path(held.worktree_path).is_dir()
+    assert _BUNDLE_HARVEST["summary"] not in _harvested_titles(project)
+    assert "story-deferred" not in journal_kinds(again)
+
+    monkeypatch.undo()
+    resumed, adapter = resume_sweep(project, again, [])
+    summary = resumed.run()
+
+    assert not summary.crashed and not summary.paused
+    assert adapter.sessions == []
+    assert load_state(resumed.run_dir).tasks["dw-fix"].phase == Phase.DEFERRED
+    assert _harvested_titles(project).count(_BUNDLE_HARVEST["summary"]) == 1
+    assert not Path(failed.worktree_path).exists()
+
+
 def test_bundle_dispatch_pause_resumes_without_restart(project, tmp_path):
     """DW-523, sweep flavor: an `[environment]` probe failing at a bundle's dev
     dispatch gate pauses the run at the `environment` stage before any session

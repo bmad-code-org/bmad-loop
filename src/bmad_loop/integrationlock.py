@@ -25,26 +25,32 @@ a session.
 
 A waiter polls with a non-blocking acquire under a monotonic deadline, so the
 wait is bounded identically on POSIX and Windows; past the deadline it raises
-`IntegrationLockTimeout` (the caller pauses the run). An uncontended acquire
-journals nothing; a contended one journals `integration-lock-wait` once and
-then `integration-lock-acquired` or `integration-lock-timeout`. The holder
+`IntegrationLockTimeout` (the caller pauses the run). Each contended poll also
+asks the run's hard-stop channel (`childrun.hard_stop_pending`): a Windows engine
+is stopped only through `stop-request.json`, and a wait that ignored it would
+outlast `stop`'s grace period and be force-killed; a pending hard stop raises
+`IntegrationLockInterrupted` instead (the caller stops the run). An uncontended
+acquire journals nothing; a contended one journals `integration-lock-wait` once
+and then `integration-lock-acquired`, `integration-lock-timeout` or
+`integration-lock-interrupted`. The holder
 records who it is in a sibling JSON file a waiter reads best-effort — an
 unreadable record degrades to a visible `holder_unread` reason, never a crash.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import platform_util, verify
+from . import childrun, platform_util, verify
 from .journal import Journal
 
 LOCK_NAME = "bmad-loop-integration.lock"
@@ -52,6 +58,16 @@ HOLDER_NAME = "bmad-loop-integration.holder.json"
 
 _BACKOFF_START_S = 0.05
 _BACKOFF_CAP_S = 1.0
+
+# The errnos a non-blocking acquire reports when ANOTHER HOLDER has the lock (flock
+# LOCK_NB: EWOULDBLOCK/EAGAIN; msvcrt LK_NBLCK: EACCES, EDEADLOCK) or when the call
+# was merely interrupted (EINTR). Only these are contention worth polling through;
+# any other `LockUnavailableError` (ENOLCK, EBADF, ...) is an acquisition fault
+# that would recur on every poll, so it propagates at once instead of burning the
+# whole timeout and then blaming a holder that does not exist.
+_CONTENTION_ERRNOS = frozenset(
+    {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EDEADLK, errno.EINTR}
+)
 
 # Per-thread re-entrancy: str(lock path) -> depth. A nested acquire on the same
 # thread (an outer replay wrap containing `integrate_unit`'s wrap) yields at once.
@@ -101,6 +117,17 @@ class IntegrationLockTimeout(Exception):
         )
 
 
+class IntegrationLockInterrupted(Exception):
+    """A hard stop request arrived while waiting for another run's integration
+    lock. Nothing was acquired and nothing written. Not an `OSError`, for the
+    reason `IntegrationLockTimeout` is not one."""
+
+    def __init__(self, lock_path: Path, waited_s: float) -> None:
+        self.lock_path = lock_path
+        self.waited_s = waited_s
+        super().__init__(f"hard stop requested while waiting {waited_s:.0f}s for {lock_path}")
+
+
 def _read_holder(lock: Path) -> tuple[dict[str, Any] | None, str | None]:
     """`(holder record, None)` or `(None, why it could not be read)` — never a
     silent None. A Windows read racing the holder's atomic replace can raise
@@ -110,7 +137,9 @@ def _read_holder(lock: Path) -> tuple[dict[str, Any] | None, str | None]:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None, "no holder record"
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
+        # UnicodeDecodeError is a ValueError, not an OSError: a record holding
+        # invalid UTF-8 degrades to a reason too, never escapes the wait loop.
         return None, f"{type(e).__name__}: {e}"
     try:
         data = json.loads(raw)
@@ -137,13 +166,20 @@ def integration_lock(
     timeout_s: float,
     run_id: str = "",
     story_key: str = "",
+    should_stop: Callable[[], bool] | None = None,
 ) -> Iterator[None]:
     """Hold the repository's integration lock for the body.
 
     Raises `IntegrationLockTimeout` once `timeout_s` passes with another holder
-    in place. `verify.GitError` from locating the common dir and `OSError` from
-    provisioning the lock file propagate: a lock that cannot be taken is never
-    treated as taken."""
+    in place. `verify.GitError` from locating the common dir, `OSError` from
+    provisioning the lock file and a `LockUnavailableError` whose errno is not
+    contention (`_CONTENTION_ERRNOS`) propagate: a lock that cannot be taken is
+    never treated as taken, nor waited on as if someone held it.
+
+    `should_stop` (default: the run's `childrun.hard_stop_pending`, read at
+    call time) is asked on every contended poll; True raises
+    `IntegrationLockInterrupted`."""
+    stop_pending = should_stop if should_stop is not None else childrun.hard_stop_pending
     path = lock_path(repo_root)
     key = str(path)
     depths = _depths()
@@ -164,7 +200,9 @@ def integration_lock(
             try:
                 stack.enter_context(platform_util.file_lock(path, blocking=False))
                 break
-            except platform_util.LockUnavailableError:
+            except platform_util.LockUnavailableError as e:
+                if e.errno not in _CONTENTION_ERRNOS:
+                    raise
                 now = time.monotonic()
                 if not waited:
                     waited = True
@@ -180,6 +218,15 @@ def integration_lock(
                         holder_story_key=h.get("story_key"),
                         holder_unread=unread,
                     )
+                if stop_pending():
+                    waited_s = now - start
+                    journal.append(
+                        "integration-lock-interrupted",
+                        lock=key,
+                        story_key=story_key,
+                        waited_s=round(waited_s, 3),
+                    )
+                    raise IntegrationLockInterrupted(path, waited_s) from None
                 if now >= deadline:
                     waited_s = now - start
                     holder, unread = _read_holder(path)

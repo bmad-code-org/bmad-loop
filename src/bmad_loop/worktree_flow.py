@@ -1861,9 +1861,10 @@ class WorktreeFlow:
     the writes the engine latched for after landing, ``reopen_unlanded_close`` undoes
     the writes that assumed a landing before an escalation's terminal save,
     ``workspace_get``/``workspace_set``
-    read and swap the engine's active workspace, and ``escalation_pause`` raises the
-    engine's ``RunPaused`` (injected so this module need not import ``engine`` — that
-    would reintroduce a runtime<->engine import cycle)."""
+    read and swap the engine's active workspace, ``escalation_pause`` raises the
+    engine's ``RunPaused`` and ``hard_stop`` its hard-stop ``RunStopped`` (injected so
+    this module need not import ``engine`` — that would reintroduce a runtime<->engine
+    import cycle)."""
 
     def __init__(
         self,
@@ -1887,6 +1888,7 @@ class WorktreeFlow:
         workspace_set: Callable[[Workspace], None],
         unit_branch_epic: Callable[[StoryTask], str | None] = lambda task: None,
         sprint_board: Callable[[], bool] | None = None,
+        hard_stop: Callable[[], NoReturn] | None = None,
     ) -> None:
         self.paths = paths
         self.policy = policy
@@ -1907,6 +1909,10 @@ class WorktreeFlow:
         self._land_post_landing_writes = land_post_landing_writes
         self._reopen_unlanded_close = reopen_unlanded_close
         self._pause = escalation_pause
+        # Raises the engine's hard-stop `RunStopped` when a stop request arrives
+        # during an integration-lock wait (injected for the reason
+        # `escalation_pause` is). None — a bare collaborator in tests — pauses.
+        self._hard_stop = hard_stop
         self._workspace_get = workspace_get
         self._workspace_set = workspace_set
         # The unit branch's epic segment (`workspace.unit_branch_name`); None —
@@ -1939,12 +1945,15 @@ class WorktreeFlow:
         repository never interleave them. Re-entrant on one thread, so an outer
         wrap (the engine's replay pass) may contain an inner one
         (`integrate_unit`). The body must never dispatch a coding-CLI session or
-        wait on the operator: the lock spans git subprocesses only.
+        wait on the operator: the lock spans git subprocesses and the merge's
+        plugin hooks (`pre_merge`/`post_merge`, and `pre_integrate` on a
+        first-integration replay), each bounded by its own `timeout_sec`.
 
-        Only the ACQUISITION's failures are converted into a pause — a timeout
-        names the other run; a git or OS fault naming the lock says nothing was
-        merged. Exceptions from the body pass through untouched, so a body
-        `GitError` still reaches its own caller's ladder."""
+        Only the ACQUISITION's failures are converted — a timeout pauses naming
+        the other run; a hard stop request during the wait stops the run (through
+        the injected `hard_stop`); a git or OS fault naming the lock pauses saying
+        nothing was merged. Exceptions from the body pass through untouched, so a
+        body `GitError` still reaches its own caller's ladder."""
         key = task.story_key if task else ""
         repo = self.paths.repo_root
         with ExitStack() as stack:
@@ -1964,6 +1973,15 @@ class WorktreeFlow:
                     f"{self.state.target_branch or 'the target branch'}: {e}; nothing was "
                     f"merged — `bmad-loop resume {self.state.run_id}` once it finishes "
                     "(raise [scm] integration_lock_timeout_min to wait longer)",
+                    key,
+                    cause=e,
+                )
+            except integrationlock.IntegrationLockInterrupted as e:
+                if self._hard_stop is not None:
+                    self._hard_stop()
+                self._pause(
+                    f"stop requested while waiting for the integration lock: {e}; "
+                    f"nothing was merged — `bmad-loop resume {self.state.run_id}`",
                     key,
                     cause=e,
                 )
@@ -4338,8 +4356,11 @@ class WorktreeFlow:
             reason = (
                 f"merge of {unit.branch} into {target} found a merge this run did not "
                 f"start in progress in {repo}: nothing was merged and that merge was "
-                "left untouched — finish or abort it there, then "
-                f"`bmad-loop resume {self.state.run_id}`. {e}"
+                "left untouched — finish (`git commit`) or abort (`git merge --abort`) "
+                f"it there, then `bmad-loop resolve {self.state.run_id} --adopt-branch` "
+                "to merge the kept branch as is (not for sweep runs), or "
+                f"`bmad-loop resolve {self.state.run_id}` to re-arm and re-drive it; a "
+                f"plain resume skips an escalated story. {e}"
             )
             self._retire_unmoved_integration_attempt(task)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
@@ -5212,6 +5233,21 @@ class WorktreeFlow:
             "there, then `bmad-loop resume`",
             task.story_key,
         )
+
+    def require_integration_target(self, task: StoryTask) -> None:
+        """Pause unless the main checkout is on the run's pinned target with no
+        foreign merge in progress — the two checks `merge_local` opens with.
+
+        For the integration-guarded writes that reach the main checkout WITHOUT
+        `merge_local`: the harvested-deferral carry of a defer and of its replay,
+        and a replay whose merge already landed (publication, ledger carry,
+        post-landing writes). Those commit onto whatever HEAD is and stage into
+        whatever index is there, and while this run waited for the lock another
+        run's `ensure_target_branch` may have checked out its own target. Called
+        under the lock, before any write, so the pause leaves every latch armed
+        for a plain `bmad-loop resume`."""
+        self.require_target_checked_out(task)
+        self.require_target_not_mid_merge(task)
 
     def require_target_not_mid_merge(self, task: StoryTask) -> None:
         """Pause when the main checkout has a merge in progress this run did not start.

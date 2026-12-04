@@ -3499,7 +3499,9 @@ class SweepEngine(Engine):
         (returns True), and a dev-dispatch pause at PENDING returns False WITHOUT
         the rollback — none is owed: the pause came either before anything ran or
         (`_gate_relaunch`) after a usage-limited session whose rollback already
-        restored the baseline. An isolated unit is discarded for the fresh mount,
+        restored the baseline. A mounted bundle with a recorded `defer_reason`
+        finishes that interrupted defer first, as the base engine's `resume-defer`
+        arm does (returns True). An isolated unit is discarded for the fresh mount,
         an in-place tree is the one the bundle starts from. The
         COMMITTING window IS recovered, though — same as the base engine's
         resume-commit arm (#115). The base's `_pending_salvage_session` replay
@@ -3538,6 +3540,25 @@ class SweepEngine(Engine):
         env_role = self._take_env_dispatch_pause(task)
         mounted = bool(task.worktree_path)
         restart_isolated = self._isolated and mounted
+        if mounted and task.defer_reason is not None:
+            # An interrupted defer: the base `_finish_inflight` arm, mirrored. The
+            # isolated defer records its reason, then carries the harvest under the
+            # integration lock before its terminal advance — a lock timeout, a
+            # target-check pause or a carry fault leaves the bundle pre-terminal
+            # with the intent and the mount intact. The restart arm below would
+            # discard that mount and start a fresh attempt that clears the harvest;
+            # finish the recorded decision instead. A repeat pause propagates
+            # before the advance, keeping the intent for the next resume.
+            self.journal.append("resume-defer", story_key=task.story_key)
+            unit = self._reopen_unit(task)
+            prev = self.workspace
+            self.workspace = unit.workspace
+            try:
+                self._defer(task, task.defer_reason)
+            finally:
+                self.workspace = prev
+            self._integrate_unit(task, unit)
+            return True
         if env_role == "review" and task.phase == Phase.REVIEW_VERIFY:
             resumable = self._resumable_session(task)
             if resumable is not None and resumable[0] == "review":
@@ -9413,9 +9434,11 @@ class SweepEngine(Engine):
         not hold, so the close is reopened FIRST, ahead of the base's terminal
         save, and the publish never commits a ``done`` for discarded code. A raise
         from that reopen propagates before any defer is recorded, so the task is
-        not yet terminal: resume takes ``_recover_inflight_bundle``'s restart arm
-        (a re-verify that defers again, or a re-drive), and a later defer of this
-        bundle undoes the same close, its operation id being per run and bundle.
+        not yet terminal: on a first defer resume takes ``_recover_inflight_bundle``'s
+        restart arm (a re-verify that defers again, or a re-drive); on a resumed
+        defer — ``defer_reason`` already recorded — it takes the ``resume-defer``
+        arm again. Either way a later defer of this bundle undoes the same close,
+        its operation id being per run and bundle.
         An unshared ledger copy dies with the worktree, as before. A raise from
         the base (a ``RunPaused`` from its rollback included) propagates
         untouched, with no publish."""
