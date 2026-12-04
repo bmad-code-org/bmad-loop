@@ -326,6 +326,10 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
     # The replay's refusal of an ordinary unit's bare `unit-merged` row: the unit's
     # commit and the target `head` it was checked against (`head` is routed by name).
     "unit-merged-unverified": {"target": "branch", "commit_sha": "commit"},
+    # A parallel fan-out worker run (`workerrun`): the dispatch base its
+    # coordinator pinned, and the BUILT unit's commit.
+    "worker-start": {"dispatch_base": "commit"},
+    "worker-built": {"commit_sha": "commit"},
     "sentinel-cleared": {"sentinel": "spec"},
     # A BMAD v7 ticket key (`story-acme-vault-rotation`, `1.3`): the plan's title
     # slug, identifier-shaped, so `scrub_json` would ship it verbatim. Kind-scoped

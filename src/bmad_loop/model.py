@@ -1598,6 +1598,25 @@ def _integration_cursor_from(raw: object) -> int:
     return 0
 
 
+def _optional_str(raw: object) -> str | None:
+    """Rehydrate a present-only `RunState` worker pin string: absent or empty
+    is None (an ordinary run); anything else is its text."""
+    if raw is None or raw == "":
+        return None
+    return str(raw)
+
+
+def _optional_int(raw: object) -> int | None:
+    """Rehydrate a present-only `RunState` worker slot: absent is None. A present
+    value that is not an int fails loud, like every other persisted numeric
+    field."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"worker slot field is not an int: {raw!r}")
+    return raw
+
+
 def _optional_seconds(raw: object) -> float | None:
     """Rehydrate a present-only `StoryTask` worked-time float: absent (None)
     stays None, meaning untracked. A present value that is not a number fails
@@ -1812,6 +1831,21 @@ class RunState:
     # runs the run-end retrospective or auto-sweeps. Deliberately absent from
     # `documents.py`'s `--json` projection (schema 1).
     replay_of: str = ""
+    # Parallel fan-out only: a WORKER run's pins (`workerrun`). `worker_of` is the
+    # id of the coordinator run that spawned this worker, or None for every
+    # ordinary run. Pinned at mint like `replay_of` — resume never re-derives it.
+    # While set, `Engine._loop` drives only the seeded unit (`story_filter`) to
+    # BUILT and ends; it never integrates, picks or does run-level work.
+    # `worker_slot`/`worker_slots` are the 1-based slot and slot count ingested
+    # from the worker process env (`envvars.worker_slot_env`), exported to every
+    # session the worker starts. `worker_base` is the full dispatch-base sha the
+    # coordinator pinned: the unit's worktree opens on it, never on the target
+    # ref. All four deliberately absent from `documents.py`'s `--json`
+    # projection (schema 1) for now.
+    worker_of: str | None = None
+    worker_slot: int | None = None
+    worker_slots: int | None = None
+    worker_base: str | None = None
     # Version of the separately persisted sweep.json options format. Zero means
     # a pre-marker run, where a missing options file is the legacy unrestricted
     # shape. Selector-capable sweeps stamp the current nonzero version at launch,
@@ -2095,6 +2129,10 @@ class RunState:
             "crash_error": self.crash_error,
             "run_type": self.run_type,
             "replay_of": self.replay_of,
+            "worker_of": self.worker_of,
+            "worker_slot": self.worker_slot,
+            "worker_slots": self.worker_slots,
+            "worker_base": self.worker_base,
             "sweep_options_version": self.sweep_options_version,
             "sweep_options_digest": self.sweep_options_digest,
             "source": self.source,
@@ -2150,6 +2188,10 @@ class RunState:
             crash_error=d.get("crash_error"),
             run_type=str(d.get("run_type", "story")),
             replay_of=str(d.get("replay_of", "")),
+            worker_of=_optional_str(d.get("worker_of")),
+            worker_slot=_optional_int(d.get("worker_slot")),
+            worker_slots=_optional_int(d.get("worker_slots")),
+            worker_base=_optional_str(d.get("worker_base")),
             sweep_options_version=int(d.get("sweep_options_version", 0)),
             sweep_options_digest=str(d.get("sweep_options_digest", "")),
             source=str(d.get("source", "sprint-status")),

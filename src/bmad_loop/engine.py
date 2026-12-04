@@ -46,6 +46,7 @@ from . import (
     ticketstore,
     verify,
     waitspans,
+    workerrun,
 )
 from .adapters.base import CodingCLIAdapter, SessionResult, SessionSpec, SpecSnapshot
 from .bmadconfig import ProjectPaths
@@ -105,6 +106,7 @@ from .model import (
 )
 from .mountpaths import rebased_project
 from .platform_util import (
+    UnconfinedWriteError,
     atomic_replace,
     atomic_write_text,
     atomic_write_text_confined,
@@ -1382,10 +1384,18 @@ class Engine:
                 # target-branch setup can raise RunPaused (detached HEAD, unborn
                 # repo), so it must sit inside the pause handler, not before it.
                 self._emit_run_boundary("pre_run")
-                self._ensure_target_branch()
-                self._prune_preserve_refs()
+                # A worker run (`workerrun`) skips the target checkout, the
+                # preserve-ref prune and the post-landing replay: repo-wide ref
+                # retention and every landing belong to its coordinator, and
+                # concurrent prunes from sibling workers would race. The carry
+                # replay still runs (a DEFERRED unit's harvest), minus its BUILT
+                # integration arm.
+                if not self.state.worker_of:
+                    self._ensure_target_branch()
+                    self._prune_preserve_refs()
                 self._replay_unlatched_ledger_carries()
-                self._replay_post_landing_writes()
+                if not self.state.worker_of:
+                    self._replay_post_landing_writes()
                 self._loop()
                 # A hard request that landed after `_loop`'s head check reaches none
                 # of the raise sites on an exhausted-queue return: sites A and B live
@@ -1408,7 +1418,10 @@ class Engine:
                 # unpublished bundle source), and a run recorded finished refuses
                 # `bmad-loop resume`, the very remedy the pause names. A BUILT unit
                 # must integrate (or pause) before GC, which skips it silently.
-                self._require_integration_drained()
+                # A worker finishes with its unit BUILT on purpose (its coordinator
+                # integrates it), so the drain check would pause it.
+                if not self.state.worker_of:
+                    self._require_integration_drained()
                 self._gc_run_worktrees()
                 # Never stamp `finished` over an unresolved escalation (DW-386). A
                 # `resume` past an ESCALATED task skips it and can drain the queue, but
@@ -1589,9 +1602,15 @@ class Engine:
                     with contextlib.suppress(Exception):
                         self.journal.append("stop-request-discarded")
                 self._save()
+                if self.state.worker_of:
+                    self._write_worker_outcome()
         finally:
             self._restore_stop_signals()
         summary = self.summary()
+        if self.state.worker_of:
+            # The coordinator owns operator notification; the journal and
+            # worker-outcome.json carry everything this run did.
+            return summary
         if self._graceful_stopped:
             body = [summary.render()]
             if self._graceful_remaining is not None:
@@ -1715,8 +1734,14 @@ class Engine:
 
     def _run_isolated(self, task: StoryTask, drive: Callable[[StoryTask], None]) -> None:
         unit = self._worktree_flow.run_isolated(task, drive)
-        if unit is not None:
-            self._land_driven_unit(task, unit)
+        if unit is None:
+            return
+        if self.state.worker_of and task.phase is Phase.BUILT:
+            # A worker run stops at BUILT: no dispatch stamp, no enqueue, no lane
+            # step — its coordinator integrates the unit from its kept worktree. A
+            # DEFERRED unit still takes `_integrate_unit`'s teardown arm below.
+            return
+        self._land_driven_unit(task, unit)
 
     def _failed_diff_max_bytes(self) -> int | None:
         return self._worktree_flow.failed_diff_max_bytes()
@@ -1966,6 +1991,9 @@ class Engine:
             # run-end retrospective, no auto-sweep. `_run_inner` still GCs, runs the
             # DW-386 escalation check and records `finished`.
             return
+        if self.state.worker_of:
+            self._worker_loop()
+            return
         while True:
             # First statement of the loop body: one site covers every story
             # boundary this base loop reaches — between stories, right after
@@ -2000,6 +2028,80 @@ class Engine:
             self._save()
             self._run_story(task)
             self._after_story(task)
+
+    def _worker_loop(self) -> None:
+        """A worker run's whole loop (`workerrun`): bind the seeded unit
+        (``story_filter``), drive it to BUILT, and return.
+
+        Never picks, crosses an epic boundary, runs the run-end retrospective,
+        auto-sweeps, steps the integration lane or runs `_after_story`; never
+        enqueues into ``integration_queue`` or stamps ``dispatch_seq`` — the
+        coordinator assigns both. A resumed worker whose unit is already
+        registered re-drives nothing new here: `_finish_inflight` recovered it,
+        and a BUILT unit is settled."""
+        self._check_stop_request()
+        key = self.state.story_filter or ""
+        if not key or not self._isolated:
+            raise RuntimeError(
+                "a worker run needs its seeded unit and worktree isolation "
+                f"(unit {key!r}, isolated {self._isolated})"
+            )
+        task = self.state.tasks.get(key)
+        if task is None:
+            self._refuse_gated_story(key)
+            self._bind_worker_unit(key)
+            task = StoryTask(story_key=key, epic=0, dispatch_base=self.state.worker_base)
+            self.state.tasks[key] = task
+            self._work_clock_open(task, restart=True)
+            self.journal.append("story-start", story_key=key)
+            self.journal.append(
+                "worker-start",
+                story_key=key,
+                worker_of=self.state.worker_of,
+                slot=self.state.worker_slot,
+                slots=self.state.worker_slots,
+                dispatch_base=self.state.worker_base,
+            )
+            self._save()
+            self._run_story(task)
+        if task.phase == Phase.BUILT:
+            self.journal.append(
+                "worker-built",
+                story_key=key,
+                commit_sha=task.commit_sha,
+                branch=task.branch,
+                worktree=task.worktree_path,
+            )
+
+    def _bind_worker_unit(self, key: str) -> None:
+        """Bind a worker run's seeded unit before its task is registered. Workers
+        build tickets only (the CLI refuses every other source), so the base engine
+        refuses; `TicketsEngine` overrides it."""
+        raise RuntimeError("worker runs build tickets only")
+
+    def _worker_slot_env(self) -> dict[str, str]:
+        """A worker run's slot pair for its sessions' env (`envvars.slot_env`);
+        ``{}`` for every other run. A mux pane does not inherit the engine's own
+        process env, so sessions get it explicitly from state."""
+        slot, slots = self.state.worker_slot, self.state.worker_slots
+        if slot is None or slots is None:
+            return {}
+        return envvars.slot_env(slot, slots)
+
+    def _write_worker_outcome(self) -> None:
+        """Publish a worker run's ``worker-outcome.json`` from its current state.
+        Called from `_run_inner`'s finally after the last save, so it must never
+        raise: a write fault is journaled (``worker-outcome-unwritten``) and
+        printed, and the coordinator reads the absent file as "not finished"."""
+        try:
+            workerrun.write_worker_outcome(self.run_dir, workerrun.build_worker_outcome(self.state))
+        except (OSError, UnconfinedWriteError) as e:
+            with contextlib.suppress(Exception):
+                self.journal.append("worker-outcome-unwritten", error=str(e))
+            print(
+                f"warning: run {self.state.run_id}: worker-outcome.json not written: {e}",
+                file=sys.stderr,
+            )
 
     def _dispatched_count(self) -> int:
         """Stories this run has dispatched, counted durably from run state so the
@@ -2446,6 +2548,9 @@ class Engine:
                     # The carry commits onto whatever the main checkout has out.
                     self._worktree_flow.require_integration_target(task)
                     self._carry_harvested_deferrals(task)
+                continue
+            if self.state.worker_of and task.phase is Phase.BUILT:
+                # A worker never integrates: its BUILT unit is the coordinator's.
                 continue
             publication_pending = (
                 bool(task.dw_ids)
@@ -9834,6 +9939,8 @@ class Engine:
             "BMAD_LOOP_EVENTS_DIR": str(events_dir_for(self.paths.project, self.run_dir.name)),
             "BMAD_LOOP_TASK_ID": task_id,
             "BMAD_LOOP_STORY_KEY": task.story_key,
+            # A worker run's slot pair (`workerrun`); empty for every other run.
+            **self._worker_slot_env(),
         }
         # engine-variant env seam: StoriesEngine adds BMAD_LOOP_SPEC_FOLDER so the
         # dev adapter resolves the story spec deterministically by id instead of

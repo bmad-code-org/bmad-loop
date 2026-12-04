@@ -91,6 +91,7 @@ from .model import Phase
 from .mountpaths import rebased_project
 from .platform_util import atomic_write_text, filesystem_type, root_identity_record
 from .statemachine import advance
+from .workerrun import WorkerIntegrationRefused
 from .workspace import (
     UnitWorkspace,
     Workspace,
@@ -2022,6 +2023,11 @@ class WorktreeFlow:
         main repo (merges land on whatever the main repo has checked out, and a
         unit worktree must never check out the target itself). Pinned in state so
         resume keeps targeting the same branch."""
+        if self.state.worker_of:
+            # A worker run (`workerrun`) never checks out in the main repo: its
+            # target is the coordinator's pin, and its unit opens on the pinned
+            # dispatch base.
+            return
         if not self.isolated or self.state.target_branch:
             return
         if self.policy.scm.failed_diff_unlimited:
@@ -2690,7 +2696,10 @@ class WorktreeFlow:
                 self.paths,
                 self.state.run_id,
                 task.story_key,
-                self.state.target_branch,
+                # A base already pinned (a restart re-cut, or a worker run's
+                # coordinator-pinned dispatch base) wins over the target ref, so a
+                # worker never reads the target.
+                task.dispatch_base or self.state.target_branch,
                 self.policy.scm.branch_per,
                 self.run_dir,
                 # The accepted spec the reclaim must not destroy. `_accepted_spec_seed`
@@ -3743,8 +3752,11 @@ class WorktreeFlow:
         candidate worktree with the configured ``strategy``, and record the result
         on the task (write-ahead: saved before the target moves).
 
+        Refused in a worker run (`WorkerIntegrationRefused`).
+
         The main checkout is never touched here; a failure keeps the unit branch,
         preserves the candidate and escalates (`_escalate_candidate_failure`)."""
+        self._refuse_worker_integration(task)
         repo = self.paths.repo_root
         target = self.state.target_branch
         path: Path | None = None
@@ -4003,7 +4015,9 @@ class WorktreeFlow:
         (`target-moved`, at=advance). A second move keeps the unit branch, preserves
         the last candidate and escalates — the run never races an operator committing
         to the target. A move after this check makes the `--ff-only` advance refuse
-        (the `MergePreflightError` arm of `merge_local`)."""
+        (the `MergePreflightError` arm of `merge_local`). Refused in a worker run
+        (`WorkerIntegrationRefused`)."""
+        self._refuse_worker_integration(task)
         repo = self.paths.repo_root
         target = self.state.target_branch
         cand: _Candidate | None = None
@@ -4041,6 +4055,16 @@ class WorktreeFlow:
         )  # always raises RunPaused
         raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
 
+    def _refuse_worker_integration(self, task: StoryTask) -> None:
+        """Raise `WorkerIntegrationRefused` when this is a worker run
+        (`workerrun`): every compose, advance and merge belongs to its
+        coordinator, so reaching an integration entry point is an invariant
+        violation, never a degrade."""
+        if self.state.worker_of:
+            raise WorkerIntegrationRefused(
+                f"worker run {self.state.run_id} must not integrate {task.story_key}"
+            )
+
     def merge_local(
         self,
         task: StoryTask,
@@ -4061,7 +4085,9 @@ class WorktreeFlow:
         A ``dw_ids`` (sweep bundle) unit merges its commit directly with the
         configured strategy, as its integration receipt binds that strategy and
         source to the target's reflog transition. Runs inside the caller's
-        `integration_guard`."""
+        `integration_guard`. A worker run never reaches it
+        (`WorkerIntegrationRefused`)."""
+        self._refuse_worker_integration(task)
         self.require_target_checked_out(task)
         self.require_target_not_mid_merge(task)
         if first_integration:
@@ -5907,6 +5933,9 @@ class WorktreeFlow:
                     discard_worktree(repo, task.worktree_path, task.branch, run_dir=self.run_dir)
                 # also once the operator removed a refused worktree by hand
                 self._drop_pinned_config_record(task)
+            # A BUILT unit (neither landed nor terminal) is left alone and
+            # unjournaled: it awaits integration — in a worker run, by its
+            # coordinator, from this very worktree.
             elif task.terminal and task.worktree_path and Path(task.worktree_path).is_dir():
                 # kept on purpose (keep_failed): leave it, but surface where.
                 self.journal.append(

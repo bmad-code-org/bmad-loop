@@ -4141,6 +4141,30 @@ def is_finished(run_dir: Path) -> bool:
     return bool(state and state.finished)
 
 
+def worker_held(run_dir: Path) -> bool:
+    """A parallel fan-out WORKER run (`workerrun`) whose BUILT worktree its
+    coordinator still needs: True while the coordinator run is unfinished.
+
+    A worker records ``finished`` once its unit is BUILT — true from its own view
+    — but the coordinator integrates from that worktree, so every automatic or
+    explicit reclaim must spare it until the coordinator itself is finished. An
+    unreadable coordinator state holds (fail closed), as does a ``worker_of``
+    that is not a run id (it cannot name a coordinator this could rule out). A
+    coordinator dir that is gone releases: that worker is an orphan, which the
+    coordinator's own cleanup reclaims. False for every non-worker run and for a
+    worker whose own state cannot be read (the callers' state gates refuse it)."""
+    state = _state_or_none(run_dir)
+    if state is None or not state.worker_of:
+        return False
+    if not is_valid_run_id(state.worker_of):
+        return True
+    parent = run_dir.parent / state.worker_of
+    if not is_run(parent):
+        return False
+    pstate = _state_or_none(parent)
+    return not (pstate is not None and pstate.finished)
+
+
 def reclaimable(run_dir: Path) -> bool:
     """A terminal run (finished or stopped) with no live engine — eligible for
     the *explicit* `clean` command. A stopped run is technically resumable, so
@@ -4148,11 +4172,12 @@ def reclaimable(run_dir: Path) -> bool:
     --keep / --dry-run). Paused, interrupted (crashed) and running/unknown-host
     runs are never reclaimed: paused/interrupted are actively resumable, and a
     missing pid could mean a foreign-host run, so we require positive local
-    termination evidence (finished or stopped)."""
+    termination evidence (finished or stopped). A worker run its unfinished
+    coordinator still needs (:func:`worker_held`) is never reclaimable."""
     if engine_alive(run_dir):
         return False
     state = _state_or_none(run_dir)
-    return bool(state and (state.finished or state.stopped))
+    return bool(state and (state.finished or state.stopped)) and not worker_held(run_dir)
 
 
 def reconcile_orphan_worktrees(
@@ -4207,7 +4232,9 @@ def reconcile_stale_worktrees(
     left behind by a *finished* run whose clean-finish GC didn't complete (e.g. a
     crash between merge and teardown). Deliberately finished-ONLY — a stopped run
     is still resumable, so its worktree is left for `resume`/`clean` to handle and
-    never stranded out from under the operator.
+    never stranded out from under the operator. A finished worker run is spared
+    while its coordinator is unfinished (:func:`worker_held`): its BUILT worktree
+    is what the coordinator integrates from.
 
     ``(handled, fault)``: ``fault`` joins :func:`list_run_dirs`' (DW-468) — a run
     the listing could not read was not reconciled — with each distinct
@@ -4217,7 +4244,7 @@ def reconcile_stale_worktrees(
     run_dirs, fault = list_run_dirs(project)
     faults = [fault] if fault is not None else []
     for run_dir in run_dirs:
-        if not is_finished(run_dir):
+        if not is_finished(run_dir) or worker_held(run_dir):
             continue
         run_handled, run_fault = reconcile_orphan_worktrees(repo, run_dir, dry_run=dry_run)
         handled += run_handled
