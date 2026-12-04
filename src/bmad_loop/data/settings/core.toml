@@ -452,6 +452,13 @@ options_ref = "MERGE_STRATEGIES"
 default_ref = "ScmPolicy.merge_strategy"
 description = "worktree mode: how a unit branch lands on the target — ff, merge, or squash"
 [[section.field]]
+key = "integration_lock_timeout_min"
+kind = "int"
+minimum = 1
+default_ref = "ScmPolicy.integration_lock_timeout_min"
+label = "integration lock wait (min)"
+description = "worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries)"
+[[section.field]]
 key = "delete_branch"
 kind = "switch"
 default_ref = "ScmPolicy.delete_branch"

@@ -125,6 +125,9 @@ _EVENTS_CATEGORY = "events"
 _JOURNAL_ALIAS_FIELDS = {
     "story_key": "story",
     "paused_story_key": "story",
+    # The unit another run was integrating when this one waited on the
+    # integration lock (`integration-lock-wait`/`-timeout`).
+    "holder_story_key": "story",
     "log_task": "story",
     "task_id": "story",
     "bundle": "bundle",
@@ -484,6 +487,14 @@ _JOURNAL_DROP_FIELDS = frozenset(
         # separate `fs_type` field, routed as a value in `_scrub_entry`.
         "root",
         "filesystem",
+        # The integration lock's path in the repository's git common dir
+        # (`integration-lock-*`): an absolute host path for `repo`'s reason, and one
+        # repository has one lock, so it correlates nothing — presence-only.
+        "lock",
+        # Why the integration lock's holder record could not be read
+        # (`integration-lock-wait`/`-timeout`): OSError/JSON error text that may
+        # quote a path. Free text, presence-only.
+        "holder_unread",
     }
 )
 # Journal fields whose value is a LIST of identifiers, aliased element-wise rather

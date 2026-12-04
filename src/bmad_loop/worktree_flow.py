@@ -27,7 +27,8 @@ import json
 import posixpath
 import secrets
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, NoReturn
@@ -37,6 +38,7 @@ from . import (
     codex_trust,
     deferredwork,
     gates,
+    integrationlock,
     skill_locate,
     sprintstatus,
     ticketstore,
@@ -1923,6 +1925,57 @@ class WorktreeFlow:
     def isolated(self) -> bool:
         return self.policy.scm.isolation == "worktree"
 
+    def _integration_lock_timeout_s(self) -> float:
+        """How long `integration_guard` waits for another run's integration. A
+        method so engine tests can patch in a sub-second wait."""
+        return self.policy.scm.integration_lock_timeout_min * 60.0
+
+    @contextmanager
+    def integration_guard(self, task: StoryTask | None) -> Iterator[None]:
+        """Hold the repository's cross-run integration lock
+        (`integrationlock.integration_lock`) for the body.
+
+        Wraps every main-checkout write of the merge-back so two runs over one
+        repository never interleave them. Re-entrant on one thread, so an outer
+        wrap (the engine's replay pass) may contain an inner one
+        (`integrate_unit`). The body must never dispatch a coding-CLI session or
+        wait on the operator: the lock spans git subprocesses only.
+
+        Only the ACQUISITION's failures are converted into a pause — a timeout
+        names the other run; a git or OS fault naming the lock says nothing was
+        merged. Exceptions from the body pass through untouched, so a body
+        `GitError` still reaches its own caller's ladder."""
+        key = task.story_key if task else ""
+        repo = self.paths.repo_root
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(
+                    integrationlock.integration_lock(
+                        repo,
+                        journal=self.journal,
+                        timeout_s=self._integration_lock_timeout_s(),
+                        run_id=self.state.run_id,
+                        story_key=key,
+                    )
+                )
+            except integrationlock.IntegrationLockTimeout as e:
+                self._pause(
+                    f"another run is integrating into "
+                    f"{self.state.target_branch or 'the target branch'}: {e}; nothing was "
+                    f"merged — `bmad-loop resume {self.state.run_id}` once it finishes "
+                    "(raise [scm] integration_lock_timeout_min to wait longer)",
+                    key,
+                    cause=e,
+                )
+            except (verify.GitError, OSError) as e:
+                self._pause(
+                    f"cannot take the integration lock for {repo}: {e}; nothing was "
+                    f"merged — fix the cause, then `bmad-loop resume {self.state.run_id}`",
+                    key,
+                    cause=e,
+                )
+            yield
+
     def ensure_target_branch(self) -> None:
         """Resolve (once, at run start) the branch every unit merges back into.
 
@@ -1944,16 +1997,19 @@ class WorktreeFlow:
         repo = self.paths.repo_root
         configured = self.policy.scm.target_branch.strip()
         if configured:
-            if not verify.branch_exists(repo, configured):
-                try:
-                    verify.create_branch(repo, configured, "HEAD")
-                except verify.GitError as e:
-                    # e.g. an unborn repo (no commit to base a branch on).
-                    self._pause(f"cannot create target branch {configured!r}: {e}", cause=e)
-                self.journal.append("target-branch-created", branch=configured)
-            if verify.current_branch(repo) != configured:
-                verify.checkout_branch(repo, configured)
-                self.journal.append("target-branch-checkout", branch=configured)
+            # Creating/checking out the target writes the main checkout another
+            # run may be integrating into: serialize it with their merge-back.
+            with self.integration_guard(None):
+                if not verify.branch_exists(repo, configured):
+                    try:
+                        verify.create_branch(repo, configured, "HEAD")
+                    except verify.GitError as e:
+                        # e.g. an unborn repo (no commit to base a branch on).
+                        self._pause(f"cannot create target branch {configured!r}: {e}", cause=e)
+                    self.journal.append("target-branch-created", branch=configured)
+                if verify.current_branch(repo) != configured:
+                    verify.checkout_branch(repo, configured)
+                    self.journal.append("target-branch-checkout", branch=configured)
             self.state.target_branch = configured
         else:
             current = verify.current_branch(repo)
@@ -3032,22 +3088,26 @@ class WorktreeFlow:
         if task.phase in (Phase.DONE, Phase.AWAITING_OPERATOR):
             # Merge the unit branch into the target branch locally. We open PRs
             # ourselves by hand once the branch has landed; the orchestrator only
-            # commits the worktree onto the selected target.
-            self.merge_local(task, unit)
-            # Engine-authored ledger writes normally ride the unit commit, but a
-            # gitignored ledger is omitted by finalize_commit's `git add -A` and
-            # would otherwise disappear with successful teardown. Carry only after
-            # merge: a tracked ledger reaches the target through the merge first,
-            # where Engine's all-status provenance scan can deduplicate it.
-            self._carry_isolated_ledger_writes(task)
-            # Phase is already terminal and persisted before integration, so make
-            # the carry completion durable here. Engine replays an unlatched carry
-            # after a crash in the merge-to-carry window.
-            task.isolated_ledger_carried = True
-            self._save()
-            # The unit's code is on the target now: make the writes the engine
-            # latched for after landing (a shared ticket store's mark).
-            self._land_post_landing_writes(task)
+            # commits the worktree onto the selected target. The whole landing —
+            # merge, carry, post-landing writes — holds the cross-run integration
+            # lock: each step writes the main checkout another run may be merging
+            # into.
+            with self.integration_guard(task):
+                self.merge_local(task, unit)
+                # Engine-authored ledger writes normally ride the unit commit, but a
+                # gitignored ledger is omitted by finalize_commit's `git add -A` and
+                # would otherwise disappear with successful teardown. Carry only after
+                # merge: a tracked ledger reaches the target through the merge first,
+                # where Engine's all-status provenance scan can deduplicate it.
+                self._carry_isolated_ledger_writes(task)
+                # Phase is already terminal and persisted before integration, so make
+                # the carry completion durable here. Engine replays an unlatched carry
+                # after a crash in the merge-to-carry window.
+                task.isolated_ledger_carried = True
+                self._save()
+                # The unit's code is on the target now: make the writes the engine
+                # latched for after landing (a shared ticket store's mark).
+                self._land_post_landing_writes(task)
         else:  # DEFERRED — capture the diff, keep or drop per keep_failed
             patch = close_unit_workspace(
                 unit,
@@ -3606,6 +3666,7 @@ class WorktreeFlow:
     ) -> None:
         """Merge a DONE unit's branch into the target branch from the main repo."""
         self.require_target_checked_out(task)
+        self.require_target_not_mid_merge(task)
         if first_integration:
             self._emit("pre_integrate", task)
         if not replay or first_integration:
@@ -4269,6 +4330,20 @@ class WorktreeFlow:
                         else None
                     ),
                 )
+        except verify.MergeForeignStateError as e:
+            # Subclass of MergePreflightError, so it must precede that arm. A merge
+            # this run did not start appeared after `require_target_not_mid_merge`
+            # read the checkout clean (a race): `merge_branch` touched nothing and
+            # left it intact, so keep the unit branch and name the operator's merge.
+            reason = (
+                f"merge of {unit.branch} into {target} found a merge this run did not "
+                f"start in progress in {repo}: nothing was merged and that merge was "
+                "left untouched — finish or abort it there, then "
+                f"`bmad-loop resume {self.state.run_id}`. {e}"
+            )
+            self._retire_unmoved_integration_attempt(task)
+            self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
+            return  # defensive: never fall through to the success teardown below
         except verify.MergePreflightError as e:
             # Subclass arm, so it must precede the GitError one below. git declined
             # before the merge began: nothing was merged and the target checkout is
@@ -5135,6 +5210,43 @@ class WorktreeFlow:
             f"the main checkout {repo} is on {on!r}, not this run's target branch "
             f"{target!r}, so unit {task.branch} was not merged; `git checkout {target}` "
             "there, then `bmad-loop resume`",
+            task.story_key,
+        )
+
+    def require_target_not_mid_merge(self, task: StoryTask) -> None:
+        """Pause when the main checkout has a merge in progress this run did not start.
+
+        `verify.merge_branch` refuses a merge already in flight (MERGE_HEAD set by the
+        operator or another tool) and leaves it intact, but by then this run has
+        already run its pre-merge hook, write-ahead record and collision cleanup. Asked
+        before any of those, beside `require_target_checked_out`, so the pause leaves
+        nothing to undo: the operator finishes (`git commit`) or abandons
+        (`git merge --abort`) their merge, and a plain `bmad-loop resume` replays this
+        one. A probe that cannot read MERGE_HEAD pauses too — unmeasured is never "no
+        merge"."""
+        repo = self.paths.repo_root
+        try:
+            in_progress = verify.merge_in_progress(repo)
+        except verify.GitError as e:
+            self._pause(
+                f"cannot read whether the main checkout {repo} has a merge in progress "
+                f"before merging {task.branch}: {e}",
+                task.story_key,
+                cause=e,
+            )
+        if not in_progress:
+            return
+        self.journal.append(
+            "merge-target-mid-merge",
+            story_key=task.story_key,
+            branch=task.branch,
+            target_branch=self.state.target_branch,
+        )
+        self._pause(
+            f"the main checkout {repo} has a merge in progress that this run did not "
+            "start (MERGE_HEAD exists); it was left untouched — finish it (`git commit`) "
+            "or abandon it (`git merge --abort`) there, then "
+            f"`bmad-loop resume {self.state.run_id}`",
             task.story_key,
         )
 

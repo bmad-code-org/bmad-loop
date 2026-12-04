@@ -2304,7 +2304,8 @@ class Engine:
                 # bundle's close names work whose code this defer discarded, and
                 # `open_ids` re-bundles only `open` entries, so a wrong `done` is
                 # invisible to every later sweep.
-                self._carry_harvested_deferrals(task)
+                with self._worktree_flow.integration_guard(task):
+                    self._carry_harvested_deferrals(task)
                 continue
             publication_pending = (
                 bool(task.dw_ids)
@@ -2352,129 +2353,133 @@ class Engine:
                 or task.ticket_commit_pending
             ):
                 continue
-            merged = merged_key in merged_units
-            if task.dw_ids and task.integration_attempt is not None:
-                # A live receipt's completion is never read from the record.
-                # The `unit-merged` row is the session's to append — it holds
-                # the writable run directory, the receipt's operation identity
-                # included — and so is the target's reflog transition under
-                # that identity: `git update-ref -m bmad-loop-integrate:<id>`
-                # writes exactly that row, on a branch checked out elsewhere
-                # too, and a session in a linked worktree shares the
-                # repository. Retiring the receipt on the two skipped the
-                # deterministic target validation over whatever the session
-                # had put there (#796 review). The replay below runs the
-                # merge, which finds the moved ref under the receipt and
-                # validates it (`landed`), or pauses with evidence.
-                merged = False
-            elif task.dw_ids and merged and self._integration_receipt_required(task):
-                # No live receipt: a successful integration retired it, or a
-                # host was lost before one was armed. The row and the reflog
-                # transition are both the session's to write (above), so
-                # neither stands for the completion (#796 review): while the
-                # source is still mounted the replay below runs the merge,
-                # which stages nothing again over a landed result,
-                # re-validates the target's bytes and re-records; once the
-                # completed integration has consumed the source (worktree
-                # torn down, branch gone) there is no merge to replay, and
-                # the completion stands only on the target as it is now —
-                # the unit's commit in its history and every accepted
-                # artifact blob in its tree and index — or pauses. The
-                # released legacy payload integrates without a receipt and
-                # keeps its bare row.
-                merged = self._consumed_source_completion_holds(task)
-            elif not task.dw_ids and merged:
-                # An ordinary story has no receipt, but its row is the
-                # session's to append all the same, so the target is the
-                # authority here too: a mounted source replays the merge, a
-                # consumed one holds only on the unit's commit or changes in
-                # the target, or pauses with the reason.
-                merged = self._ordinary_completion_holds(task)
-            if not merged:
-                source = task.commit_sha or ""
-                started_key = (*merged_key, source)
-                attempt = task.integration_attempt if task.dw_ids else None
-                if attempt is not None:
-                    replay_strategy = (
-                        str(attempt.get("strategy", "")) if isinstance(attempt, dict) else ""
-                    )
-                    self.journal.append(
-                        "resume-unit-merge",
-                        story_key=task.story_key,
-                        branch=task.branch,
-                        target=self.state.target_branch,
-                        strategy=replay_strategy,
-                        source=source,
-                        operation_id=(
-                            str(attempt.get("operation_identity", ""))
-                            if isinstance(attempt, dict)
-                            else ""
-                        ),
-                    )
-                    self._merge_local(
-                        task,
-                        self._reopen_unit(task),
-                        replay=True,
-                        replay_strategy=replay_strategy,
-                    )
-                    merged = True
-                    replay_strategy = None
-                else:
-                    replay_strategy = started_units.get(started_key)
-                if not merged and (not source or replay_strategy is None):
-                    if not source and not publication_pending:
-                        continue
-                    # Terminal unit persisted before merge intent (DW-385): the
-                    # recorded commit is finished, verified work, so integrate it
-                    # now — skipping would let GC force-discard the branch holding
-                    # it. A bundle with publication pending integrates here too,
-                    # before sweep can re-triage or GC can remove its sources.
-                    # With neither there is nothing to merge; the carry stays gated.
-                    self._merge_local(
-                        task, self._reopen_unit(task), replay=True, first_integration=True
-                    )
-                    merged = True
-                    replay_strategy = None
-                else:
-                    replay_strategy = str(replay_strategy)
+            # The integration lock is taken only here, after the no-work filters
+            # above, so a resume with nothing to replay never waits. `_after_story`
+            # stays outside: it can pause at a checkpoint and must never hold it.
+            with self._worktree_flow.integration_guard(task):
+                merged = merged_key in merged_units
+                if task.dw_ids and task.integration_attempt is not None:
+                    # A live receipt's completion is never read from the record.
+                    # The `unit-merged` row is the session's to append — it holds
+                    # the writable run directory, the receipt's operation identity
+                    # included — and so is the target's reflog transition under
+                    # that identity: `git update-ref -m bmad-loop-integrate:<id>`
+                    # writes exactly that row, on a branch checked out elsewhere
+                    # too, and a session in a linked worktree shares the
+                    # repository. Retiring the receipt on the two skipped the
+                    # deterministic target validation over whatever the session
+                    # had put there (#796 review). The replay below runs the
+                    # merge, which finds the moved ref under the receipt and
+                    # validates it (`landed`), or pauses with evidence.
+                    merged = False
+                elif task.dw_ids and merged and self._integration_receipt_required(task):
+                    # No live receipt: a successful integration retired it, or a
+                    # host was lost before one was armed. The row and the reflog
+                    # transition are both the session's to write (above), so
+                    # neither stands for the completion (#796 review): while the
+                    # source is still mounted the replay below runs the merge,
+                    # which stages nothing again over a landed result,
+                    # re-validates the target's bytes and re-records; once the
+                    # completed integration has consumed the source (worktree
+                    # torn down, branch gone) there is no merge to replay, and
+                    # the completion stands only on the target as it is now —
+                    # the unit's commit in its history and every accepted
+                    # artifact blob in its tree and index — or pauses. The
+                    # released legacy payload integrates without a receipt and
+                    # keeps its bare row.
+                    merged = self._consumed_source_completion_holds(task)
+                elif not task.dw_ids and merged:
+                    # An ordinary story has no receipt, but its row is the
+                    # session's to append all the same, so the target is the
+                    # authority here too: a mounted source replays the merge, a
+                    # consumed one holds only on the unit's commit or changes in
+                    # the target, or pauses with the reason.
+                    merged = self._ordinary_completion_holds(task)
                 if not merged:
-                    # The write-ahead record is intent, never merge proof. Re-run the
-                    # exact merge and latch completion only after git confirms it;
-                    # merge/ff are naturally idempotent, while squash enables its
-                    # recovery-only clean-tree success arm.
-                    self.journal.append(
-                        "resume-unit-merge",
-                        story_key=task.story_key,
-                        branch=task.branch,
-                        target=self.state.target_branch,
-                        strategy=replay_strategy,
-                        source=source,
-                    )
-                    unit = self._reopen_unit(task)
-                    self._merge_local(
-                        task,
-                        unit,
-                        replay=True,
-                        replay_strategy=replay_strategy,
-                    )
-            if publication_pending and not task.artifact_publication_complete:
-                if task.artifact_payload is None:
-                    unit = self._reopen_unit(task)
-                    self._worktree_flow.prepare_publication(task, unit.workspace.paths)
-                    self._worktree_flow.finish_publication(task, unit)
-                else:
-                    # unit-merged proves integration; saved bytes are the source.
-                    # A removed original mount cannot invalidate this payload.
-                    self._worktree_flow.finish_publication(task, None)
-                    if Path(task.worktree_path).is_dir() and verify.worktree_is_registered(
-                        self.paths.repo_root, Path(task.worktree_path)
-                    ):
-                        self._worktree_flow.finish_publication(task, self._reopen_unit(task))
-            self.journal.append("resume-ledger-carry", story_key=task.story_key)
-            self._carry_isolated_ledger_writes(task)
-            task.isolated_ledger_carried = True
-            self._save()
-            self._land_post_landing_writes(task)
+                    source = task.commit_sha or ""
+                    started_key = (*merged_key, source)
+                    attempt = task.integration_attempt if task.dw_ids else None
+                    if attempt is not None:
+                        replay_strategy = (
+                            str(attempt.get("strategy", "")) if isinstance(attempt, dict) else ""
+                        )
+                        self.journal.append(
+                            "resume-unit-merge",
+                            story_key=task.story_key,
+                            branch=task.branch,
+                            target=self.state.target_branch,
+                            strategy=replay_strategy,
+                            source=source,
+                            operation_id=(
+                                str(attempt.get("operation_identity", ""))
+                                if isinstance(attempt, dict)
+                                else ""
+                            ),
+                        )
+                        self._merge_local(
+                            task,
+                            self._reopen_unit(task),
+                            replay=True,
+                            replay_strategy=replay_strategy,
+                        )
+                        merged = True
+                        replay_strategy = None
+                    else:
+                        replay_strategy = started_units.get(started_key)
+                    if not merged and (not source or replay_strategy is None):
+                        if not source and not publication_pending:
+                            continue
+                        # Terminal unit persisted before merge intent (DW-385): the
+                        # recorded commit is finished, verified work, so integrate it
+                        # now — skipping would let GC force-discard the branch holding
+                        # it. A bundle with publication pending integrates here too,
+                        # before sweep can re-triage or GC can remove its sources.
+                        # With neither there is nothing to merge; the carry stays gated.
+                        self._merge_local(
+                            task, self._reopen_unit(task), replay=True, first_integration=True
+                        )
+                        merged = True
+                        replay_strategy = None
+                    else:
+                        replay_strategy = str(replay_strategy)
+                    if not merged:
+                        # The write-ahead record is intent, never merge proof. Re-run the
+                        # exact merge and latch completion only after git confirms it;
+                        # merge/ff are naturally idempotent, while squash enables its
+                        # recovery-only clean-tree success arm.
+                        self.journal.append(
+                            "resume-unit-merge",
+                            story_key=task.story_key,
+                            branch=task.branch,
+                            target=self.state.target_branch,
+                            strategy=replay_strategy,
+                            source=source,
+                        )
+                        unit = self._reopen_unit(task)
+                        self._merge_local(
+                            task,
+                            unit,
+                            replay=True,
+                            replay_strategy=replay_strategy,
+                        )
+                if publication_pending and not task.artifact_publication_complete:
+                    if task.artifact_payload is None:
+                        unit = self._reopen_unit(task)
+                        self._worktree_flow.prepare_publication(task, unit.workspace.paths)
+                        self._worktree_flow.finish_publication(task, unit)
+                    else:
+                        # unit-merged proves integration; saved bytes are the source.
+                        # A removed original mount cannot invalidate this payload.
+                        self._worktree_flow.finish_publication(task, None)
+                        if Path(task.worktree_path).is_dir() and verify.worktree_is_registered(
+                            self.paths.repo_root, Path(task.worktree_path)
+                        ):
+                            self._worktree_flow.finish_publication(task, self._reopen_unit(task))
+                self.journal.append("resume-ledger-carry", story_key=task.story_key)
+                self._carry_isolated_ledger_writes(task)
+                task.isolated_ledger_carried = True
+                self._save()
+                self._land_post_landing_writes(task)
             # The failed integration unwound before _run_story returned, so the
             # loop never reached its normal post-integration continuation.
             self._after_story(task)
@@ -11101,7 +11106,10 @@ class Engine:
             # the pre-terminal phase until that repair write succeeds: if its git
             # commit fails, ordinary inflight recovery must re-enter this decision
             # and then finish defer recording + unit teardown/integration.
-            self._carry_harvested_deferrals(task)
+            # That carry commits into the main checkout, so it holds the
+            # cross-run integration lock.
+            with self._worktree_flow.integration_guard(task):
+                self._carry_harvested_deferrals(task)
             advance(task, Phase.DEFERRED)
             self._record_defer(task, reason)
             return
