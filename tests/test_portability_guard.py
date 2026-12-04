@@ -1908,6 +1908,10 @@ JOURNAL_KINDS = frozenset(
         # DW-353: a declarative hook whose tree a hard stop request killed — neither
         # an error nor a veto; carries only `plugin` and `stage`.
         "plugin-hook-interrupted",
+        # DW-656: a declarative hook's last stdout line shaped `{...}` that fails to
+        # decode — the payload is ignored, never a veto; carries `plugin`, `stage`
+        # and the free-text decode `error`.
+        "plugin-hook-json-invalid",
         # plugins/bus.py + plugins/registry.py
         "plugin-error",
         # plugins/bus.py: a plugin's `ctx.note(code, detail)` (#1065), or a

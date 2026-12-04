@@ -396,6 +396,10 @@ breaking changes may land in a minor release.
   not a JSON object, or malformed handlers for a declared event) as a config fault with a
   next step to fix it, instead of an unregistered relay blamed on user- or local-scope
   settings. `validate` also reports a non-object config as `hooks.config-parse`.
+- Read a declarative plugin hook's JSON from stdout only, so a line on stderr no longer
+  hides its `notes`, `shared`, `mutate` or `veto`. Journal a last stdout line shaped
+  `{...}` that fails to parse as `plugin-hook-json-invalid` instead of dropping it
+  silently.
 
 ### Security
 

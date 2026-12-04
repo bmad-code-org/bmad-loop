@@ -439,11 +439,14 @@ A `[hooks.<stage>]` shell command. The bus runs it with:
   (`BMAD_LOOP_SWEEP_BUNDLE` on anything but a sweep bundle), even if the
   orchestrator's own environment exports that name.
 
-A **blocking** hook's non-zero exit **vetoes** (defers) the unit. A non-blocking
-hook is advisory (logged `plugin-hook`).
+A **blocking** hook's non-zero exit **vetoes** (defers) the unit; the veto
+reason ends with the tail of the hook's stdout and then its stderr. A
+non-blocking hook is advisory (logged `plugin-hook`).
 
 **Mutating from a declarative hook.** Emit a single JSON object on the **last
-non-empty stdout line**:
+non-empty stdout line**. The bus reads it from stdout only: stderr is never
+parsed for JSON, so a warning written there after the payload cannot hide it
+(stderr still appears in a blocking hook's exit-code veto reason).
 
 ```json
 {
@@ -467,7 +470,12 @@ non-empty stdout line**:
   `plugin-note-invalid` (`plugin`, `stage`, `error` naming the index and the
   fault) and skipped; it never vetoes, and the valid entries still land.
 
-Any non-JSON output is treated as advisory log text.
+Any non-JSON output is treated as advisory log text. A last stdout line shaped
+like an object (`{` … `}`) that fails to parse — a trailing comma, say — is
+journalled as `plugin-hook-json-invalid` (`plugin`, `stage`, `error` carrying the
+decode error) and the whole payload is ignored. It never vetoes, raises, or
+disables the plugin; a blocking hook's exit code still vetoes as it would
+without a payload.
 
 ### In-process hooks
 
