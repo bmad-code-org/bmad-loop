@@ -45,6 +45,7 @@ from . import bmadconfig, install
 from . import policy as policy_mod
 from . import runs, ticketstore, worksource
 from .checks import Finding
+from .coordinator import coordination_config_ok, stranded_parallel_reason, unsettled_parallel_units
 from .journal import Journal, save_state, state_lock
 from .model import RunState
 from .platform_util import atomic_replace, is_link_like, is_wsl_unc_path
@@ -1034,7 +1035,10 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
     tickets (a sprint or stories run, including one ``run --spec`` started), or
     a chained initiative child run (``parent_initiative`` set), which the
     coordinator never engages for, would otherwise build one unit at a time
-    under a policy that asks for more, in silence.
+    under a policy that asks for more, in silence. A run still holding parallel
+    units not landed (`coordinator.unsettled_parallel_units`) needs its
+    coordinator whatever max_parallel now says, so a config that cannot run one
+    (`coordinator.coordination_config_ok`) is refused too.
 
     ``run_type`` is checked because a sweep persists no source: its ``source``
     reads as the ``"sprint-status"`` default, yet a sweep runs one bundle at a
@@ -1054,6 +1058,11 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
             f"tickets in parallel, and this run is a child of initiative chain "
             f"{state.parent_initiative}; set max_parallel = 1 to resume it"
         )
+    units = unsettled_parallel_units(state.workers, state.integration_queue)
+    if units and not coordination_config_ok(
+        isolation=scm.isolation, branch_per=scm.branch_per, merge_strategy=scm.merge_strategy
+    ):
+        return stranded_parallel_reason(state.run_id, units)
     return None
 
 
