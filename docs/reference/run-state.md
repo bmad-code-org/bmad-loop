@@ -248,7 +248,7 @@ Both stop modes write `stop-request.json` (`{"requested_at": …, "mode": "hard"
 | Auto-sweeps      | —                                                                                       | suppressed                                                                        |
 | End state        | `stopped`, resumable                                                                    | `stopped`, resumable from the next item                                           |
 
-- A parallel tickets run drains on a graceful stop: it admits nothing new, its running worker runs finish, and their tickets land in dispatch order before it stops. A hard stop also stops every running worker run; `bmad-loop stop` does the same for a parent whose engine has already died.
+- A parallel tickets run drains on a graceful stop: it admits nothing new, its running worker runs finish, and their tickets land in dispatch order before it stops. A hard stop also stops every running worker run; `bmad-loop stop` does the same for a parent whose engine has already died. Resuming either lands the tickets its worker runs still hold before anything else, even with `max_parallel` lowered to 1.
 - `stop --cancel-graceful` removes a pending request of either mode.
 - `resume` discards any pending request before restarting the engine.
 - The engine treats SIGTERM and SIGINT (Ctrl+C in its terminal) as a hard stop. On native Windows it ignores console Ctrl+C / Ctrl+Break; use `bmad-loop stop`.

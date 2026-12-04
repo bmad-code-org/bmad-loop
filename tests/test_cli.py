@@ -10837,6 +10837,80 @@ def test_resolve_config_refusal_refuses_a_non_tickets_run_under_max_parallel(pro
     assert "[scm] max_parallel = 2 runs tickets only" in capsys.readouterr().err
 
 
+_LEFTOVER_WORKERS = {
+    "1.1": {"run_id": "w1", "slot": 1, "dispatch_seq": 1, "state": "stopped"},
+    "1.2": {"run_id": "w2", "slot": 2, "dispatch_seq": 2, "state": "built"},
+}
+
+
+def test_resume_refuses_leftover_parallel_units_under_a_config_that_cannot_coordinate(
+    project, monkeypatch, capsys
+):
+    """A parallel tickets run stopped with units not landed needs its coordinator
+    whatever max_parallel now says. Resumed under `[scm] isolation = "none"` (here
+    the default, with max_parallel back at 1) no coordinator can run, so resume
+    refuses with exit 1 before anything is written, naming the units and the
+    settings to restore. Ablation (performed): drop the leftover-units arm of
+    `runsetup.parallel_source_conflict` and the resume runs on to a later gate
+    (here the tickets preflight) without this refusal — this FAILS."""
+    run_dir = _paused_run_for_resume(
+        project,
+        monkeypatch,
+        source="tickets",
+        workers=_LEFTOVER_WORKERS,
+        integration_queue=["1.1", "1.2"],
+    )
+    assert "[scm]" not in RESUME_POLICY
+    before = (run_dir / "state.json").read_bytes()
+    capsys.readouterr()
+
+    rc = cli._resume_paused_run(project.project, run_dir)
+
+    assert rc == 1
+    assert (
+        "run 20990101-000000-beef: its parallel units 1.1, 1.2 are not landed yet, and "
+        'only a coordinator can land them, which needs [scm] isolation = "worktree", '
+        'branch_per = "story" and merge_strategy "merge" or "squash"; restore those '
+        "to resume it"
+    ) in capsys.readouterr().err
+    assert (run_dir / "state.json").read_bytes() == before
+
+
+def test_parallel_source_conflict_leftover_units_arm():
+    """The leftover-units arm judges only a run holding parallel units not landed,
+    and only an `[scm]` config that cannot coordinate them: max_parallel itself
+    does not matter (a lowered max_parallel = 1 still coordinates them)."""
+    from bmad_loop import runsetup
+    from bmad_loop.model import RunState
+    from bmad_loop.policy import ScmPolicy
+
+    ok = ScmPolicy(isolation="worktree", branch_per="story", merge_strategy="squash")
+    leftover = RunState(
+        run_id="r1",
+        project="p",
+        started_at="now",
+        source="tickets",
+        workers=_LEFTOVER_WORKERS,
+        integration_queue=["1.1", "1.2"],
+    )
+    landed = RunState(
+        run_id="r2",
+        project="p",
+        started_at="now",
+        source="tickets",
+        workers={"1.1": {**_LEFTOVER_WORKERS["1.1"], "state": "integrated"}},
+    )
+    assert runsetup.parallel_source_conflict(leftover, ok) is None
+    for broken in (
+        ScmPolicy(isolation="none"),
+        ScmPolicy(isolation="worktree", branch_per="run"),
+        ScmPolicy(isolation="worktree", merge_strategy="ff"),
+    ):
+        refusal = runsetup.parallel_source_conflict(leftover, broken)
+        assert refusal is not None and refusal.startswith("run r1: its parallel units 1.1, 1.2")
+        assert runsetup.parallel_source_conflict(landed, broken) is None
+
+
 def test_reject_parallel_source_refuses_a_chained_child_run_only(capsys):
     """A chained initiative child run is a tickets run the coordinator never engages
     for, so it is refused too; a plain tickets run and a serial policy are not.

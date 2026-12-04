@@ -130,6 +130,8 @@ Above 1, policy load refuses `isolation = "none"`, `branch_per = "run"`, `merge_
 
 **Draining.** When a worker pauses (an escalation, a usage limit, a gate), dies, or the policy changes on disk, the run drains: it admits nothing new, lets the running workers finish, lands what it can in dispatch order, and pauses at `worker-drain`. The pause reason names each blocking worker run. Resolve a worker paused on an escalation with `bmad-loop resolve <worker-run-id>`; then `bmad-loop resume <run-id>` re-adopts live workers, resumes the other paused ones and re-dispatches dead ones. `bmad-loop stop --graceful` drains the same way and then stops; a hard stop also stops every worker run.
 
+**Lowering `max_parallel`.** A stopped or drained parallel run resumed with `max_parallel = 1` first lands the tickets its worker runs still hold: it re-adopts or resumes those workers, admits no new one, lands their tickets in dispatch order, then builds the remaining tickets one at a time. Resuming such a run under an `[scm]` config that cannot land them (not worktree isolation, `branch_per = "story"` and a merge or squash `merge_strategy`) exits 1 naming the tickets and the settings to restore.
+
 **Slots.** Each worker's sessions and `[verify]` commands get `BMAD_LOOP_SLOT` (1 to `max_parallel`) and `BMAD_LOOP_SLOTS` (`max_parallel`). Use them to give each worker its own port or database. The candidate `[verify]` runs in the parent run, which has no slot.
 
 ## Pauses and how to clear them
