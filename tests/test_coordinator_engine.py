@@ -1024,3 +1024,252 @@ def test_resume_integrates_an_adopted_unit_only_behind_its_head(project_v7):
     assert state.tasks["1.2"].phase == Phase.BUILT
     assert spawner.resumes == []
     assert _kinds(engine, "resume-integrate") == []
+
+
+# ------------------------------------- resume under a lowered max_parallel
+
+
+def test_resume_at_max_parallel_one_lands_leftover_workers_in_dispatch_order(project_v7):
+    """A parallel run is hard-stopped with `1.2`'s worker still running and `1.3`
+    adopted BUILT behind it in the lane. The operator lowers max_parallel to 1
+    and resumes. The run keeps coordinating its leftover units: `1.2`'s live
+    worker is re-adopted (never re-spawned), both units land in dispatch order,
+    nothing new is admitted to a worker, and only then does the sequential pick
+    loop take over and build `1.1` in-process, on top of both.
+    Ablation (performed): make `_settling` return False — the resume no longer
+    coordinates and pauses on the stranded-units backstop instead — this FAILS;
+    drop that backstop too and the sequential loop builds `1.1` behind `1.2`'s
+    never-adopted placeholder and pauses with `1.1` built but not integrated —
+    this FAILS."""
+    first_tree = _tree(project_v7, ready_to_start=(ticket_row("1.2"), ticket_row("1.3")))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def first_tick(n: int) -> None:
+        del n
+        engine = holder["engine"]
+        if "1.3" in spawner.running():
+            spawner.complete("1.3")
+        elif (task := engine.state.tasks.get("1.3")) is not None and task.phase is Phase.BUILT:
+            _lodge(engine, "hard")
+
+    first, _, _ = make_coordinator(
+        project_v7, first_tree, spawner=spawner, clock=TickClock(first_tick)
+    )
+    holder["engine"] = first
+    first.run()
+    assert load_state(first.run_dir).stopped
+    stopped = load_state(first.run_dir)
+    assert stopped.workers["1.2"]["state"] == "stopped"
+    assert stopped.tasks["1.3"].phase == Phase.BUILT
+    assert stopped.integration_queue == ["1.2", "1.3"]
+    old = {r.unit: r for r in spawner.requests}
+    spawner.forced[old["1.2"].run_id] = "alive"  # the hard stop did not reach it
+
+    # the resumed tree also offers 1.1, which the sequential loop builds in-process
+    tree = _tree(
+        project_v7,
+        ready_to_start=(ticket_row("1.1"),),
+        others=(ticket_row("1.2"), ticket_row("1.3")),
+    )
+    plan = Path(tree.finds["1.1"].plan)
+
+    def resumed_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.2")
+
+    engine, adapter, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(resumed_tick),
+        max_parallel=1,
+        state=_resumed(first),
+        script=[_builds(project_v7, tree, plan)],
+    )
+    assert engine._coordinating is True
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    readopted = [(e["story_key"], e["liveness"]) for e in _kinds(engine, "worker-readopted")]
+    assert readopted == [("1.2", "alive")]
+    assert [r.unit for r in spawner.requests] == ["1.2", "1.3"]
+    assert spawner.resumes == []
+    assert _kinds(engine, "resume-integrate") == []
+    [settling] = _kinds(engine, "coordinator-settling")
+    assert settling["count"] == 2
+    assert _landed_order(project_v7, engine, spawner) == ["1.2", "1.3"]
+    final = load_state(engine.run_dir)
+    assert final.finished and final.integration_queue == []
+    assert {k: final.workers[k]["state"] for k in ("1.2", "1.3")} == {
+        "1.2": "integrated",
+        "1.3": "integrated",
+    }
+    assert {final.tasks[k].phase for k in ("1.1", "1.2", "1.3")} == {Phase.DONE}
+    # 1.1 was built in-process, after both leftover units landed
+    assert len(adapter.sessions) == 1
+    assert verify.is_ancestor(
+        project_v7.project, spawner.commits["1.3"], final.tasks["1.1"].commit_sha
+    )
+    assert _on_target(project_v7, engine, final.tasks["1.1"].commit_sha)
+
+
+def test_resume_at_max_parallel_one_with_nothing_left_is_the_sequential_loop(project_v7):
+    """A parallel run stopped gracefully after its only worker's unit landed: every
+    worker record is integrated and the lane is empty. Resumed with max_parallel
+    lowered to 1, it is the plain sequential loop — no coordinator tick, no
+    worker spawned, `1.1` built in-process — and the stale stop drain is
+    cleared, not carried into status.
+    Ablation (performed): make `_settling` read any worker record as
+    unsettled — `_coordinating` turns True and this FAILS."""
+    first_tree = _tree(project_v7, ready_to_start=(ticket_row("1.2"),))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def first_tick(n: int) -> None:
+        if n == 1:
+            spawner.complete("1.2")
+            _lodge(holder["engine"], "graceful")
+
+    first, _, _ = make_coordinator(
+        project_v7, first_tree, spawner=spawner, clock=TickClock(first_tick)
+    )
+    holder["engine"] = first
+    first.run()
+    assert load_state(first.run_dir).stopped
+    stopped = load_state(first.run_dir)
+    assert stopped.workers["1.2"]["state"] == "integrated"
+    assert stopped.integration_queue == []
+    assert stopped.draining is not None and stopped.draining["reason"] == "stop"
+
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),), others=(ticket_row("1.2"),))
+    plan = Path(tree.finds["1.1"].plan)
+    clock = TickClock()
+    engine, adapter, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=clock,
+        max_parallel=1,
+        state=_resumed(first),
+        script=[_builds(project_v7, tree, plan)],
+    )
+    assert engine._coordinating is False
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert clock.ticks == 0
+    assert [r.unit for r in spawner.requests] == ["1.2"]
+    assert _kinds(engine, "coordinator-settling") == []
+    assert [e["reason"] for e in _kinds(engine, "drain-cleared")] == ["stop"]
+    assert len(adapter.sessions) == 1
+    final = load_state(engine.run_dir)
+    assert final.finished and final.draining is None
+    assert final.tasks["1.1"].phase == Phase.DONE
+
+
+def test_resume_at_max_parallel_one_tells_a_resumed_worker_its_own_slot_count(project_v7):
+    """Hard-stopped with both workers stopped and composed, the run resumes with
+    max_parallel lowered to 1. Each worker run is resumed in its own slot, and
+    `BMAD_LOOP_SLOTS` still covers the highest slot a worker holds (a worker run
+    refuses a slot above its slot count); both units land in dispatch order.
+    Ablation (performed): pass `slots=self.policy.scm.max_parallel` from
+    `_readopt_workers` — slot 2 is resumed with slots 1 and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def first_tick(n: int) -> None:
+        if n == 2:
+            _lodge(holder["engine"], "hard")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(first_tick))
+    holder["engine"] = first
+    first.run()
+    assert load_state(first.run_dir).stopped
+    before = load_state(first.run_dir)
+    assert {r["state"] for r in before.workers.values()} == {"stopped"}
+    for req in spawner.requests:
+        wdir = runs.run_dir_for(project_v7.project, req.run_id)
+        wdir.mkdir(parents=True, exist_ok=True)
+        save_state(
+            wdir,
+            RunState(
+                run_id=req.run_id,
+                project=str(project_v7.project),
+                started_at="now",
+                source="tickets",
+                worker_of=before.run_id,
+                worker_slot=req.slot,
+                worker_slots=2,
+                worker_base=req.base,
+                stopped=True,
+                tasks={req.unit: StoryTask(story_key=req.unit, epic=0)},
+            ),
+        )
+
+    def resumed_tick(n: int) -> None:
+        if n == 1:
+            spawner.complete("1.2")
+        if n == 2:
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(resumed_tick),
+        max_parallel=1,
+        state=_resumed(first),
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    old = {r.unit: r for r in spawner.requests}
+    assert [(r[1], r[3], r[4]) for r in spawner.resumes] == [
+        (old["1.1"].run_id, 1, 2),
+        (old["1.2"].run_id, 2, 2),
+    ]
+    assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.2"]
+    assert load_state(engine.run_dir).finished
+
+
+def test_resume_refuses_to_run_leftover_workers_sequentially_without_a_coordinator(project_v7):
+    """A parallel run stopped with a worker unsettled, resumed under a config
+    that cannot coordinate (max_parallel 1 and a fast-forward merge): the run
+    pauses at `worker-drain` naming the units and the `[scm]` settings to
+    restore, instead of building sequentially past them.
+    Ablation (performed): drop the `_refuse_stranded_units` call from `_loop` —
+    the run finishes with `1.2` never landed and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.2"),))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def first_tick(n: int) -> None:
+        if n == 1:
+            _lodge(holder["engine"], "hard")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(first_tick))
+    holder["engine"] = first
+    first.run()
+    assert load_state(first.run_dir).stopped
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), max_parallel=1, state=_resumed(first)
+    )
+    engine.policy = dataclasses.replace(
+        engine.policy, scm=dataclasses.replace(engine.policy.scm, merge_strategy="ff")
+    )
+    assert engine._coordinating is False
+
+    summary = engine.run()
+
+    assert summary.paused
+    state = load_state(engine.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_WORKER_DRAIN, "1.2")
+    assert "parallel units 1.2 are not landed yet" in (state.paused_reason or "")
+    assert 'isolation = "worktree"' in (state.paused_reason or "")
+    assert not state.finished

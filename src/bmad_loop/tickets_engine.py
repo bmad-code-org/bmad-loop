@@ -71,7 +71,11 @@ each worker run: a live or unverifiable one is waited on, a finished one
 adopted, a never-composed one spawned afresh, an escalated one left for
 ``bmad-loop resolve <worker>``, any other resumed. The resume's replay pass
 leaves queued BUILT units to the lane, so none lands ahead of its dispatch
-order.
+order. A resume under a lowered ``max_parallel = 1`` still coordinates while the
+run holds parallel units not yet landed (``TicketsEngine._settling``): it admits
+nothing new, lands those units in dispatch order, then hands over to the
+sequential pick loop. Under an ``[scm]`` config that cannot coordinate at all it
+pauses at ``worker-drain`` instead of building past them.
 
 Checkpoints follow upstream's contract through the checkpoint mixin. A refined
 ``plan_checkpoint`` ticket's story-file approval is the resume of its pick-time
@@ -143,11 +147,14 @@ from .coordinator import (
     HOLD_POLICY_DRIFT,
     Drain,
     WorkerRecord,
+    coordination_config_ok,
     drain_pause,
     free_slot,
     merge_drain,
     pending_integration_keys,
     settle_after_lane,
+    stranded_parallel_reason,
+    unsettled_parallel_units,
     worker_state_from_observation,
 )
 from .coordinator_io import (
@@ -537,27 +544,74 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
 
     @property
     def _coordinating(self) -> bool:
-        """Whether this run fans tickets out to worker runs: ``max_parallel > 1``
-        under worktree isolation, one branch per story and a non-ff merge, in an
-        ordinary run (not a worker, a replay or a chained child). Otherwise
-        `_loop` is the sequential base loop."""
+        """Whether this run coordinates worker runs: ``max_parallel > 1``, or
+        parallel units a resume found not landed yet (`_settling`), under
+        worktree isolation, one branch per story and a non-ff merge
+        (`coordination_config_ok`), in an ordinary run (not a worker, a replay or
+        a chained child). Otherwise `_loop` is the sequential base loop."""
         scm = self.policy.scm
         return (
-            scm.max_parallel > 1
-            and scm.isolation == "worktree"
-            and scm.branch_per == "story"
-            and scm.merge_strategy != "ff"
+            (scm.max_parallel > 1 or self._settling)
+            and coordination_config_ok(
+                isolation=scm.isolation,
+                branch_per=scm.branch_per,
+                merge_strategy=scm.merge_strategy,
+            )
             and self.state.worker_of is None
             and not self.state.replay_of
             and not self.state.parent_initiative
         )
 
+    @property
+    def _settling(self) -> bool:
+        """``max_parallel`` is 1 now, but the run still holds parallel units
+        (`unsettled_parallel_units`: a worker record not integrated, or a
+        non-empty integration queue) that only the coordinator can land: an
+        operator lowered max_parallel before resuming a stopped or drained
+        parallel run. The coordinator then adopts, settles and lands them in
+        dispatch order and admits nothing new; once nothing is pending the
+        sequential pick loop takes over (`_loop`)."""
+        return self.policy.scm.max_parallel <= 1 and bool(self._unsettled_units())
+
+    def _unsettled_units(self) -> list[str]:
+        return unsettled_parallel_units(self.state.workers, self.state.integration_queue)
+
     def _loop(self) -> None:
         if not self._coordinating:
+            self._refuse_stranded_units()
+            self._clear_stale_drain()
             return super()._loop()
+        if self._settling:
+            self.journal.append("coordinator-settling", count=len(self._unsettled_units()))
         self._finish_inflight()
         self._clear_accept_baseline()
-        self._coordinate()
+        if self._coordinate():
+            self._pick_loop()
+
+    def _refuse_stranded_units(self) -> None:
+        """Pause instead of running sequentially over parallel units only a
+        coordinator can land, when the ``[scm]`` config no longer allows one
+        (`stranded_parallel_reason`). The resume and resolve refusals catch this
+        before any write; this is the engine's own backstop."""
+        if self.state.worker_of is not None or self.state.replay_of:
+            return
+        units = self._unsettled_units()
+        if units:
+            raise RunPaused(
+                stranded_parallel_reason(self.state.run_id, units),
+                PAUSE_WORKER_DRAIN,
+                units[0],
+            )
+
+    def _clear_stale_drain(self) -> None:
+        """Clear a drain persisted by an earlier coordinator whose units have all
+        landed since (`drain-cleared`), so a sequential resume carries no
+        leftover ``draining`` into status. A no-op for a run that never drained."""
+        raw = self.state.draining
+        if raw is not None:
+            self.journal.append("drain-cleared", reason=Drain.from_dict(raw).reason)
+            self.state.draining = None
+            self._save()
 
     def _inflight_owned_elsewhere(self, task: StoryTask) -> bool:
         """A coordinator's placeholder for a unit a worker run still holds
@@ -576,8 +630,10 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
     def _put_worker(self, record: WorkerRecord) -> None:
         self.state.workers[record.story_key] = record.to_dict()
 
-    def _coordinate(self) -> None:
-        """The parallel coordinator's loop. It first answers a resume
+    def _coordinate(self) -> bool:
+        """The parallel coordinator's loop; returns True when the sequential pick
+        loop is to take over (`_settling`: the leftover units all landed), False
+        when the run is over. It first answers a resume
         (`_resume_coordination`: a stale drain is cleared, each worker run
         re-adopted or re-dispatched). Then each tick, in order: honor a stop
         request (a graceful one with work pending becomes a ``stop`` drain); poll
@@ -601,7 +657,12 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         once (:func:`~bmad_loop.coordinator.drain_pause`): at ``worker-drain``
         naming each worker run and its remedy, or with the lane's own pause
         re-raised verbatim. A config-digest drift is the ``policy-drift``
-        drain."""
+        drain.
+
+        While `_settling` (``max_parallel`` is 1 and the run resumed with
+        parallel units not landed) nothing is admitted: running workers are
+        polled and adopted and the lane lands their units in dispatch order;
+        once nothing is pending, it returns True."""
         self._resume_coordination()
         while True:
             self._check_stop_while_coordinating()
@@ -620,8 +681,11 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 self._note_hold(drain.trigger_unit, HOLD_DRAINING)
                 if not running and not progressed:
                     self._settle_drain(drain)
+            elif self.policy.scm.max_parallel <= 1:
+                if not self._pending_work():
+                    return True
             elif self._admit():
-                return
+                return False
             self._coordinator_sleep(COORDINATOR_TICK_S)
 
     # -------------------------------------------------------- drain / resume
@@ -708,11 +772,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         (`drain-cleared`; the resume is the operator's answer to it), then every
         worker run not yet built, deferred or integrated is re-adopted in
         dispatch order (`_readopt_workers`)."""
-        raw = self.state.draining
-        if raw is not None:
-            self.journal.append("drain-cleared", reason=Drain.from_dict(raw).reason)
-            self.state.draining = None
-            self._save()
+        self._clear_stale_drain()
         self._readopt_workers()
 
     def _readopt_workers(self) -> None:
@@ -786,7 +846,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 record.run_id,
                 worker_log_path(self.run_dir, key),
                 slot=record.slot,
-                slots=self.policy.scm.max_parallel,
+                slots=self._worker_slots(),
             )
             self._worker_handles[key] = handle
             self._put_worker(replace(record, state="running", pid=handle.pid, detail=""))
@@ -848,6 +908,14 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         """A coordinator's queued BUILT unit integrates through the lane, in
         dispatch order, never ahead of it in the resume's replay pass."""
         return self._coordinating and task.story_key in self.state.integration_queue
+
+    def _worker_slots(self) -> int:
+        """The slot count a worker run is told (``BMAD_LOOP_SLOTS``):
+        ``max_parallel``, or the highest slot a worker record still holds when
+        that is higher (a run `_settling` under a lowered max_parallel), so a
+        re-dispatched worker's slot never exceeds its slot count."""
+        held = [r.slot for r in self._worker_records().values() if r.state != "integrated"]
+        return max([self.policy.scm.max_parallel, *held])
 
     def _admission_wanted(self, records: Mapping[str, WorkerRecord]) -> bool:
         """Whether this tick would try to admit: nothing pending, or a slot free."""
@@ -1101,7 +1169,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 base=record.dispatch_base,
                 run_id=record.run_id,
                 slot=record.slot,
-                slots=self.policy.scm.max_parallel,
+                slots=self._worker_slots(),
                 log_path=worker_log_path(self.run_dir, key),
             )
         )

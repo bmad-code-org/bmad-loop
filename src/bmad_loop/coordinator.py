@@ -150,6 +150,53 @@ def settle_after_lane(
     return out
 
 
+def coordination_config_ok(*, isolation: str, branch_per: str, merge_strategy: str) -> bool:
+    """Whether an ``[scm]`` configuration can run the coordinator at all:
+    worktree isolation, one branch per story and a non-ff merge strategy. The
+    coordinator's worker units live in worktrees on their own branches and land
+    through the dispatch-order lane, which a fast-forward cannot compose."""
+    return isolation == "worktree" and branch_per == "story" and merge_strategy != "ff"
+
+
+def unsettled_parallel_units(
+    workers: Mapping[str, Mapping[str, Any]], queue: Sequence[str]
+) -> list[str]:
+    """The units of a run that dispatched worker runs (``workers``, the persisted
+    ``RunState.workers``) that only a coordinator can still land: every key in
+    the integration queue, in dispatch order, then every other worker record not
+    yet ``integrated``, by key. Empty for a run that never dispatched a worker,
+    so a sequential run's own queue (a crash between build and integration)
+    stays the sequential replay pass's to finish."""
+    if not workers:
+        return []
+    queued = list(dict.fromkeys(queue))
+    rest = sorted(
+        k
+        for k, v in workers.items()
+        if k not in queued and WorkerRecord.from_dict(k, v).state != "integrated"
+    )
+    return [*queued, *rest]
+
+
+def unsettled_parallel_state(
+    workers: Mapping[str, Mapping[str, Any]], queue: Sequence[str]
+) -> bool:
+    """Whether :func:`unsettled_parallel_units` names any unit."""
+    return bool(unsettled_parallel_units(workers, queue))
+
+
+def stranded_parallel_reason(run_id: str, units: Sequence[str]) -> str:
+    """Why run ``run_id`` cannot resume: ``units`` (its
+    :func:`unsettled_parallel_units`) need a coordinator, and the ``[scm]``
+    config no longer allows one (:func:`coordination_config_ok`)."""
+    return (
+        f"run {run_id}: its parallel units {', '.join(units)} are not landed yet, and "
+        'only a coordinator can land them, which needs [scm] isolation = "worktree", '
+        'branch_per = "story" and merge_strategy "merge" or "squash"; restore those '
+        "to resume it"
+    )
+
+
 def worker_state_from_observation(
     *, outcome_phase: str | None, paused: bool, liveness: str
 ) -> WorkerState:

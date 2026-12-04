@@ -376,6 +376,10 @@ REFUSAL_HELPER_DEFS = {
     # DW-554: the v6_key claims read fault pause around the base gate check;
     # test_tickets_engine.py test_tickets_gate_unreadable_ticket_file_pauses
     ("tickets_engine.py", "_refuse_gated_story"),
+    # a resumed coordinator's parallel units under an [scm] config that cannot
+    # coordinate; test_coordinator_engine.py
+    # test_resume_refuses_to_run_leftover_workers_sequentially_without_a_coordinator
+    ("tickets_engine.py", "_refuse_stranded_units"),
     # DW-535: abandon over a kept unit moved under the run dir; test_engine_worktree.py
     ("unitreplay.py", "_refuse_worktrees_left_under_run"),
     ("win32_at.py", "_refuse_link"),  # ELOOP for a symlink/junction under O_NOFOLLOW
@@ -1890,6 +1894,9 @@ JOURNAL_KINDS = frozenset(
         "worker-stop-error",
         "worker-readopted",
         "worker-redispatched",
+        # a resume that lowered max_parallel to 1 over parallel units not yet
+        # landed: the coordinator settles them first (`count` benign).
+        "coordinator-settling",
         "resume-ledger-carry",
         "resume-review",
         "resume-unit-merge",

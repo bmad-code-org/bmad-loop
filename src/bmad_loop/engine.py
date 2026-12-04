@@ -2042,6 +2042,14 @@ class Engine:
         if self.state.worker_of:
             self._worker_loop()
             return
+        self._pick_loop()
+
+    def _pick_loop(self) -> None:
+        """The sequential pick loop: pick a story, drive it, repeat until the
+        picker runs dry or ``max_stories`` is reached. `_loop` enters it after
+        `_finish_inflight`; a tickets coordinator that resumed with leftover
+        parallel work under ``max_parallel = 1`` enters it once that work has
+        landed (`TicketsEngine._loop`)."""
         while True:
             # First statement of the loop body: one site covers every story
             # boundary this base loop reaches — between stories, right after
