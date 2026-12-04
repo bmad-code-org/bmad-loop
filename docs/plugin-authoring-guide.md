@@ -499,6 +499,9 @@ project)` instead. It is the method the registry calls, and `project` is the run
 selected BMAD project, never the process cwd. The default delegates to
 `validate(policy)`, so a plugin that overrides only `validate` keeps working. An
 override of `validate_project` must not be called back from `validate`.
+`bmad-loop validate` runs it too, but only for enabled bundled plugins (as
+`plugins.validate`); a project plugin's module is never imported there, so its check
+first runs when a run starts.
 
 > **Don't do expensive or side-effecting work in `__init__`.** Construction
 > happens at registry-build time, and a raised exception there disables the

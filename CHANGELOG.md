@@ -9,6 +9,9 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Run enabled bundled plugins' project self-check in `bmad-loop validate`
+  (`plugins.validate`), so TEA enabled with `require_tea` on but not installed fails
+  validate rather than the run's start. Project plugins' modules are still never imported.
 - Give declarative plugin hooks the unit fields in-process hooks read
   (`BMAD_LOOP_PROJECT_DIR`, `BMAD_LOOP_SPEC_FILE`, `BMAD_LOOP_TICKET_REF`,
   `BMAD_LOOP_INITIATIVE`, `BMAD_LOOP_SWEEP_BUNDLE`, `BMAD_LOOP_GATE_STARTED_AT`) and a

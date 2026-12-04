@@ -1033,6 +1033,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     plugin_root = paths.repo_root if paths is not None else project
     _validate_plugin_manifests(plugin_root, report)
     _validate_plugin_trust(plugin_root, project, pol, report)
+    _validate_bundled_plugins(
+        plugin_root, paths.project if paths is not None else project, pol, report
+    )
 
     # Built exactly the way run/sweep's real preflight builds it, so validate's
     # verdict and their abort cannot disagree. Deliberately NOT `[p.skill_tree for p
@@ -3410,6 +3413,78 @@ def _validate_plugin_trust(root: Path, project: Path, pol, report: ValidationRep
             "plugins.trust",
             f"plugin grants OK: {len(granted)} granted ({', '.join(granted) or 'none'})",
             {"plugins": granted},
+        )
+
+
+def _validate_bundled_plugins(root: Path, project: Path, pol, report: ValidationReport) -> None:
+    """Run ``validate_project`` for every enabled bundled ``[python]`` plugin, the
+    self-check a run makes at engine start (`PluginRegistry.validate`) — DW-650,
+    `plugins.validate`.
+
+    `root` is the code root `_validate_plugin_manifests` read; `project` is the
+    BMAD project the engine hands ``validate_project`` (``paths.project``). Only a
+    manifest that discovery resolved to the packaged builtin is constructed, so a
+    same-name project override is skipped (its builtin twin is not what a run
+    loads), and a project or entry-point module is never imported — validate is
+    the command a user runs to decide whether a checkout is safe to run.
+
+    A rejection is a problem: ``registry.validate`` propagates it and the run
+    aborts. A module that fails to construct is a warning: the registry disables
+    it and the run continues, so validate must not fail where a run would not.
+    Skipped when the policy failed to load (`policy` already failed) or on a
+    discovery fault (`plugins.manifests` already failed)."""
+    if pol is None:
+        return
+    import warnings
+
+    from .plugins import PluginError, load_plugins, trust
+    from .plugins.registry import bundled_plugin_instance
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # plugins.manifests reports a skipped manifest
+        try:
+            manifests = load_plugins(root)
+        except PluginError:
+            return  # plugins.manifests already failed on this discovery fault
+    enabled = trust.enabled_names(pol)
+    bundled = [
+        m
+        for name, m in sorted(manifests.items())
+        if m.source == "builtin" and m.python is not None and name in enabled
+    ]
+    failed = False
+    validated: list[str] = []
+    for m in bundled:
+        try:
+            instance = bundled_plugin_instance(m, pol)
+        except Exception as e:  # a run isolates this too; never BaseException
+            report.warn(
+                "plugins.validate",
+                f'plugin "{m.name}" failed to load ({type(e).__name__}: {e}); a run '
+                "disables it and continues without it",
+                {"plugin": m.name},
+            )
+            continue
+        try:
+            instance.validate_project(pol, project)
+        except PluginError as e:  # a deliberate rejection already names its plugin
+            failed = True
+            report.fail("plugins.validate", str(e), {"plugin": m.name})
+            continue
+        except Exception as e:  # the run-start check propagates any of these
+            failed = True
+            report.fail(
+                "plugins.validate",
+                f'plugin "{m.name}" self-check raised {type(e).__name__}: {e}',
+                {"plugin": m.name},
+            )
+            continue
+        validated.append(m.name)
+    if not failed:
+        report.ok(
+            "plugins.validate",
+            f"plugin self-checks OK: {len(validated)} validated ({', '.join(validated) or 'none'})",
+            {"plugins": validated},
         )
 
 

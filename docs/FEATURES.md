@@ -457,7 +457,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** A bundled, opt-in plugin for Unity projects. It lets dev and sweep sessions drive a live Unity Editor through an Editor MCP (IvanMurzak or CoplayDev).
 - **Properties:**
   - The plugin is inert unless `"unity"` is in `[plugins] enabled`. Until then its hooks, workflows and seeds stay off.
-  - Startup refuses `editor_mode = "shared"` unless `[scm] isolation = "none"`, and `per_worktree` unless `isolation = "worktree"`.
+  - Startup refuses `editor_mode = "shared"` unless `[scm] isolation = "none"`, and `per_worktree` unless `isolation = "worktree"`. `bmad-loop validate` reports the same rejection as a `plugins.validate` problem.
   - Before each unit, a readiness gate waits for the Editor and MCP. If they are not ready, the unit is deferred instead of started.
   - In `per_worktree` mode each worktree gets its own managed Editor. If setup fails, the unit is deferred.
   - Around a failed-attempt rollback, the plugin saves and closes open scenes on a best-effort basis. A failure never blocks the rollback.
@@ -471,7 +471,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** A bundled, opt-in plugin that adds BMAD Test Architect (TEA) workflow sessions to every run and sweep. The steps are advisory by default; any of the three gate steps can be made blocking.
 - **Properties:**
   - The plugin is inert unless `"tea"` is in `[plugins] enabled`.
-  - With `require_tea` on (the default), a run fails at startup unless the project has a `[modules.tea]` table in BMAD's central config or a classic `_bmad/tea/config.yaml`.
+  - With `require_tea` on (the default), a run fails at startup unless the project has a `[modules.tea]` table in BMAD's central config or a classic `_bmad/tea/config.yaml`. `bmad-loop validate` reports the same rejection as a `plugins.validate` problem.
   - The plugin adds six TEA sessions: three after the dev phase and three just before every commit. Runs and sweep bundles get the same steps, and all six name the unit the same way.
   - A blocking gate reads only reports written since the unit's gate stage began: the unit's scoped report first, then a `system` report, then the classic flat files. A sweep bundle is enforced through a fresh `system` report.
   - If an enabled gate set to `<gate>_blocking = true` reads FAIL or CONCERNS, the unit pauses for review instead of committing.

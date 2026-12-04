@@ -301,6 +301,7 @@ or set require_tea = false under [plugins.tea] in .bmad-loop/policy.toml.
 ```
 
 A `[modules.tea]` that is present but unreadable or malformed fails the run with
-`plugin 'tea': <the config error>` instead. Set `require_tea = false` to skip the
-startup check; the steps then run advisory-only, and a blocking gate that finds no
-report fails open as described above.
+`plugin 'tea': <the config error>` instead. `bmad-loop validate` reports the same
+rejection as a `plugins.validate` problem, so you can catch it before a run. Set
+`require_tea = false` to skip the startup check; the steps then run advisory-only,
+and a blocking gate that finds no report fails open as described above.

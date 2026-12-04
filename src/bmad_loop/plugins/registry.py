@@ -157,6 +157,25 @@ def _instantiate(manifest: PluginManifest, settings: dict, tree: VerifiedTree | 
     return cls(manifest, settings)
 
 
+def bundled_plugin_instance(manifest: PluginManifest, policy) -> Plugin:
+    """Construct a bundled ``[python]`` plugin with its policy-resolved settings,
+    the way `PluginRegistry.build` constructs an enabled builtin — imported in
+    place from the packaged plugin dir.
+
+    For a caller that needs an instance without building the registry
+    (`bmad-loop validate` runs ``validate_project`` on bundled plugins). Refuses
+    anything that is not a packaged builtin with a ``[python]`` table: a project
+    or entry-point module is never imported through this path, whatever the
+    caller's own selection did. The caller still owns the ``[plugins] enabled``
+    gate. Raises `PluginError` on a refusal; import/construct errors propagate."""
+    if manifest.source != "builtin" or manifest.python is None:
+        raise PluginError(
+            f"plugin {manifest.name!r}: only a bundled [python] plugin can be constructed "
+            f"outside the registry (source {manifest.source!r})"
+        )
+    return _instantiate(manifest, _resolve_settings(manifest, policy), None)
+
+
 def _rel_path(manifest: PluginManifest, project: Path | None) -> str:
     """The plugin dir as a POSIX relpath from the discovery root — the key a
     grant records. Lexical: discovery builds ``scripts_dir`` under ``project``.
