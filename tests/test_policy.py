@@ -1509,6 +1509,21 @@ def test_scm_preserve_keep_settings(tmp_path):
             policy.load(p)
 
 
+def test_scm_integration_lock_timeout_settings(tmp_path):
+    p = tmp_path / "policy.toml"
+    p.write_text("[scm]\n")
+    assert policy.load(p).scm.integration_lock_timeout_min == 30
+    p.write_text("[scm]\nintegration_lock_timeout_min = 5\n")
+    assert policy.load(p).scm.integration_lock_timeout_min == 5
+    p.write_text("[scm]\nintegration_lock_timeout_min = 0\n")
+    with pytest.raises(policy.PolicyError, match="scm.integration_lock_timeout_min"):
+        policy.load(p)
+    for bad in ("true", "1.5", '"5"'):
+        p.write_text(f"[scm]\nintegration_lock_timeout_min = {bad}\n")
+        with pytest.raises(policy.PolicyError, match="must be an integer"):
+            policy.load(p)
+
+
 def test_scm_failed_diff_settings(tmp_path):
     p = tmp_path / "policy.toml"
     p.write_text("[scm]\nfailed_diff_max_mb = 25\nfailed_diff_unlimited = true\n")

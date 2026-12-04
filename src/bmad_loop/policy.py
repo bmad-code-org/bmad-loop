@@ -752,6 +752,9 @@ class ScmPolicy:
     # built yet, so any value > 1 is clamped to 1 in loads() — the knob exists
     # but is inert until the parallel scheduler lands.
     max_parallel: int = 1
+    # integration_lock_timeout_min: minutes a run waits for another run's
+    # integration of the same repository before pausing (resume retries).
+    integration_lock_timeout_min: int = 30
     # A `git worktree add` checks out tracked files only, so gitignored MCP/CLI
     # configs are missing from every fresh worktree and isolated sessions can't
     # reach their MCP server. seed_adapter_defaults copies each loaded adapter's
@@ -1389,6 +1392,13 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
     preserve_keep = _typed_int(scm_d, "scm", "preserve_keep", ScmPolicy.preserve_keep)
     if preserve_keep < 0:
         raise PolicyError(f"scm.preserve_keep must be >= 0: got {preserve_keep}")
+    integration_lock_timeout_min = _typed_int(
+        scm_d, "scm", "integration_lock_timeout_min", ScmPolicy.integration_lock_timeout_min
+    )
+    if integration_lock_timeout_min < 1:
+        raise PolicyError(
+            f"scm.integration_lock_timeout_min must be >= 1: got {integration_lock_timeout_min}"
+        )
     # Shape before entries, because `tuple(str(s) for s in raw)` silently accepts
     # things that are not a list of paths. Measured: `worktree_seed = ""` yields an
     # empty tuple (the config reads as applied and seeds nothing), `= "foo"` yields
@@ -1422,6 +1432,7 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         ),
         # Phase 5 parallel fan-out is unbuilt: clamp to 1 so the knob is inert.
         max_parallel=min(requested_parallel, 1),
+        integration_lock_timeout_min=integration_lock_timeout_min,
         seed_adapter_defaults=_typed_bool(
             scm_d, "scm", "seed_adapter_defaults", ScmPolicy.seed_adapter_defaults
         ),
@@ -1797,6 +1808,7 @@ failed_diff_unlimited = false # true = capture the failed-unit diff with no size
 # Empty = built-in default.
 commit_message_template = ""
 max_parallel = 1             # units in flight at once (parallel fan-out unbuilt; values > 1 clamp to 1)
+integration_lock_timeout_min = 30 # worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries)
 # A git worktree checks out tracked files only, so gitignored MCP/CLI configs are
 # absent from every fresh worktree and isolated sessions can't reach their MCP
 # server. seed_adapter_defaults copies each loaded adapter's own config files

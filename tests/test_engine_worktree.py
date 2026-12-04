@@ -48,7 +48,15 @@ from conftest import (
     write_sprint,
 )
 
-from bmad_loop import deferredwork, runs, sprintstatus, verify, worktree_flow
+from bmad_loop import (
+    deferredwork,
+    integrationlock,
+    platform_util,
+    runs,
+    sprintstatus,
+    verify,
+    worktree_flow,
+)
 from bmad_loop.adapters.base import SessionResult
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.bmadconfig import ProjectPaths
@@ -5326,6 +5334,125 @@ def test_configured_target_branch_created_and_checked_out(project):
     assert "change for 1-1-a" in (project.project / "src.txt").read_text()
 
 
+def _hold_integration_lock(project):
+    """Another run's integration, as the OS lock sees it: a raw in-process hold on
+    the integration lock file. It conflicts with the engine's non-blocking acquire
+    on both flock and msvcrt (two descriptors), and bypasses the lock's per-thread
+    re-entrancy map, which only tracks `integration_lock` holds."""
+    return platform_util.file_lock(integrationlock.lock_path(project.project))
+
+
+def test_integration_waits_for_another_runs_lock_then_pauses_and_resume_merges(
+    project, monkeypatch
+):
+    """Two runs over one repository serialize their merge-back. While another run
+    holds the integration lock, this run's finished unit waits, then pauses past
+    `[scm] integration_lock_timeout_min` with the work intact (task DONE, worktree
+    mounted, nothing merged) and a reason naming the other run's integration, never
+    a conflict. Once the lock is free, a plain resume merges with zero sessions.
+
+    Ablation: remove `integrate_unit`'s `integration_guard` wrap and the first run
+    merges straight through without pausing."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(project, [wt_dev_effect(project, "1-1-a", followup_review=False)])
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+
+    with _hold_integration_lock(project):
+        summary = engine.run()
+
+    task = engine.state.tasks["1-1-a"]
+    assert summary.paused and not summary.crashed
+    assert engine.state.paused_stage == PAUSE_ESCALATION
+    reason = engine.state.paused_reason or ""
+    assert "another run is integrating" in reason
+    assert "conflict" not in reason.lower()
+    assert task.phase == Phase.DONE
+    assert task.worktree_path and Path(task.worktree_path).is_dir()
+    assert "unit-merged" not in journal_kinds(engine)
+    (wait,) = _rows(engine, "integration-lock-wait")
+    assert wait["story_key"] == "1-1-a" and wait["holder_unread"] == "no holder record"
+    assert len(_rows(engine, "integration-lock-timeout")) == 1
+    assert "change for 1-1-a" not in (project.project / "src.txt").read_text()
+
+    resumed, adapter = resume_engine(project, engine)
+    summary = resumed.run()
+
+    assert summary.done == 1 and not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert "change for 1-1-a" in (project.project / "src.txt").read_text()
+
+
+def test_merge_pauses_on_a_foreign_merge_and_leaves_it_intact(project, tmp_path):
+    """A merge the run did not start — the operator's `git merge --no-commit` in the
+    main checkout — pauses the merge-back before any hook or write-ahead record
+    (`merge-target-mid-merge`), and that merge is left exactly as it was. Once the
+    operator abandons it, a plain resume merges with zero sessions.
+
+    Ablation: drop the `require_target_not_mid_merge` call in `merge_local` and the
+    row is missing — `merge_branch`'s own refusal escalates the story instead."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    side = tmp_path / "side-wt"
+    verify.worktree_add(project.project, side, "side", "main")
+    (side / "side.txt").write_text("side\n")
+    git(side, "add", "-A")
+    git(side, "commit", "-q", "-m", "side work")
+    side_sha = git(side, "rev-parse", "HEAD")
+    verify.worktree_remove(project.project, side, force=True)
+    dev = wt_dev_effect(project, "1-1-a", followup_review=False)
+
+    def dev_then_operator_merge(spec):
+        result = dev(spec)
+        git(project.project, "merge", "--no-ff", "--no-commit", "side")
+        return result
+
+    engine, _ = make_engine(project, [dev_then_operator_merge])
+    summary = engine.run()
+
+    task = engine.state.tasks["1-1-a"]
+    assert summary.paused and not summary.crashed
+    (row,) = _rows(engine, "merge-target-mid-merge")
+    assert row["story_key"] == "1-1-a" and row["branch"] == task.branch
+    assert git(project.project, "rev-parse", "MERGE_HEAD") == side_sha
+    assert task.phase == Phase.DONE
+    assert "unit-merged" not in journal_kinds(engine)
+    assert "did not start" in (engine.state.paused_reason or "")
+
+    git(project.project, "merge", "--abort")
+    resumed, adapter = resume_engine(project, engine)
+    summary = resumed.run()
+
+    assert summary.done == 1 and not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert "unit-merged" in journal_kinds(resumed)
+    assert "change for 1-1-a" in (project.project / "src.txt").read_text()
+
+
+def test_configured_target_checkout_waits_for_the_integration_lock(project, monkeypatch):
+    """Creating and checking out a configured target writes the main checkout
+    another run may be integrating into, so it holds the integration lock too: a
+    run starting while the lock is held pauses before touching the target.
+
+    Ablation: remove `ensure_target_branch`'s `integration_guard` wrap and the run
+    creates and checks out the target, then pauses only at merge-back."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, adapter = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=wt_policy(target_branch="integration"),
+    )
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+
+    with _hold_integration_lock(project):
+        summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "another run is integrating" in (engine.state.paused_reason or "")
+    assert not branch_exists(project.project, "integration")
+    assert current_branch(project.project) == "main"
+    assert adapter.sessions == []
+    assert len(_rows(engine, "integration-lock-wait")) == 1
+
+
 def test_worktree_merge_conflict_escalates_and_keeps_branch(project):
     """A unit whose ff-only merge can't fast-forward (target diverged) escalates
     cleanly without an illegal DONE->ESCALATED transition, keeping its branch."""
@@ -8177,6 +8304,7 @@ _MERGE_FAILURE_PHRASES = (
     "failed PART-WAY THROUGH",
     "UNVERIFIED",
     "was not classified",
+    "a merge this run did not start",
 )
 
 
@@ -8248,6 +8376,13 @@ _MERGE_FAILURE_PHRASES = (
             ),
             "was not classified",
         ),
+        (
+            lambda: verify.MergeForeignStateError(
+                "a merge is already in progress in /repo (MERGE_HEAD exists) that this "
+                "merge did not start; it was left untouched"
+            ),
+            "a merge this run did not start",
+        ),
     ],
     ids=[
         "preflight-refusal",
@@ -8258,6 +8393,7 @@ _MERGE_FAILURE_PHRASES = (
         "half-applied",
         "residue-unread",
         "unclassified",
+        "foreign-merge",
     ],
 )
 def test_merge_failure_escalation_tells_a_preflight_refusal_from_a_conflict(

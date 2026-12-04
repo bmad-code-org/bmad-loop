@@ -2624,6 +2624,67 @@ def test_merge_content_conflict_is_not_a_preflight_refusal(project, tmp_path, st
     assert not isinstance(ei.value, verify.MergePreflightError)
 
 
+@pytest.mark.parametrize("strategy", ["ff", "merge", "squash"])
+def test_merge_never_touches_a_merge_it_did_not_start(project, tmp_path, strategy):
+    """A merge ALREADY in progress when `merge_branch` is called — the operator's,
+    or another tool's — is refused before any leg runs and left exactly as it was.
+
+    Ablation: delete the `merge_in_progress` preflight. The `merge` row then fails on
+    MERGE_HEAD gone (git refuses with "MERGE_HEAD exists", the leg reads `started`
+    and its abort arm erases the operator's merge) or on the raised type; `ff` and
+    `squash` fail on the type (a plain pre-flight refusal)."""
+    repo = project.project
+    side = tmp_path / "side-wt"
+    verify.worktree_add(repo, side, "side", "main")
+    (side / "side.txt").write_text("side\n")
+    git(side, "add", "-A")
+    git(side, "commit", "-q", "-m", "side work")
+    side_sha = git(side, "rev-parse", "HEAD")
+    verify.worktree_remove(repo, side, force=True)
+    _cleanly_mergeable_branch(repo, tmp_path)
+    git(repo, "merge", "--no-ff", "--no-commit", "side")
+    head_before = git(repo, "rev-parse", "HEAD")
+    staged_before = git(repo, "diff", "--cached", "--name-only")
+    assert staged_before == "side.txt"
+
+    with pytest.raises(verify.MergeForeignStateError) as ei:
+        verify.merge_branch(repo, "feat", strategy=strategy)
+
+    assert isinstance(ei.value, verify.MergePreflightError)
+    assert git(repo, "rev-parse", "MERGE_HEAD") == side_sha
+    assert git(repo, "diff", "--cached", "--name-only") == staged_before
+    assert git(repo, "rev-parse", "HEAD") == head_before
+    assert not (repo / "feature.txt").exists()
+
+
+def test_merge_preflight_probe_fault_raises_before_anything_moves(project, tmp_path, monkeypatch):
+    """The foreign-merge preflight is a PRE-mutation reading, so an unread MERGE_HEAD
+    probe raises its `GitError` rather than reading as "no merge" — and nothing has
+    been written yet. Ablation: degrade the preflight to `_merge_in_progress`'s bare
+    boolean and the merge goes ahead (feature.txt lands)."""
+    repo = project.project
+    _cleanly_mergeable_branch(repo, tmp_path)
+    head_before = git(repo, "rev-parse", "HEAD")
+    _merge_state_probe_that_dies(monkeypatch, spare=0)
+
+    with pytest.raises(verify.GitSpawnError, match="state probe boom"):
+        verify.merge_branch(repo, "feat", strategy="merge")
+
+    assert git(repo, "rev-parse", "HEAD") == head_before
+    assert not (repo / "feature.txt").exists()
+
+
+def test_git_common_dir_of_a_linked_worktree_is_the_main_repos(project, tmp_path):
+    repo = project.project
+    wt = tmp_path / "linked"
+    verify.worktree_add(repo, wt, "feat", "main")
+    try:
+        assert verify.git_common_dir(wt) == (repo / ".git").resolve()
+        assert verify.git_common_dir(repo) == (repo / ".git").resolve()
+    finally:
+        verify.worktree_remove(repo, wt, force=True)
+
+
 def _cleanly_mergeable_branch(repo, tmp_path):
     """A `feat` branch that merges into main with nothing to reconcile: it adds one
     path neither main nor the working tree carries. Deliberately NOT `_branch_with`,
@@ -3423,16 +3484,26 @@ def _index_probe_that_dies(monkeypatch):
     monkeypatch.setattr(verify, "_git_out", dying)
 
 
-def _merge_state_probe_that_dies(monkeypatch):
+def _merge_state_probe_that_dies(monkeypatch, *, spare: int = 1):
     """Kill `_merge_in_progress`'s underlying read (`rev-parse --verify
     MERGE_HEAD`) through the `_git` seam, argv-matched. A `GitSpawnError` on
     purpose: the catch must hold for the taxonomy's subclasses, not just the
-    root."""
+    root.
+
+    The first `spare` readings answer for real: by default that is
+    `merge_branch`'s foreign-merge preflight, which reads MERGE_HEAD before any
+    leg runs, so the probe dies at the POST-merge reading these rows are about.
+    `spare=0` kills the preflight's own reading."""
     real = verify._git
+    seen = [0]
 
     def dying(repo, *args):
         if args == ("rev-parse", "-q", "--verify", "MERGE_HEAD"):
-            raise verify.GitSpawnError(f"git rev-parse failed to spawn in {repo}: state probe boom")
+            seen[0] += 1
+            if seen[0] > spare:
+                raise verify.GitSpawnError(
+                    f"git rev-parse failed to spawn in {repo}: state probe boom"
+                )
         return real(repo, *args)
 
     monkeypatch.setattr(verify, "_git", dying)

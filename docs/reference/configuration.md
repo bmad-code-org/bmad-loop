@@ -230,6 +230,7 @@ Git isolation, branching & merge-back.
 | `branch_per` | string | `"story"` | `run` / `story` | worktree mode: one branch per story, or one shared branch per run (run forces delete-branch off so the shared branch survives) |
 | `target_branch` | string | unset — default: the branch checked out at run start |  | worktree mode: branch all units merge back into (created if missing) |
 | `merge_strategy` | string | `"merge"` | `ff` / `merge` / `squash` | worktree mode: how a unit branch lands on the target — ff, merge, or squash |
+| `integration_lock_timeout_min` | integer | `30` | ≥ 1 | worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries) |
 | `delete_branch` | boolean | `true` |  | worktree mode: delete the unit branch after a successful merge |
 | `keep_failed` | boolean | `true` |  | worktree mode: keep a failed unit's worktree + branch mounted for inspection |
 | `rollback_on_failure` | boolean | `false` |  | ⚠ in-place mode (isolation=none): when ON, a failed attempt's tracked changes are auto-reverted and the untracked files this run created are deleted (its uncommitted work is lost). When OFF (default), the orchestrator never touches your tree — it pauses with manual recovery steps. Governs unattended/stopped attempts only: a resolved escalation's re-drive always auto-recovers regardless (reverts the failed source, keeps the corrected spec). Prefer isolation=worktree to keep failures off your main checkout. |

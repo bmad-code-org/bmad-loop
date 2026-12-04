@@ -238,6 +238,11 @@ breaking changes may land in a minor release.
 
 ### Fixed
 
+- Serialize worktree merge-back across concurrent runs on one repository with a lock in
+  the git common dir; a run that waits longer than `[scm] integration_lock_timeout_min`
+  (default 30) pauses naming the other run.
+- Never abort a merge the run did not start: a main checkout with `MERGE_HEAD` set
+  pauses the merge-back (`merge-target-mid-merge`) and is left intact.
 - TEA plugin: recognize TEA 4.x setup (`[modules.tea]` in BMAD's central config) and
   enforce blocking gates from the unit's scoped reports, counting only reports written
   during this gate visit. Enforce sweep bundles through a fresh `system` report, keep
