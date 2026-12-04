@@ -50,6 +50,7 @@ from .model import RunState
 from .platform_util import atomic_replace, is_link_like, is_wsl_unc_path
 from .plugins.grants import GrantSet
 from .runs import RUNS_DIR
+from .workerrun import WorkerSeed
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -868,6 +869,7 @@ def build_run_state(
     store_topology: dict[str, str | None] | None = None,
     ticket_epic_filter: str = "",
     parent_initiative: str | None = None,
+    worker: WorkerSeed | None = None,
 ) -> RunState:
     """Assemble the launch-time :class:`RunState` for a fresh run.
 
@@ -898,9 +900,22 @@ def build_run_state(
     ticket store (``ticketstore.StoreTopology.to_dict``), and ``ticket_epic_filter``
     the ``--epic`` selector resolved to an epic slug, likewise tickets only.
     ``parent_initiative`` is a chained child run's parent (``initiative`` then
-    names the child), likewise tickets only."""
+    names the child), likewise tickets only.
+
+    ``worker`` seeds a parallel fan-out worker run (`workerrun`): the four tree
+    pins (``initiative``, ``initiative_folder``, ``parent_initiative``,
+    ``store_topology``) and ``target_branch`` come verbatim from the seed — the
+    coordinator's — instead of the arguments, the unit rides ``story_filter`` with
+    ``max_stories = 1``, and the ``worker_*`` pins are stamped."""
     tickets = source == worksource.SOURCE_TICKETS
-    return RunState(
+    if worker is not None:
+        initiative = worker.initiative
+        initiative_folder = worker.initiative_folder
+        parent_initiative = worker.parent_initiative
+        store_topology = worker.store_topology
+        story_filter = worker.unit
+        max_stories = 1
+    state = RunState(
         run_id=run_id,
         project=str(project),
         repo_root=str(repo_root),
@@ -919,6 +934,13 @@ def build_run_state(
         parent_initiative=parent_initiative if tickets else None,
         trusted_config_digest=trusted_config_digest,
     )
+    if worker is not None:
+        state.target_branch = worker.target_branch
+        state.worker_of = worker.worker_of
+        state.worker_slot = worker.slot
+        state.worker_slots = worker.slots
+        state.worker_base = worker.base
+    return state
 
 
 def _run_store_topology(
@@ -1442,6 +1464,7 @@ def compose_run(
     plugin_grants: GrantSet = GrantSet.empty(),
     ticket_epic_filter: str = "",
     parent_initiative: str | None = None,
+    worker: WorkerSeed | None = None,
 ) -> ComposedRun:
     """Stand up a run: allocate the run dir, persist state + pid, build the
     adapters, and wire the engine — everything ``cmd_run`` did inline between its
@@ -1482,16 +1505,30 @@ def compose_run(
     ``[[initiative]]`` table does not list — or a parent with no such table, or
     whose table cannot be read. The caller arms ``sweep_factory`` with the same
     parent.
+
+    ``worker`` composes a parallel fan-out worker run (`workerrun`) for one ticket
+    unit. ``paths`` are already re-rooted on the coordinator's state
+    (:func:`runs.paths_for_state`), so the chained-child pre-check is skipped, and
+    the store topology is NOT re-classified: the tree pins, ``target_branch``, the
+    unit (``story_filter``, with ``max_stories = 1``) and the ``worker_*`` pins all
+    come from the seed (:func:`build_run_state`). The caller passes a
+    ``sweep_factory`` that refuses, since a worker never sweeps.
     """
-    if parent_initiative is not None and (
+    if worker is not None:
+        story_filter = worker.unit
+        max_stories = 1
+    elif parent_initiative is not None and (
         refusal := _chained_child_refusal(paths, parent_initiative)
     ):
         raise ValueError(refusal)
     run_id = run_id or runs.new_run_id()
     run_dir = project / RUNS_DIR / run_id
     # Before the claim: a store that changed since the preflight leaves nothing behind.
-    store_topology = _run_store_topology(
-        paths, policy, source, chained=parent_initiative is not None
+    # A worker copies its coordinator's classification verbatim (`build_run_state`).
+    store_topology = (
+        _run_store_topology(paths, policy, source, chained=parent_initiative is not None)
+        if worker is None
+        else None
     )
     # Outside the try below, and it must stay there: a collision refusal that
     # reached `_unwind_composition` would delete the run it exists to protect.
@@ -1529,6 +1566,7 @@ def compose_run(
             store_topology=store_topology,
             ticket_epic_filter=ticket_epic_filter,
             parent_initiative=parent_initiative,
+            worker=worker,
         )
         journal = Journal(run_dir, pin=state)
         # State becoming resumable and the pid making this process live are one

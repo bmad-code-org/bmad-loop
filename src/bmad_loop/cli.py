@@ -52,6 +52,7 @@ from . import (
     tickettree,
     usagereset,
     verify,
+    workerrun,
     worksource,
 )
 from .adapters.base import USAGE_LIMIT_BLOCKED, USAGE_LIMIT_WAIT
@@ -4565,6 +4566,11 @@ _RUN_PREFLIGHTS: dict[
 def cmd_run(args: argparse.Namespace) -> int:
     if (rc := _reject_bad_run_id(args.run_id)) is not None:
         return rc
+    worker = _worker_args(args)
+    if isinstance(worker, int):
+        return worker
+    if worker is not None:
+        return _cmd_run_worker(args, worker)
     project = _project(args)
     pol = policy_mod.load(_policy_path(project))
     source, spec_folder = _resolve_source(args, pol)
@@ -4679,6 +4685,190 @@ def cmd_run(args: argparse.Namespace) -> int:
     return _drive_initiative_chain(project, paths, pol, launched)
 
 
+@dataclass(frozen=True)
+class WorkerArgs:
+    """A validated hidden worker launch (`workerrun`): the coordinator run id, the
+    ticket unit, the full dispatch-base sha, and the slot pair from the env."""
+
+    worker_of: str
+    unit: str
+    base: str
+    slot: int
+    slots: int
+
+
+def _worker_args(args: argparse.Namespace) -> WorkerArgs | int | None:
+    """Read and validate the hidden ``--worker-of`` / ``--worker-unit`` /
+    ``--worker-base`` triple. None when none is given (an ordinary run); the
+    validated :class:`WorkerArgs`; or :attr:`ExitCode.USAGE` after printing why.
+
+    The slot pair comes from the process env (``BMAD_LOOP_SLOT`` /
+    ``BMAD_LOOP_SLOTS``, set by the coordinator), never from flags, so ``[verify]``
+    children inherit it too."""
+    worker_of = getattr(args, "worker_of", None)
+    unit = getattr(args, "worker_unit", None)
+    base = getattr(args, "worker_base", None)
+    if worker_of is None and unit is None and base is None:
+        return None
+
+    def usage(msg: str) -> int:
+        print(f"error: {msg}", file=sys.stderr)
+        return ExitCode.USAGE
+
+    if not worker_of or not unit or not base:
+        return usage("--worker-of, --worker-unit and --worker-base go together")
+    clashing = [
+        flag
+        for flag, given in (
+            ("--epic", getattr(args, "epic", None) is not None),
+            ("--story", bool(getattr(args, "story", None))),
+            ("--max-stories", getattr(args, "max_stories", None) is not None),
+            ("--spec", bool(getattr(args, "spec", None))),
+            ("--dry-run", bool(getattr(args, "dry_run", False))),
+        )
+        if given
+    ]
+    if clashing:
+        return usage(f"a worker run takes no {', '.join(clashing)}")
+    if not runs.is_valid_run_id(worker_of):
+        return usage(f"invalid --worker-of {worker_of!r}: not a run id")
+    if not workerrun.is_full_sha(base):
+        return usage(f"invalid --worker-base {base!r}: expected a full lowercase commit sha")
+    try:
+        slot_pair = envvars.worker_slot_env()
+    except ValueError as e:
+        return usage(f"a worker run's slot env is malformed: {e}")
+    if slot_pair is None:
+        return usage(f"a worker run needs {envvars.SLOT} and {envvars.SLOTS} on its environment")
+    slot, slots = slot_pair
+    return WorkerArgs(worker_of=worker_of, unit=unit, base=base, slot=slot, slots=slots)
+
+
+def _worker_sweep_factory(trigger: str, *, started: Callable[[], None]) -> None:
+    """The `engine.SweepFactory` a worker run is composed with: a worker never
+    sweeps (run-level work is its coordinator's), so reaching one is a bug."""
+    raise workerrun.WorkerIntegrationRefused("a worker run never starts a sweep")
+
+
+def _pinned_config_digest(
+    project: Path, run_id: str, state_digest: str, *, consequence: str
+) -> str:
+    """Run ``run_id``'s trusted host-exec config baseline: the out-of-tree stamp
+    (`runs.read_trusted_config_digest`), else the copy in its state.json
+    (``state_digest``) when the state root holds none. A read FAULT takes the same
+    fallback but says so on stderr, ending with ``consequence`` — the
+    session-writable copy must never silently answer for the trusted one
+    (`_resume_paused_run` states the full reasoning)."""
+    pinned, digest_fault = runs.read_trusted_config_digest(project, run_id)
+    if digest_fault is not None:
+        print(
+            f"warning: run {run_id}: the trusted host-exec config baseline could"
+            f" not be read ({digest_fault}); falling back to the copy in state.json,"
+            f" which the driven session can rewrite — {consequence}",
+            file=sys.stderr,
+        )
+    return state_digest if pinned is None else pinned
+
+
+def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
+    """Launch a parallel fan-out WORKER run (`workerrun`): one ticket unit, built
+    to BUILT on the coordinator's pinned dispatch base, and nothing else.
+
+    The coordinator ran the tickets preflight, the store-topology refusal, the
+    pick-time admission gates and the worktree-clean check; its integration lane
+    may be writing the main checkout right now, so the worker re-runs only the
+    host and configuration gates (`_launch_gates(..., worker=True)`). It refuses a
+    coordinator that cannot coordinate (`workerrun.parent_refusal`), a non-worktree
+    isolation, a dispatch base that is not a commit, and a config digest that
+    drifted from the coordinator's trusted baseline — siblings must all run the
+    config the coordinator launched under — all before any run dir is minted.
+    Composed straight through `runsetup.compose_run` (not `_launch_run`, whose
+    chained-child checks the re-rooted paths already answer). Exit 1 when the run
+    crashed, else 0; the coordinator reads ``worker-outcome.json``, never the exit
+    code."""
+    project = _project(args)
+    pol = policy_mod.load(_policy_path(project))
+    try:
+        parent = load_state(runs.run_dir_for(project, w.worker_of))
+    except Exception as e:  # noqa: BLE001 — any unreadable coordinator state refuses
+        print(f"error: cannot read coordinator run {w.worker_of}: {e}", file=sys.stderr)
+        return ExitCode.FAILURE
+    if (refusal := workerrun.parent_refusal(parent)) is not None:
+        print(f"error: cannot start a worker of {w.worker_of}: {refusal}", file=sys.stderr)
+        return ExitCode.FAILURE
+    if pol.scm.isolation != "worktree":
+        print(
+            f'error: a worker run needs [scm] isolation = "worktree" '
+            f"(policy has {pol.scm.isolation!r})",
+            file=sys.stderr,
+        )
+        return ExitCode.FAILURE
+    try:
+        paths = runs.paths_for_state(bmadconfig.load_paths(project, want_tickets=True), parent)
+    except (ValueError, bmadconfig.BmadConfigError) as e:
+        print(f"error: cannot root a worker of {w.worker_of}: {e}", file=sys.stderr)
+        return ExitCode.FAILURE
+    if (rc := _reject_under_floor_git(paths.project)) is not None:
+        return rc
+    if (rc := _reject_isolation_conflict(paths, pol)) is not None:
+        return rc
+    try:
+        resolved = verify.rev_parse_revision(paths.repo_root, w.base)
+    except verify.GitError:
+        resolved = None
+    if resolved != w.base:
+        print(
+            f"error: dispatch base {w.base} is not a commit in {paths.repo_root}",
+            file=sys.stderr,
+        )
+        return ExitCode.FAILURE
+    gated = _launch_gates(project, paths, pol, worksource.SOURCE_TICKETS, worker=True)
+    if isinstance(gated, int):
+        return gated
+    profiles = _launch_profiles(pol, project)
+    digest = _trusted_config_digest(pol, project, profiles=profiles)
+    pinned = _pinned_config_digest(
+        project,
+        w.worker_of,
+        parent.trusted_config_digest,
+        consequence="the worker's config-drift check is measured against that copy",
+    )
+    if pinned != digest:
+        print(
+            f"error: policy or profiles changed since coordinator run {w.worker_of} "
+            "started (config digest mismatch); restore them or stop and relaunch the "
+            "coordinator",
+            file=sys.stderr,
+        )
+        return ExitCode.FAILURE
+    composed = runsetup.compose_run(
+        project=project,
+        paths=paths,
+        policy=pol,
+        run_id=args.run_id,
+        epic_filter=None,
+        story_filter=w.unit,
+        max_stories=1,
+        source=worksource.SOURCE_TICKETS,
+        spec_folder="",
+        sweep_factory=_worker_sweep_factory,
+        make_adapters=_make_adapters,
+        engine_cls=Engine,
+        stories_engine_cls=StoriesEngine,
+        tickets_engine_cls=TicketsEngine,
+        trusted_config_digest=digest,
+        profiles=profiles,
+        plugin_grants=gated,
+        worker=workerrun.WorkerSeed.from_parent(
+            parent, unit=w.unit, base=w.base, slot=w.slot, slots=w.slots
+        ),
+    )
+    print(f"run {composed.run_id} starting (worker of {w.worker_of}, slot {w.slot}/{w.slots})")
+    summary = composed.engine.run()
+    print(summary.render())
+    return ExitCode.FAILURE if summary.crashed else ExitCode.OK
+
+
 def _launch_run(
     project: Path,
     paths: bmadconfig.ProjectPaths,
@@ -4775,7 +4965,7 @@ def _launch_run(
 
 
 def _launch_gates(
-    project: Path, paths: bmadconfig.ProjectPaths, pol, source: str
+    project: Path, paths: bmadconfig.ProjectPaths, pol, source: str, *, worker: bool = False
 ) -> GrantSet | int:
     """The launch gates no child initiative changes, in order: the worktree-clean
     check, the plugin grants read, the skills preflight, the stale reconcile and
@@ -4786,9 +4976,15 @@ def _launch_gates(
     #496/#497: the plugin grants are read ONCE, here, and refused against before
     the run dir exists; the same frozen set reaches the skills preflight, the
     engine's registry build and the auto-sweep factory's closure, so no later
-    layer reads the store."""
+    layer reads the store.
+
+    ``worker`` (a parallel fan-out worker run, `workerrun`) skips the
+    worktree-clean check and the stale reconcile: the coordinator owns the main
+    checkout, which its integration lane may be writing, and a reconcile at worker
+    start would sweep sibling worker runs. The plugin grants, the skills preflight
+    and plugin trust still run."""
     traits = worksource.traits_for(source)
-    if not verify.worktree_clean(paths.repo_root, project=paths.project):
+    if not worker and not verify.worktree_clean(paths.repo_root, project=paths.project):
         print("git worktree is not clean — commit or stash first", file=sys.stderr)
         return 1
 
@@ -4803,7 +4999,8 @@ def _launch_gates(
     ):
         return 1
 
-    _reconcile_stale(project, paths, pol)
+    if not worker:
+        _reconcile_stale(project, paths, pol)
 
     if (rc := _reject_plugin_trust(paths, pol, plugin_grants)) is not None:
         return rc
@@ -6779,17 +6976,12 @@ def _prepare_resume_locked(project: Path, run_dir: Path, *, accept_baseline: boo
     # path would otherwise quietly hand the comparison back to the tree it polices.
     # Printed ahead of the fallback's own verdict, so an operator who sees no
     # config-change warning below knows what that silence was measured against.
-    pinned, digest_fault = runs.read_trusted_config_digest(project, run_dir.name)
-    if digest_fault is not None:
-        print(
-            f"warning: run {run_dir.name}: the trusted host-exec config baseline could"
-            f" not be read ({digest_fault}); falling back to the copy in state.json,"
-            " which the driven session can rewrite — a changed-config warning may be"
-            " missing below",
-            file=sys.stderr,
-        )
-    if pinned is None:
-        pinned = state.trusted_config_digest
+    pinned = _pinned_config_digest(
+        project,
+        run_dir.name,
+        state.trusted_config_digest,
+        consequence="a changed-config warning may be missing below",
+    )
     security_config_changed = bool(pinned) and new_digest != pinned
     # The recorded code root against the one THIS process just loaded. Resume
     # re-reads config.yaml, so a `repo_root:` key added, changed or removed while the
@@ -12006,6 +12198,12 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--max-stories", type=int, help="stop after N stories")
     run_p.add_argument("--dry-run", action="store_true", help="print the plan, spawn nothing")
     run_p.add_argument("--run-id", help=argparse.SUPPRESS)  # pre-assigned id (used by the TUI)
+    # A parallel fan-out WORKER run (`workerrun`), spawned by its coordinator: the
+    # coordinator's run id, the one ticket unit and the pinned dispatch base sha.
+    # Hidden — never an operator surface; `_worker_args` validates the triple.
+    run_p.add_argument("--worker-of", help=argparse.SUPPRESS)
+    run_p.add_argument("--worker-unit", help=argparse.SUPPRESS)
+    run_p.add_argument("--worker-base", help=argparse.SUPPRESS)
 
     sweep_p = add("sweep", cmd_sweep, "triage + execute open deferred-work.md entries")
     sweep_p.add_argument(
