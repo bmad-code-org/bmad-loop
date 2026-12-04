@@ -254,6 +254,96 @@ def test_checkout_detach_frees_branch(project, tmp_path):
     assert wt2.is_dir()
 
 
+# ------------------------------------------------- integration candidates (L2)
+
+
+def test_worktree_add_detached_mounts_the_revision_without_a_branch(project, tmp_path):
+    """The candidate mount is detached: it is registered, holds no branch, sits on
+    exactly the revision asked for, and leaves the main checkout's branch alone."""
+    repo = project.project
+    head = verify.rev_parse_head(repo)
+    wt = tmp_path / "cand"
+
+    verify.worktree_add_detached(repo, wt, head)
+
+    assert wt.resolve() in [p.resolve() for p in verify.worktree_list(repo)]
+    assert verify.current_branch(wt) == "HEAD"
+    assert verify.rev_parse_head(wt) == head
+    assert verify.current_branch(repo) == "main"
+
+
+def test_worktree_add_detached_failure_raises_git_error(project, tmp_path):
+    with pytest.raises(verify.GitError, match="worktree add --detach"):
+        verify.worktree_add_detached(project.project, tmp_path / "cand", "no-such-rev")
+
+
+def test_open_candidate_worktree_reclaims_a_stale_registered_candidate(project, tmp_path):
+    """A candidate left behind (a crash, a preserved escalation, a recompose's first
+    round) is reclaimed: the reopen mounts fresh at the new revision."""
+    from bmad_loop.workspace import candidate_worktree_path, open_candidate_worktree
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    first = verify.rev_parse_head(repo)
+    stale = open_candidate_worktree(repo, run_dir, "1-1-a", first)
+    (stale / "scratch.txt").write_text("left over\n")
+    commit(repo, "moved.txt", msg="target moved")
+    second = verify.rev_parse_head(repo)
+
+    path = open_candidate_worktree(repo, run_dir, "1-1-a", second)
+
+    assert path.resolve() == candidate_worktree_path(run_dir, "1-1-a").resolve()
+    assert verify.rev_parse_head(path) == second
+    assert not (path / "scratch.txt").exists()
+    listed = [p.resolve() for p in verify.worktree_list(repo)]
+    assert listed.count(path.resolve()) == 1 and len(listed) == 2
+
+
+def test_discard_candidate_worktree_removes_it_and_the_empty_parent(project, tmp_path):
+    from bmad_loop.workspace import (
+        candidate_worktrees_dir,
+        discard_candidate_worktree,
+        open_candidate_worktree,
+    )
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    path = open_candidate_worktree(repo, run_dir, "1-1-a", verify.rev_parse_head(repo))
+
+    discard_candidate_worktree(repo, path, run_dir)
+
+    assert not path.exists()
+    assert not candidate_worktrees_dir(run_dir).exists()
+    assert [p.resolve() for p in verify.worktree_list(repo)] == [repo.resolve()]
+
+
+def test_discard_candidate_worktree_never_rmtrees_outside_candidates(
+    project, tmp_path, monkeypatch
+):
+    """The rmtree fallback (a `git worktree remove` that fails) is confined to the
+    run's `candidates/` dir: a path anywhere else — here a unit mount's sibling under
+    the run dir — survives. Ablation: drop the `root=` confinement and the default
+    root (`worktrees/`) admits this path, so it is deleted and this FAILS."""
+    from bmad_loop.workspace import discard_candidate_worktree, unit_worktrees_dir
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    outside = unit_worktrees_dir(run_dir) / "1-1-a"
+    outside.mkdir(parents=True)
+    (outside / "keep.txt").write_text("operator bytes\n")
+
+    def refuse(*_a, **_k):
+        raise verify.GitError("worktree remove refused")
+
+    monkeypatch.setattr(verify, "worktree_remove", refuse)
+
+    discard_candidate_worktree(repo, outside, run_dir)  # never raises
+
+    assert (outside / "keep.txt").read_text() == "operator bytes\n"
+
+
 # ---------------------------------------------------------------- merge
 
 

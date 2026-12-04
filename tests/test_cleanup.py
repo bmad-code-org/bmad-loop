@@ -261,6 +261,24 @@ def test_trim_run_dir_keeps_run_viewable(tmp_path):
     assert [i.run_id for i in infos] == ["20260101-000000-aaaa"]
 
 
+def test_trim_run_dir_reclaims_integration_candidates(tmp_path):
+    """A preserved integration candidate (`candidates/<unit>`, a detached worktree
+    an escalated unit kept for inspection) is heavy scaffolding like a unit mount,
+    and the literal mirrors `workspace.CANDIDATE_DIRNAME`. Ablation: drop
+    "candidates" from `_HEAVY_RUN_ENTRIES` and it stays on disk."""
+    from bmad_loop.workspace import CANDIDATE_DIRNAME
+
+    run_dir = _state_run(tmp_path, "20260101-000000-aaaa", finished=True)
+    (run_dir / "worktrees" / "u").mkdir(parents=True)
+    (run_dir / CANDIDATE_DIRNAME / "u").mkdir(parents=True)
+
+    removed = runs.trim_run_dir(run_dir)
+
+    assert [p.name for p in removed] == ["worktrees", CANDIDATE_DIRNAME]
+    assert not (run_dir / CANDIDATE_DIRNAME).exists()
+    assert run_dir / CANDIDATE_DIRNAME in runs.heavy_run_entries(run_dir)
+
+
 def test_trim_run_dir_reclaims_the_verifier_stream_store(tmp_path):
     """The retained verifier stdout/stderr store is trimmed with the worktrees,
     and trimming it does not cost the run its place in the dashboard.
