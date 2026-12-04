@@ -1021,6 +1021,42 @@ class ComposedRun:
     journal: Journal
 
 
+def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str | None:
+    """The refusal text when ``state``'s run cannot be resumed or re-armed under
+    the live ``[scm]`` policy ``scm`` because of parallel fan-out, else None.
+    Every gesture that resumes or re-arms a run judges it before its first
+    write: ``resume`` (``cli._prepare_resume_locked``), each ``resolve`` path
+    (``cli._resolve_pre_session_gates``, ahead of ``--reverify``,
+    ``--adopt-branch`` and the re-arm, and ``cli._resolve_config_refusal``),
+    and the TUI re-arm (``TuiApp._do_rearm``).
+
+    Under ``max_parallel > 1`` a story run whose recorded work source is not
+    tickets (a sprint or stories run, including one ``run --spec`` started), or
+    a chained initiative child run (``parent_initiative`` set), which the
+    coordinator never engages for, would otherwise build one unit at a time
+    under a policy that asks for more, in silence.
+
+    ``run_type`` is checked because a sweep persists no source: its ``source``
+    reads as the ``"sprint-status"`` default, yet a sweep runs one bundle at a
+    time whatever max_parallel says, so it is never refused (a chained parent's
+    run-end sweep carries ``parent_initiative`` too)."""
+    if state.run_type != "story":
+        return None
+    n = scm.max_parallel
+    if n > 1 and state.source != worksource.SOURCE_TICKETS:
+        return (
+            f"run {state.run_id}: [scm] max_parallel = {n} runs tickets only, and this "
+            f"run's work source is {state.source!r}; set max_parallel = 1 to resume it"
+        )
+    if n > 1 and state.parent_initiative:
+        return (
+            f"run {state.run_id}: [scm] max_parallel = {n} builds a single initiative's "
+            f"tickets in parallel, and this run is a child of initiative chain "
+            f"{state.parent_initiative}; set max_parallel = 1 to resume it"
+        )
+    return None
+
+
 class SweepOptionsError(ValueError):
     """Persisted selector-bearing sweep options are unsafe to resume."""
 

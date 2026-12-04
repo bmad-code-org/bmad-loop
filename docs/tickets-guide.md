@@ -120,7 +120,7 @@ max_parallel = 3
 source = "tickets"
 ```
 
-Above 1, policy load refuses `isolation = "none"`, `branch_per = "run"`, `merge_strategy = "ff"` (a fast-forward cannot land a ticket cut from an older target) and any source other than `tickets`. `run --spec` exits 2, `run` on a parent initiative exits 1, and `resume` or `resolve` of a sprint, stories or chained-child run exits 1; set `max_parallel = 1` for those.
+Above 1, policy load refuses `isolation = "none"`, `branch_per = "run"`, `merge_strategy = "ff"` (a fast-forward cannot land a ticket cut from an older target) and any source other than `tickets`. `run --spec` exits 2, `run` on a parent initiative exits 1, and `resume` or `resolve` (CLI or TUI) of a sprint, stories or chained-child run exits 1 before writing anything; set `max_parallel = 1` for those.
 
 **Admission.** The run admits ready tickets in build order while a slot is free. A ticket waits until its `after` prerequisites have landed on the target, not merely built, and a ticket of another epic waits until nothing is pending integration. A ticket that would pause a serial run (hitl, refine, plan checkpoint) stops new admissions; the running tickets finish and land, then the run pauses on it as described above. Each held admission is journaled `admission-held` with its reason.
 

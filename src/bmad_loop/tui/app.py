@@ -1702,15 +1702,29 @@ class BmadLoopApp(App[None]):
             )
             return
         isolation = live_policy.scm.isolation
+        # The lock-free read the locked re-read below is pinned to; None (unread,
+        # or unreadable) leaves that re-read the first, by path.
+        recorded: RunState | None
+        try:
+            recorded = load_state(run_dir)
+        except (OSError, KeyError, ValueError):
+            recorded = None  # the locked re-read below names an unreadable state
+        # The resume's parallel fan-out refusal (`cli._reject_parallel_source`,
+        # the same predicate and text), taken before any write: the detached
+        # `bmad-loop resume` this gesture ends in refuses it only AFTER
+        # `rearm_escalation` has spent the escalation. Judged on the live
+        # `[scm]` read above, so the refusal is about the policy the resume reads.
+        if recorded is not None and (
+            refusal := runsetup.parallel_source_conflict(recorded, live_policy.scm)
+        ):
+            self.notify(refusal, severity="error")
+            return
         # Same seam as `cli.cmd_resolve`, for the same reason and at the same moment:
         # `runs.rearm_escalation` reads the persisted code root back out of the run
         # state, and only a process that has just read config.yaml can tell whether a
         # `repo_root:` edit made while the run was paused has moved it. Resume re-stamps
         # it, but this gesture re-arms BEFORE it resumes, so the mirror has to be aimed
         # here or the re-arm advances the baseline in the tree the run has left.
-        # The lock-free read the locked re-read below is pinned to; None (unread,
-        # or unreadable) leaves that re-read the first, by path.
-        recorded: RunState | None = None
         try:
             paths = bmadconfig.load_paths(self.project)
         except (bmadconfig.BmadConfigError, OSError) as e:
@@ -1735,11 +1749,7 @@ class BmadLoopApp(App[None]):
             if conflict is None:
                 # the sweep's initiative pin and the ticket-store refusal
                 # `_prepare_resume_locked` makes next, with the topology the run
-                # recorded (tickets mode only)
-                try:
-                    recorded = load_state(run_dir)
-                except (OSError, KeyError, ValueError):
-                    recorded = None  # the locked re-read below names an unreadable state
+                # recorded (tickets mode only), on the lock-free read above
                 if recorded is not None:
                     try:
                         paths = runs.paths_for_state(paths, recorded)

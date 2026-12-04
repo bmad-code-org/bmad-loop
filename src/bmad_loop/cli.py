@@ -384,38 +384,18 @@ def _reject_isolation_conflict(paths: bmadconfig.ProjectPaths, pol) -> int | Non
 
 
 def _reject_parallel_source(pol, state: RunState) -> int | None:
-    """Refuse to resume or re-arm a story run that ``[scm] max_parallel > 1`` cannot
-    drive in parallel: a run whose recorded work source is not tickets (a sprint or
-    stories run, including one ``run --spec`` started), or a chained initiative
-    child run (``parent_initiative`` set), which the coordinator never engages for.
-    Either would otherwise build one unit at a time under a policy that asks for
-    more, in silence. Returns 1 to abort, None to proceed — the
+    """Refuse to resume or re-arm a run that ``[scm]`` parallel fan-out cannot
+    drive (:func:`runsetup.parallel_source_conflict`, the one predicate the TUI
+    re-arm shares). Returns 1 to abort, None to proceed — the
     ``_reject_isolation_conflict`` shape, taken right after it in
-    ``_prepare_resume_locked`` and ``_resolve_config_refusal``.
-
-    ``run_type`` is checked because a sweep persists no source: its ``source``
-    reads as the ``"sprint-status"`` default, yet a sweep runs one bundle at a
-    time whatever max_parallel says, so it is never refused (a chained parent's
-    run-end sweep carries ``parent_initiative`` too)."""
-    n = pol.scm.max_parallel
-    if state.run_type != "story" or n <= 1:
+    ``_prepare_resume_locked`` and ``_resolve_config_refusal``, and in
+    ``_resolve_pre_session_gates`` ahead of every resolve path's first write.
+    Exit 1, not USAGE: a resume is not a malformed invocation."""
+    conflict = runsetup.parallel_source_conflict(state, pol.scm)
+    if conflict is None:
         return None
-    if state.source != worksource.SOURCE_TICKETS:
-        print(
-            f"run {state.run_id}: [scm] max_parallel = {n} runs tickets only, and this "
-            f"run's work source is {state.source!r}; set max_parallel = 1 to resume it",
-            file=sys.stderr,
-        )
-        return 1
-    if state.parent_initiative:
-        print(
-            f"run {state.run_id}: [scm] max_parallel = {n} builds a single initiative's "
-            f"tickets in parallel, and this run is a child of initiative chain "
-            f"{state.parent_initiative}; set max_parallel = 1 to resume it",
-            file=sys.stderr,
-        )
-        return 1
-    return None
+    print(conflict, file=sys.stderr)
+    return 1
 
 
 def _sweep_store_source(paths: bmadconfig.ProjectPaths, pol: policy_mod.Policy) -> str:
@@ -8010,6 +7990,20 @@ def _resolve_pre_session_gates(
         ):
             print(f"cannot resolve {run_dir.name}: {conflict}", file=sys.stderr)
             return 1
+
+    # The resume's parallel fan-out refusal (`_reject_parallel_source`), judged
+    # here for every path: `--reverify`, `--adopt-branch` and the re-arm each
+    # persist a transition before the resume that would refuse it, and the
+    # interactive session would be spent first. An abandon closes the run and
+    # resumes nothing, so it is not judged. An unreadable policy skips this early
+    # exit only; the resume's own policy read refuses it.
+    if not getattr(args, "abandon", False):
+        try:
+            live_pol = policy_mod.load(_policy_path(project))
+        except (policy_mod.PolicyError, OSError):
+            live_pol = None
+        if live_pol is not None and (rc := _reject_parallel_source(live_pol, state)) is not None:
+            return rc
 
     # #496/#497: every resolve that resumes ends in the resume's plugin-trust refusal,
     # so judge it here — ahead of the reverify/adopt dispatches (each persists its
