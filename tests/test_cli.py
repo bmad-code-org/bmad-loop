@@ -6620,6 +6620,49 @@ def test_resolve_early_dispatch_refuses_a_changed_ticket_store_first(
     assert _state_bytes(run_dir) == before
 
 
+def _run_dir_bytes(run_dir):
+    return {
+        f.relative_to(run_dir).as_posix(): f.read_bytes()
+        for f in sorted(run_dir.rglob("*"))
+        if f.is_file()
+    }
+
+
+@pytest.mark.parametrize("flag", ["--adopt-branch", "--reverify"])
+def test_resolve_early_dispatch_refuses_a_parallel_source_first(
+    tmp_path, monkeypatch, capsys, flag
+):
+    """`--adopt-branch` / `--reverify` each persist a transition before the resume
+    that refuses a sprint run under `[scm] max_parallel > 1`, so the parallel
+    refusal is judged ahead of both: exit 1 with the resume's exact text, no
+    resume, and the run dir (state.json, journal, escalation) byte-identical.
+    Ablation (performed): drop the `_reject_parallel_source` gate in
+    `_resolve_pre_session_gates` and both rows FAIL (adopt persists COMMITTING,
+    reverify the re-verify latch)."""
+    from bmad_loop.journal import load_state
+
+    if flag == "--reverify":
+        run_dir, project = _reverify_project(tmp_path)
+    else:
+        run_dir, project = _adoptable_run(tmp_path), tmp_path
+    assert load_state(run_dir).source == "sprint-status"
+    _write_policy(project, PARALLEL_TICKETS_TABLES)
+    before = _run_dir_bytes(run_dir)
+    monkeypatch.setattr(cli, "_confirm", lambda _q: pytest.fail("prompted for a refused source"))
+    monkeypatch.setattr(
+        cli, "_resume_paused_run", lambda *a, **k: pytest.fail("a refusal must not resume")
+    )
+
+    rc = cli.main(["resolve", "--project", str(project), "r1", flag, "--resume"])
+
+    assert rc == 1
+    assert (
+        "run r1: [scm] max_parallel = 2 runs tickets only, and this run's work source "
+        "is 'sprint-status'; set max_parallel = 1 to resume it"
+    ) in capsys.readouterr().err
+    assert _run_dir_bytes(run_dir) == before
+
+
 @pytest.mark.parametrize("chained", [True, False], ids=["chained", "unchained"])
 @pytest.mark.parametrize("flag", ["--adopt-branch", "--reverify"])
 def test_resolve_early_dispatch_judges_a_chained_childs_own_store(
