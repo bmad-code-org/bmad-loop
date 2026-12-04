@@ -26,7 +26,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -80,10 +80,12 @@ from ..runs import (
     _classify,
     _stat_sig,
     _StatSig,
+    is_parsable_run_id,
     list_run_dirs,
     liveness,
     paths_for_state,
     rebase_recorded_project_path,
+    run_dir_for,
     tree_pin,
 )
 
@@ -871,6 +873,10 @@ class UnreadableAgent:
     rather than dropping the agent line, which reads as "no session open"."""
 
     error: str
+    # The run whose journal holds the open session (#229): the selected run's own
+    # id, or one of its in-flight worker runs' when `active_agents` stamps it; ""
+    # from a bare `active_agent` call. APPENDED, so every construction stays valid.
+    run_id: str = ""
 
 
 # What the body of `active_agent` can raise on malformed journal data or a
@@ -932,6 +938,11 @@ class ActiveAgent:
     # `(start, end)`, `end` None while the wait is open (`waitspans.wait_spans`).
     # `live_work_stretch` takes them out of the task's live worked time. APPENDED.
     wait_spans: tuple[waitspans.Span, ...] = ()
+    # The run whose journal holds this open session (#229): the selected run's own
+    # id, or one of its in-flight worker runs' — the run a parked answer, the Log
+    # pane and attach then target. Stamped by `active_agents`; "" from a bare
+    # `active_agent` call. APPENDED.
+    run_id: str = ""
 
 
 def live_work_stretch(task: StoryTask, key: str, agent: ActiveAgent | None, now: float) -> float:
@@ -1028,6 +1039,129 @@ def active_agent(
         )
     except _MALFORMED_AGENT_FAULTS as e:
         return UnreadableAgent(error=f"malformed session-start or snapshot: {_describe(e)}")
+
+
+@dataclass(frozen=True)
+class WorkerPoll:
+    """One in-flight worker run of the selected coordinator (#229), as
+    :meth:`WorkerTails.poll` read it this tick: the story it builds, its slot, its
+    run dir, its classified status, its state (None while unreadable — the
+    watcher's fault is in :attr:`WorkerTails.faults`) and the journal entries
+    accumulated for it so far, capped like the selected run's own."""
+
+    story_key: str
+    slot: int | None
+    run_id: str
+    run_dir: Path
+    status: str
+    state: RunState | None
+    entries: list[dict[str, Any]]
+
+
+class _WorkerTail:
+    """The watcher, journal tail and accumulated entries of one worker run."""
+
+    def __init__(self, run_dir: Path):
+        self.watcher = RunWatcher(run_dir)
+        self.journal = JournalTail(run_dir)
+        self.entries: list[dict[str, Any]] = []
+
+
+class WorkerTails:
+    """Incremental views of a coordinator's in-flight worker runs (#229): one
+    :class:`RunWatcher` and one :class:`JournalTail` per worker run id, created
+    lazily the first time the coordinator's state names the run in flight, and
+    dropped once it no longer does. Each run's entries are capped at
+    ``max_entries``, the bound the dashboard holds the selected run's own to.
+
+    Not thread-safe: the dashboard keeps one on its poll context and mutates it
+    only inside its serialized poll worker. :meth:`poll` resets :attr:`faults`
+    each call to what could not be read this tick — a worker state or journal
+    that would not read, or a running record that names no valid run id — so a
+    degraded worker shows as a fault, never as "no worker"."""
+
+    def __init__(self, max_entries: int):
+        self._max_entries = max_entries
+        self._tails: dict[str, _WorkerTail] = {}
+        self.faults: tuple[str, ...] = ()
+
+    def poll(self, project: Path, state: RunState) -> list[WorkerPoll]:
+        """Read each worker run ``state`` holds in flight, ordered by slot (an
+        unslotted record last), then story key."""
+        faults: list[str] = []
+        wanted: dict[str, tuple[str, int | None]] = {}
+        for key in state.in_flight_keys():
+            record = state.workers.get(key, {})
+            rid = record.get("run_id")
+            if not isinstance(rid, str) or not is_parsable_run_id(rid):
+                faults.append(f"worker record of story '{key}' names no valid run id ({rid!r})")
+                continue
+            raw_slot = record.get("slot")
+            slot = (
+                raw_slot if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) else None
+            )
+            wanted[rid] = (key, slot)
+        for gone in [rid for rid in self._tails if rid not in wanted]:
+            del self._tails[gone]
+        polls: list[WorkerPoll] = []
+        for rid, (key, slot) in wanted.items():
+            tail = self._tails.get(rid)
+            if tail is None:
+                tail = self._tails[rid] = _WorkerTail(run_dir_for(project, rid))
+            worker_state = tail.watcher.state()
+            status = tail.watcher.status()
+            tail.entries.extend(tail.journal.read_new(pin=worker_state))
+            del tail.entries[: -self._max_entries]
+            for fault in (tail.watcher.state_fault, tail.journal.fault):
+                if fault is not None:
+                    faults.append(f"worker run {rid} ({key}): {fault}")
+            polls.append(
+                WorkerPoll(
+                    story_key=key,
+                    slot=slot,
+                    run_id=rid,
+                    run_dir=tail.watcher.run_dir,
+                    status=status,
+                    state=worker_state,
+                    entries=list(tail.entries),
+                )
+            )
+        polls.sort(key=lambda p: (p.slot is None, p.slot or 0, p.story_key))
+        self.faults = tuple(faults)
+        return polls
+
+
+def active_agents(
+    parent_run_id: str,
+    parent_entries: list[dict[str, Any]],
+    parent_snapshot: dict[str, Any] | None,
+    parent_live: bool,
+    workers: list[WorkerPoll],
+) -> tuple[ActiveAgent | UnreadableAgent, ...]:
+    """Every agent driving the selected run (#229): the run's own open session,
+    then each in-flight worker run's, in poll order — each one
+    :func:`active_agent` applied to that run's own journal, stamped with the run
+    it came from. The parent counts only when ``parent_live`` (its engine is
+    RUNNING or of UNKNOWN liveness); a worker only when its own status is.
+
+    The set is taken across runs by :func:`parked.open_sessions_by_run`, never
+    by folding the journals together. With no workers this is exactly the
+    one-agent answer the dashboard always showed, as a 0- or 1-tuple."""
+    journals: dict[str, list[dict[str, Any]]] = {}
+    snapshots: dict[str, dict[str, Any] | None] = {}
+    if parent_live:
+        journals[parent_run_id] = parent_entries
+        snapshots[parent_run_id] = parent_snapshot
+    for poll in workers:
+        if poll.status in (RUNNING, UNKNOWN) and poll.run_id not in journals:
+            journals[poll.run_id] = poll.entries
+            snapshots[poll.run_id] = poll.state.policy_snapshot if poll.state else None
+    out: list[ActiveAgent | UnreadableAgent] = []
+    for run_id in parked.open_sessions_by_run(journals):
+        agent = active_agent(journals[run_id], snapshots[run_id])
+        if agent is not None:
+            out.append(replace(agent, run_id=run_id))
+    return tuple(out)
 
 
 @dataclass(frozen=True)

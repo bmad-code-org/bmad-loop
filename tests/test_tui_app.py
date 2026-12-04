@@ -158,6 +158,9 @@ def make_run(
     policy_snapshot: dict | None = None,
     source: str = "sprint-status",
     spec_folder: str = "",
+    workers: dict[str, dict] | None = None,
+    worker_of: str | None = None,
+    worker_slot: int | None = None,
 ) -> Path:
     run_dir = root / RUNS_DIR / run_id
     state = RunState(
@@ -175,6 +178,9 @@ def make_run(
         policy_snapshot=policy_snapshot or {},
         source=source,
         spec_folder=spec_folder,
+        workers=workers or {},
+        worker_of=worker_of,
+        worker_slot=worker_slot,
     )
     save_state(run_dir, state)
     # the run dir's mint-time identity, as the composers record it: the TUI's pinned
@@ -13108,3 +13114,209 @@ async def test_dashboard_poll_flags_a_runs_dir_swapped_after_the_first_parse(
             ),
             what="the journal pane's swap fault in a poll snapshot",
         )
+
+
+# ------------------------------------------------- parallel fan-out workers (#229)
+
+_PARALLEL_PARENT = "20260611-100000-aaaa"
+_PARALLEL_A = "20260611-100001-c1c1"
+_PARALLEL_B = "20260611-100002-c2c2"
+
+
+def _make_parallel_runs(
+    root: Path, *, workers: tuple[tuple[str, str, str], ...]
+) -> dict[str, Path]:
+    """A live coordinator whose snapshot pins `max_parallel = 2`, with one
+    fabricated running `workers` record per `(story_key, worker_run_id, adapter)`
+    (slots and dispatch_seq 1, 2, … in order), and each worker run live, holding
+    one adapter-stamped open `session-start` for its story. No real run has
+    workers until L7, so the records are written directly."""
+    records = {
+        key: {
+            "run_id": rid,
+            "slot": n,
+            "pid": 40000 + n,
+            "dispatch_seq": n,
+            "dispatch_base": f"{n:040x}",
+            "state": "running",
+            "detail": None,
+        }
+        for n, (key, rid, _) in enumerate(workers, start=1)
+    }
+    tasks = {
+        key: StoryTask(story_key=key, epic=1, phase=Phase.DEV_RUNNING) for key, _, _ in workers
+    }
+    dirs = {
+        _PARALLEL_PARENT: make_run(
+            root,
+            _PARALLEL_PARENT,
+            alive=True,
+            tasks=tasks,
+            workers=records,
+            policy_snapshot={
+                "scm": {"max_parallel": 2},
+                "adapter": {"name": "claude", "model": "opus"},
+            },
+        )
+    }
+    for n, (key, rid, adapter) in enumerate(workers, start=1):
+        dirs[rid] = make_run(
+            root,
+            rid,
+            alive=True,
+            tasks={key: StoryTask(story_key=key, epic=1, phase=Phase.DEV_RUNNING)},
+            worker_of=_PARALLEL_PARENT,
+            worker_slot=n,
+        )
+        Journal(dirs[rid]).append(
+            "session-start",
+            task_id=f"{key}-dev-1",
+            role="dev",
+            adapter=adapter,
+            model="",
+            story_key=key,
+        )
+    return dirs
+
+
+async def test_dashboard_shows_two_worker_agents(project_tree, monkeypatch):
+    """#229: a coordinator with two in-flight workers lists both live agents in
+    the header, each task row's agent cell names its own worker's agent, and the
+    worker runs nest under the coordinator's row instead of listing beside it.
+
+    ABLATION: list `infos` unfiltered in `_poll` (drop `nest_worker_runs`) and
+    the Runs table holds 3 rows."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    _make_parallel_runs(
+        root,
+        workers=(("1-1-alpha", _PARALLEL_A, "codex"), ("1-2-beta", _PARALLEL_B, "gemini")),
+    )
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        header = screen.query_one("#runheader", RunHeader)
+        await until(pilot, lambda: "agents 2 live" in str(header.content))
+        content = str(header.content)
+        assert "\n  1-1-alpha: codex · dev" in content
+        assert "\n  1-2-beta: gemini · dev" in content
+        tasks_table = screen.query_one("#tasks", DataTable)
+        await until(
+            pilot,
+            lambda: (
+                tasks_table.row_count == 2
+                and tasks_table.get_cell("1-1-alpha", "agent") == "codex"
+                and tasks_table.get_cell("1-2-beta", "agent") == "gemini"
+            ),
+        )
+        assert screen.query_one("#runs", DataTable).row_count == 1
+
+
+async def test_dashboard_log_follows_a_worker_agent(project_tree, monkeypatch):
+    """#229: the coordinator's own engine has no session open, so the Log pane
+    follows the worker agent's log out of the worker run's own logs/.
+
+    ABLATION: drop the worker branch of the log task choice and the pane shows
+    the (absent) coordinator log instead."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=(("1-1-alpha", _PARALLEL_A, "codex"),))
+    (dirs[_PARALLEL_A] / "logs").mkdir()
+    (dirs[_PARALLEL_A] / "logs" / "1-1-alpha-dev-1.log").write_bytes(b"WORKER-LOG-LINE\r\n")
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        screen.query_one("#tabs", TabbedContent).active = "tab-log"
+        log = screen.query_one("#log", RichLog)
+
+        def text() -> str:
+            return "\n".join(strip.text for strip in log.lines)
+
+        await until(pilot, lambda: "WORKER-LOG-LINE" in text())
+        assert screen.followed_worker_run_id == _PARALLEL_A
+
+
+async def test_parked_answer_targets_the_worker_run(project_tree, monkeypatch):
+    """#229: a worker agent parked on a permission prompt is answered in the
+    worker run, not the coordinator the dashboard has selected.
+
+    ABLATION: answer `run_id` alone in `_answer_parked` and the captured id is
+    the coordinator's."""
+    from bmad_loop import parked_answer
+
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=(("1-1-alpha", _PARALLEL_A, "claude"),))
+    calls: list[str] = []
+
+    def fake_answer(project, rid, choice, *, mux):
+        calls.append(rid)
+        return parked_answer.AnswerOutcome(True, "sent approve (Enter)")
+
+    monkeypatch.setattr(parked_answer, "answer", fake_answer)
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        Journal(dirs[_PARALLEL_A]).append(
+            "session-parked", task_id="1-1-alpha-dev-1", pane="%7", subtype="permission_prompt"
+        )
+        screen._tick(force_rescan=False)
+        await until(pilot, lambda: _parked_keys(screen) == {"Y", "N"})
+        await pilot.press("Y")
+        await until(pilot, lambda: any("sent approve" in e.message for e in emitted(app)))
+    assert calls == [_PARALLEL_A]
+
+
+@pytest.mark.usefixtures("force_tmux_backend")  # pin tmux against win32-matching externals
+async def test_attach_retargets_to_the_followed_worker(project_tree, monkeypatch):
+    """#229: the coordinator has no live agent session and no ctl window, but
+    the worker the Log pane follows does: `a` selects that worker run's agent
+    window and attaches to its session.
+
+    ABLATION: drop the worker retarget in `action_attach` and the attach falls
+    through to the "nothing to attach" toast."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    _make_parallel_runs(root, workers=(("1-1-alpha", _PARALLEL_A, "codex"),))
+    worker_session = runs_mod.session_name(_PARALLEL_A)
+    selected: list[str] = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "session_exists", lambda session: session == worker_session)
+    monkeypatch.setattr(launch, "ctl_window_lookup", lambda proj, run_id: (None, 0))
+    monkeypatch.setattr(launch, "select_agent_window", lambda p, r: selected.append(r))
+    calls, stamps = _patch_attach_exec(monkeypatch)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.followed_worker_run_id == _PARALLEL_A)
+        await pilot.press("a")
+        await until(pilot, lambda: bool(calls))
+    assert selected == [_PARALLEL_A]
+    assert calls == [["tmux", "switch-client", "-t", f"={worker_session}"]]
+    assert stamps == []
+
+
+async def test_dashboard_header_names_an_unreadable_worker(project_tree, monkeypatch):
+    """#229: a running worker record the dashboard cannot follow is a read fault
+    in the header, never a silently absent agent.
+
+    ABLATION: drop `+ snap.worker_faults` from `read_faults` in `_poll` and the
+    header says nothing."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=(("1-1-alpha", _PARALLEL_A, "codex"),))
+    state = load_state(dirs[_PARALLEL_PARENT])
+    state.workers["1-1-alpha"]["run_id"] = "../escape"
+    save_state(dirs[_PARALLEL_PARENT], state)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        header = screen.query_one("#runheader", RunHeader)
+        await until(pilot, lambda: "names no valid run id" in str(header.content))
