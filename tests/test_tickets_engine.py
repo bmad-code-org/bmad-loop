@@ -34,7 +34,7 @@ from conftest import (
 from bmad_loop import runs, tickets_engine, tickets_source, verify
 from bmad_loop.adapters.base import SessionResult, SessionSpec
 from bmad_loop.adapters.mock import MockAdapter
-from bmad_loop.bmadconfig import load_paths
+from bmad_loop.bmadconfig import active_initiative, load_paths
 from bmad_loop.engine import USAGE_RELAUNCH_RESUME, Engine, RunPaused, SpecStatusWriteRefused
 from bmad_loop.frontmatter import parse_frontmatter, status_of
 from bmad_loop.journal import Journal, load_state, save_state
@@ -92,20 +92,38 @@ def make_engine(
     policy: Policy | None = None,
     script: list | None = None,
     registry=None,
+    child: str | None = None,
     **state_fields,
 ):
     """A TicketsEngine over ``layout`` reading ``tree``, pinned to the layout's
     initiative as `runsetup.build_run_state` pins a tickets run. ``registry`` is an
-    optional plugin registry (default: none)."""
+    optional plugin registry (default: none). With ``child``, a chained run's
+    engine side: the state pins that child of the layout's (live, parent)
+    initiative and the paths are re-rooted on it by `runs.paths_for_state`; ``tree``
+    is not routed through the child folder (the factory ignores ``folder``)."""
     paths = load_paths(layout.project, want_tickets=True)
+    initiative, folder = layout.initiative, layout.initiative_folder
+    if child is not None:
+        paths = runs.paths_for_state(
+            paths,
+            RunState(
+                run_id="test-run",
+                project="",
+                started_at="",
+                initiative=child,
+                parent_initiative=layout.initiative,
+            ),
+        )
+        state_fields["parent_initiative"] = layout.initiative
+        initiative, folder = child, paths.initiative_folder
     run_dir = layout.project / ".bmad-loop" / "runs" / "test-run"
     adapter = MockAdapter(list(script or []))
     state = RunState(
         run_id="test-run",
         project=str(layout.project),
         started_at="now",
-        initiative=layout.initiative,
-        initiative_folder=str(layout.initiative_folder),
+        initiative=initiative,
+        initiative_folder=str(folder),
         **state_fields,
     )
     built: list[tuple[Path, str | None]] = []
@@ -4684,10 +4702,11 @@ def test_verify_reuse_tickets_operator_park_gate_reuses(project_v7, monkeypatch)
 # ----------------------------------------------- plugin context + TEA unit identity
 
 
-def _tea_run(layout: V7Layout, monkeypatch):
+def _tea_run(layout: V7Layout, monkeypatch, *, child: str | None = None):
     """Drive ticket 1.1 to DONE with the bundled TEA plugin injecting its six
-    workflows (review off, so the gates follow dev directly). Returns the engine,
-    the six workflow specs and every pre_commit HookContext the engine built."""
+    workflows (review off, so the gates follow dev directly) — in a chained run of
+    ``child`` when given (`make_engine`). Returns the engine, the six workflow specs
+    and every pre_commit HookContext the engine built."""
     from bmad_loop.plugins import PluginRegistry
     from bmad_loop.policy import PluginsPolicy
 
@@ -4712,6 +4731,7 @@ def _tea_run(layout: V7Layout, monkeypatch):
         registry=registry,
         script=[_builds(layout, tree, plan), *([workflow] * 6)],
         max_stories=1,
+        child=child,
     )
     seen: list = []
     real = engine._make_context
@@ -4759,6 +4779,27 @@ def test_pre_commit_ctx_carries_ticket_and_initiative(project_v7, monkeypatch):
     initiative = project_v7.initiative.removeprefix("initiative-")
     epic = f"e{task.ticket.epic_id}" if task.ticket.epic_id else task.ticket.epic_slug
     assert _tea_module()._run_key(ctx) == f"story-{initiative}--{epic}-s1"
+
+
+def test_chained_pre_commit_ctx_carries_the_child_initiative(project_v7, monkeypatch):
+    """DW-653: in a chained run the run's own initiative is the child while the
+    live `[core] active_initiative` still names the parent, so the pre_commit
+    context must carry the child — and TEA must key the ticket by it — never the
+    live config's value. (The engine's own paths are the child's by construction:
+    `runs.tree_pin` refuses parent-rooted ones.) Ablation (performed): pass
+    `initiative=bmadconfig.active_initiative(self.paths.project)` in
+    `Engine._make_context` and this FAILS."""
+    child = "initiative-child"
+    engine, _, seen = _tea_run(project_v7, monkeypatch, child=child)
+
+    parent = active_initiative(project_v7.project)
+    assert parent == project_v7.initiative != child
+    assert engine.state.initiative == engine.paths.active_initiative == child
+    assert engine.state.parent_initiative == parent
+    assert len(seen) == 1
+    ctx = seen[0]
+    assert ctx.initiative == child
+    assert _tea_module()._run_key(ctx) == "story-child--e1-s1"
 
 
 def test_pre_commit_ctx_ticket_exposes_no_persisted_only_field(project_v7, monkeypatch):
