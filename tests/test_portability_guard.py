@@ -1910,9 +1910,14 @@ JOURNAL_KINDS = frozenset(
         "plugin-hook-interrupted",
         # plugins/bus.py + plugins/registry.py
         "plugin-error",
-        # plugins/bus.py: an in-process plugin's `ctx.note(code, detail)` (#1065);
-        # carries `plugin`, `stage`, the token `code` and the free-text `detail`.
+        # plugins/bus.py: a plugin's `ctx.note(code, detail)` (#1065), or a
+        # declarative hook's stdout `notes` entry fed through it (DW-649); carries
+        # `plugin`, `stage`, the token `code` and the free-text `detail`.
         "plugin-note",
+        # plugins/bus.py: a malformed declarative stdout `notes` value or entry
+        # (DW-649) — never a veto; carries `plugin`, `stage` and the free-text
+        # `error` naming the index and the fault.
+        "plugin-note-invalid",
         # plugins/loader.py
         "plugin-skipped",
         # plugins/registry.py

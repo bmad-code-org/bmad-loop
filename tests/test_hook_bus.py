@@ -712,6 +712,203 @@ def test_plugin_note_detail_truncated():
     assert journal.entries[0]["detail"] == "x" * 500
 
 
+# ------------------------------------- declarative unit env + notes (DW-649)
+
+_UNIT_ENV = [
+    ("BMAD_LOOP_PROJECT_DIR", {"project_dir": "/p"}, "/p"),
+    ("BMAD_LOOP_SPEC_FILE", {"spec_file": "/p/s.md"}, "/p/s.md"),
+    ("BMAD_LOOP_TICKET_REF", {"ticket": "binding"}, "1.2"),
+    ("BMAD_LOOP_INITIATIVE", {"initiative": "init-a"}, "init-a"),
+    ("BMAD_LOOP_SWEEP_BUNDLE", {"sweep_bundle": True}, "1"),
+    ("BMAD_LOOP_GATE_STARTED_AT", {"gate_started_at": 1764790000.25}, "1764790000.25"),
+]
+_UNIT_ENV_NAMES = [name for name, _, _ in _UNIT_ENV]
+
+
+def _ticket_binding():
+    from bmad_loop.model import TicketBinding
+
+    return TicketBinding(
+        ref="1.2",
+        id="2",
+        epic_slug="epic-1",
+        epic_id="1",
+        title="t",
+        plan="/p/plan.md",
+        risk="low",
+        refined=True,
+        plan_checkpoint=False,
+        done_checkpoint=False,
+        hitl=False,
+    )
+
+
+def _env_of(c: HookContext) -> dict[str, str]:
+    seen: list[dict[str, str]] = []
+
+    def runner(cmd, *, cwd, env, timeout):
+        seen.append(dict(env))
+        return 0, ""
+
+    HookBus(registry_of(declarative(c.stage)), runner=runner).emit(c.stage, c)
+    return seen[0]
+
+
+@pytest.mark.parametrize(("name", "kw", "want"), _UNIT_ENV, ids=_UNIT_ENV_NAMES)
+def test_declarative_env_carries_each_unit_field_when_set(name, kw, want, monkeypatch):
+    """ENV-1: each unit field an in-process hook reads off the context reaches a
+    declarative hook as its `BMAD_LOOP_*` name; `ticket` as its `ref`,
+    `sweep_bundle` as `1`, `gate_started_at` as `repr(float)`.
+    Ablation: drop the field's row from `_hook_env` and its case FAILS (KeyError)."""
+    for other in _UNIT_ENV_NAMES:
+        monkeypatch.delenv(other, raising=False)
+    if kw.get("ticket") == "binding":
+        kw = {"ticket": _ticket_binding()}
+    assert _env_of(ctx("pre_commit", **kw))[name] == want
+
+
+@pytest.mark.parametrize("name", _UNIT_ENV_NAMES)
+def test_declarative_env_omits_each_unset_unit_field(name, monkeypatch):
+    """ENV-2: on a default context (None / False) the name is absent, never `""`.
+    Ablation: write `""` values into the env instead of skipping them and this
+    FAILS."""
+    monkeypatch.delenv(name, raising=False)
+    assert name not in _env_of(ctx("pre_commit"))
+
+
+@pytest.mark.parametrize("name", [*_UNIT_ENV_NAMES, "BMAD_LOOP_STORY_KEY"])
+def test_declarative_env_drops_an_inherited_stale_unit_field(name, monkeypatch):
+    """ENV-3: an orchestrator env that exports the name (a run launched from inside
+    another session's env) never stands in for an unset field — the hook env
+    starts from `os.environ`, so the bus pops it. Covers a pre-existing field too:
+    the pop is one rule for every bus-owned key.
+    Ablation: remove the `env.pop` in `_hook_env` and every case FAILS."""
+    monkeypatch.setenv(name, "/stale")
+    assert name not in _env_of(HookContext("pre_commit", run_id="r"))
+
+
+def _notes_bus(output: str, *, rc: int = 0, blocking: bool = False, fail_closed: bool = False):
+    journal = _FakeJournal()
+    bus = HookBus(
+        registry_of(declarative("pre_commit", blocking=blocking, fail_closed=fail_closed)),
+        journal,
+        runner=lambda *a, **k: (rc, output),
+    )
+    return bus, journal
+
+
+def test_declarative_notes_are_journaled_like_ctx_note():
+    """NOTE-1: a valid `notes` list on the last stdout line journals one
+    `plugin-note` per entry, after the `plugin-hook` row, with exactly the fields
+    an in-process `ctx.note()` produces, and lands on `ctx.notes` attributed to the
+    plugin. Ablation: drop the `notes` branch in `_apply_stdout` (or the
+    `_journal_notes` call in `_dispatch_declarative`) and this FAILS."""
+    bus, journal = _notes_bus('log\n{"notes":[{"code":"p.a","detail":"x"},{"code":"p.b"}]}')
+    c = ctx("pre_commit")
+    bus.emit("pre_commit", c)
+
+    assert journal.kinds() == ["plugin-hook", "plugin-note", "plugin-note"]
+    assert journal.entries[1:] == [
+        {"kind": "plugin-note", "plugin": "d", "stage": "pre_commit", "code": "p.a", "detail": "x"},
+        {"kind": "plugin-note", "plugin": "d", "stage": "pre_commit", "code": "p.b", "detail": ""},
+    ]  # fmt: skip
+    assert [(n.plugin, n.code, n.detail) for n in c.notes] == [("d", "p.a", "x"), ("d", "p.b", "")]
+
+
+def test_declarative_notes_beside_a_veto_leave_the_veto_unchanged():
+    """NOTE-2: notes in the same object as an explicit veto, on a non-zero exit,
+    are journaled while the veto resolves exactly as before (the JSON action, no
+    extra exit-code defer). Ablation: drop the `notes` branch and the
+    `plugin-note` assertion FAILS; let it swallow the veto and the veto
+    assertions FAIL."""
+    out = '{"notes":[{"code":"p.saw","detail":"y"}],"veto":{"action":"pause","reason":"halt"}}'
+    bus, journal = _notes_bus(out, rc=4, blocking=True)
+    c = ctx("pre_commit")
+    bus.emit("pre_commit", c)
+
+    assert [(v.action, v.reason, v.plugin_id) for v in c.vetoes] == [("pause", "halt", "d")]
+    assert journal.kinds() == ["plugin-hook", "plugin-note"]
+    assert journal.entries[1]["code"] == "p.saw"
+
+
+@pytest.mark.parametrize(
+    ("notes", "errors"),
+    [
+        ('"oops"', ["notes must be a list, got str"]),
+        ("null", ["notes must be a list, got NoneType"]),
+        (
+            '[{"code":"ok.a"},"s",{"detail":"d"},{"code":"Bad"},{"code":5},{"code":"ok.b"}]',
+            [
+                "notes[1] must be an object, got str",
+                "notes[2] has no code",
+                "notes[3]: note code must match",
+                "notes[4]: note code must match",
+            ],
+        ),
+    ],
+    ids=["not-a-list", "null", "bad-entries"],
+)
+def test_declarative_malformed_notes_are_journaled_not_fatal(notes, errors):
+    """NOTE-3: a non-list `notes` journals one `plugin-note-invalid`; each bad entry
+    journals one naming its index and the fault, and the valid siblings still
+    land. Never a veto — not even from a blocking `fail_closed` hook — and never
+    a raise.
+    Ablation: drop the `except ValueError` in `_record_notes` and the bad-entries
+    case FAILS with ValueError; drop the `plugin-note-invalid` log and every case
+    FAILS."""
+    bus, journal = _notes_bus(f'{{"notes":{notes}}}', blocking=True, fail_closed=True)
+    c = ctx("pre_commit")
+    bus.emit("pre_commit", c)
+
+    invalid = [e for e in journal.entries if e["kind"] == "plugin-note-invalid"]
+    assert [set(e) for e in invalid] == [{"kind", "plugin", "stage", "error"}] * len(errors)
+    assert all(e["plugin"] == "d" and e["stage"] == "pre_commit" for e in invalid)
+    assert all(e["error"].startswith(want) for e, want in zip(invalid, errors, strict=True))
+    valid = [e["code"] for e in journal.entries if e["kind"] == "plugin-note"]
+    assert valid == (["ok.a", "ok.b"] if notes.startswith("[") else [])
+    assert not c.vetoed
+
+
+def test_declarative_note_detail_truncated_and_null_is_empty():
+    """NOTE-4: a declarative note's detail goes through the same truncation as
+    `ctx.note()` (`NOTE_DETAIL_MAX`), and `"detail": null` journals as `""`, not
+    `"None"`. Ablation: pass `detail` to `ctx.note` unmapped and the null case
+    FAILS (`"None"`)."""
+    from bmad_loop.plugins.context import NOTE_DETAIL_MAX
+
+    out = (
+        '{"notes":[{"code":"p.long","detail":"' + "x" * 600 + '"},{"code":"p.null","detail":null}]}'
+    )
+    bus, journal = _notes_bus(out)
+    bus.emit("pre_commit", ctx("pre_commit"))
+
+    details = [e["detail"] for e in journal.entries if e["kind"] == "plugin-note"]
+    assert details == ["x" * NOTE_DETAIL_MAX, ""]
+
+
+def test_real_declarative_hook_emits_notes(tmp_path):
+    """Through the real `_run_subprocess` transport, a shell hook that prints a
+    notes object on its last line journals the note. Ablation: drop the `notes`
+    branch in `_apply_stdout` and this FAILS."""
+    payload = '{"notes":[{"code":"sh.saw","detail":"via shell"}]}'
+    # cmd's `echo` prints the JSON verbatim; POSIX sh uses printf with the
+    # payload single-quoted.
+    cmd = f"echo {payload}" if sys.platform == "win32" else f"printf '%s\\n' '{payload}'"
+    m = manifest("sh", hooks=(HookSpec(stage="pre_commit", cmd=cmd),))
+    journal = _FakeJournal()
+    HookBus(registry_of(LoadedPlugin(manifest=m)), journal).emit(
+        "pre_commit", ctx("pre_commit", repo_root=str(tmp_path))
+    )
+    assert journal.kinds() == ["plugin-hook", "plugin-note"]
+    assert journal.entries[1] == {
+        "kind": "plugin-note",
+        "plugin": "sh",
+        "stage": "pre_commit",
+        "code": "sh.saw",
+        "detail": "via shell",
+    }
+
+
 class _FakeJournal:
     def __init__(self):
         self.entries: list[dict] = []

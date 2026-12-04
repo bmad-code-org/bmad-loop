@@ -9,6 +9,11 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Give declarative plugin hooks the unit fields in-process hooks read
+  (`BMAD_LOOP_PROJECT_DIR`, `BMAD_LOOP_SPEC_FILE`, `BMAD_LOOP_TICKET_REF`,
+  `BMAD_LOOP_INITIATIVE`, `BMAD_LOOP_SWEEP_BUNDLE`, `BMAD_LOOP_GATE_STARTED_AT`) and a
+  `notes` list in their stdout JSON, journalled as `plugin-note`; a malformed note is
+  journalled as `plugin-note-invalid` and never vetoes.
 - Record each task's worked time in `state.json`, in total and since its last restart,
   leaving out pauses, usage-limit waits and parked prompts; show it in the TUI task
   table's `time` column, `bmad-loop status` and `status --json`.
@@ -161,6 +166,8 @@ breaking changes may land in a minor release.
 
 ### Changed
 
+- Leave a bus-owned `BMAD_LOOP_*` declarative-hook variable with no value unset in the
+  hook env, rather than inherited from the orchestrator's environment.
 - Name the project hook config in `validate`'s `hooks.registered` problem and
   `probe-adapter`'s unregistered-hooks next step, and state the contract: only the
   project config is read, where `bmad-loop init` registers the relay; a user- or

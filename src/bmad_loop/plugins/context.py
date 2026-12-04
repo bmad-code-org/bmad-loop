@@ -63,7 +63,8 @@ MUTABLE_FIELDS = frozenset(
 
 @dataclass(frozen=True)
 class PluginNote:
-    """One observation an in-process plugin recorded with :meth:`HookContext.note`,
+    """One observation a plugin recorded with :meth:`HookContext.note` — an
+    in-process hook directly, a declarative hook through its stdout ``notes`` —
     attributed to the plugin that was dispatching when it was made."""
 
     plugin: str
@@ -196,7 +197,7 @@ class HookContext:
         self._vetoes: list[Veto] = []
         self._current_plugin = ""
         # notes recorded via ctx.note(), attributed like vetoes; the bus journals
-        # each plugin's notes as `plugin-note` when its python hook returns
+        # each plugin's notes as `plugin-note` when its hook returns
         self._notes: list[PluginNote] = []
 
     # ---------------------------------------------------------- read-only view
@@ -458,7 +459,8 @@ class HookContext:
     def note(self, code: str, detail: str = "") -> None:
         """Plugin-facing: record an observation for the run journal. The bus
         journals it as a ``plugin-note`` entry (``plugin``, ``stage``, ``code``,
-        ``detail``) once the dispatching plugin's python hook returns — or raises.
+        ``detail``) once the dispatching plugin's hook returns — or raises. The bus
+        feeds a declarative hook's stdout ``notes`` through here too.
 
         ``code`` is a machine-groupable token matching ``[a-z0-9][a-z0-9._-]*``
         (else ``ValueError``); ``detail`` is free text, truncated to

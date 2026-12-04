@@ -31,6 +31,13 @@ plugins. It enforces the two invariants that keep plugins safe:
     ``emit`` — so the engine can void a ``[verify] reuse_unchanged`` token the
     hook may have staled. ``read_only`` plugins dispatch silently.
 
+  * **Notes from either path.** An in-process hook calls ``ctx.note()``; a
+    declarative hook lists ``notes`` (``{"code", "detail"}`` objects) in its
+    last-line stdout JSON, fed through the same ``ctx.note()``. Both are
+    journalled as ``plugin-note`` once the hook returns. A malformed declarative
+    note is journalled as ``plugin-note-invalid`` — never a veto, a raise, or a
+    disabled plugin.
+
 Dispatch order is registry order (manifest ``priority`` then load order).
 Mutations pipeline — a later plugin sees an earlier plugin's edits. Vetoes are
 collected without short-circuit so order can never hide a severer objection;
@@ -98,9 +105,20 @@ def _instance_stages(instance: Any) -> set[str]:
 
 def _hook_env(ctx: HookContext, lp: LoadedPlugin) -> dict[str, str]:
     """The ``BMAD_LOOP_*`` environment a declarative hook reads — the run's
-    identity fields plus the plugin's resolved settings as ``BMAD_LOOP_SETTING_*``.
-    Generalizes ``engine._run_engine_hook``'s env block to any plugin/stage."""
+    identity fields, the unit fields an in-process hook reads off the context
+    (``project_dir``, ``spec_file``, ``ticket.ref``, ``initiative``,
+    ``sweep_bundle``, ``gate_started_at``), plus the plugin's resolved settings as
+    ``BMAD_LOOP_SETTING_*``. Generalizes ``engine._run_engine_hook``'s env block
+    to any plugin/stage.
+
+    A bus-owned field whose value is unset is *absent* from the hook env, even
+    when the orchestrator's own environment exports that name: the env starts
+    from ``os.environ``, so an inherited ``BMAD_LOOP_*`` (a run launched from
+    inside another session's env) would otherwise stand in for a field this
+    stage does not carry."""
     env = dict(os.environ)
+    ticket = ctx.ticket
+    gate_started_at = ctx.gate_started_at
     fields = {
         "BMAD_LOOP_STAGE": ctx.stage,
         "BMAD_LOOP_RUN_ID": ctx.run_id,
@@ -116,9 +134,21 @@ def _hook_env(ctx: HookContext, lp: LoadedPlugin) -> dict[str, str]:
         "BMAD_LOOP_DELIVERY_ID": ctx.delivery_id or "",
         # post_rollback only (DW-322): completed | paused | failed
         "BMAD_LOOP_ROLLBACK_OUTCOME": ctx.rollback_outcome or "",
+        "BMAD_LOOP_PROJECT_DIR": ctx.project_dir or "",
+        "BMAD_LOOP_SPEC_FILE": ctx.spec_file or "",
+        # tickets mode only: the unit key (E.M)
+        "BMAD_LOOP_TICKET_REF": ticket.ref if ticket is not None else "",
+        "BMAD_LOOP_INITIATIVE": ctx.initiative or "",
+        "BMAD_LOOP_SWEEP_BUNDLE": "1" if ctx.sweep_bundle else "",
+        # epoch seconds; repr() is the shortest round-tripping decimal
+        "BMAD_LOOP_GATE_STARTED_AT": repr(gate_started_at) if gate_started_at is not None else "",
         "BMAD_LOOP_PLUGIN": lp.name,
     }
-    env.update({k: v for k, v in fields.items() if v != ""})
+    for key, value in fields.items():
+        if value == "":
+            env.pop(key, None)  # unset: never an inherited stand-in
+        else:
+            env[key] = value
     # a Python hook must not write __pycache__ into its (snapshot) dir: the next
     # verify would refuse the snapshot and every launch would rebuild it.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -229,6 +259,19 @@ class HookBus:
         return ctx
 
     def _dispatch_declarative(self, lp: LoadedPlugin, hook: Any, ctx: HookContext) -> None:
+        """Run one declarative hook. The ``notes`` its stdout JSON lists go
+        through ``ctx.note()`` attributed to the plugin, exactly as an in-process
+        hook's, and are journalled as ``plugin-note`` after its ``plugin-hook``
+        record — the same journal loop :meth:`_dispatch_python` uses."""
+        ctx._current_plugin = lp.name
+        first_note = len(ctx.notes)
+        try:
+            self._run_declarative(lp, hook, ctx)
+        finally:
+            self._journal_notes(lp.name, hook.stage, ctx, first_note)
+            ctx._current_plugin = ""
+
+    def _run_declarative(self, lp: LoadedPlugin, hook: Any, ctx: HookContext) -> None:
         cmd = lp.manifest.render(hook.cmd)
         env = _hook_env(ctx, lp)
         cwd = ctx.worktree or ctx.repo_root or None
@@ -254,7 +297,7 @@ class HookBus:
                     Veto("defer", f"plugin {lp.name!r} hook {hook.stage} errored: {e}", lp.name)
                 )
             return
-        explicit_veto = self._apply_stdout(lp, ctx, output)
+        explicit_veto = self._apply_stdout(lp, ctx, output, hook.stage)
         if not hook.blocking:
             self._log("plugin-hook", plugin=lp.name, stage=hook.stage, rc=rc)
             return
@@ -267,13 +310,23 @@ class HookBus:
             )
         self._log("plugin-hook", plugin=lp.name, stage=hook.stage, rc=rc, blocking=True)
 
-    def _apply_stdout(self, lp: LoadedPlugin, ctx: HookContext, output: str) -> bool:
+    def _apply_stdout(self, lp: LoadedPlugin, ctx: HookContext, output: str, stage: str) -> bool:
         """Merge a declarative hook's optional stdout-JSON: ``shared`` updates,
-        whitelisted ``mutate`` fields, and an explicit ``veto``. Returns whether
-        an explicit veto was supplied (so the exit-code path doesn't double-veto)."""
+        whitelisted ``mutate`` fields, ``notes``, and an explicit ``veto``.
+        Returns whether an explicit veto was supplied (so the exit-code path
+        doesn't double-veto).
+
+        Each ``notes`` entry is a ``{"code", "detail"}`` object recorded through
+        ``ctx.note()`` — the in-process validation and truncation — and
+        journalled by the caller. A malformed ``notes`` value or entry is
+        journalled as ``plugin-note-invalid`` and otherwise ignored: it never
+        vetoes, raises, or disables the plugin, and its valid siblings still
+        land."""
         payload = _last_json(output)
         if not payload:
             return False
+        if "notes" in payload:
+            self._record_notes(lp, ctx, payload["notes"], stage)
         shared = payload.get("shared")
         if isinstance(shared, dict):
             ctx.shared.update(shared)
@@ -287,6 +340,46 @@ class HookBus:
             ctx.add_veto(Veto(veto["action"], str(veto.get("reason", "")), lp.name))
             return True
         return False
+
+    def _record_notes(self, lp: LoadedPlugin, ctx: HookContext, notes: Any, stage: str) -> None:
+        """Feed a declarative hook's stdout ``notes`` through ``ctx.note()``;
+        journal each malformed part as ``plugin-note-invalid``."""
+        if not isinstance(notes, list):
+            self._log(
+                "plugin-note-invalid",
+                plugin=lp.name,
+                stage=stage,
+                error=f"notes must be a list, got {type(notes).__name__}",
+            )
+            return
+        entries: list[Any] = notes  # type the JSON list for the loop below
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                error = f"notes[{index}] must be an object, got {type(entry).__name__}"
+            elif "code" not in entry:
+                error = f"notes[{index}] has no code"
+            else:
+                obj: dict[str, Any] = entry
+                detail = obj.get("detail")
+                try:
+                    ctx.note(obj["code"], "" if detail is None else detail)
+                    continue
+                except ValueError as e:
+                    error = f"notes[{index}]: {e}"
+            self._log("plugin-note-invalid", plugin=lp.name, stage=stage, error=error)
+
+    def _journal_notes(self, plugin: str, stage: str, ctx: HookContext, first: int) -> None:
+        """Journal, as ``plugin-note``, every note ``plugin`` recorded on ``ctx``
+        from index ``first`` on, in the order they were made."""
+        for note in ctx.notes[first:]:
+            if note.plugin == plugin:
+                self._log(
+                    "plugin-note",
+                    plugin=plugin,
+                    stage=stage,
+                    code=note.code,
+                    detail=note.detail,
+                )
 
     def _dispatch_python(self, lp: LoadedPlugin, stage: str, ctx: HookContext) -> None:
         """Run one in-process plugin's hook, isolating any ``Exception`` it raises
@@ -310,15 +403,7 @@ class HookBus:
             if getattr(instance, "fail_closed", False):
                 ctx.add_veto(Veto("defer", f"plugin {lp.name!r} hook {stage} raised: {e}", lp.name))
         finally:
-            for note in ctx.notes[first_note:]:
-                if note.plugin == lp.name:
-                    self._log(
-                        "plugin-note",
-                        plugin=lp.name,
-                        stage=stage,
-                        code=note.code,
-                        detail=note.detail,
-                    )
+            self._journal_notes(lp.name, stage, ctx, first_note)
             ctx._current_plugin = ""
 
     def _log(self, kind: str, **fields: Any) -> None:

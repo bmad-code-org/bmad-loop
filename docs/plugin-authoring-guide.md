@@ -325,7 +325,8 @@ could not run) should say so with `ctx.note(code, detail)` rather than fail
 silently. The bus journals each note as `plugin-note` (`plugin`, `stage`, `code`,
 `detail`) when the handler returns, in the order the notes were made. A handler
 that raises still has its earlier notes journalled, after its `plugin-error`
-record. Declarative hooks have no note channel.
+record. A declarative hook notes through the `notes` field of its stdout JSON
+(see [Declarative hooks](#declarative-hooks)).
 
 **Hard stops.** Declarative hooks (and the verify commands) run through a
 stop-aware runner. A hard `bmad-loop stop` that lands while a hook is running
@@ -416,17 +417,27 @@ A `[hooks.<stage>]` shell command. The bus runs it with:
 - **cwd** = the unit's worktree (or repo root);
 - a `BMAD_LOOP_*` environment describing the run:
 
-  | Var                                                                               | Meaning                                                 |
-  | --------------------------------------------------------------------------------- | ------------------------------------------------------- |
-  | `BMAD_LOOP_STAGE`                                                                 | the stage firing                                        |
-  | `BMAD_LOOP_RUN_ID` / `BMAD_LOOP_RUN_DIR`                                          | run identity                                            |
-  | `BMAD_LOOP_REPO_ROOT` / `BMAD_LOOP_WORKTREE`                                      | git roots                                               |
-  | `BMAD_LOOP_STORY_KEY` / `BMAD_LOOP_ROLE` / `BMAD_LOOP_PHASE` / `BMAD_LOOP_BRANCH` | unit context                                            |
-  | `BMAD_LOOP_AGENTS`                                                                | comma-separated CLI agent ids in the worktree           |
-  | `BMAD_LOOP_DELIVERY_ID`                                                           | dedup key of an at-least-once stage                     |
-  | `BMAD_LOOP_ROLLBACK_OUTCOME`                                                      | `post_rollback` only: `completed` / `paused` / `failed` |
-  | `BMAD_LOOP_PLUGIN`                                                                | your plugin's name                                      |
-  | `BMAD_LOOP_SETTING_<KEY>`                                                         | each resolved setting                                   |
+  | Var                                                                               | Meaning                                                                                      |
+  | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+  | `BMAD_LOOP_STAGE`                                                                 | the stage firing                                                                             |
+  | `BMAD_LOOP_RUN_ID` / `BMAD_LOOP_RUN_DIR`                                          | run identity                                                                                 |
+  | `BMAD_LOOP_REPO_ROOT` / `BMAD_LOOP_WORKTREE`                                      | git roots                                                                                    |
+  | `BMAD_LOOP_STORY_KEY` / `BMAD_LOOP_ROLE` / `BMAD_LOOP_PHASE` / `BMAD_LOOP_BRANCH` | unit context                                                                                 |
+  | `BMAD_LOOP_AGENTS`                                                                | comma-separated CLI agent ids in the worktree                                                |
+  | `BMAD_LOOP_DELIVERY_ID`                                                           | dedup key of an at-least-once stage                                                          |
+  | `BMAD_LOOP_ROLLBACK_OUTCOME`                                                      | `post_rollback` only: `completed` / `paused` / `failed`                                      |
+  | `BMAD_LOOP_PROJECT_DIR`                                                           | the BMAD project directory in the checkout (`ctx.project_dir`)                               |
+  | `BMAD_LOOP_SPEC_FILE`                                                             | the unit's spec file (`ctx.spec_file`)                                                       |
+  | `BMAD_LOOP_TICKET_REF`                                                            | tickets mode only: the ticket's unit key, `E.M` (`ctx.ticket.ref`)                           |
+  | `BMAD_LOOP_INITIATIVE`                                                            | the BMAD v7 initiative the run builds (`ctx.initiative`)                                     |
+  | `BMAD_LOOP_SWEEP_BUNDLE`                                                          | `1` on a sweep bundle (`ctx.sweep_bundle`)                                                   |
+  | `BMAD_LOOP_GATE_STARTED_AT`                                                       | epoch seconds, as a decimal, when the unit's `pre_commit_gate` began (`ctx.gate_started_at`) |
+  | `BMAD_LOOP_PLUGIN`                                                                | your plugin's name                                                                           |
+  | `BMAD_LOOP_SETTING_<KEY>`                                                         | each resolved setting                                                                        |
+
+  Every row but `BMAD_LOOP_SETTING_<KEY>` is **unset** when its value is absent
+  (`BMAD_LOOP_SWEEP_BUNDLE` on anything but a sweep bundle), even if the
+  orchestrator's own environment exports that name.
 
 A **blocking** hook's non-zero exit **vetoes** (defers) the unit. A non-blocking
 hook is advisory (logged `plugin-hook`).
@@ -438,7 +449,8 @@ non-empty stdout line**:
 {
   "shared": { "scanned": 42 },
   "mutate": { "proposed_commit_message": "rewritten by my-plugin" },
-  "veto": { "action": "defer", "reason": "lint failed" }
+  "veto": { "action": "defer", "reason": "lint failed" },
+  "notes": [{ "code": "my-plugin.lint.skipped", "detail": "no linter on PATH" }]
 }
 ```
 
@@ -446,6 +458,14 @@ non-empty stdout line**:
 - `mutate` — only [whitelisted fields](#the-hookcontext) for the current stage.
 - `veto` — `action` ∈ `skip` \| `defer` \| `pause`. Supplying a `veto` replaces
   the implicit "non-zero exit = defer".
+- `notes` — a list of `{"code", "detail"}` objects, each recorded exactly as an
+  in-process [`ctx.note()`](#the-hookcontext): the same `code` token rule, `detail`
+  optional (`null` or absent is `""`) and truncated to 500 characters, journalled
+  as `plugin-note` (`plugin`, `stage`, `code`, `detail`) after the hook's
+  `plugin-hook` record. A `notes` value that is not a list, or an entry that is
+  not an object or has a missing or invalid `code`, is journalled as
+  `plugin-note-invalid` (`plugin`, `stage`, `error` naming the index and the
+  fault) and skipped; it never vetoes, and the valid entries still land.
 
 Any non-JSON output is treated as advisory log text.
 
