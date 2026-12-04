@@ -3713,6 +3713,39 @@ def test_resumed_sweep_replays_a_close_only_carry_before_it_re_triages(project):
     assert load_state(resumed.run_dir).tasks["dw-fix"].isolated_ledger_carried
 
 
+def test_isolated_bundle_saved_built_before_merge_integrates_once_on_resume(project):
+    """A sweep bundle shares `_finalize_commit_phase`, so it too is saved BUILT
+    before its merge-back. A host lost in that window leaves the bundle's commit
+    on its unit branch and the ledger close owed; the resume's replay pass
+    integrates it (`resume-integrate`) and carries the close, with no session."""
+    ignored_ledger(project, {"DW-1": "open"})
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan(["DW-1"])), wt_bundle_dev(project)],
+        policy=isolated_seeded_policy(project),
+    )
+    crash_at_merge_back(engine, after="commit")
+
+    assert engine.run().crashed
+
+    crashed = load_state(engine.run_dir).tasks["dw-fix"]
+    assert crashed.phase == Phase.BUILT and not crashed.isolated_ledger_carried
+    assert crashed.bundle_closes_intended == ["DW-1"]
+    assert ledger_entries(project)["DW-1"].open
+
+    resumed, adapter = resume_sweep(project, engine, [])
+    summary = resumed.run()
+
+    assert not summary.crashed and not summary.paused
+    assert adapter.sessions == []
+    kinds = journal_kinds(resumed)
+    assert "resume-integrate" in kinds and "sweep-bundle-close-carried" in kinds
+    assert kinds.count("unit-merged") == 1
+    assert ledger_entries(project)["DW-1"].status.startswith("done")
+    task = load_state(resumed.run_dir).tasks["dw-fix"]
+    assert task.phase == Phase.DONE and task.isolated_ledger_carried
+
+
 def test_replayed_bundle_close_leaves_the_open_set_before_the_sweep_loop_reads_it(project):
     """The replay pre-pass sits in `run()`, above `_loop`, and must stay there.
 
