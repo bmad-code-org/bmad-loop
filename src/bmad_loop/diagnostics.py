@@ -296,6 +296,8 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
         "source": "commit",
     },
     "resume-unit-merge": {"target": "branch", "operation_id": "operation", "source": "commit"},
+    # A BUILT unit's resumed integration (`_replay_unlatched_ledger_carries`).
+    "resume-integrate": {"target": "branch", "source": "commit"},
     # Candidate integration (`WorktreeFlow._prepare_candidate` / `merge_local`): the
     # target branch, the head the candidate was composed on, the candidate commit,
     # the unit's dispatch base, and a moved target's expected head (`head` is

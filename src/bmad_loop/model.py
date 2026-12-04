@@ -32,6 +32,10 @@ class Phase(StrEnum):
     REVIEW_RUNNING = "review-running"
     REVIEW_VERIFY = "review-verify"
     COMMITTING = "committing"
+    # an isolated unit committed in its worktree, awaiting integration onto the
+    # target; not terminal: the integration lane drives it on to its landing phase
+    # (`StoryTask.landing_phase`) once its merge-back lands
+    BUILT = "built"
     # sweep-only: the triage session classifying open deferred-work entries
     TRIAGE_RUNNING = "triage-running"
     TRIAGE_VERIFY = "triage-verify"
@@ -1011,10 +1015,29 @@ class StoryTask:
     worked_s: float | None = None
     restart_worked_s: float | None = None
     worked_since: float | None = None
+    # Dispatch order: 1 + the highest `dispatch_seq` among the run's tasks,
+    # stamped once when the engine first dispatches this task and never changed.
+    # Isolated units integrate in this order (`RunState.integration_queue`). None
+    # = never dispatched, or a task recorded before this field existed; written
+    # present-only so legacy-shaped state round-trips byte-stable. APPENDED.
+    dispatch_seq: int | None = None
 
     @property
     def terminal(self) -> bool:
         return self.phase in TERMINAL_PHASES
+
+    @property
+    def landing_phase(self) -> Phase:
+        """The phase a committed unit lands in: AWAITING_OPERATOR while it owes
+        operator actions, else DONE. Read off persisted state only, so a resumed
+        integration reaches the same verdict the live commit reached."""
+        return Phase.AWAITING_OPERATOR if self.operator_actions else Phase.DONE
+
+    @property
+    def settled(self) -> bool:
+        """No session runs for this task again in this run unless an operator
+        re-arms it: terminal, or BUILT (committed, awaiting only integration)."""
+        return self.terminal or self.phase is Phase.BUILT
 
     @property
     def charged_attempts(self) -> int:
@@ -1243,6 +1266,9 @@ class StoryTask:
             d["worked_s"] = self.worked_s
             d["restart_worked_s"] = self.restart_worked_s
             d["worked_since"] = self.worked_since
+        # present-only, like the worked-time fields above
+        if self.dispatch_seq is not None:
+            d["dispatch_seq"] = self.dispatch_seq
         return d
 
     def _serialized_worktree_path(
@@ -1551,7 +1577,25 @@ class StoryTask:
             worked_s=_optional_seconds(d.get("worked_s")),
             restart_worked_s=_optional_seconds(d.get("restart_worked_s")),
             worked_since=_optional_seconds(d.get("worked_since")),
+            dispatch_seq=_optional_dispatch_seq(d.get("dispatch_seq")),
         )
+
+
+def _optional_dispatch_seq(raw: object) -> int | None:
+    """Rehydrate a present-only `StoryTask.dispatch_seq`: only a positive int
+    (never a bool) is a sequence number; anything else reads as never
+    dispatched."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return None
+
+
+def _integration_cursor_from(raw: object) -> int:
+    """Rehydrate `RunState.integration_cursor`: a non-negative int (never a
+    bool), else 0 — it is observability, never routing."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return 0
 
 
 def _optional_seconds(raw: object) -> float | None:
@@ -1900,6 +1944,17 @@ class RunState:
     # Persisted so a plugin's cross-stage state survives pause/resume; values
     # MUST be JSON-serializable. Empty + untouched on a zero-plugin run.
     plugin_shared: dict[str, Any] = field(default_factory=dict)
+    # Worktree isolation only: the integration lane. `integration_queue` holds the
+    # story keys of dispatched isolated units the lane has not retired yet, in
+    # ascending `StoryTask.dispatch_seq`. Only the head integrates: a head that is
+    # BUILT is merged onto the target, a head that is terminal (or names no task)
+    # is retired, and any other head blocks everything behind it (head-of-line),
+    # so units land in dispatch order whatever order they finish building in.
+    # `integration_cursor` is the highest `dispatch_seq` retired so far: the
+    # order proof, observability only. Both always written; legacy state reads
+    # back empty / 0.
+    integration_queue: list[str] = field(default_factory=list)
+    integration_cursor: int = 0
     tasks: dict[str, StoryTask] = field(default_factory=dict)
 
     @property
@@ -2063,6 +2118,8 @@ class RunState:
             "sweeps_refused": self.sweeps_refused,
             "target_branch": self.target_branch,
             "plugin_shared": self.plugin_shared,
+            "integration_queue": list(self.integration_queue),
+            "integration_cursor": int(self.integration_cursor),
             "tasks": {k: t.to_dict(self.mount_project(t)) for k, t in self.tasks.items()},
         }
 
@@ -2118,6 +2175,8 @@ class RunState:
             sweeps_refused={str(k): str(v) for k, v in d.get("sweeps_refused", {}).items()},
             target_branch=str(d.get("target_branch", "")),
             plugin_shared=dict(d.get("plugin_shared", {})),
+            integration_queue=[str(k) for k in d.get("integration_queue", [])],
+            integration_cursor=_integration_cursor_from(d.get("integration_cursor", 0)),
             tasks={k: StoryTask.from_dict(t) for k, t in d.get("tasks", {}).items()},
         )
 

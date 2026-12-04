@@ -1815,6 +1815,7 @@ JOURNAL_KINDS = frozenset(
         # finishing an adopted kept branch. `story_key` and `branch` are routed.
         "resume-adopt",
         "resume-defer",
+        "resume-integrate",
         "resume-ledger-carry",
         "resume-review",
         "resume-unit-merge",
