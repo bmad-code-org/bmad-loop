@@ -39,6 +39,7 @@ from bmad_loop.plugins import (
     Plugin,
     PluginManifest,
     PluginRegistry,
+    TicketView,
 )
 from bmad_loop.plugins.bus import _HookError, _run_subprocess
 from bmad_loop.plugins.model import HookSpec, LoadedPlugin
@@ -190,6 +191,35 @@ def test_rollback_outcome_is_readonly_and_defaults_to_none():
     assert c.rollback_outcome == "paused"
     with pytest.raises(AttributeError):
         c.rollback_outcome = "completed"  # type: ignore[misc]
+
+
+def _persisted_binding(**kw):
+    from bmad_loop.model import TicketBinding
+
+    fields = dict(ref="1.2", id="2", epic_slug="epic-1", epic_id="1", title="t")
+    fields.update(plan="/p/plan.md", risk="low", refined=True, plan_checkpoint=False)
+    fields.update(done_checkpoint=False, hitl=True)
+    fields.update(kw)
+    return TicketBinding(**fields)
+
+
+def test_ticket_view_copies_only_the_stable_fields_and_is_frozen():
+    view = TicketView.from_binding(_persisted_binding())
+    assert view == TicketView(ref="1.2", id="2", epic_slug="epic-1", epic_id="1")
+    c = ctx(ticket=view)
+    assert c.ticket is view
+    with pytest.raises(AttributeError):
+        c.ticket = None  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        view.ref = "9.9"  # type: ignore[misc]
+
+
+def test_context_refuses_the_persisted_ticket_binding():
+    """`ctx.ticket` is the plugin API's view only: handing the context the engine's
+    persisted record would expose every state-file field to plugins. Ablation:
+    drop the isinstance guard in `HookContext.__init__` and this FAILS."""
+    with pytest.raises(TypeError, match="TicketView"):
+        ctx(ticket=_persisted_binding())
 
 
 def test_declarative_env_carries_rollback_outcome_only_when_set():
@@ -717,7 +747,7 @@ def test_plugin_note_detail_truncated():
 _UNIT_ENV = [
     ("BMAD_LOOP_PROJECT_DIR", {"project_dir": "/p"}, "/p"),
     ("BMAD_LOOP_SPEC_FILE", {"spec_file": "/p/s.md"}, "/p/s.md"),
-    ("BMAD_LOOP_TICKET_REF", {"ticket": "binding"}, "1.2"),
+    ("BMAD_LOOP_TICKET_REF", {"ticket": "view"}, "1.2"),
     ("BMAD_LOOP_INITIATIVE", {"initiative": "init-a"}, "init-a"),
     ("BMAD_LOOP_SWEEP_BUNDLE", {"sweep_bundle": True}, "1"),
     ("BMAD_LOOP_GATE_STARTED_AT", {"gate_started_at": 1764790000.25}, "1764790000.25"),
@@ -725,22 +755,8 @@ _UNIT_ENV = [
 _UNIT_ENV_NAMES = [name for name, _, _ in _UNIT_ENV]
 
 
-def _ticket_binding():
-    from bmad_loop.model import TicketBinding
-
-    return TicketBinding(
-        ref="1.2",
-        id="2",
-        epic_slug="epic-1",
-        epic_id="1",
-        title="t",
-        plan="/p/plan.md",
-        risk="low",
-        refined=True,
-        plan_checkpoint=False,
-        done_checkpoint=False,
-        hitl=False,
-    )
+def _ticket_view():
+    return TicketView(ref="1.2", id="2", epic_slug="epic-1", epic_id="1")
 
 
 def _env_of(c: HookContext) -> dict[str, str]:
@@ -762,8 +778,8 @@ def test_declarative_env_carries_each_unit_field_when_set(name, kw, want, monkey
     Ablation: drop the field's row from `_hook_env` and its case FAILS (KeyError)."""
     for other in _UNIT_ENV_NAMES:
         monkeypatch.delenv(other, raising=False)
-    if kw.get("ticket") == "binding":
-        kw = {"ticket": _ticket_binding()}
+    if kw.get("ticket") == "view":
+        kw = {"ticket": _ticket_view()}
     assert _env_of(ctx("pre_commit", **kw))[name] == want
 
 

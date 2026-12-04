@@ -14,7 +14,7 @@ build on this in later phases.
 from __future__ import annotations
 
 from .bus import HookBus
-from .context import VETO_ACTIONS, HookContext, Veto
+from .context import VETO_ACTIONS, HookContext, TicketView, Veto
 from .grants import GrantSet
 from .loader import (
     ENTRY_POINT_GROUP,
@@ -58,6 +58,7 @@ __all__ = [
     "PluginRegistry",
     "HookBus",
     "HookContext",
+    "TicketView",
     "Veto",
     "VETO_ACTIONS",
     "discover",

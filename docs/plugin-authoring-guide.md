@@ -522,8 +522,12 @@ stage. It carries:
     (the unit's worktree under isolation).
   - `spec_file` — the story's spec path, already anchored on the tree the task
     recorded it in; `None` for a unit with no spec.
-  - `ticket` — tickets mode only: the unit's ticket binding (`ref`, `id`,
-    `epic_slug`, `epic_id`, `title`, `plan`, …); `None` otherwise.
+  - `ticket` — tickets mode only: a frozen `TicketView` (`bmad_loop.plugins`) of
+    the unit's ticket — `ref` (the unit key, `E.M`), `id` (the entry id), `epic_slug`
+    (the entry's folder) and `epic_id` (the epic's id in the initiative table, `""`
+    when unnumbered); `None` otherwise. These four fields are the stable surface: the
+    engine's persisted ticket record (title, plan, checkpoint flags, …) is never
+    exposed, so it can change without breaking a plugin.
   - `initiative` — the BMAD v7 initiative the run builds (a chained run's child);
     `None` on a v6 run.
   - `sweep_bundle` — `True` when the unit is a deferred-work sweep bundle.

@@ -114,7 +114,15 @@ from .platform_util import (
     safe_segment,
     unlink_confined,
 )
-from .plugins import GrantSet, HookBus, HookContext, PluginRegistry, PluginTrustError, Refusal
+from .plugins import (
+    GrantSet,
+    HookBus,
+    HookContext,
+    PluginRegistry,
+    PluginTrustError,
+    Refusal,
+    TicketView,
+)
 from .policy import Policy
 from .recovery_flow import OwnedPlanWriter, RecoveryFlow
 from .runs import (
@@ -3173,7 +3181,8 @@ class Engine:
                 attempt=task.attempt,
                 worktree=task.worktree_path or str(self.workspace.root),
                 branch=task.branch or None,
-                ticket=task.ticket,
+                # the plugin-facing view, never the persisted binding itself
+                ticket=TicketView.from_binding(task.ticket) if task.ticket is not None else None,
                 # the run's own (pinned) initiative — a chained run's child — never
                 # the live config's, which a mid-run switch could change.
                 initiative=self.state.initiative or None,

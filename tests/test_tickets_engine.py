@@ -50,7 +50,9 @@ from bmad_loop.model import (
     Phase,
     RunState,
     StoryTask,
+    TicketBinding,
 )
+from bmad_loop.plugins import TicketView
 from bmad_loop.policy import (
     GatesPolicy,
     LimitsPolicy,
@@ -4740,23 +4742,42 @@ def _tea_module():
 
 
 def test_pre_commit_ctx_carries_ticket_and_initiative(project_v7, monkeypatch):
-    """A ticket's pre_commit context carries its binding and the run's own
-    initiative (`RunState.initiative`), which TEA turns into the ticket's run key.
-    Ablation: drop `ticket=` or `initiative=` from `Engine._make_context` and this
-    FAILS."""
+    """A ticket's pre_commit context carries the view of its binding and the run's
+    own initiative (`RunState.initiative`), which TEA turns into the ticket's run
+    key. Ablation: drop `ticket=` or `initiative=` from `Engine._make_context` and
+    this FAILS."""
     engine, _, seen = _tea_run(project_v7, monkeypatch)
 
     assert len(seen) == 1
     ctx = seen[0]
     task = engine.state.tasks["1.1"]
     assert task.ticket is not None
-    assert ctx.ticket == task.ticket
+    assert ctx.ticket == TicketView.from_binding(task.ticket)
     assert ctx.initiative == engine.state.initiative == project_v7.initiative
     assert ctx.sweep_bundle is False
     assert ctx.gate_started_at == task.gate_started_at > 0
     initiative = project_v7.initiative.removeprefix("initiative-")
     epic = f"e{task.ticket.epic_id}" if task.ticket.epic_id else task.ticket.epic_slug
     assert _tea_module()._run_key(ctx) == f"story-{initiative}--{epic}-s1"
+
+
+def test_pre_commit_ctx_ticket_exposes_no_persisted_only_field(project_v7, monkeypatch):
+    """DW-651: the context the engine hands plugins carries a `TicketView`, never the
+    persisted `TicketBinding`, so no binding-only field (title, plan, risk, the
+    checkpoint flags, ... and any field added later) is reachable through
+    `ctx.ticket`. Ablation: pass `ticket=task.ticket` in `Engine._make_context` and
+    this FAILS (the context's type guard refuses it)."""
+    _, _, seen = _tea_run(project_v7, monkeypatch)
+
+    ticket = seen[0].ticket
+    assert type(ticket) is TicketView
+    stable = {f.name for f in dataclasses.fields(TicketView)}
+    assert stable == {"ref", "id", "epic_slug", "epic_id"}
+    persisted_only = {f.name for f in dataclasses.fields(TicketBinding)} - stable
+    assert persisted_only  # the binding does carry more than the view
+    for name in sorted(persisted_only):
+        assert not hasattr(ticket, name), name
+    assert not hasattr(ticket, "to_dict")
 
 
 def test_unit_ref_renders_in_all_six_tea_prompts_for_a_ticket(project_v7, monkeypatch):

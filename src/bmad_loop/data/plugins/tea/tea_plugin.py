@@ -135,9 +135,10 @@ def _run_key(ctx: HookContext) -> str | None:
     """Map Loop's bound unit to TeA's run key (its ``story-identity`` contract).
 
     * A sweep bundle has no story: ``system``.
-    * A ticket is keyed by its own folder (``ticket.epic_slug``): an ``epic-*``
-      entry is ``<init>--e<epic_id>-s<id>`` (``<init>--<epic folder>-s<id>`` when
-      the initiative table does not number the epic), where ``<init>`` is the run's
+    * A ticket (``ctx.ticket``, the plugin API's ``TicketView``) is keyed by its
+      own folder (``ticket.epic_slug``): an ``epic-*`` entry is
+      ``<init>--e<epic_id>-s<id>`` (``<init>--<epic folder>-s<id>`` when the
+      initiative table does not number the epic), where ``<init>`` is the run's
       initiative minus ``initiative-``; an ``initiative-*`` entry is
       ``<folder minus initiative->--s<id>``; a ``backlog`` entry is
       ``backlog--<leaf stem>``. Any other folder has no key.
