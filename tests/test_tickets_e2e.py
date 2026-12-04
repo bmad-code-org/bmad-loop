@@ -37,9 +37,14 @@ child, the drained child closed and committed before the next child's run, (16)
 the same parent refused at preflight under `isolation = "none"`, and (17) that
 chain's first epic boundary closed through `resolve`, the fake standing in for
 bmad-agent-po (its `/bmad-agent-po` prompt flips and commits the epic file the
-prompt names, or leaves it open on a run-dir `.no-close` marker). Rows 7–9 run
-over T1 and T3. A run that finishes an epic it committed a ticket of always ends
-paused at `epic-boundary` for a person to close the epic.
+prompt names, or leaves it open on a run-dir `.no-close` marker). Under `[scm]
+max_parallel = 2`, (18) three independent tickets build in overlapping worker
+runs and land on the target in dispatch order, the moved target's candidate
+verified again, and (19) a dependent ticket is dispatched only once its
+prerequisite is integrated (T1, and T2's shared store, where the prerequisite
+reads `built` before it lands). Rows 7–9 run over T1 and T3. A run that finishes
+an epic it committed a ticket of always ends paused at `epic-boundary` for a
+person to close the epic.
 
 Real `tickets.py` spawns: every run and resolve spawns it through bmad-loop and
 every fake ticket session once more; a parent's run and its chain-continuing
@@ -229,6 +234,145 @@ config_path = ".claude/settings.json"
 events = {{ SessionStart = "SessionStart", Stop = "Stop" }}
 """
 
+# The parallel rows' fake: FAKE_BUILD_AUTO's session mechanics (events, `tickets
+# find`, the plan write), without the retro/sweep/po branches, building
+# `src-<ref>.txt` so units never conflict. It records the worker slot pair the
+# session saw (`fake-slot.txt`). `@MODE@` `overlap`: 1.1 and 1.2 each wait until the
+# other has started (an overlap barrier: either could only pass while both run at
+# once), and 1.1 then waits until its coordinator journals 1.2's `worker-finished`,
+# so 1.2 finishes first; a barrier that times out leaves a marker in `@BAR@`
+# instead of failing the session, so the row names which barrier did not hold.
+# `hold`: 1.1 keeps its session open for three coordinator ticks after writing its
+# plan `built`, unless its coordinator dispatches 1.2 first (which it must not).
+FAKE_PARALLEL_BUILD_AUTO = r"""#!/usr/bin/env bash
+set -e
+PY=@PY@
+BAR=@BAR@
+RUNS=@RUNS@
+MODE=@MODE@
+rd="$BMAD_LOOP_RUN_DIR"; tid="$BMAD_LOOP_TASK_ID"; ref="$BMAD_LOOP_STORY_KEY"
+prompt="${1:-}"
+
+ts=$(date +%s%N)
+ed="$BMAD_LOOP_EVENTS_DIR"
+td="$rd/tasks/$tid"
+mkdir -p "$ed" "$td"
+printf '{"ts": %s, "event": "SessionStart", "task_id": "%s", "session_id": "fake-1"}' \
+    "$ts" "$tid" > "$ed/$ts-$tid-SessionStart.json"
+printf '%s' "$prompt" > "$td/fake-prompt.txt"
+printf '%s %s %s' "$ref" "${BMAD_LOOP_SLOT:-}" "${BMAD_LOOP_SLOTS:-}" > "$td/fake-slot.txt"
+baseline=$(git rev-parse HEAD)
+
+stop() {
+    ts2=$(( ts + 1 ))
+    printf '{"ts": %s, "event": "Stop", "task_id": "%s", "session_id": "fake-1"}' \
+        "$ts2" "$tid" > "$ed/$ts2-$tid-Stop.json"
+    sleep 30
+    exit 0
+}
+
+tickets() {
+    "$PY" -I -B -X utf8 _bmad/method/scripts/tickets.py --project-root "$PWD" "$@"
+}
+
+found=$(tickets find "$ref")
+plan=$(printf '%s' "$found" | "$PY" -I -c 'import json, sys; print(json.load(sys.stdin)["plan"])')
+id=$(printf '%s' "$found" | "$PY" -I -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+status=""
+[ -f "$plan" ] && status=$(sed -n 's/^status:[[:space:]]*//p' "$plan" | head -1 | tr -d "'\" ")
+
+write_plan() {
+    printf -- '---\nticket: %s\nstatus: %s\nbaseline_revision: %s\n---\n\n# %s plan\n\n## Auto Run Result\n\nStatus: %s\n' \
+        "$id" "$1" "$baseline" "$ref" "$1" > "$plan"
+}
+build() {
+    if [ "$MODE" = overlap ]; then
+        case "$ref" in
+            1.1|1.2)
+                other=1.2; [ "$ref" = 1.2 ] && other=1.1
+                touch "$BAR/started-$ref"
+                "$PY" -I "$BAR/barrier.py" wait-file "$BAR/started-$other" 60 \
+                    || touch "$BAR/overlap-timeout-$ref" ;;
+        esac
+        if [ "$ref" = 1.1 ]; then
+            "$PY" -I "$BAR/barrier.py" wait-finished "$RUNS" 1.2 120 \
+                || touch "$BAR/order-timeout"
+        fi
+    fi
+    echo "impl for $ref" > "src-$ref.txt"
+    write_plan built
+    if [ "$MODE" = hold ] && [ "$ref" = 1.1 ]; then
+        "$PY" -I "$BAR/barrier.py" wait-dispatched "$RUNS" 1.2 6 || true
+    fi
+    git add -A
+    git commit -q -m "build $ref"
+}
+
+case "$status" in
+    built|done) ;;
+    *) build ;;
+esac
+stop
+"""
+
+# The parallel rows' barrier helper, run with `-I` from the barrier dir:
+# `wait-file PATH SECS` waits for a file; `wait-finished RUNS KEY SECS` and
+# `wait-dispatched RUNS KEY SECS` wait for a coordinator journal under RUNS to hold
+# a `worker-finished` / `worker-dispatched` row for KEY. Exit 0 on success, 1 on
+# timeout.
+BARRIER_PY = """\
+import glob
+import json
+import os
+import sys
+import time
+
+
+def journaled(runs, kind, key):
+    for path in glob.glob(os.path.join(runs, "*", "journal.jsonl")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("kind") == kind and row.get("story_key") == key:
+                return True
+    return False
+
+
+def main(argv):
+    verb = argv[0]
+    if verb == "wait-file":
+        done = lambda: os.path.exists(argv[1])  # noqa: E731
+        secs = float(argv[2])
+    else:
+        kind = "worker-finished" if verb == "wait-finished" else "worker-dispatched"
+        done = lambda: journaled(argv[1], kind, argv[2])  # noqa: E731
+        secs = float(argv[3])
+    deadline = time.monotonic() + secs
+    while time.monotonic() < deadline:
+        if done():
+            return 0
+        time.sleep(0.1)
+    return 1
+
+
+sys.exit(main(sys.argv[1:]))
+"""
+
+# The parallel rows' `[verify]` command: logs the `src-*.txt` set it sees in the
+# tree it verifies (a unit mount or an integration candidate), one line per call.
+VERIFY_SH = """\
+#!/usr/bin/env bash
+ls src-*.txt 2>/dev/null | sort | tr '\\n' ' ' >> "$(dirname "$0")/verify.log"
+echo >> "$(dirname "$0")/verify.log"
+"""
+
 CLI = [sys.executable, "-m", "bmad_loop.cli"]
 EPIC = "epic-cart"
 EPIC2 = "epic-checkout"
@@ -264,6 +408,10 @@ def _scaffold(
     isolation: str = "none",
     store: str = "repo",
     children: tuple[str, ...] = (),
+    max_parallel: int = 1,
+    fake: str = FAKE_BUILD_AUTO,
+    subs: dict[str, str] | None = None,
+    extra_policy: str = "",
 ) -> V7Layout:
     """``sandbox`` (the `project_v7` fixture's copy of the per-worker v7 template)
     turned into a committed, clean tickets-mode sandbox: ``epics`` replace the
@@ -279,7 +427,12 @@ def _scaffold(
 
     ``children`` makes the active initiative the parent `PARENT` of those child
     initiatives (:func:`_write_parent`), each holding ``epics``; the returned
-    layout is the parent's."""
+    layout is the parent's.
+
+    ``max_parallel`` (written only when not 1, so a serial row's policy is
+    unchanged), ``fake`` (the session script), ``subs`` (each ``@NAME@`` in it
+    replaced by the shell-quoted value) and ``extra_policy`` (appended to
+    policy.toml) serve the parallel rows."""
     root = sandbox.project
     # The template's tracked store goes wholesale, index included (a tracked path
     # stays tracked under a new ignore rule); the commit below records its deletion
@@ -309,27 +462,27 @@ def _scaffold(
         if topology == "T4"
         else layout.initiative_folder.relative_to(root).as_posix()
     )
-    fake = root / ".bmad-loop" / "fake-build-auto.sh"
-    fake.parent.mkdir(parents=True, exist_ok=True)
-    fake.write_text(
-        FAKE_BUILD_AUTO.replace("@PY@", shlex.quote(sys.executable)).replace(
-            "@INIT@", shlex.quote(init)
-        ),
-        encoding="utf-8",
-    )
-    os.chmod(fake, 0o755)
+    script = fake.replace("@PY@", shlex.quote(sys.executable)).replace("@INIT@", shlex.quote(init))
+    for name, value in (subs or {}).items():
+        script = script.replace(f"@{name}@", shlex.quote(value))
+    fake_path = root / ".bmad-loop" / "fake-build-auto.sh"
+    fake_path.parent.mkdir(parents=True, exist_ok=True)
+    fake_path.write_text(script, encoding="utf-8")
+    os.chmod(fake_path, 0o755)
     profiles = root / ".bmad-loop" / "profiles"
     profiles.mkdir(parents=True)
     (profiles / "faketickets.toml").write_text(
-        PROFILE_TOML.format(binary=str(fake)), encoding="utf-8"
+        PROFILE_TOML.format(binary=str(fake_path)), encoding="utf-8"
     )
     (root / ".bmad-loop" / "policy.toml").write_text(
         '[adapter]\nname = "faketickets"\n\n'
         "[review]\nenabled = false\n\n"
         f'[gates]\nretrospective = "{retro}"\n\n'
-        f'[scm]\nisolation = "{isolation}"\n\n'
+        f'[scm]\nisolation = "{isolation}"\n'
+        + (f"max_parallel = {max_parallel}\n" if max_parallel != 1 else "")
+        + "\n"
         '[stories]\nsource = "tickets"\n\n'
-        f'[tickets]\nmark_done = "{mark_done}"\n',
+        f'[tickets]\nmark_done = "{mark_done}"\n' + extra_policy,
         encoding="utf-8",
     )
 
@@ -1295,3 +1448,189 @@ def test_e2e_tickets_epic_close_resolve(project_v7):
     assert doc["tickets"]["initiative"] == CHILD_B
     assert _git(root, "worktree", "list", "--porcelain").count("worktree ") == 1
     assert _clean(root)
+
+
+def _parent_run_dir(root: Path) -> Path:
+    """The coordinator's run dir: the one run whose state names no `worker_of`
+    (`_run_dir`'s latest-sorted pick is wrong once worker runs exist)."""
+    parents = [
+        run_dir
+        for run_dir in (root / ".bmad-loop" / "runs").iterdir()
+        if not json.loads((run_dir / "state.json").read_text(encoding="utf-8")).get("worker_of")
+    ]
+    assert len(parents) == 1, parents
+    return parents[0]
+
+
+def _worker_run_dirs(root: Path) -> list[Path]:
+    """Every worker run dir of the coordinator's run."""
+    parent = _parent_run_dir(root)
+    return sorted(p for p in (root / ".bmad-loop" / "runs").iterdir() if p != parent)
+
+
+def _in_flight_peak(parent: Path) -> int:
+    """The most workers the coordinator's journal ever held in flight at once."""
+    lines = (parent / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    level = peak = 0
+    for row in map(json.loads, lines):
+        if row["kind"] == "worker-dispatched":
+            level += 1
+        elif row["kind"] == "worker-finished":
+            level -= 1
+        peak = max(peak, level)
+    return peak
+
+
+def _keys(rows: list[dict]) -> list[str]:
+    return [row["story_key"] for row in rows]
+
+
+def _barrier_dir(sandbox: V7Layout) -> Path:
+    """The parallel fake's barrier dir, beside the project (never inside it: the
+    target's ff-only advance needs a clean main checkout), holding `barrier.py`
+    and the `[verify]` script `verify.sh`."""
+    bar = sandbox.project.parent / "barrier"
+    bar.mkdir()
+    (bar / "barrier.py").write_text(BARRIER_PY, encoding="utf-8")
+    verify_sh = bar / "verify.sh"
+    verify_sh.write_text(VERIFY_SH, encoding="utf-8")
+    os.chmod(verify_sh, 0o755)
+    return bar
+
+
+def _parallel_subs(bar: Path, root: Path, mode: str) -> dict[str, str]:
+    return {"BAR": str(bar), "RUNS": str(root / ".bmad-loop" / "runs"), "MODE": mode}
+
+
+def test_e2e_tickets_parallel_overlap_lands_in_dispatch_order(project_v7):
+    """(18) `max_parallel = 2` over three independent tickets: 1.1 and 1.2 build at
+    once (each waits in its session until the other has started), 1.2 finishes
+    first (1.1 waits for its `worker-finished`), and 1.3 takes the freed slot. The
+    lane still lands them in dispatch order 1.1, 1.2, 1.3, each as a merge on the
+    target; 1.1's candidate reuses its verify (the target has not moved), 1.2's is
+    verified again with both units in the tree. Never more than two in flight;
+    every session saw its slot pair, and the run cleans up every branch, mount and
+    candidate. Ablation: make the lane integrate in completion order and the
+    `candidate-advanced` order fails."""
+    bar = _barrier_dir(project_v7)
+    root = project_v7.project
+    layout = _scaffold(
+        project_v7,
+        _epic(EntrySpec(1, "Cart model"), EntrySpec(2, "Cart rules"), EntrySpec(3, "Cart totals")),
+        isolation="worktree",
+        max_parallel=2,
+        fake=FAKE_PARALLEL_BUILD_AUTO,
+        subs=_parallel_subs(bar, root, "overlap"),
+        extra_policy=f"\n[verify]\ncommands = [{json.dumps(str(bar / 'verify.sh'))}]\n",
+    )
+
+    _ok(_run(root, "run", timeout=300))
+
+    assert sorted(p.name for p in bar.glob("*-timeout*")) == []  # every barrier held
+    parent = _parent_run_dir(root)
+    dispatched = _run_journal(parent, "worker-dispatched")
+    assert _keys(dispatched) == ["1.1", "1.2", "1.3"]
+    finished = _keys(_run_journal(parent, "worker-finished"))
+    assert finished.index("1.2") < finished.index("1.1"), finished
+    assert _in_flight_peak(parent) == 2
+    assert _keys(_run_journal(parent, "candidate-advanced")) == ["1.1", "1.2", "1.3"]
+    base = {row["story_key"]: row["dispatch_base"] for row in dispatched}
+    verifies = {row["story_key"]: row for row in _run_journal(parent, "candidate-verify")}
+    assert sorted(verifies) == ["1.1", "1.2", "1.3"]
+    for key, row in verifies.items():
+        assert (row["verify"] == "reused") == (row["target_before"] == base[key]), row
+    assert verifies["1.2"]["verify"] == "ran", verifies["1.2"]
+    logged = [set(line.split()) for line in (bar / "verify.log").read_text().splitlines()]
+    assert {"src-1.1.txt", "src-1.2.txt"} in logged, logged
+
+    merges = _git(root, "log", "--first-parent", "--merges", "--format=%H").split()[::-1]
+    trailers = []
+    for merge in merges:
+        body = _git(root, "show", "-s", "--format=%B", f"{merge}^2")
+        trailers += [
+            ln.split(":", 1)[1].strip() for ln in body.splitlines() if ln.startswith("Bmad-Ticket:")
+        ]
+    assert trailers == ["1.1", "1.2", "1.3"]
+    for title in ("Cart model", "Cart rules", "Cart totals"):
+        assert _plan_status(layout, title) == "done"
+    head_files = _git(root, "ls-tree", "--name-only", "HEAD").split()
+    assert {"src-1.1.txt", "src-1.2.txt", "src-1.3.txt"} <= set(head_files)
+
+    slots = {}
+    for worker in _worker_run_dirs(root):
+        for recorded in worker.glob("tasks/*/fake-slot.txt"):
+            ref, slot, count = recorded.read_text(encoding="utf-8").split()
+            slots[ref] = slot
+            assert count == "2", recorded
+    assert sorted(slots) == ["1.1", "1.2", "1.3"]
+    assert slots["1.1"] != slots["1.2"]
+
+    doc = _status_doc(root, parent)
+    assert doc["max_parallel"] == 2 and doc["in_flight"] == [], doc
+    seqs = {t["story_key"]: t["worker"]["dispatch_seq"] for t in doc["tasks"]}
+    assert seqs["1.1"] < seqs["1.2"] < seqs["1.3"], seqs
+
+    assert _git(root, "branch", "--list", "bmad-loop/*").strip() == ""
+    assert _git(root, "worktree", "list", "--porcelain").count("worktree ") == 1
+    candidates = parent / "candidates"
+    assert not candidates.exists() or not any(candidates.iterdir())
+    assert _clean(root)
+    _assert_ended_at_epic_boundary(doc)
+
+
+@pytest.mark.parametrize("topology", ["T1", "T2"])
+def test_e2e_tickets_parallel_dependency_waits_for_integration(project_v7, topology):
+    """(19) `max_parallel = 2`, 1.2 after 1.1: a slot is free, but 1.2 is not
+    dispatched until 1.1 has been integrated (its `candidate-advanced`), so only one
+    worker is ever in flight and 1.2's dispatch base already carries 1.1's
+    candidate. Under T1 the main tree cannot see 1.1's plan before it lands; under
+    T2 (a shared, redirected store) it reads `built` while 1.1's worker still
+    runs, which upstream's `next` counts as meeting `after`, so only the
+    coordinator's pending hold keeps 1.2 back: T2's fake holds 1.1's session open
+    for three coordinator ticks after the plan reads `built`, so a coordinator
+    that would admit 1.2 then does. Ablation: admit on `built` instead of
+    integrated (drop the `HOLD_PREREQUISITE_PENDING` arm of `decide_ready`) and
+    T2's dispatch-after-advance assertion fails."""
+    fake: dict = {}
+    if topology == "T2":
+        bar = _barrier_dir(project_v7)
+        fake = {
+            "fake": FAKE_PARALLEL_BUILD_AUTO,
+            "subs": _parallel_subs(bar, project_v7.project, "hold"),
+        }
+    layout = _scaffold(
+        project_v7,
+        _epic(EntrySpec(1, "Cart model"), EntrySpec(2, "Cart rules", after=(1,))),
+        topology=topology,
+        isolation="worktree",
+        max_parallel=2,
+        **fake,
+    )
+    root = layout.project
+
+    _ok(_run(root, "run", timeout=300))
+
+    parent = _parent_run_dir(root)
+    lines = (parent / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    rows = [(row["kind"], row.get("story_key")) for row in map(json.loads, lines)]
+    advanced = rows.index(("candidate-advanced", "1.1"))
+    assert rows.index(("worker-dispatched", "1.2")) > advanced, rows
+    assert _in_flight_peak(parent) == 1
+    (row,) = [r for r in _run_journal(parent, "candidate-advanced") if r["story_key"] == "1.1"]
+    doc = _status_doc(root, parent)
+    (rules,) = [t for t in doc["tasks"] if t["story_key"] == "1.2"]
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "merge-base",
+            "--is-ancestor",
+            row["candidate"],
+            rules["worker"]["dispatch_base"],
+        ],
+        check=True,
+    )
+    assert _plan_status(layout, "Cart model") == "done"
+    assert _plan_status(layout, "Cart rules") == "done"
+    _assert_ended_at_epic_boundary(doc)
