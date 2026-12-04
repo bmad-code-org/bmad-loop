@@ -31,6 +31,19 @@ plugins. It enforces the two invariants that keep plugins safe:
     ``emit`` — so the engine can void a ``[verify] reuse_unchanged`` token the
     hook may have staled. ``read_only`` plugins dispatch silently.
 
+  * **Notes from either path.** An in-process hook calls ``ctx.note()``; a
+    declarative hook lists ``notes`` (``{"code", "detail"}`` objects) in its
+    last-line stdout JSON, fed through the same ``ctx.note()``. Both are
+    journalled as ``plugin-note`` once the hook returns. A malformed declarative
+    note is journalled as ``plugin-note-invalid`` — never a veto, a raise, or a
+    disabled plugin.
+  * **Stdout JSON is stdout only** (DW-655/656). The payload is the last
+    non-empty line of the hook's stdout; stderr is never parsed (it joins stdout
+    only in a blocking hook's exit-code veto reason), so a warning on stderr
+    cannot hide it. A last stdout line shaped ``{...}`` that fails to decode is
+    journalled as ``plugin-hook-json-invalid`` and its payload ignored — never a
+    veto, a raise, or a disabled plugin.
+
 Dispatch order is registry order (manifest ``priority`` then load order).
 Mutations pipeline — a later plugin sees an earlier plugin's edits. Vetoes are
 collected without short-circuit so order can never hide a severer objection;
@@ -48,9 +61,10 @@ from .context import MUTABLE_FIELDS, VETO_ACTIONS, HookContext, Veto
 from .model import LoadedPlugin
 from .registry import PluginRegistry
 
-# (returncode, combined-output) — the declarative-hook transport. Injectable so
-# tests can drive the bus without spawning real subprocesses.
-HookRunner = Callable[..., "tuple[int, str]"]
+# (returncode, stdout, stderr) — the declarative-hook transport. Injectable so
+# tests can drive the bus without spawning real subprocesses. The streams stay
+# separate so stderr can never hide the stdout JSON line (DW-655).
+HookRunner = Callable[..., "tuple[int, str, str]"]
 
 
 class _HookError(Exception):
@@ -60,20 +74,24 @@ class _HookError(Exception):
 
 def _run_subprocess(
     cmd: str, *, cwd: str | None, env: dict[str, str], timeout: int
-) -> tuple[int, str]:
+) -> tuple[int, str, str]:
     """Default declarative-hook transport: a shell command with the plugin env,
-    capturing output, run through the stop-aware :func:`run_child` (DW-353) — the
-    same seam as the deterministic verify commands, so a timeout or a pending hard
-    stop kills the hook's whole process tree. An interrupted hook raises
-    :class:`ChildInterrupted`, deliberately not ``_HookError``: a hard stop is not
-    a hook failure and must never become a fail-closed veto.
+    capturing stdout and stderr separately, run through the stop-aware
+    :func:`run_child` (DW-353) — the same seam as the deterministic verify
+    commands, so a timeout or a pending hard stop kills the hook's whole process
+    tree. An interrupted hook raises :class:`ChildInterrupted`, deliberately not
+    ``_HookError``: a hard stop is not a hook failure and must never become a
+    fail-closed veto.
 
     Output decodes with ``errors="replace"`` (#383): a hook's output is arbitrary
     operator-tool text whose bytes are not ours to constrain, and a strict decode
     raised ``UnicodeDecodeError`` — a ``ValueError``, named by neither ``except``
     arm below — which escaped ``_HookError``, the bus's designed
     transport-failure channel, and crashed the run, losing even a passing hook's
-    exit code. Same fix and reasoning as ``verify.run_verify_commands`` (#378)."""
+    exit code. Same fix and reasoning as ``verify.run_verify_commands`` (#378).
+
+    Returns ``(returncode, stdout, stderr)``, the streams unjoined: the bus parses
+    its JSON from stdout alone (DW-655)."""
     try:
         child = run_child(cmd, cwd=cwd, env=env, timeout=timeout)
     except OSError as e:
@@ -82,7 +100,7 @@ def _run_subprocess(
         raise ChildInterrupted(f"hook interrupted by a hard stop request: {cmd}")
     if child.timed_out or child.returncode is None:
         raise _HookError(f"timed out after {timeout}s")
-    return child.returncode, child.stdout + child.stderr
+    return child.returncode, child.stdout, child.stderr
 
 
 def _instance_stages(instance: Any) -> set[str]:
@@ -98,9 +116,20 @@ def _instance_stages(instance: Any) -> set[str]:
 
 def _hook_env(ctx: HookContext, lp: LoadedPlugin) -> dict[str, str]:
     """The ``BMAD_LOOP_*`` environment a declarative hook reads — the run's
-    identity fields plus the plugin's resolved settings as ``BMAD_LOOP_SETTING_*``.
-    Generalizes ``engine._run_engine_hook``'s env block to any plugin/stage."""
+    identity fields, the unit fields an in-process hook reads off the context
+    (``project_dir``, ``spec_file``, ``ticket.ref``, ``initiative``,
+    ``sweep_bundle``, ``gate_started_at``), plus the plugin's resolved settings as
+    ``BMAD_LOOP_SETTING_*``. Generalizes ``engine._run_engine_hook``'s env block
+    to any plugin/stage.
+
+    A bus-owned field whose value is unset is *absent* from the hook env, even
+    when the orchestrator's own environment exports that name: the env starts
+    from ``os.environ``, so an inherited ``BMAD_LOOP_*`` (a run launched from
+    inside another session's env) would otherwise stand in for a field this
+    stage does not carry."""
     env = dict(os.environ)
+    ticket = ctx.ticket
+    gate_started_at = ctx.gate_started_at
     fields = {
         "BMAD_LOOP_STAGE": ctx.stage,
         "BMAD_LOOP_RUN_ID": ctx.run_id,
@@ -116,9 +145,21 @@ def _hook_env(ctx: HookContext, lp: LoadedPlugin) -> dict[str, str]:
         "BMAD_LOOP_DELIVERY_ID": ctx.delivery_id or "",
         # post_rollback only (DW-322): completed | paused | failed
         "BMAD_LOOP_ROLLBACK_OUTCOME": ctx.rollback_outcome or "",
+        "BMAD_LOOP_PROJECT_DIR": ctx.project_dir or "",
+        "BMAD_LOOP_SPEC_FILE": ctx.spec_file or "",
+        # tickets mode only: the unit key (E.M)
+        "BMAD_LOOP_TICKET_REF": ticket.ref if ticket is not None else "",
+        "BMAD_LOOP_INITIATIVE": ctx.initiative or "",
+        "BMAD_LOOP_SWEEP_BUNDLE": "1" if ctx.sweep_bundle else "",
+        # epoch seconds; repr() is the shortest round-tripping decimal
+        "BMAD_LOOP_GATE_STARTED_AT": repr(gate_started_at) if gate_started_at is not None else "",
         "BMAD_LOOP_PLUGIN": lp.name,
     }
-    env.update({k: v for k, v in fields.items() if v != ""})
+    for key, value in fields.items():
+        if value == "":
+            env.pop(key, None)  # unset: never an inherited stand-in
+        else:
+            env[key] = value
     # a Python hook must not write __pycache__ into its (snapshot) dir: the next
     # verify would refuse the snapshot and every launch would rebuild it.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -129,19 +170,20 @@ def _hook_env(ctx: HookContext, lp: LoadedPlugin) -> dict[str, str]:
     return env
 
 
-def _last_json(output: str) -> dict[str, Any] | None:
+def _last_json(stdout: str) -> dict[str, Any] | None:
     """A declarative hook may emit a JSON object on its last non-empty stdout
-    line to mutate the context. Anything else is treated as plain advisory log
-    text. Parse failures are ignored (the hook still ran)."""
-    for line in reversed(output.splitlines()):
+    line to mutate the context. Any other last line is plain advisory log text
+    (``None``). A ``{...}``-shaped last line that fails to decode raises the
+    decode error — :class:`json.JSONDecodeError`, a plain ``ValueError`` for an
+    integer past the int-string limit, or ``RecursionError`` for very deep
+    nesting — rather than reading as advisory text, so the bus, which knows the
+    plugin and stage, can journal it (DW-656)."""
+    for line in reversed(stdout.splitlines()):
         line = line.strip()
         if not line:
             continue
         if line.startswith("{") and line.endswith("}"):
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
-                return None
+            payload = json.loads(line)
             return payload if isinstance(payload, dict) else None
         return None
     return None
@@ -229,6 +271,19 @@ class HookBus:
         return ctx
 
     def _dispatch_declarative(self, lp: LoadedPlugin, hook: Any, ctx: HookContext) -> None:
+        """Run one declarative hook. The ``notes`` its stdout JSON lists go
+        through ``ctx.note()`` attributed to the plugin, exactly as an in-process
+        hook's, and are journalled as ``plugin-note`` after its ``plugin-hook``
+        record — the same journal loop :meth:`_dispatch_python` uses."""
+        ctx._current_plugin = lp.name
+        first_note = len(ctx.notes)
+        try:
+            self._run_declarative(lp, hook, ctx)
+        finally:
+            self._journal_notes(lp.name, hook.stage, ctx, first_note)
+            ctx._current_plugin = ""
+
+    def _run_declarative(self, lp: LoadedPlugin, hook: Any, ctx: HookContext) -> None:
         cmd = lp.manifest.render(hook.cmd)
         env = _hook_env(ctx, lp)
         cwd = ctx.worktree or ctx.repo_root or None
@@ -240,7 +295,7 @@ class HookBus:
         if hook.stage == "post_story" and ctx.worktree and not os.path.isdir(ctx.worktree):
             cwd = ctx.repo_root or None
         try:
-            rc, output = self._runner(cmd, cwd=cwd, env=env, timeout=hook.timeout_sec)
+            rc, stdout, stderr = self._runner(cmd, cwd=cwd, env=env, timeout=hook.timeout_sec)
         except ChildInterrupted:
             # A hard stop, not a hook failure: no plugin-hook-error, no veto (even
             # under fail_closed). Journalled so the record says which hook the stop
@@ -254,26 +309,47 @@ class HookBus:
                     Veto("defer", f"plugin {lp.name!r} hook {hook.stage} errored: {e}", lp.name)
                 )
             return
-        explicit_veto = self._apply_stdout(lp, ctx, output)
+        explicit_veto = self._apply_stdout(lp, ctx, stdout, hook.stage)
         if not hook.blocking:
             self._log("plugin-hook", plugin=lp.name, stage=hook.stage, rc=rc)
             return
         # blocking hook: a non-zero exit vetoes (defer) unless the hook already
         # asked for a specific action via its stdout JSON.
+        # The reason tail keeps both streams (stdout first): stderr is where a
+        # failing hook usually explains itself.
         if rc != 0 and not explicit_veto:
-            tail = output.strip()[-500:]
+            tail = (stdout + stderr).strip()[-500:]
             ctx.add_veto(
                 Veto("defer", f"plugin {lp.name!r} hook {hook.stage} exited {rc}: {tail}", lp.name)
             )
         self._log("plugin-hook", plugin=lp.name, stage=hook.stage, rc=rc, blocking=True)
 
-    def _apply_stdout(self, lp: LoadedPlugin, ctx: HookContext, output: str) -> bool:
+    def _apply_stdout(self, lp: LoadedPlugin, ctx: HookContext, stdout: str, stage: str) -> bool:
         """Merge a declarative hook's optional stdout-JSON: ``shared`` updates,
-        whitelisted ``mutate`` fields, and an explicit ``veto``. Returns whether
-        an explicit veto was supplied (so the exit-code path doesn't double-veto)."""
-        payload = _last_json(output)
+        whitelisted ``mutate`` fields, ``notes``, and an explicit ``veto``.
+        Returns whether an explicit veto was supplied (so the exit-code path
+        doesn't double-veto).
+
+        Each ``notes`` entry is a ``{"code", "detail"}`` object recorded through
+        ``ctx.note()`` — the in-process validation and truncation — and
+        journalled by the caller. A malformed ``notes`` value or entry is
+        journalled as ``plugin-note-invalid`` and otherwise ignored: it never
+        vetoes, raises, or disables the plugin, and its valid siblings still
+        land.
+
+        The payload is read from ``stdout`` alone. A ``{...}`` last line that
+        fails to decode is journalled as ``plugin-hook-json-invalid`` and the
+        whole payload ignored — like a malformed note, it never vetoes, raises,
+        or disables the plugin (DW-656)."""
+        try:
+            payload = _last_json(stdout)
+        except (ValueError, RecursionError) as e:  # JSONDecodeError is a ValueError
+            self._log("plugin-hook-json-invalid", plugin=lp.name, stage=stage, error=str(e))
+            return False
         if not payload:
             return False
+        if "notes" in payload:
+            self._record_notes(lp, ctx, payload["notes"], stage)
         shared = payload.get("shared")
         if isinstance(shared, dict):
             ctx.shared.update(shared)
@@ -287,6 +363,46 @@ class HookBus:
             ctx.add_veto(Veto(veto["action"], str(veto.get("reason", "")), lp.name))
             return True
         return False
+
+    def _record_notes(self, lp: LoadedPlugin, ctx: HookContext, notes: Any, stage: str) -> None:
+        """Feed a declarative hook's stdout ``notes`` through ``ctx.note()``;
+        journal each malformed part as ``plugin-note-invalid``."""
+        if not isinstance(notes, list):
+            self._log(
+                "plugin-note-invalid",
+                plugin=lp.name,
+                stage=stage,
+                error=f"notes must be a list, got {type(notes).__name__}",
+            )
+            return
+        entries: list[Any] = notes  # type the JSON list for the loop below
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                error = f"notes[{index}] must be an object, got {type(entry).__name__}"
+            elif "code" not in entry:
+                error = f"notes[{index}] has no code"
+            else:
+                obj: dict[str, Any] = entry
+                detail = obj.get("detail")
+                try:
+                    ctx.note(obj["code"], "" if detail is None else detail)
+                    continue
+                except ValueError as e:
+                    error = f"notes[{index}]: {e}"
+            self._log("plugin-note-invalid", plugin=lp.name, stage=stage, error=error)
+
+    def _journal_notes(self, plugin: str, stage: str, ctx: HookContext, first: int) -> None:
+        """Journal, as ``plugin-note``, every note ``plugin`` recorded on ``ctx``
+        from index ``first`` on, in the order they were made."""
+        for note in ctx.notes[first:]:
+            if note.plugin == plugin:
+                self._log(
+                    "plugin-note",
+                    plugin=plugin,
+                    stage=stage,
+                    code=note.code,
+                    detail=note.detail,
+                )
 
     def _dispatch_python(self, lp: LoadedPlugin, stage: str, ctx: HookContext) -> None:
         """Run one in-process plugin's hook, isolating any ``Exception`` it raises
@@ -310,15 +426,7 @@ class HookBus:
             if getattr(instance, "fail_closed", False):
                 ctx.add_veto(Veto("defer", f"plugin {lp.name!r} hook {stage} raised: {e}", lp.name))
         finally:
-            for note in ctx.notes[first_note:]:
-                if note.plugin == lp.name:
-                    self._log(
-                        "plugin-note",
-                        plugin=lp.name,
-                        stage=stage,
-                        code=note.code,
-                        detail=note.detail,
-                    )
+            self._journal_notes(lp.name, stage, ctx, first_note)
             ctx._current_plugin = ""
 
     def _log(self, kind: str, **fields: Any) -> None:

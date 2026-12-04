@@ -41090,6 +41090,130 @@ def test_sweep_migrate_empty_manifest_closes_clock(project, wall, monkeypatch):
     assert_work_clock_invariants(state)
 
 
+def _seed_migrate_clock(run_dir) -> None:
+    """Persist earlier legs' totals on the closed migrate task: 100 s worked in
+    all, 40 s of it since the work last started over."""
+    state = load_state(run_dir)
+    task = state.tasks["sweep-migrate"]
+    task.worked_s, task.restart_worked_s, task.worked_since = 100.0, 40.0, None
+    save_state(run_dir, state)
+
+
+@pytest.mark.parametrize("escalated_save", [False, True], ids=["entry-open", "entry-closed"])
+def test_sweep_migrate_escalation_restart_zeroes_restart_clock(
+    project, wall, monkeypatch, escalated_save
+):
+    """DW-654: resuming an ESCALATED migration opens its clock on entry without a
+    restart, and the new dispatch re-opens it WITH one, so `restart_worked_s`
+    counts only the re-dispatched attempt (20 s) while `worked_s` keeps the
+    escalated attempts. `entry-closed` makes the restart arm save while the task
+    is still ESCALATED, which closes the entry's clock (terminal at `_save`), so
+    the dispatch must re-open it, not only restart it. ABLATION: drop the
+    `if resumed:` re-open in `_ensure_migration` and `restart_worked_s` is never
+    zeroed (68 s, entry-open) or the session goes uncounted (entry-closed); pass
+    `restart=False` there and it is never zeroed in either case (68 / 63 s); swap
+    it for `_work_clock_restart` and entry-closed still loses the session."""
+    write_legacy_ledger(project, LEGACY_LEDGER)
+    bad = migrate_effect(project, LEGACY_LEDGER, [])
+    engine, _ = make_sweep(project, [bad, bad])
+    assert engine.run().paused
+    assert load_state(engine.run_dir).tasks["sweep-migrate"].phase == Phase.ESCALATED
+    _seed_migrate_clock(engine.run_dir)
+    good = migrate_effect(project, migrated_ledger(), _valid_migration_mapping())
+    slow_migrate = _ticking_effect(good, wall, 20)
+    plan = triage_result(["DW-2"], skip=[{"id": "DW-2", "reason": "moot"}])
+    resumed, _ = resume_sweep(project, engine, [slow_migrate, triage_effect(plan)])
+    snapshot_plan = resumed._escalated_snapshot_plan
+    refuse_dirty = resumed._refuse_dirty_migration_input
+
+    def slow_snapshot_plan(task):
+        assert task.phase == Phase.ESCALATED
+        wall.tick(3)
+        if escalated_save:
+            resumed._save()
+        return snapshot_plan(task)
+
+    def slow_guard(task):
+        wall.tick(5)
+        return refuse_dirty(task)
+
+    monkeypatch.setattr(resumed, "_escalated_snapshot_plan", slow_snapshot_plan)
+    monkeypatch.setattr(resumed, "_refuse_dirty_migration_input", slow_guard)
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed
+    state = load_state(resumed.run_dir)
+    assert state.tasks["sweep-migrate"].phase == Phase.DONE
+    # entry-open banks the 3 + 5 s before dispatch into `worked_s`; entry-closed
+    # banks the 3 s up to the ESCALATED save and leaves the closed 5 s out.
+    worked = 123.0 if escalated_save else 128.0
+    assert _clock_of(state.tasks["sweep-migrate"]) == (worked, 20.0, None)
+    assert_work_clock_invariants(state)
+
+
+def _resume_commit_tail_with_clock(project, engine, monkeypatch, wall):
+    """Resume a migration whose commit tail is outstanding, with seeded prior
+    totals and a commit tail that takes 30 s; returns the resumed engine."""
+    _seed_migrate_clock(engine.run_dir)
+    plan = triage_result(["DW-2"], skip=[{"id": "DW-2", "reason": "not this cycle"}])
+    resumed, _ = resume_sweep(project, engine, [triage_effect(plan)])
+    finish = resumed._finish_migration_commit
+
+    def slow_finish(*args, **kwargs):
+        wall.tick(30)
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(resumed, "_finish_migration_commit", slow_finish)
+    summary = resumed.run()
+    assert not summary.paused and not summary.crashed
+    assert len(_records(resumed, "sweep-migrated")) == 1
+    return resumed
+
+
+@needs_dir_fd_recovery
+def test_sweep_migrate_escalated_commit_tail_keeps_clock(project, wall, monkeypatch):
+    """DW-654: the escalated COMMITTING tail carries the accepted attempt on, so
+    `_resume_escalated_migration_commit` re-opens the clock without a restart and
+    the tail's 30 s lands on both totals. ABLATION: drop that re-open and the
+    ESCALATED task's closed clock banks nothing (100/40); pass `restart=True` and
+    `restart_worked_s` is the tail alone (30)."""
+    real_dir_fd = sweep_mod.DIR_FD_ANCHORED_WRITES
+    engine = _escalate_commit_tail_under_fallback(project, monkeypatch, landed=False)
+    monkeypatch.setattr(sweep_mod, "DIR_FD_ANCHORED_WRITES", real_dir_fd)
+
+    resumed = _resume_commit_tail_with_clock(project, engine, monkeypatch, wall)
+
+    assert _records(resumed, "resume-restart")[-1]["phase"] == str(Phase.ESCALATED)
+    state = load_state(resumed.run_dir)
+    assert state.tasks["sweep-migrate"].phase == Phase.DONE
+    assert _clock_of(state.tasks["sweep-migrate"]) == (130.0, 70.0, None)
+    assert_work_clock_invariants(state)
+
+
+@needs_dir_fd_recovery
+def test_sweep_migrate_committing_resume_keeps_clock(project, wall, monkeypatch):
+    """DW-654: a migration left COMMITTING by a failed commit resumes through
+    `_ensure_migration`'s commit-tail arm, which carries the same attempt on: only
+    the resumed-task open at its top runs (no restart), so the tail's 30 s lands
+    on both totals. ABLATION: drop that open and nothing is banked (100/40); pass
+    `restart=True` and `restart_worked_s` is the tail alone (30)."""
+    write_legacy_ledger(project, LEGACY_LEDGER)
+    engine, _ = make_sweep(
+        project, [migrate_effect(project, migrated_ledger(), _valid_migration_mapping())]
+    )
+    monkeypatch.setattr(engine, "_commit_ledger", lambda *_args, **_kwargs: "unavailable")
+    assert engine.run().crashed
+    assert load_state(engine.run_dir).tasks["sweep-migrate"].phase == Phase.COMMITTING
+
+    resumed = _resume_commit_tail_with_clock(project, engine, monkeypatch, wall)
+
+    assert _records(resumed, "resume-restart") == []
+    state = load_state(resumed.run_dir)
+    assert state.tasks["sweep-migrate"].phase == Phase.DONE
+    assert _clock_of(state.tasks["sweep-migrate"]) == (130.0, 70.0, None)
+    assert_work_clock_invariants(state)
+
+
 def test_sweep_withheld_bundle_clock_closed(project, wall, monkeypatch):
     """A resume whose ledger is unfit withholds the in-flight bundle's recovery: it
     stays nonterminal but is not worked, so its clock stops at the withholding, not

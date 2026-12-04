@@ -27,13 +27,13 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     # Type-only, exactly as `model.py` imports `HookContext`: the concrete
-    # core record types (`TicketBinding`, the verifier's `CommandResult`) belong
-    # in the signatures, but importing them for real would add core imports to
-    # this package (beyond manifest.py -> platform_util) and point `plugins/` at
-    # the engine's layers. There is no cycle today — `model` reaches only
-    # `mountpaths`, and `verify` reaches deferredwork/bmadconfig/frontmatter/model/
-    # platform_util/policy/sprintstatus, none of which touch `plugins/` — so this
-    # is layering, not a workaround.
+    # core record types (`TicketBinding` for `TicketView.from_binding`, the
+    # verifier's `CommandResult`) belong in the signatures, but importing them for
+    # real would add core imports to this package (beyond manifest.py ->
+    # platform_util) and point `plugins/` at the engine's layers. There is no
+    # cycle today — `model` reaches only `mountpaths`, and `verify` reaches
+    # deferredwork/bmadconfig/frontmatter/model/platform_util/policy/sprintstatus,
+    # none of which touch `plugins/` — so this is layering, not a workaround.
     from ..model import TicketBinding
     from ..verify import CommandResult
 
@@ -63,12 +63,41 @@ MUTABLE_FIELDS = frozenset(
 
 @dataclass(frozen=True)
 class PluginNote:
-    """One observation an in-process plugin recorded with :meth:`HookContext.note`,
+    """One observation a plugin recorded with :meth:`HookContext.note` — an
+    in-process hook directly, a declarative hook through its stdout ``notes`` —
     attributed to the plugin that was dispatching when it was made."""
 
     plugin: str
     code: str
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class TicketView:
+    """The plugin API's view of a tickets-mode unit's ticket (``ctx.ticket``):
+    the stable surface. ``ref`` is the unit key (``E.M``, or a backlog entry's
+    file name), ``id`` the entry id as text (``""`` for a backlog entry),
+    ``epic_slug`` the entry's folder (``epic-<x>``, ``initiative-<x>`` or
+    ``backlog``) and ``epic_id`` the epic's id in the initiative table (``""``
+    when the table does not number it).
+
+    The engine builds it from the unit's persisted ``TicketBinding`` so that
+    record's other fields can change without breaking a plugin; a field joins
+    this view only as a deliberate plugin-API addition."""
+
+    ref: str
+    id: str
+    epic_slug: str
+    epic_id: str
+
+    @classmethod
+    def from_binding(cls, binding: TicketBinding) -> TicketView:
+        return cls(
+            ref=binding.ref,
+            id=binding.id,
+            epic_slug=binding.epic_slug,
+            epic_id=binding.epic_id,
+        )
 
 
 @dataclass(frozen=True)
@@ -106,7 +135,7 @@ class HookContext:
         run_dir: str | None = None,
         project_dir: str | None = None,
         spec_file: str | None = None,
-        ticket: TicketBinding | None = None,
+        ticket: TicketView | None = None,
         initiative: str | None = None,
         sweep_bundle: bool = False,
         gate_started_at: float | None = None,
@@ -142,6 +171,10 @@ class HookContext:
         self._run_dir = run_dir
         self._project_dir = project_dir
         self._spec_file = spec_file
+        # Only the plugin-facing view, never the engine's persisted record: a
+        # `TicketBinding` here would hand plugins every field of the state file.
+        if ticket is not None and not isinstance(ticket, TicketView):
+            raise TypeError(f"ticket must be a TicketView, got {type(ticket).__name__}")
         self._ticket = ticket
         self._initiative = initiative
         self._sweep_bundle = sweep_bundle
@@ -196,7 +229,7 @@ class HookContext:
         self._vetoes: list[Veto] = []
         self._current_plugin = ""
         # notes recorded via ctx.note(), attributed like vetoes; the bus journals
-        # each plugin's notes as `plugin-note` when its python hook returns
+        # each plugin's notes as `plugin-note` when its hook returns
         self._notes: list[PluginNote] = []
 
     # ---------------------------------------------------------- read-only view
@@ -255,7 +288,8 @@ class HookContext:
         return self._spec_file
 
     @property
-    def ticket(self) -> TicketBinding | None:
+    def ticket(self) -> TicketView | None:
+        """tickets mode only: the unit's :class:`TicketView`; None otherwise."""
         return self._ticket
 
     @property
@@ -458,7 +492,8 @@ class HookContext:
     def note(self, code: str, detail: str = "") -> None:
         """Plugin-facing: record an observation for the run journal. The bus
         journals it as a ``plugin-note`` entry (``plugin``, ``stage``, ``code``,
-        ``detail``) once the dispatching plugin's python hook returns — or raises.
+        ``detail``) once the dispatching plugin's hook returns — or raises. The bus
+        feeds a declarative hook's stdout ``notes`` through here too.
 
         ``code`` is a machine-groupable token matching ``[a-z0-9][a-z0-9._-]*``
         (else ``ValueError``); ``detail`` is free text, truncated to

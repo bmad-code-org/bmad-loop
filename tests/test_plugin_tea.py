@@ -38,8 +38,8 @@ from conftest import (
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.engine import Engine
 from bmad_loop.journal import Journal, load_state
-from bmad_loop.model import RunState, TicketBinding, TokenUsage
-from bmad_loop.plugins import PluginError, PluginRegistry, get_plugin, load_plugins
+from bmad_loop.model import RunState, TokenUsage
+from bmad_loop.plugins import PluginError, PluginRegistry, TicketView, get_plugin, load_plugins
 from bmad_loop.plugins.model import PluginManifest
 from bmad_loop.policy import GatesPolicy, NotifyPolicy, PluginsPolicy, Policy
 from bmad_loop.sweep import DecisionPrompter, SweepEngine
@@ -812,19 +812,7 @@ def test_disabled_gate_ignores_existing_report(project):
 def test_ticket_scope_uses_bound_container(project, ref, entry, folder, epic_id, scope):
     artifacts = install_current_tea(project)
     write_report(artifacts, f"trace/gate-decision-story-{scope}.json", '{"decision":"FAIL"}')
-    ticket = TicketBinding(
-        ref=ref,
-        id=entry,
-        epic_slug=folder,
-        epic_id=epic_id,
-        title="Ticket",
-        plan="",
-        risk="",
-        refined=False,
-        plan_checkpoint=False,
-        done_checkpoint=False,
-        hitl=False,
-    )
+    ticket = TicketView(ref=ref, id=entry, epic_slug=folder, epic_id=epic_id)
     ctx = pre_commit_ctx(project, ticket=ticket, initiative="initiative-shop")
     _tea_instance(trace_blocking=True).on_pre_commit(ctx)
 
@@ -843,20 +831,8 @@ def _tea_module():
     return mod
 
 
-def _binding(ref, entry, folder, epic_id=""):
-    return TicketBinding(
-        ref=ref,
-        id=entry,
-        epic_slug=folder,
-        epic_id=epic_id,
-        title="Ticket",
-        plan="",
-        risk="",
-        refined=False,
-        plan_checkpoint=False,
-        done_checkpoint=False,
-        hitl=False,
-    )
+def _ticket_view(ref, entry, folder, epic_id=""):
+    return TicketView(ref=ref, id=entry, epic_slug=folder, epic_id=epic_id)
 
 
 @pytest.mark.parametrize(
@@ -869,39 +845,45 @@ def _binding(ref, entry, folder, epic_id=""):
         ),
         pytest.param({"story_key": "1.2"}, "story-1-2", id="story-without-spec-dotted"),
         pytest.param(
-            {"ticket": _binding("1.2", "2", "epic-checkout", "1"), "initiative": "initiative-shop"},
+            {
+                "ticket": _ticket_view("1.2", "2", "epic-checkout", "1"),
+                "initiative": "initiative-shop",
+            },
             "story-shop--e1-s2",
             id="epic-numbered",
         ),
         pytest.param(
-            {"ticket": _binding("CC2", "CC2", "epic-loyalty"), "initiative": "initiative-shop"},
+            {"ticket": _ticket_view("CC2", "CC2", "epic-loyalty"), "initiative": "initiative-shop"},
             "story-shop--epic-loyalty-sCC2",
             id="epic-unnumbered",
         ),
         pytest.param(
             # the key comes from the entry's own folder, never the run's initiative
-            {"ticket": _binding("6a", "6a", "initiative-mall"), "initiative": "initiative-shop"},
+            {
+                "ticket": _ticket_view("6a", "6a", "initiative-mall"),
+                "initiative": "initiative-shop",
+            },
             "story-mall--s6a",
             id="initiative-entry-from-folder",
         ),
         pytest.param(
-            {"ticket": _binding("6a", "6a", "initiative-mall"), "initiative": None},
+            {"ticket": _ticket_view("6a", "6a", "initiative-mall"), "initiative": None},
             "story-mall--s6a",
             id="initiative-entry-without-run-initiative",
         ),
         pytest.param(
-            {"ticket": _binding("story-coupon.md", "", "backlog")},
+            {"ticket": _ticket_view("story-coupon.md", "", "backlog")},
             "story-backlog--story-coupon",
             id="backlog",
         ),
         pytest.param({"sweep_bundle": True, "story_key": "dw-thing"}, "system", id="sweep"),
         pytest.param(
-            {"ticket": _binding("1.2", "2", "epic-checkout", "1"), "initiative": None},
+            {"ticket": _ticket_view("1.2", "2", "epic-checkout", "1"), "initiative": None},
             None,
             id="epic-without-initiative",
         ),
         pytest.param(
-            {"ticket": _binding("9.1", "1", "archive"), "initiative": "initiative-shop"},
+            {"ticket": _ticket_view("9.1", "1", "archive"), "initiative": "initiative-shop"},
             None,
             id="unknown-slug",
         ),
@@ -909,7 +891,7 @@ def _binding(ref, entry, folder, epic_id=""):
         pytest.param({"story_key": "1\\2"}, None, id="separator-backslash"),
         pytest.param(
             {
-                "ticket": _binding("1.2", "a/b", "epic-checkout", "1"),
+                "ticket": _ticket_view("1.2", "a/b", "epic-checkout", "1"),
                 "initiative": "initiative-shop",
             },
             None,
@@ -1282,7 +1264,7 @@ def test_gate_outcome_never_blocks(project, files, fields, outcome):
         write_at(artifacts, name, content, mtime)
     extra = {}
     if fields.get("unkeyed"):  # a ticket in a folder TeA has no key for
-        extra = {"ticket": _binding("x", "1", "elsewhere")}
+        extra = {"ticket": _ticket_view("x", "1", "elsewhere")}
     ctx = stamped_ctx(project, **extra)
     _tea_instance(trace_blocking=True).on_pre_commit(ctx)
 
@@ -1339,7 +1321,7 @@ def test_each_blocking_gate_outcome_is_noted(project, files, fields, outcome, ve
         write_at(artifacts, name, content, mtime)
     extra = {}
     if fields.get("unkeyed"):  # a ticket in a folder TeA has no key for
-        extra = {"ticket": _binding("x", "1", "elsewhere")}
+        extra = {"ticket": _ticket_view("x", "1", "elsewhere")}
     ctx = stamped_ctx(project, **extra)
     _tea_instance(trace_blocking=True).on_pre_commit(ctx)
 

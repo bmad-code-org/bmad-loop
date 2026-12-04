@@ -126,6 +126,8 @@ VALIDATE_CHECKS: frozenset[str] = frozenset(
         "plugins.manifests",
         # project plugins with an executable surface need an operator content grant (#496/#497)
         "plugins.trust",
+        # enabled bundled [python] plugins' validate_project, as a run checks at start (DW-650)
+        "plugins.validate",
         "skills.base",
         "skills.base-missing",
         "skills.base-incomplete",
