@@ -10866,11 +10866,46 @@ def cmd_stop(args: argparse.Namespace) -> int:
     except (runs.StopRunError, ProcessHostError) as e:
         print(str(e), file=sys.stderr)
         return 1
+    _stop_live_workers(project, run_dir)
     if not stopped:
         print(f"run {args.run_id} already finished", file=sys.stderr)
         return 1
     print(f"run {args.run_id} stopped")
     return 0
+
+
+def _stop_live_workers(project: Path, run_dir: Path) -> None:
+    """After a hard stop of a parallel coordinator, stop each of its worker runs
+    whose engine is not dead, so a coordinator that died first cannot orphan
+    live workers (a live coordinator stops them itself on its way down; a second
+    stop of a finished worker answers ``already-finished``). One line per
+    worker. ``unknown`` liveness counts as live: a hard stop of a worker that
+    may still run is the safe answer. The parent's state is not written here
+    (its engine stays the single writer of it): its resume reads each stopped
+    worker dead and re-dispatches it. ``--graceful`` never comes here: the
+    coordinator drains instead."""
+    from .coordinator_io import ProcessWorkerSpawner, stop_worker_runs
+
+    try:
+        state = load_state(run_dir)
+    except Exception as e:  # noqa: BLE001 — observation degrades, visibly
+        print(f"warning: cannot read run state to stop its worker runs: {e}", file=sys.stderr)
+        return
+    if not state.workers:
+        return
+    keys = [
+        key
+        for key, record in state.workers.items()
+        if record.get("state") not in ("built", "deferred", "integrated")
+        and runs.engine_liveness(runs.run_dir_for(project, str(record.get("run_id", "")))) != "dead"
+    ]
+    for key, run_id, outcome, error in stop_worker_runs(
+        project, state, spawner=ProcessWorkerSpawner(), keys=keys
+    ):
+        if error is not None:
+            print(f"worker run {run_id} ({key}): could not be stopped: {error}", file=sys.stderr)
+        else:
+            print(f"worker run {run_id} ({key}): {outcome}")
 
 
 def _cmd_cancel_graceful(run_dir: Path, run_id: str) -> int:
@@ -11416,6 +11451,14 @@ def _held_closes_reason(e: runs.HeldSweepClosesError) -> str:
     )
 
 
+def _worker_coordinator(run_dir: Path) -> str:
+    """The coordinator run id a worker run names, for an operator message."""
+    try:
+        return load_state(run_dir).worker_of or "?"
+    except Exception:  # noqa: BLE001 — display only
+        return "?"
+
+
 def cmd_clean(args: argparse.Namespace) -> int:
     """Reclaim disk from concluded runs: tear down worktrees leaked by a
     mid-flight stop, trim heavy scaffolding from runs kept for history, and
@@ -11450,6 +11493,17 @@ def cmd_clean(args: argparse.Namespace) -> int:
     for run_dir in run_dirs:
         if run_dir.name in keep:
             protected.append(run_dir.name)
+        elif runs.worker_held(run_dir):
+            # A parallel worker run whose coordinator is unfinished: its BUILT
+            # worktree is what the coordinator integrates from. Reported, like a
+            # held sweep run, rather than silently kept.
+            protected.append(run_dir.name)
+            if not args.json:
+                print(
+                    f"run {run_dir.name}: held by coordinator run "
+                    f"{_worker_coordinator(run_dir)} — left untouched",
+                    file=sys.stderr,
+                )
         elif runs.reclaimable(run_dir):
             reclaimable.append(run_dir)
         else:

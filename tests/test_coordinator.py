@@ -8,14 +8,20 @@ from dataclasses import replace
 
 import pytest
 
+from bmad_loop import model
 from bmad_loop.coordinator import (
+    DRAIN_REASONS,
     WORKER_STATES,
+    Drain,
     WorkerRecord,
+    drain_pause,
     free_slot,
+    merge_drain,
     pending_integration_keys,
     settle_after_lane,
     worker_state_from_observation,
 )
+from bmad_loop.escalation import USAGE_LIMIT_REASON_PREFIX
 
 
 def _rec(key: str, *, slot: int = 1, seq: int | None = 1, state="running") -> WorkerRecord:
@@ -191,3 +197,110 @@ def test_a_sparse_dict_reads_back_with_defaults():
         state="dead",
         detail="",
     )
+
+
+# ----------------------------------------------------------------- Drain
+
+
+@pytest.mark.parametrize(
+    ("current", "incoming", "expected"),
+    [
+        pytest.param(None, Drain("stop", ""), Drain("stop", ""), id="none-takes-incoming"),
+        pytest.param(
+            Drain("stop", ""), Drain("pause", "A"), Drain("pause", "A"), id="pause-beats-stop"
+        ),
+        pytest.param(
+            Drain("pause", "A"), Drain("stop", ""), Drain("pause", "A"), id="stop-never-downgrades"
+        ),
+        pytest.param(
+            Drain("pause", "A"),
+            Drain("usage-limit", "B"),
+            Drain("pause", "A"),
+            id="tie-keeps-first-pause",
+        ),
+        pytest.param(
+            Drain("usage-limit", "A"),
+            Drain("usage-limit", "B"),
+            Drain("usage-limit", "A"),
+            id="usage-limit-latch",
+        ),
+        pytest.param(
+            Drain("stop", ""), Drain("stop", "other"), Drain("stop", ""), id="stop-tie-keeps-first"
+        ),
+        pytest.param(
+            Drain("policy-drift", "", pause_reason="drift"),
+            Drain("pause", "A"),
+            Drain("policy-drift", "", pause_reason="drift"),
+            id="drift-tie-keeps-first",
+        ),
+        pytest.param(
+            Drain("stop", ""),
+            Drain("policy-drift", "", pause_reason="drift"),
+            Drain("policy-drift", "", pause_reason="drift"),
+            id="drift-beats-stop",
+        ),
+    ],
+)
+def test_merge_drain_priority_and_tie_keeps_first(current, incoming, expected):
+    assert merge_drain(current, incoming) == expected
+
+
+def test_drain_round_trips_and_unknown_reason_reads_pause():
+    drain = Drain(
+        "usage-limit",
+        "1.2",
+        stage="dev",
+        pause_reason="why",
+        reset_at="2026-12-04T10:00:00Z",
+        limit_class="weekly",
+    )
+    assert Drain.from_dict(drain.to_dict()) == drain
+    assert DRAIN_REASONS == {"pause", "usage-limit", "stop", "policy-drift"}
+    assert Drain.from_dict({"reason": "bogus"}).reason == "pause"
+    assert Drain.from_dict({}) == Drain("pause", "")
+
+
+def _w(key: str, seq: int, state, detail: str = "") -> WorkerRecord:
+    return WorkerRecord(key, f"2026010{seq}-000000-aaaa", seq, 0, seq, "base", state, detail)
+
+
+def test_drain_pause_names_every_blocking_worker_and_its_remedy():
+    # inserted out of dispatch order: the reason must still follow dispatch_seq
+    workers = {
+        "C": _w("C", 3, "dead"),
+        "B": _w("B", 2, "built"),
+        "A": _w("A", 1, "paused", "escalated: x"),
+    }
+    a_run, c_run = workers["A"].run_id, workers["C"].run_id
+    reason, stage, key = drain_pause(Drain("pause", "A"), workers, parent_run_id="P")
+    assert stage == model.PAUSE_WORKER_DRAIN == "worker-drain"
+    assert key == "A"
+    assert "escalated: x" in reason
+    assert f"bmad-loop resolve {a_run}" in reason
+    assert f"{c_run} for C died" in reason
+    assert "bmad-loop resume P re-dispatches it" in reason
+    assert "built and waiting behind them: B" in reason
+    assert reason.index(a_run) < reason.index(c_run)
+    assert reason.endswith("bmad-loop resume P")
+    assert not reason.startswith(USAGE_LIMIT_REASON_PREFIX)
+
+
+def test_drain_pause_usage_limit_reason_starts_with_the_prefix():
+    workers = {"A": _w("A", 1, "paused", "usage limit hit")}
+    reason, stage, key = drain_pause(Drain("usage-limit", "A"), workers, parent_run_id="P")
+    assert reason.startswith(USAGE_LIMIT_REASON_PREFIX)
+    assert (stage, key) == (model.PAUSE_WORKER_DRAIN, "A")
+
+
+def test_drain_pause_reraises_a_lane_pause_verbatim():
+    workers = {"B": _w("B", 1, "dead")}
+    drain = Drain("pause", "A", stage="escalation", pause_reason="boom")
+    assert drain_pause(drain, workers, parent_run_id="P") == ("boom", "escalation", "A")
+
+
+def test_drain_pause_policy_drift_leads_with_its_cause():
+    drain = Drain("policy-drift", "", pause_reason="policy changed")
+    reason, stage, key = drain_pause(drain, {}, parent_run_id="P")
+    assert reason.startswith("policy changed; ")
+    assert "restore them, then bmad-loop resume P" in reason
+    assert (stage, key) == (model.PAUSE_WORKER_DRAIN, "")

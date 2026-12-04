@@ -4842,6 +4842,67 @@ def test_stop_already_finished(tmp_path, monkeypatch, capsys):
     assert "already finished" in capsys.readouterr().err
 
 
+def test_cmd_stop_fans_out_to_live_workers_of_a_dead_parent(tmp_path, monkeypatch, capsys):
+    """A hard stop of a parallel coordinator that already died stops each worker
+    run whose engine is not dead — a dead coordinator cannot stop them itself —
+    and skips a settled (integrated) record and a worker already dead. One stdout
+    line per worker stopped.
+
+    Ablation (performed): comment out the `_stop_live_workers(project, run_dir)`
+    call in `cmd_stop` -> only the parent was stopped, no worker line printed, and
+    this FAILED."""
+    from bmad_loop import runs
+
+    parent = "20260101-000000-aaaa"
+    w1, w2, w3 = "20260101-000001-bbbb", "20260101-000002-cccc", "20260101-000003-dddd"
+    assert all(runs.is_valid_run_id(r) for r in (parent, w1, w2, w3))
+
+    def _rec(run_id, slot, state):
+        return {
+            "run_id": run_id,
+            "slot": slot,
+            "pid": 0,
+            "dispatch_seq": slot,
+            "dispatch_base": "",
+            "state": state,
+            "detail": "",
+        }
+
+    _make_run_with_state(
+        tmp_path,
+        parent,
+        source="tickets",
+        workers={
+            "1.1": _rec(w1, 1, "running"),
+            "1.2": _rec(w2, 2, "integrated"),
+            "1.3": _rec(w3, 3, "running"),
+        },
+    )
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
+    )
+
+    rc = cli.cmd_stop(
+        argparse.Namespace(
+            project=str(tmp_path), run_id=parent, graceful=False, cancel_graceful=False
+        )
+    )
+
+    assert rc == 0
+    assert stopped == [parent, w1]
+    out = capsys.readouterr().out
+    worker_lines = [line for line in out.splitlines() if line.startswith("worker run ")]
+    assert worker_lines == [f"worker run {w1} (1.1): stopped"]
+    assert f"run {parent} stopped" in out
+
+
 # --- graceful stop: `stop --graceful` / `--cancel-graceful` + the status field ---
 
 

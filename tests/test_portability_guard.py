@@ -702,6 +702,12 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # token (`built` / `deferred` / `paused` / `dead` / ...). `commit_sha` is
     # kind-aliased; `run_id` and `phase` ride the by-name benign row.
     "worker-finished": frozenset({"outcome"}),
+    # tickets_engine.py `_fan_out_hard_stop`: the spawner's closed stop token
+    # (`stopped` / `already-finished` / `error`); `run_id` rides the by-name row.
+    "worker-stop": frozenset({"outcome"}),
+    # tickets_engine.py `_readopt_workers`: the worker's tri-state liveness token
+    # (`alive` / `unknown`) as the resumed coordinator read it.
+    "worker-readopted": frozenset({"liveness"}),
 }
 
 # Every OTHER field name journalled today: a declared inventory, not a per-name
@@ -1870,6 +1876,20 @@ JOURNAL_KINDS = frozenset(
         # coordinator_io.py `_journal_handoff`: a worker's unit handed to its
         # coordinator — `from_worktree`/`worktree` routed by name, `parent_run` benign.
         "worker-handoff",
+        # tickets_engine.py, the coordinator's drain/stop/resume: a drain started
+        # or cleared (`reason` dropped by name, `story_key` routed — the trigger
+        # unit), a graceful stop noted under a pause drain, a worker run stopped
+        # by the hard-stop fan-out (`outcome` kind-benign) or failing to stop
+        # (`error` routed by name; engine.py's guard too), and a resumed
+        # coordinator's worker re-adopted (`liveness` a closed token) or
+        # re-dispatched (`mode` fresh | resume).
+        "drain-started",
+        "drain-cleared",
+        "drain-stop-noted",
+        "worker-stop",
+        "worker-stop-error",
+        "worker-readopted",
+        "worker-redispatched",
         "resume-ledger-carry",
         "resume-review",
         "resume-unit-merge",

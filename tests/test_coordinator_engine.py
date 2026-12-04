@@ -1,7 +1,12 @@
 """The parallel fan-out coordinator (`TicketsEngine._coordinate`) driven end to
 end through `engine.run()`: admission caps, overlap, the prerequisite and epic
 holds, dispatch-ordered integration, the worker-drain pause and the
-config-drift hold.
+config-drift hold; and the drain/stop/resume semantics — a paused worker drains
+its running siblings before the run pauses once, a usage limit pauses the run
+once (the latch), a lane-raised pause waits for running workers, a graceful
+stop drains and integrates, a hard stop reaches every worker, and a resumed
+coordinator re-adopts live workers and re-dispatches dead ones without landing
+an adopted unit ahead of its unfinished head.
 
 Every test builds a `TicketsEngine` on the `project_v7` sandbox over an injected
 `FakeTicketTree`, with a `FakeWorkerSpawner` standing in for the worker-run
@@ -33,10 +38,19 @@ from bmad_loop.coordinator import (
     HOLD_PREREQUISITE_PENDING,
 )
 from bmad_loop.coordinator_io import WorkerHandle, WorkerSpawnRequest
+from bmad_loop.engine import RunPaused
+from bmad_loop.escalation import USAGE_LIMIT_REASON_PREFIX
 from bmad_loop.journal import Journal, load_state, save_state
-from bmad_loop.model import PAUSE_WORKER_DRAIN, Phase, RunState, StoryTask
+from bmad_loop.model import (
+    PAUSE_ESCALATION,
+    PAUSE_WORKER_DRAIN,
+    Phase,
+    RunState,
+    StoryTask,
+)
 from bmad_loop.platform_util import root_identity_record, safe_segment
 from bmad_loop.policy import Policy, ScmPolicy
+from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.tickets_engine import TicketsEngine
 from bmad_loop.workspace import unit_branch_name, unit_worktrees_dir
 
@@ -59,11 +73,16 @@ class FakeWorkerSpawner:
       binding); and ``worker-outcome.json`` through `workerrun`. Returns the
       unit commit sha (also in ``commits[key]``).
     * ``die(key)`` makes the worker exit with no outcome file.
+    * ``pause(key, reason, *, usage=None)`` leaves a worker run paused on an
+      escalation (its task ESCALATED, ``paused_*`` set, ``usage=(reset_at,
+      limit_class)`` the usage-limit facts) with its outcome written.
 
-    ``liveness`` reads ``"alive"`` for a spawned worker until it is completed or
-    killed, ``"dead"`` after. ``resume`` and ``stop`` record their calls
-    (``resumes``, ``stops``). ``events`` is the ordered log of
-    ``("spawn" | "complete" | "die", key)``."""
+    ``liveness`` reads ``"alive"`` for a spawned worker until it is completed,
+    paused, killed or stopped, ``"dead"`` after; ``forced[run_id]`` overrides
+    it until the worker is played out. ``resume`` and ``stop`` record their
+    calls (``resumes``, ``stops``); ``resume`` revives the run (its latest
+    request stays the one ``complete`` plays out), ``stop`` ends it. ``events``
+    is the ordered log of ``("spawn" | "complete" | "die" | "pause", key)``."""
 
     def __init__(self, on_spawn: Callable[[WorkerSpawnRequest], None] | None = None) -> None:
         self.on_spawn = on_spawn
@@ -73,6 +92,7 @@ class FakeWorkerSpawner:
         self.resumes: list[tuple[Path, str, Path, int, int]] = []
         self.stops: list[Path] = []
         self._dead: set[str] = set()  # worker run ids that exited
+        self.forced: dict[str, str] = {}  # run id -> liveness override
         self._next_pid = 40000
 
     # -- the WorkerSpawner protocol
@@ -90,15 +110,19 @@ class FakeWorkerSpawner:
     ) -> WorkerHandle:
         self.resumes.append((project, run_id, log_path, slot, slots))
         self._dead.discard(run_id)
+        self.forced.pop(run_id, None)
         self._next_pid += 1
         return WorkerHandle(run_id, pid=self._next_pid, proc=None)
 
     def liveness(self, run_dir: Path, handle: WorkerHandle | None) -> str:
         del handle
+        if run_dir.name in self.forced:
+            return self.forced[run_dir.name]
         return "dead" if run_dir.name in self._dead else "alive"
 
     def stop(self, run_dir: Path) -> str:
         self.stops.append(run_dir)
+        self._dead.add(run_dir.name)
         return "stopped"
 
     # -- the test's side: play a worker run out
@@ -162,6 +186,7 @@ class FakeWorkerSpawner:
         save_state(worker_dir, state)
         workerrun.write_worker_outcome(worker_dir, workerrun.build_worker_outcome(state))
         self._dead.add(req.run_id)
+        self.forced.pop(req.run_id, None)
         self.commits[key] = sha
         self.events.append(("complete", key))
         return sha
@@ -170,7 +195,52 @@ class FakeWorkerSpawner:
         req = self.request(key)
         runs.run_dir_for(req.project, req.run_id).mkdir(parents=True, exist_ok=True)
         self._dead.add(req.run_id)
+        self.forced.pop(req.run_id, None)
         self.events.append(("die", key))
+
+    def pause(self, key: str, reason: str, *, usage: tuple[str, str] | None = None) -> None:
+        req = self.request(key)
+        project = req.project
+        parent = load_state(runs.run_dir_for(project, req.parent_run_id))
+        worker_dir = runs.run_dir_for(project, req.run_id)
+        worker_dir.mkdir(parents=True, exist_ok=True)
+        task = StoryTask(
+            story_key=key,
+            epic=0,
+            phase=Phase.ESCALATED,
+            attempt=1,
+            baseline_commit=req.base,
+            dispatch_base=req.base,
+            ticket=parent.tasks[key].ticket,
+        )
+        state = RunState(
+            run_id=req.run_id,
+            project=str(project),
+            started_at="now",
+            initiative=parent.initiative,
+            initiative_folder=parent.initiative_folder,
+            source="tickets",
+            story_filter=key,
+            max_stories=1,
+            target_branch=parent.target_branch,
+            worker_of=req.parent_run_id,
+            worker_slot=req.slot,
+            worker_slots=req.slots,
+            worker_base=req.base,
+            tasks={key: task},
+        )
+        state.record_pause(
+            reason,
+            PAUSE_ESCALATION,
+            key,
+            reset_at=usage[0] if usage else None,
+            limit_class=usage[1] if usage else None,
+        )
+        save_state(worker_dir, state)
+        workerrun.write_worker_outcome(worker_dir, workerrun.build_worker_outcome(state))
+        self._dead.add(req.run_id)
+        self.forced.pop(req.run_id, None)
+        self.events.append(("pause", key))
 
 
 class TickClock:
@@ -216,6 +286,13 @@ def _no_real_spawner(monkeypatch):
     monkeypatch.setattr("bmad_loop.coordinator_io.ProcessWorkerSpawner.spawn", refuse)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_pid_probe(monkeypatch):
+    """The fake spawner's pids are made up: a resumed coordinator must never probe
+    the real process table for them."""
+    monkeypatch.setattr("bmad_loop.tickets_engine._recorded_pid_alive", lambda pid: False)
+
+
 def _scm(max_parallel: int) -> ScmPolicy:
     return ScmPolicy(
         isolation="worktree",
@@ -244,22 +321,25 @@ def make_coordinator(
     digest: Digest | None = None,
     max_parallel: int = 2,
     script: list | None = None,
+    state: RunState | None = None,
 ) -> tuple[TicketsEngine, MockAdapter, Digest]:
     """A tickets engine over ``layout`` reading ``tree`` (the mount's own tree
     for a unit worktree, as `make_engine`'s worktree tests route it), pinned to
     the main checkout's branch, with the fake spawner, the tick clock and a
-    digest probe that matches the run's trusted digest until the test flips it."""
+    digest probe that matches the run's trusted digest until the test flips it.
+    ``state`` resumes a persisted coordinator instead of starting a new run."""
     main = layout.project
     paths = load_paths(main, want_tickets=True)
     run_dir = main / ".bmad-loop" / "runs" / "test-run"
-    state = RunState(
-        run_id="test-run",
-        project=str(main),
-        started_at="now",
-        initiative=layout.initiative,
-        initiative_folder=str(layout.initiative_folder),
-        target_branch=verify.current_branch(main),
-    )
+    if state is None:
+        state = RunState(
+            run_id="test-run",
+            project=str(main),
+            started_at="now",
+            initiative=layout.initiative,
+            initiative_folder=str(layout.initiative_folder),
+            target_branch=verify.current_branch(main),
+        )
     holder = digest or Digest(state.trusted_config_digest)
     adapter = MockAdapter(list(script or []))
     engine = TicketsEngine(
@@ -614,3 +694,333 @@ def test_coordinator_holds_admission_on_policy_drift(project_v7):
     assert state.tasks["1.1"].phase == Phase.DONE
     assert _on_target(project_v7, engine, spawner.commits["1.1"])
     assert "1.2" not in state.tasks
+
+
+# ------------------------------------------------------- drain / stop / resume
+
+
+def _lodge(engine: TicketsEngine, mode: str) -> None:
+    """Drop a stop request the way `bmad-loop stop [--graceful]` would."""
+    (engine.run_dir / STOP_REQUEST_FILE).write_text(
+        f'{{"requested_at": "2026-12-04T00:00:00", "mode": "{mode}"}}', encoding="utf-8"
+    )
+
+
+def _resumed(engine: TicketsEngine) -> RunState:
+    """The engine's persisted state as `bmad-loop resume` hands it to a new
+    engine: pause and stop cleared."""
+    state = load_state(engine.run_dir)
+    state.paused_reason = state.paused_stage = state.paused_story_key = None
+    state.paused_reset_at = state.paused_limit_class = None
+    state.stopped = False
+    return state
+
+
+def test_drain_lets_siblings_finish_then_pauses_on_the_paused_worker(project_v7):
+    """`1.1` and `1.2` run; `1.1`'s worker pauses on an escalation. Nothing more
+    is admitted (`1.3` never spawns, though a slot is free), `1.2` runs to its
+    built boundary and is adopted and persisted, and stays BUILT behind the
+    paused head; only then does the run pause, once, at `worker-drain` naming
+    `1.1`'s worker run and its `resolve` remedy.
+    Ablation (performed): settle the drain as soon as it stands (drop the
+    `not running` wait in `_coordinate`) — the run pauses before `1.2` is
+    adopted and this FAILS."""
+    tree = _tree(
+        project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3"))
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.pause("1.1", "CRITICAL: the spec contradicts itself")
+        if n == 6:
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert summary.paused
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
+    a_run = spawner.request("1.1").run_id
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_WORKER_DRAIN
+    assert state.paused_story_key == "1.1"
+    assert a_run in (state.paused_reason or "")
+    assert f"bmad-loop resolve {a_run}" in (state.paused_reason or "")
+    assert state.workers["1.1"]["state"] == "paused"
+    assert state.workers["1.2"]["state"] == "built"
+    assert state.tasks["1.2"].phase == Phase.BUILT
+    assert state.integration_queue == ["1.1", "1.2"]
+    assert not _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert len(_kinds(engine, "run-paused")) == 1
+    [started] = _kinds(engine, "drain-started")
+    assert (started["reason"], started["story_key"]) == ("pause", "1.1")
+
+
+def test_usage_limited_workers_pause_the_run_once(project_v7):
+    """Both workers pause on usage limits: the first starts a `usage-limit`
+    drain, the second merges into it (the latch), and the run pauses exactly
+    once with the first worker's reset facts and a usage-limit reason."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.pause(
+                "1.1",
+                f"{USAGE_LIMIT_REASON_PREFIX}dev session parked (5-hour limit)",
+                usage=("2026-12-04T05:00:00+00:00", "five-hour"),
+            )
+        if n == 5:
+            spawner.pause(
+                "1.2",
+                f"{USAGE_LIMIT_REASON_PREFIX}dev session parked (weekly limit)",
+                usage=("2026-12-10T00:00:00+00:00", "weekly"),
+            )
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert summary.paused
+    assert len(_kinds(engine, "run-paused")) == 1
+    [started] = _kinds(engine, "drain-started")
+    assert (started["reason"], started["story_key"]) == ("usage-limit", "1.1")
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_WORKER_DRAIN
+    assert (state.paused_reason or "").startswith(USAGE_LIMIT_REASON_PREFIX)
+    assert state.paused_reset_at == "2026-12-04T05:00:00+00:00"
+    assert state.paused_limit_class == "five-hour"
+    assert {state.workers[k]["state"] for k in ("1.1", "1.2")} == {"paused"}
+
+
+def test_lane_pause_waits_for_running_workers(project_v7):
+    """`1.1` is built while `1.2` still runs, and the lane's step for `1.1`
+    pauses (an integration escalation). The pause becomes a drain: the run
+    waits for `1.2` to be adopted, then re-raises the lane's pause verbatim —
+    stage `escalation`, key `1.1`."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1")
+        if n == 6:
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    real_step = engine._integration_lane_step
+    raised: list[str] = []
+
+    def step(built=None):
+        queue = engine.state.integration_queue
+        head = engine.state.tasks.get(queue[0]) if queue else None
+        if not raised and head is not None and head.story_key == "1.1":
+            if head.phase is Phase.BUILT:
+                raised.append("1.1")
+                raise RunPaused("boom", PAUSE_ESCALATION, "1.1")
+        return real_step(built)
+
+    engine._integration_lane_step = step  # type: ignore[method-assign]
+
+    summary = engine.run()
+
+    assert summary.paused and raised == ["1.1"]
+    state = load_state(engine.run_dir)
+    assert (state.paused_reason, state.paused_stage, state.paused_story_key) == (
+        "boom",
+        PAUSE_ESCALATION,
+        "1.1",
+    )
+    assert state.workers["1.2"]["state"] == "built"
+    assert state.tasks["1.2"].phase == Phase.BUILT
+    [started] = _kinds(engine, "drain-started")
+    assert (started["reason"], started["story_key"]) == ("pause", "1.1")
+    assert len(_kinds(engine, "run-paused")) == 1
+
+
+def test_graceful_stop_drains_and_integrates_running_workers(project_v7):
+    """A graceful stop while two workers run stops no worker: both finish, are
+    adopted and integrated, nothing more is admitted, and the run ends
+    `stopped`."""
+    tree = _tree(
+        project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3"))
+    )
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            _lodge(holder["engine"], "graceful")
+        if n == 5:
+            for key in spawner.running():
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    holder["engine"] = engine
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert spawner.stops == []
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
+    state = load_state(engine.run_dir)
+    assert state.stopped and not state.finished
+    assert state.tasks["1.1"].phase == state.tasks["1.2"].phase == Phase.DONE
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+    assert _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert [e["reason"] for e in _kinds(engine, "drain-started")] == ["stop"]
+
+
+def test_hard_stop_reaches_every_worker(project_v7):
+    """A hard stop with two workers running stops both worker runs through the
+    spawner (`worker-stop` twice, records `stopped`) before the run stops."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            _lodge(holder["engine"], "hard")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    holder["engine"] = engine
+
+    engine.run()
+
+    runs_of = {r.unit: runs.run_dir_for(project_v7.project, r.run_id) for r in spawner.requests}
+    assert sorted(spawner.stops) == sorted(runs_of.values())
+    stops = _kinds(engine, "worker-stop")
+    assert sorted((e["story_key"], e["outcome"]) for e in stops) == [
+        ("1.1", "stopped"),
+        ("1.2", "stopped"),
+    ]
+    state = load_state(engine.run_dir)
+    assert state.stopped
+    assert {state.workers[k]["state"] for k in ("1.1", "1.2")} == {"stopped"}
+
+
+def test_resume_readopts_live_workers_and_redispatches_dead_ones(project_v7):
+    """A coordinator hard-stopped with three workers is resumed by a fresh engine
+    over its persisted state (a stale drain on disk). `1.1`'s worker still runs:
+    re-adopted, never re-spawned. `1.2`'s is a composed, stopped run: resumed in
+    place (`worker-redispatched`, `resume`). `1.3`'s was never composed: spawned
+    fresh under a new run id in its old slot, dispatch order and base. The stale
+    drain is cleared and every unit lands."""
+    tree = _tree(
+        project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3"))
+    )
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def first_tick(n: int) -> None:
+        if n == 2:
+            _lodge(holder["engine"], "hard")
+
+    first, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(first_tick), max_parallel=3
+    )
+    holder["engine"] = first
+    first.run()
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.3"]
+    before = load_state(first.run_dir)
+    assert {r["state"] for r in before.workers.values()} == {"stopped"}
+
+    old = {r.unit: r for r in spawner.requests}
+    # 1.1's worker is still alive; 1.2's run was composed and stopped; 1.3's
+    # never got as far as writing a state.json.
+    spawner.forced[old["1.1"].run_id] = "alive"
+    w2 = runs.run_dir_for(project_v7.project, old["1.2"].run_id)
+    w2.mkdir(parents=True, exist_ok=True)
+    save_state(
+        w2,
+        RunState(
+            run_id=old["1.2"].run_id,
+            project=str(project_v7.project),
+            started_at="now",
+            source="tickets",
+            worker_of=before.run_id,
+            worker_slot=old["1.2"].slot,
+            worker_slots=3,
+            worker_base=old["1.2"].base,
+            stopped=True,
+            tasks={"1.2": StoryTask(story_key="1.2", epic=0)},
+        ),
+    )
+    assert not runs.is_run(runs.run_dir_for(project_v7.project, old["1.3"].run_id))
+    state = _resumed(first)
+    state.draining = {"reason": "pause", "trigger_unit": "1.2"}
+    old_seq3 = before.workers["1.3"]["dispatch_seq"]
+
+    def resumed_tick(n: int) -> None:
+        if n == 2:  # the live (re-adopted) worker finishes on its own
+            spawner.complete("1.1")
+        for key in ("1.2", "1.3"):
+            if key in spawner.running() and key not in spawner.commits:
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(resumed_tick),
+        max_parallel=3,
+        state=state,
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    readopted = [(e["story_key"], e["liveness"]) for e in _kinds(engine, "worker-readopted")]
+    assert readopted == [("1.1", "alive")]
+    assert [r.unit for r in spawner.requests].count("1.1") == 1
+    redispatched = [(e["story_key"], e["mode"]) for e in _kinds(engine, "worker-redispatched")]
+    assert redispatched == [("1.2", "resume"), ("1.3", "fresh")]
+    assert [(r[1], r[3]) for r in spawner.resumes] == [(old["1.2"].run_id, old["1.2"].slot)]
+    fresh = spawner.request("1.3")
+    assert fresh.run_id != old["1.3"].run_id
+    assert (fresh.slot, fresh.base) == (old["1.3"].slot, old["1.3"].base)
+    assert [e["reason"] for e in _kinds(engine, "drain-cleared")] == ["pause"]
+    final = load_state(engine.run_dir)
+    assert final.draining is None and final.finished
+    assert final.workers["1.3"]["run_id"] == fresh.run_id
+    assert final.workers["1.3"]["dispatch_seq"] == old_seq3
+    assert {final.tasks[k].phase for k in ("1.1", "1.2", "1.3")} == {Phase.DONE}
+
+
+def test_resume_integrates_an_adopted_unit_only_behind_its_head(project_v7):
+    """A coordinator paused with `1.1`'s worker escalated at the lane head and
+    `1.2` adopted BUILT behind it. Resumed while `1.1` is still escalated, the
+    run pauses again on it — and `1.2` must not land ahead of it: the resume's
+    replay pass leaves a queued unit to the lane.
+    Ablation (performed): make `TicketsEngine._replay_defers_to_lane` return
+    False — the replay pass integrates `1.2` ahead of `1.1` and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.pause("1.1", "CRITICAL: the spec contradicts itself")
+        if n == 4:
+            spawner.complete("1.2")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    assert first.run().paused
+    paused = load_state(first.run_dir)
+    assert paused.tasks["1.2"].phase == Phase.BUILT
+    assert paused.integration_queue == ["1.1", "1.2"]
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(first)
+    )
+
+    summary = engine.run()
+
+    assert summary.paused
+    assert not _on_target(project_v7, engine, spawner.commits["1.2"])
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_WORKER_DRAIN and state.paused_story_key == "1.1"
+    assert state.tasks["1.2"].phase == Phase.BUILT
+    assert spawner.resumes == []
+    assert _kinds(engine, "resume-integrate") == []
