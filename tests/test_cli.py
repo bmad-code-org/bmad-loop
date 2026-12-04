@@ -768,6 +768,39 @@ def test_run_warns_when_epic_passed_with_spec(project, capsys):
     assert "--epic is ignored in stories mode" in err
 
 
+PARALLEL_TICKETS_TABLES = """
+[scm]
+isolation = "worktree"
+max_parallel = 2
+
+[stories]
+source = "tickets"
+"""
+
+
+def test_run_spec_refuses_max_parallel_above_one(project, capsys):
+    """`run --spec` switches the run to stories mode past the policy's tickets
+    source, so a policy asking for parallel tickets refuses it with a usage error,
+    ahead of the dry-run branch and before any run dir exists. Ablation
+    (performed): delete the check and the dry run previews with rc 0 — this
+    FAILS."""
+    install_bmad_config(project)
+    _setup_stories_fixture(project, [_stories_entry("1"), _stories_entry("2")])
+    _write_policy(project.project, DUAL_CLIENT_POLICY + PARALLEL_TICKETS_TABLES)
+    rc = cli.main(
+        ["run", "--project", str(project.project), "--spec", STORIES_SPEC_FOLDER, "--dry-run"]
+    )
+    assert rc == cli.ExitCode.USAGE
+    err = capsys.readouterr().err
+    assert (
+        "error: run --spec runs stories mode, which builds one story at a time; "
+        '[scm] max_parallel = 2 needs [stories] source = "tickets" '
+        "(set max_parallel = 1 to use --spec)"
+    ) in err
+    runs_dir = project.project / runs.RUNS_DIR
+    assert not runs_dir.exists() or not any(runs_dir.iterdir())
+
+
 def test_dry_run_stories_bad_folder_errors(project, capsys):
     pol = policy_mod.loads("")
     args = argparse.Namespace(spec=STORIES_SPEC_FOLDER, epic=None, story=None, max_stories=None)
@@ -10707,6 +10740,79 @@ def _paused_run_for_resume(project, monkeypatch, *, snapshot=LAUNCH_SNAPSHOT, **
     return run_dir
 
 
+def test_resume_refuses_a_non_tickets_run_under_max_parallel(project, monkeypatch, capsys):
+    """A sprint run resumed under a policy now asking for parallel tickets would
+    build one story at a time in silence, so resume refuses it with exit 1 before
+    anything re-arms: the pause stays as it was. Ablation (performed): drop the
+    `_reject_parallel_source` call in `_prepare_resume_locked` and the resume
+    proceeds — this FAILS."""
+    from bmad_loop.journal import load_state
+
+    run_dir = _paused_run_for_resume(project, monkeypatch)
+    assert "[scm]" not in RESUME_POLICY and "[stories]" not in RESUME_POLICY
+    _write_policy(project.project, RESUME_POLICY + PARALLEL_TICKETS_TABLES)
+    capsys.readouterr()
+
+    rc = cli._resume_paused_run(project.project, run_dir)
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert (
+        "run 20990101-000000-beef: [scm] max_parallel = 2 runs tickets only, and this "
+        "run's work source is 'sprint-status'; set max_parallel = 1 to resume it"
+    ) in err
+    assert load_state(run_dir).paused_reason == "escalation"
+
+
+def test_resume_does_not_refuse_a_sweep_run_under_max_parallel(project, monkeypatch, capsys):
+    """A sweep persists no source (it reads as the "sprint-status" default) and runs
+    one bundle at a time whatever max_parallel says, so the parallel refusal never
+    fires for it. Ablation (performed): drop the `run_type` condition and the
+    refusal text appears — this FAILS."""
+    run_dir = _paused_run_for_resume(project, monkeypatch, run_type="sweep")
+    _write_policy(project.project, RESUME_POLICY + PARALLEL_TICKETS_TABLES)
+    monkeypatch.setattr(cli, "SweepEngine", _StubEngine)
+    capsys.readouterr()
+
+    cli._resume_paused_run(project.project, run_dir)
+
+    assert "max_parallel" not in capsys.readouterr().err
+
+
+def test_resolve_config_refusal_refuses_a_non_tickets_run_under_max_parallel(project, capsys):
+    """resolve takes the same refusal before it re-arms anything. Ablation
+    (performed): drop the `_reject_parallel_source` call in
+    `_resolve_config_refusal` and it returns None — this FAILS."""
+    from bmad_loop.model import RunState
+
+    install_bmad_config(project)
+    pol = policy_mod.loads(PARALLEL_TICKETS_TABLES)
+    state = RunState(run_id="20990101-000000-beef", project=str(project.project), started_at="now")
+    paths = bmadconfig.load_paths(project.project)
+
+    assert cli._resolve_config_refusal(project.project, pol, state, paths) == 1
+    assert "[scm] max_parallel = 2 runs tickets only" in capsys.readouterr().err
+
+
+def test_reject_parallel_source_refuses_a_chained_child_run_only(capsys):
+    """A chained initiative child run is a tickets run the coordinator never engages
+    for, so it is refused too; a plain tickets run and a serial policy are not.
+    Ablation (performed): drop the `parent_initiative` arm and the chained row
+    returns None — this FAILS."""
+    from bmad_loop.model import RunState
+
+    parallel = policy_mod.loads(PARALLEL_TICKETS_TABLES)
+    chained = RunState(
+        run_id="r1", project="p", started_at="now", source="tickets", parent_initiative="shop"
+    )
+    plain = RunState(run_id="r2", project="p", started_at="now", source="tickets")
+
+    assert cli._reject_parallel_source(parallel, chained) == 1
+    assert "child of initiative chain shop" in capsys.readouterr().err
+    assert cli._reject_parallel_source(parallel, plain) is None
+    assert cli._reject_parallel_source(policy_mod.loads(""), chained) is None
+
+
 def test_resume_rechecks_liveness_inside_the_state_lock(tmp_path, monkeypatch, capsys):
     """Ablation: remove _resume_paused_run's in-lock liveness check and preparation
     runs even though a rival resume published its pid while this caller waited."""
@@ -17224,6 +17330,38 @@ def test_dry_run_tickets_parent_refuses_epic_and_story(project, monkeypatch, cap
 
     assert rc == 1
     assert cli._chain_selector_refusal(CHAIN_PARENT) + "\n" in err
+    assert out == ""
+
+
+def test_run_chained_initiative_refuses_max_parallel_above_one(project, monkeypatch, capsys):
+    """A chained child run never engages the coordinator, so a parent initiative run
+    under `max_parallel > 1` would build every child one ticket at a time: `run`
+    refuses it with exit 1 before any child launches or a run dir exists.
+    Ablation (performed): delete the check and the chain launches its first child
+    — this FAILS."""
+    built = _chain_project(
+        project, monkeypatch, capsys, ["drain"], policy=CHAIN_POLICY + "max_parallel = 2\n"
+    )
+
+    rc = cli.main(["run", "--project", str(project.project)])
+
+    assert rc == 1
+    assert cli._chain_parallel_refusal(CHAIN_PARENT, 2) + "\n" in capsys.readouterr().err
+    assert built == []
+    runs_dir = project.project / runs.RUNS_DIR
+    assert not runs_dir.exists() or not any(runs_dir.iterdir())
+
+
+def test_dry_run_chained_initiative_refuses_max_parallel_above_one(project, monkeypatch, capsys):
+    """The chain's dry run refuses as `run` does, printing no preview. Ablation
+    (performed): drop the dry run's check and it previews the chain with exit 0
+    — this FAILS."""
+    _chain_project(project, monkeypatch, capsys, [], policy=CHAIN_POLICY + "max_parallel = 2\n")
+
+    rc, out, err, _ = _chain_dry_run(project, monkeypatch, capsys)
+
+    assert rc == 1
+    assert cli._chain_parallel_refusal(CHAIN_PARENT, 2) + "\n" in err
     assert out == ""
 
 

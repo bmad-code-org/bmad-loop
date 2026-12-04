@@ -230,6 +230,7 @@ Git isolation, branching & merge-back.
 | `branch_per` | string | `"story"` | `run` / `story` | worktree mode: one branch per story, or one shared branch per run (run forces delete-branch off so the shared branch survives) |
 | `target_branch` | string | unset — default: the branch checked out at run start |  | worktree mode: branch all units merge back into (created if missing) |
 | `merge_strategy` | string | `"merge"` | `ff` / `merge` / `squash` | worktree mode: how a unit branch lands on the target — ff, merge, or squash |
+| `max_parallel` | integer | `1` | ≥ 1 | tickets mode: tickets built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash |
 | `verify_candidate` | string | `"if-moved"` | `always` / `if-moved` / `never` | worktree mode: re-run [verify] on the candidate a unit is composed into on the latest target — if-moved (only when the target moved since the unit was cut), always, or never |
 | `integration_lock_timeout_min` | integer | `30` | ≥ 1 | worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries) |
 | `delete_branch` | boolean | `true` |  | worktree mode: delete the unit branch after a successful merge |

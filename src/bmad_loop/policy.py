@@ -755,9 +755,9 @@ class ScmPolicy:
     # "Story <id>:" label, falling back to the key — are substituted). Empty = the
     # built-in default message.
     commit_message_template: str = ""
-    # max_parallel: units in flight at once. Parallel fan-out (Phase 5) is not
-    # built yet, so any value > 1 is clamped to 1 in loads() — the knob exists
-    # but is inert until the parallel scheduler lands.
+    # max_parallel: tickets in flight at once. Values above 1 apply to tickets
+    # mode under worktree isolation only (each ticket built in its own worker run
+    # and worktree); loads() refuses any other combination.
     max_parallel: int = 1
     # integration_lock_timeout_min: minutes a run waits for another run's
     # integration of the same repository before pausing (resume retries).
@@ -1438,8 +1438,7 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         commit_message_template=_typed_str(
             scm_d, "scm", "commit_message_template", ScmPolicy.commit_message_template
         ),
-        # Phase 5 parallel fan-out is unbuilt: clamp to 1 so the knob is inert.
-        max_parallel=min(requested_parallel, 1),
+        max_parallel=requested_parallel,
         integration_lock_timeout_min=integration_lock_timeout_min,
         seed_adapter_defaults=_typed_bool(
             scm_d, "scm", "seed_adapter_defaults", ScmPolicy.seed_adapter_defaults
@@ -1464,6 +1463,29 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
             f"scm.verify_candidate must be one of {sorted(VERIFY_CANDIDATE_MODES)}: "
             f"got {scm.verify_candidate!r}"
         )
+    # Parallel fan-out is guarded here, not at run time, so validate, the TUI save
+    # and resume all see it; a run whose work source is not the policy's (run
+    # --spec, a resumed sprint/stories run) is refused in cli.py instead.
+    if scm.max_parallel > 1:
+        if scm.isolation != "worktree":
+            raise PolicyError(
+                f'scm.max_parallel > 1 needs scm.isolation = "worktree": got {scm.isolation!r}'
+            )
+        if scm.branch_per != "story":
+            raise PolicyError(
+                f'scm.max_parallel > 1 needs scm.branch_per = "story": got {scm.branch_per!r}'
+            )
+        if scm.merge_strategy == "ff":
+            raise PolicyError(
+                'scm.max_parallel > 1 needs scm.merge_strategy = "merge" or "squash"'
+                " (a fast-forward cannot land a unit cut from an older target): got 'ff'"
+            )
+        if stories.source != "tickets":
+            raise PolicyError(
+                'scm.max_parallel > 1 needs stories.source = "tickets"'
+                " (sprint and stories runs build one story at a time):"
+                f" got {stories.source!r}"
+            )
     if scm.failed_diff_max_mb < 1:
         raise PolicyError(f"scm.failed_diff_max_mb must be >= 1: got {scm.failed_diff_max_mb}")
     # The same rule the other two seed sources already apply to their own entries
@@ -1821,7 +1843,7 @@ failed_diff_unlimited = false # true = capture the failed-unit diff with no size
 # key) are substituted.
 # Empty = built-in default.
 commit_message_template = ""
-max_parallel = 1             # units in flight at once (parallel fan-out unbuilt; values > 1 clamp to 1)
+max_parallel = 1             # tickets in flight at once (tickets mode; > 1 needs isolation = "worktree", branch_per = "story", merge_strategy merge|squash)
 integration_lock_timeout_min = 30 # worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries)
 # A git worktree checks out tracked files only, so gitignored MCP/CLI configs are
 # absent from every fresh worktree and isolated sessions can't reach their MCP

@@ -452,6 +452,13 @@ options_ref = "MERGE_STRATEGIES"
 default_ref = "ScmPolicy.merge_strategy"
 description = "worktree mode: how a unit branch lands on the target — ff, merge, or squash"
 [[section.field]]
+key = "max_parallel"
+kind = "int"
+minimum = 1
+default_ref = "ScmPolicy.max_parallel"
+label = "parallel tickets"
+description = "tickets mode: tickets built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash"
+[[section.field]]
 key = "verify_candidate"
 kind = "select"
 options_ref = "VERIFY_CANDIDATE_MODES"

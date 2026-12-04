@@ -383,6 +383,41 @@ def _reject_isolation_conflict(paths: bmadconfig.ProjectPaths, pol) -> int | Non
     return 1
 
 
+def _reject_parallel_source(pol, state: RunState) -> int | None:
+    """Refuse to resume or re-arm a story run that ``[scm] max_parallel > 1`` cannot
+    drive in parallel: a run whose recorded work source is not tickets (a sprint or
+    stories run, including one ``run --spec`` started), or a chained initiative
+    child run (``parent_initiative`` set), which the coordinator never engages for.
+    Either would otherwise build one unit at a time under a policy that asks for
+    more, in silence. Returns 1 to abort, None to proceed — the
+    ``_reject_isolation_conflict`` shape, taken right after it in
+    ``_prepare_resume_locked`` and ``_resolve_config_refusal``.
+
+    ``run_type`` is checked because a sweep persists no source: its ``source``
+    reads as the ``"sprint-status"`` default, yet a sweep runs one bundle at a
+    time whatever max_parallel says, so it is never refused (a chained parent's
+    run-end sweep carries ``parent_initiative`` too)."""
+    n = pol.scm.max_parallel
+    if state.run_type != "story" or n <= 1:
+        return None
+    if state.source != worksource.SOURCE_TICKETS:
+        print(
+            f"run {state.run_id}: [scm] max_parallel = {n} runs tickets only, and this "
+            f"run's work source is {state.source!r}; set max_parallel = 1 to resume it",
+            file=sys.stderr,
+        )
+        return 1
+    if state.parent_initiative:
+        print(
+            f"run {state.run_id}: [scm] max_parallel = {n} builds a single initiative's "
+            f"tickets in parallel, and this run is a child of initiative chain "
+            f"{state.parent_initiative}; set max_parallel = 1 to resume it",
+            file=sys.stderr,
+        )
+        return 1
+    return None
+
+
 def _sweep_store_source(paths: bmadconfig.ProjectPaths, pol: policy_mod.Policy) -> str:
     """:func:`ticketstore.sweep_store_source` under the policy's ``[stories]
     source``."""
@@ -4586,6 +4621,17 @@ def cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return ExitCode.USAGE
+    if getattr(args, "spec", None) and (n := pol.scm.max_parallel) > 1:
+        # Ahead of the --dry-run branch on purpose: a preview of a run that would
+        # be refused misleads. loads() holds max_parallel > 1 to a tickets source,
+        # but --spec switches this run to stories mode past the policy.
+        print(
+            "error: run --spec runs stories mode, which builds one story at a time; "
+            f'[scm] max_parallel = {n} needs [stories] source = "tickets" '
+            "(set max_parallel = 1 to use --spec)",
+            file=sys.stderr,
+        )
+        return ExitCode.USAGE
     paths = bmadconfig.load_paths(project, want_tickets=tickets)
 
     if not tickets and not traits.has_epics and args.epic is not None:
@@ -4623,6 +4669,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     parent = _chain_parent(paths) if tickets else None
     if isinstance(parent, int):
         return parent
+    if parent is not None and (n := pol.scm.max_parallel) > 1:
+        # The coordinator never engages for a chained child run, so the chain would
+        # build every child one ticket at a time under a policy that asks for more.
+        print(_chain_parallel_refusal(parent, n), file=sys.stderr)
+        return 1
     scope = tickets_source.EVERYTHING
     launch_paths = paths
     plugin_grants: GrantSet | None = None
@@ -5036,6 +5087,17 @@ def _chain_selector_refusal(parent: str) -> str:
         f"error: initiative {parent!r} is a parent initiative: --epic and --story "
         "select within one initiative — set `[core] active_initiative` to the "
         "child to scope a run"
+    )
+
+
+def _chain_parallel_refusal(parent: str, n: int) -> str:
+    """Why ``run`` (and its dry run) refuses ``[scm] max_parallel = n > 1`` on the
+    parent initiative ``parent``: the coordinator never engages for a chained child
+    run, so the chain would build each child one ticket at a time in silence."""
+    return (
+        f"error: initiative chain {parent}: [scm] max_parallel = {n} builds a single "
+        "initiative's tickets in parallel; a chained parent builds its children one "
+        "run each (set max_parallel = 1, or run a child initiative directly)"
     )
 
 
@@ -5931,6 +5993,9 @@ def _dry_run_chain(
     listing; the cap's spend across later children is not predicted."""
     if args.epic is not None or args.story:
         print(_chain_selector_refusal(parent), file=sys.stderr)
+        return 1
+    if (n := pol.scm.max_parallel) > 1:
+        print(_chain_parallel_refusal(parent, n), file=sys.stderr)
         return 1
     project = paths.project
     folder = paths.initiative_folder
@@ -6853,6 +6918,8 @@ def _prepare_resume_locked(project: Path, run_dir: Path, *, accept_baseline: boo
     if (rc := _reject_under_floor_git(paths.project)) is not None:
         return rc
     if (rc := _reject_isolation_conflict(paths, pol)) is not None:
+        return rc
+    if (rc := _reject_parallel_source(pol, state)) is not None:
         return rc
     # A sweep persists no source; on v7 its store is judged as a tickets run's,
     # as at launch (`_sweep_store_source`), against the topology it recorded.
@@ -7837,6 +7904,8 @@ def _resolve_config_refusal(
     to abort with, or None to proceed. ``cmd_resolve`` takes it twice, before the
     interactive session and again after the confirm on the re-read config."""
     if (rc := _reject_isolation_conflict(paths, pol)) is not None:
+        return rc
+    if (rc := _reject_parallel_source(pol, state)) is not None:
         return rc
     if (
         rc := _reject_store_topology(

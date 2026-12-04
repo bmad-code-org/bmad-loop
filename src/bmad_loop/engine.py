@@ -13453,9 +13453,11 @@ class Engine:
     def _work_clock_open(self, task: StoryTask, *, restart: bool) -> None:
         """Open ``task``'s worked-time clock as the engine starts driving it.
 
-        One unit at a time (``scm.max_parallel`` is clamped to 1), so any OTHER
-        open clock is banked and closed first. ``restart`` marks a fresh start of
-        the work (a new story, a rolled-back re-drive): it zeroes
+        This engine drives one unit at a time in-process (a parallel tickets run
+        drives each in-flight unit in its own worker run, whose engine keeps that
+        unit's clock), so any OTHER open clock is banked and closed first.
+        ``restart`` marks a fresh start of the work (a new story, a rolled-back
+        re-drive): it zeroes
         ``restart_worked_s`` while ``worked_s`` keeps every earlier attempt.
         Bookkeeping only; nothing routes on it. Persisted by the caller's save."""
         now = _wall_now()
