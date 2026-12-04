@@ -262,6 +262,12 @@ breaking changes may land in a minor release.
   that recorded no ledger write: resume merges it back once.
 - Never abort a merge the run did not start: a main checkout with `MERGE_HEAD` set
   pauses the merge-back (`merge-target-mid-merge`) and is left intact.
+- A deferred unit's harvest carry, and a resume replaying a landed unit's writes, pause
+  when the main checkout is off the target or mid-merge instead of committing there.
+- Resuming a sweep whose bundle defer was interrupted finishes the defer instead of
+  restarting the bundle and dropping its harvested findings.
+- A hard `stop` during an integration-lock wait stops the run cleanly instead of
+  force-killing it on Windows.
 - TEA plugin: recognize TEA 4.x setup (`[modules.tea]` in BMAD's central config) and
   enforce blocking gates from the unit's scoped reports, counting only reports written
   during this gate visit. Enforce sweep bundles through a fresh `system` report, keep
