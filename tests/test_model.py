@@ -121,6 +121,56 @@ def test_run_state_code_root_restamp_pending_round_trips_and_defaults_false():
     assert RunState.from_dict(d).code_root_restamp_pending is False
 
 
+def test_run_state_workers_round_trip_and_default_empty():
+    """A coordinator's worker records survive the state round trip; a state.json
+    from before the field existed, or a malformed value, reads back empty, and a
+    non-mapping record is dropped."""
+    state = _state()
+    assert state.workers == {}
+    record = {
+        "run_id": "20261204-000000-beef",
+        "slot": 1,
+        "pid": 4242,
+        "dispatch_seq": 3,
+        "dispatch_base": "deadbeef",
+        "state": "running",
+        "detail": "",
+    }
+    state.workers = {"1.1": record}
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert back.workers == {"1.1": record}
+    assert back.workers["1.1"] is not record
+    legacy = state.to_dict()
+    del legacy["workers"]
+    assert RunState.from_dict(legacy).workers == {}
+    for bad in ([], "x", None, 3):
+        d = state.to_dict()
+        d["workers"] = bad
+        assert RunState.from_dict(d).workers == {}, bad
+    d = state.to_dict()
+    d["workers"] = {"1.1": record, "1.2": "junk", "1.3": None}
+    assert RunState.from_dict(d).workers == {"1.1": record}
+
+
+def test_in_flight_keys_lists_running_workers_in_dispatch_order():
+    """Only ``running`` records are in flight, by ``dispatch_seq``; a missing,
+    non-int or bool seq sorts last, ties broken by key."""
+    state = _state()
+    state.workers = {
+        "1.5": {"state": "running", "dispatch_seq": 2},
+        "1.4": {"state": "running", "dispatch_seq": 1},
+        "1.9": {"state": "running"},
+        "1.8": {"state": "running", "dispatch_seq": True},
+        "1.7": {"state": "running", "dispatch_seq": "0"},
+        "1.6": {"state": "running", "dispatch_seq": 2},
+        "1.1": {"state": "built", "dispatch_seq": 0},
+        "1.2": {"state": "paused", "dispatch_seq": 0},
+        "1.3": {"dispatch_seq": 0},
+    }
+    assert state.in_flight_keys() == ["1.4", "1.5", "1.6", "1.7", "1.8", "1.9"]
+    assert _state().in_flight_keys() == []
+
+
 def test_run_state_replay_of_round_trips_and_defaults_empty():
     """DW-525: the finished run a replay run replays survives the state round trip,
     and a state.json from before the field existed reads back "" — an ordinary run."""

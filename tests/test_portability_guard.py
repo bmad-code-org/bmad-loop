@@ -319,6 +319,10 @@ RUN_STATE_TRANSACTIONS = {
     ("unitreplay.py", "mint_replay_run"),
     # DW-535: the re-check, snapshot, teardown and `finished` write of an abandon
     ("unitreplay.py", "abandon_replay_run"),
+    # a coordinator's adoption of a finished worker's unit: the locked re-check of
+    # the worker's state, the worktree move and the `worker-handoff` row, under
+    # the WORKER run's lock
+    ("coordinator_io.py", "adopt_worker_unit"),
 }
 
 # The two refusal surfaces review iteration 6 kept re-finding by hand, enumerated so
@@ -694,6 +698,10 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # The candidate verify decision: its mode (skipped | reused | ran), the
     # pass result (a bool or None) and the decision's cause, all fixed enums.
     "candidate-verify": frozenset({"verify", "verify_ok", "cause"}),
+    # tickets_engine.py `_poll_workers`: the worker's closed `coordinator.WorkerState`
+    # token (`built` / `deferred` / `paused` / `dead` / ...). `commit_sha` is
+    # kind-aliased; `run_id` and `phase` ride the by-name benign row.
+    "worker-finished": frozenset({"outcome"}),
 }
 
 # Every OTHER field name journalled today: a declared inventory, not a per-name
@@ -1097,6 +1105,11 @@ JOURNAL_BENIGN_FIELDS = frozenset(
         "worker_of",
         "slot",
         "slots",
+        # The coordinator side (`worker-dispatched`, `worker-handoff`): the unit's
+        # dispatch ordinal (an int) and the coordinator run id a worker handed its
+        # unit to (a run id, as `worker_of`).
+        "dispatch_seq",
+        "parent_run",
         # `at-reset-wait-start` (DW-591): the pause's recorded reset — always an
         # ISO-8601 instant (`usagereset.resolved_reset` admitted it).
         "reset_at",
@@ -1320,6 +1333,9 @@ JOURNAL_SPLAT_ALLOW = {
     # One unresolved `**fields` relay: `_ChainStartLog.replay` re-appends the rows a
     # chain's start close kept in memory into the first child's run journal.
     ("cli.py", "replay"): 1,
+    # One unresolved `**fields` argument: `TicketsEngine._note_hold`'s once-per-
+    # (ticket, reason) `admission-held` write, whose optional keywords its callers pass.
+    ("tickets_engine.py", "_note_hold"): 1,
 }
 
 # The FIELD names that actually flow through each declared hole above, keyed by the
@@ -1433,6 +1449,13 @@ JOURNAL_SPLAT_FIELDS = {
     # `TicketTree.mark_initiative_done`), each a literal write the scan reads at its
     # own site; the relay adds no name of its own.
     ("cli.py", "replay"): frozenset(),
+    # `_note_hold`'s callers in `TicketsEngine._admit` pass
+    # `cause` (a pick halt's closed `tickets_source.HALT_*` token, or a `Skip`'s
+    # closed `SKIP_*` reason) and `stage` (a pause's escalation stage, benign by
+    # name). Both are closed tokens; `_scrub_entry` hands `cause` to `scrub_json`,
+    # which keeps an identifier-shaped token. ⚠️ A new keyword passed by a new
+    # caller is invisible to the guard — that is what the hole IS.
+    ("tickets_engine.py", "_note_hold"): frozenset({"cause", "stage"}),
 }
 
 # ``(file, function name)`` of every helper that FORWARDS to ``journal.append`` with a
@@ -1836,6 +1859,17 @@ JOURNAL_KINDS = frozenset(
         "worker-start",
         "worker-built",
         "worker-outcome-unwritten",
+        # tickets_engine.py, the parallel coordinator: a worker launched
+        # (`dispatch_base` kind-aliased as a commit), a worker observed finished
+        # (`commit_sha` kind-aliased, `outcome` kind-benign), and a ticket the
+        # admission pass held back (`story_key` routed, `reason` dropped by name,
+        # `cause`/`stage` through the declared `_note_hold` splat).
+        "worker-dispatched",
+        "worker-finished",
+        "admission-held",
+        # coordinator_io.py `_journal_handoff`: a worker's unit handed to its
+        # coordinator — `from_worktree`/`worktree` routed by name, `parent_run` benign.
+        "worker-handoff",
         "resume-ledger-carry",
         "resume-review",
         "resume-unit-merge",

@@ -1,0 +1,260 @@
+"""The parallel fan-out coordinator's I/O half: spawning worker runs, reading
+their liveness, and adopting a finished worker's unit into the coordinator run.
+
+:mod:`bmad_loop.coordinator` is the pure half (records, slots, hold reasons,
+classification). A worker run is a separate ``bmad-loop run`` process in
+worker mode (`workerrun`); it is started through :class:`WorkerSpawner`, whose
+production implementation :class:`ProcessWorkerSpawner` launches it detached
+(`platform_util.detach_kwargs`) with its slot pair in the child environment.
+The coordinator reads only the worker's ``worker-outcome.json``
+(`workerrun.read_worker_outcome`), its run state and its liveness — never a
+session's prose.
+
+:func:`adopt_worker_unit` takes ownership of a BUILT or DEFERRED worker unit:
+its worktree is ``git worktree move``d under the coordinator's run dir and its
+task is copied, re-homed, into the coordinator's state, where the integration
+lane lands it in dispatch order. The worker's ``state.json`` is never written;
+its journal gets one ``worker-handoff`` pointer.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, Protocol
+
+from . import envvars, runs, statemachine, verify
+from .journal import Journal, load_state, state_lock
+from .model import RunState, StoryTask
+from .platform_util import detach_kwargs, root_identity_record, safe_segment
+from .unitreplay import rehomed
+from .workspace import unit_worktrees_dir
+
+
+class WorkerAdoptionError(Exception):
+    """A worker run's unit cannot be adopted by its coordinator; nothing was
+    moved (or, when the worktree could not be moved back, the message names
+    where it is)."""
+
+
+@dataclass(frozen=True)
+class WorkerSpawnRequest:
+    """One worker run to start: build ``unit`` from the full ``base`` sha as run
+    ``run_id`` in ``slot`` of ``slots``, for the coordinator ``parent_run_id``,
+    its output appended to ``log_path``."""
+
+    project: Path
+    parent_run_id: str
+    unit: str
+    base: str
+    run_id: str
+    slot: int
+    slots: int
+    log_path: Path
+
+
+@dataclass(frozen=True)
+class WorkerHandle:
+    """A started worker run; ``proc`` is None for a worker this process did not
+    start (liveness then reads the worker run's pid file)."""
+
+    run_id: str
+    pid: int
+    proc: subprocess.Popen[bytes] | None = None
+
+
+class WorkerSpawner(Protocol):
+    def spawn(self, req: WorkerSpawnRequest) -> WorkerHandle: ...
+
+    def resume(
+        self, project: Path, run_id: str, log_path: Path, *, slot: int, slots: int
+    ) -> WorkerHandle: ...
+
+    def liveness(self, run_dir: Path, handle: WorkerHandle | None) -> str: ...
+
+    def stop(self, run_dir: Path) -> str: ...
+
+
+def _open_log(log_path: Path) -> IO[bytes]:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    return log_path.open("ab")
+
+
+class ProcessWorkerSpawner:
+    """Start worker runs as detached ``python -m bmad_loop`` processes in the
+    project, output appended to a per-unit log under the coordinator run dir."""
+
+    def _launch(self, argv: list[str], project: Path, log_path: Path, env: dict[str, str]):
+        with _open_log(log_path) as log:
+            return subprocess.Popen(
+                argv,
+                cwd=project,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                **detach_kwargs(),  # type: ignore[arg-type]
+            )
+
+    def spawn(self, req: WorkerSpawnRequest) -> WorkerHandle:
+        argv = [
+            sys.executable,
+            "-m",
+            "bmad_loop",
+            "run",
+            "--project",
+            str(req.project),
+            "--worker-of",
+            req.parent_run_id,
+            "--worker-unit",
+            req.unit,
+            "--worker-base",
+            req.base,
+            "--run-id",
+            req.run_id,
+        ]
+        proc = self._launch(
+            argv, req.project, req.log_path, envvars.child_env_with_slot(req.slot, req.slots)
+        )
+        return WorkerHandle(req.run_id, proc.pid, proc)
+
+    def resume(
+        self, project: Path, run_id: str, log_path: Path, *, slot: int, slots: int
+    ) -> WorkerHandle:
+        argv = [sys.executable, "-m", "bmad_loop", "resume", "--project", str(project), run_id]
+        proc = self._launch(argv, project, log_path, envvars.child_env_with_slot(slot, slots))
+        return WorkerHandle(run_id, proc.pid, proc)
+
+    def liveness(self, run_dir: Path, handle: WorkerHandle | None) -> str:
+        if handle is not None and handle.proc is not None:
+            return "alive" if handle.proc.poll() is None else "dead"
+        return runs.engine_liveness(run_dir)
+
+    def stop(self, run_dir: Path) -> str:
+        return "stopped" if runs.stop_run(run_dir) else "already-finished"
+
+
+def worker_log_path(parent_run_dir: Path, story_key: str) -> Path:
+    """Where a worker run's process output is appended."""
+    return parent_run_dir / "workers" / f"{safe_segment(story_key)}.log"
+
+
+def adopt_worker_unit(
+    *,
+    project: Path,
+    parent_run_dir: Path,
+    parent_run_id: str,
+    worker_run_dir: Path,
+    story_key: str,
+    dispatch_seq: int | None,
+    dispatch_base: str | None,
+) -> StoryTask:
+    """Take ownership of ``story_key``'s unit from the finished worker run at
+    ``worker_run_dir`` and return the coordinator's copy of its task.
+
+    Under the worker's state lock: the worker must name ``parent_run_id`` as its
+    coordinator, its task must be adoptable
+    (`statemachine.check_worker_adoption`: BUILT or DEFERRED) and cut from
+    ``dispatch_base``. Its worktree is moved to
+    ``<parent_run_dir>/worktrees/<key>`` (a tree already there with the source
+    gone is a crash retry, already moved). The copy goes through the persisted
+    form, its absolute spec spellings re-homed onto the new mount, and carries
+    the coordinator's ``dispatch_seq``/``dispatch_base``. The worker's journal
+    gets ``worker-handoff``. Any failure after the move moves the tree back — a
+    repair write, so a failed move-back raises naming both paths. Raises
+    :class:`WorkerAdoptionError`."""
+    moved: tuple[Path, Path, Path] | None = None  # (code root, src, dst)
+    try:
+        with state_lock(worker_run_dir):
+            worker = load_state(worker_run_dir)
+            if worker.worker_of != parent_run_id:
+                raise WorkerAdoptionError(
+                    f"run {worker.run_id} is not a worker of run {parent_run_id} "
+                    f"(its coordinator is {worker.worker_of or 'none'})"
+                )
+            task = worker.tasks.get(story_key)
+            if task is None:
+                raise WorkerAdoptionError(f"worker run {worker.run_id} has no task for {story_key}")
+            try:
+                statemachine.check_worker_adoption(story_key, task.phase)
+            except statemachine.IllegalTransition as e:
+                raise WorkerAdoptionError(f"worker run {worker.run_id}: {e}") from e
+            if dispatch_base and task.dispatch_base and task.dispatch_base != dispatch_base:
+                raise WorkerAdoptionError(
+                    f"worker run {worker.run_id} built {story_key} from "
+                    f"{task.dispatch_base[:12]}, not its dispatch base {dispatch_base[:12]}"
+                )
+            copy = StoryTask.from_dict(
+                json.loads(json.dumps(task.to_dict(worker.mount_project(task))))
+            )
+            src: Path | None = Path(task.worktree_path) if task.worktree_path else None
+            dst = unit_worktrees_dir(parent_run_dir) / safe_segment(story_key)
+            if src is not None:
+                if os.path.lexists(src):
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    # Recorded BEFORE the move: a move that raises can still have
+                    # moved the tree, so the except arm checks `dst`.
+                    moved = (worker.code_root, src, dst)
+                    try:
+                        verify.worktree_move(worker.code_root, src, dst)
+                    except verify.GitError as e:
+                        raise WorkerAdoptionError(
+                            f"cannot move worker run {worker.run_id}'s worktree of "
+                            f"{story_key} into the coordinator run ({e})"
+                        ) from e
+                elif not dst.is_dir():
+                    raise WorkerAdoptionError(
+                        f"worker run {worker.run_id}'s worktree of {story_key} is gone "
+                        f"({src}) and was not moved to {dst}"
+                    )
+                copy.spec_file = rehomed(copy.spec_file, src, dst)
+                copy.dispatched_spec_file = rehomed(copy.dispatched_spec_file, src, dst)
+                copy.restore_patch = rehomed(copy.restore_patch, src, dst)
+                for record in copy.sessions:
+                    result = record.result_json
+                    if result is not None and isinstance(result.get("spec_file"), str):
+                        result["spec_file"] = rehomed(result["spec_file"], src, dst)
+                copy.worktree_path = str(dst)
+                copy.worktree_identity = root_identity_record(dst)
+            copy.dispatch_seq = dispatch_seq
+            copy.dispatch_base = dispatch_base or copy.dispatch_base
+            mount = worker.mount_project(copy)
+            if mount is not None:
+                copy.rebase_spec_paths_on(mount)
+            _journal_handoff(worker_run_dir, worker, parent_run_id, story_key, src, copy)
+    except BaseException as exc:
+        if moved is not None and os.path.lexists(moved[2]):
+            code_root, src_path, dst_path = moved
+            try:
+                verify.worktree_move(code_root, dst_path, src_path)
+            except (verify.GitError, OSError) as restore_exc:
+                raise WorkerAdoptionError(
+                    f"adopting {story_key} failed after its worktree moved "
+                    f"({type(exc).__name__}: {exc}), and moving it back failed too "
+                    f"({restore_exc}): the worktree is at {dst_path}, its original path "
+                    f"was {src_path} — move it back with "
+                    f"`git worktree move {dst_path} {src_path}`"
+                ) from restore_exc
+        raise
+    return copy
+
+
+def _journal_handoff(
+    worker_run_dir: Path,
+    worker: RunState,
+    parent_run_id: str,
+    story_key: str,
+    src: Path | None,
+    copy: StoryTask,
+) -> None:
+    Journal(worker_run_dir, pin=worker).append(
+        "worker-handoff",
+        parent_run=parent_run_id,
+        story_key=story_key,
+        from_worktree=str(src) if src is not None else "",
+        worktree=copy.worktree_path or "",
+    )

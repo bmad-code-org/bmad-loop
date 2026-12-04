@@ -330,6 +330,10 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
     # coordinator pinned, and the BUILT unit's commit.
     "worker-start": {"dispatch_base": "commit"},
     "worker-built": {"commit_sha": "commit"},
+    # The coordinator's side of the same fan-out (`TicketsEngine`): the dispatch
+    # base it pinned for a worker, and the unit commit a finished worker reported.
+    "worker-dispatched": {"dispatch_base": "commit"},
+    "worker-finished": {"commit_sha": "commit"},
     "sentinel-cleared": {"sentinel": "spec"},
     # A BMAD v7 ticket key (`story-acme-vault-rotation`, `1.3`): the plan's title
     # slug, identifier-shaped, so `scrub_json` would ship it verbatim. Kind-scoped

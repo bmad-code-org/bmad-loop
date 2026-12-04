@@ -467,6 +467,14 @@ def config_digest(
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def live_config_digest(project: Path) -> str:
+    """:func:`config_digest` of the project's config as it is on disk now
+    (policy re-read, profiles re-resolved): what a worker run launched now would
+    compute, for a parallel coordinator's config-drift check."""
+    pol = policy_mod.load(project / policy_mod.POLICY_FILE)
+    return config_digest(pol, project, profiles=resolve_profiles(pol, project))
+
+
 def make_adapters(
     project: Path,
     run_dir: Path,

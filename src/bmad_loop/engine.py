@@ -2967,12 +2967,22 @@ class Engine:
             self.state.accept_baseline = False
             self._save()
 
+    def _inflight_owned_elsewhere(self, task: StoryTask) -> bool:
+        """Whether another run owns driving ``task`` to completion, so
+        `_finish_inflight` must leave it alone. Always False here; a parallel
+        coordinator (`TicketsEngine`) answers True for a unit a live or stopped
+        worker run still holds, whose task here is only a placeholder."""
+        del task
+        return False
+
     def _finish_inflight(self) -> None:
         """Complete or roll back tasks interrupted by a pause or crash."""
         for task in list(self.state.tasks.values()):
             # A BUILT unit runs no session again: it belongs to the resume replay
             # pass (`_replay_unlatched_ledger_carries`) and the integration lane.
             if task.settled:
+                continue
+            if self._inflight_owned_elsewhere(task):
                 continue
             # The engine drives this task again. Carry-on arms keep counting the
             # same attempt; the restart arm below zeroes `restart_worked_s` once
