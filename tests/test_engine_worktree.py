@@ -5705,7 +5705,7 @@ def test_hard_stop_while_waiting_for_the_integration_lock_stops_the_run(project,
     assert "stop-request-discarded" not in journal_kinds(engine)  # honored, not stale
     assert not (engine.run_dir / runs.STOP_REQUEST_FILE).exists()  # consumed
     task = saved.tasks["1-1-a"]
-    assert task.phase == Phase.DONE
+    assert task.phase == Phase.BUILT
     assert task.worktree_path and Path(task.worktree_path).is_dir()
     assert branch_exists(project.project, task.branch)
     assert "unit-merged" not in journal_kinds(engine)
@@ -5922,7 +5922,9 @@ def test_no_payload_unit_paused_before_its_merge_lands_on_resume(project, monkey
     """A stories-mode isolated unit records no carry payload at all — no board
     advance, no harvest, no closes. When its integration paused BEFORE merging
     (here: another run held the integration lock past the timeout), its code lives
-    only on the unit branch. The replay filter still replays it while its landing
+    only on the unit branch. This run holds it BUILT, which the replay always
+    lands; a state saved by a bmad-loop that predates BUILT recorded the same unit
+    DONE (DW-662), and the replay filter still replays that one while its landing
     is owed (commit recorded, no `unit-merged` row, mount on disk): a plain resume
     merges it with zero sessions, rather than skipping it and letting run-end GC
     force-delete the branch holding the work.
@@ -5954,9 +5956,13 @@ def test_no_payload_unit_paused_before_its_merge_lands_on_resume(project, monkey
 
     assert summary.paused and not summary.crashed
     assert "another run is integrating" in (engine.state.paused_reason or "")
-    task = load_state(engine.run_dir).tasks["1"]
-    assert task.phase == Phase.DONE and task.commit_sha
+    state = load_state(engine.run_dir)
+    task = state.tasks["1"]
+    assert task.phase == Phase.BUILT and task.commit_sha
     assert task.worktree_path and Path(task.worktree_path).is_dir()
+    # the pre-BUILT shape: the same unit, saved DONE before its merge-back
+    task.phase = Phase.DONE
+    save_state(engine.run_dir, state)
     # premise: every carry payload the filter names is empty — only the owed
     # landing can make the replay take this unit
     assert not (
