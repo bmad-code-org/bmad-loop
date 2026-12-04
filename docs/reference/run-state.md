@@ -65,6 +65,7 @@ Each project gets a subtree keyed by the first 16 hex characters of the SHA-256 
 ├── logs/<task_id>.sse.jsonl    opencode: structured trace of the raw SSE frames
 ├── verify/                     verifier stdout/stderr streams the journal points at
 ├── worktrees/                  per-story git worktrees ([scm] isolation = "worktree")
+├── candidates/<unit>/          composed integration candidates (detached worktrees; kept when integration escalates)
 ├── stop-request.json           pending stop request (see Stopping a run)
 ├── ATTENTION                   human-readable alerts appended by gates
 ├── crash.txt                   traceback of an unexpected engine exception
@@ -252,7 +253,7 @@ Both stop modes write `stop-request.json` (`{"requested_at": …, "mode": "hard"
 | Never touches | live runs, other projects' sessions and windows, the window you run it from                                  | `--keep` runs, paused / crashed / interrupted / running runs, runs whose agent session may be live, sweep runs holding unlanded ledger closes                                                                          | a live engine or agent session; `--force` hard-stops a live engine first and skips the session guard (the session is left running); a sweep run holding unlanded ledger closes, even with `--force` | same as `delete`                                                     |
 | TUI           | `c`                                                                                                          | —                                                                                                                                                                                                                      | `D`                                                                                                                                                                                                 | `A`                                                                  |
 
-- "Trimmed" means the heavy `worktrees/` and `verify/` entries are removed; a trimmed run stays resumable.
+- "Trimmed" means the heavy `worktrees/`, `candidates/` and `verify/` entries are removed; a trimmed run stays resumable.
 - Retention: concluded runs are counted oldest first; all but the newest `[cleanup] run_retention` (or `clean --retain N`) are past retention. When `retention_days` is above 0, a run must also be older than that many days.
 - Unverifiable engine liveness produces a warning; it does not block.
 - A sweep run holding ledger closes whose code never landed (or one that cannot be checked for them) is never archived, deleted, trimmed or worktree-reconciled by `clean`, `delete` or `archive`: `bmad-loop resume <run>` lands or reopens them first.

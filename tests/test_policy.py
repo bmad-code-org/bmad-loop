@@ -1046,6 +1046,7 @@ def test_boolean_policy_fields_accept_a_real_toml_false(section, key):
         ("scm", "branch_per"),
         ("scm", "target_branch"),
         ("scm", "merge_strategy"),
+        ("scm", "verify_candidate"),
         ("scm", "commit_message_template"),
         ("operator", "on_review_demotion"),
         ("mux", "backend"),
@@ -1661,6 +1662,23 @@ def test_scm_invalid_values(tmp_path):
         policy.load(p)
     p.write_text('[scm]\nmerge_strategy = "rebase"\n')
     with pytest.raises(policy.PolicyError, match="scm.merge_strategy"):
+        policy.load(p)
+
+
+def test_verify_candidate_defaults_to_if_moved_and_loads_each_mode(tmp_path):
+    assert policy.ScmPolicy().verify_candidate == "if-moved"
+    p = tmp_path / "policy.toml"
+    p.write_text("[scm]\n")
+    assert policy.load(p).scm.verify_candidate == "if-moved"
+    for mode in sorted(policy.VERIFY_CANDIDATE_MODES):
+        p.write_text(f'[scm]\nverify_candidate = "{mode}"\n')
+        assert policy.load(p).scm.verify_candidate == mode
+
+
+def test_verify_candidate_rejects_an_unknown_mode(tmp_path):
+    p = tmp_path / "policy.toml"
+    p.write_text('[scm]\nverify_candidate = "sometimes"\n')
+    with pytest.raises(policy.PolicyError, match="scm.verify_candidate must be one of"):
         policy.load(p)
 
 
