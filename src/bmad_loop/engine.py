@@ -1736,11 +1736,6 @@ class Engine:
         unit = self._worktree_flow.run_isolated(task, drive)
         if unit is None:
             return
-        if self.state.worker_of and task.phase is Phase.BUILT:
-            # A worker run stops at BUILT: no dispatch stamp, no enqueue, no lane
-            # step — its coordinator integrates the unit from its kept worktree. A
-            # DEFERRED unit still takes `_integrate_unit`'s teardown arm below.
-            return
         self._land_driven_unit(task, unit)
 
     def _failed_diff_max_bytes(self) -> int | None:
@@ -1862,9 +1857,16 @@ class Engine:
         BUILT unit joins the integration lane (dispatch-ordered) and the lane is
         stepped with the mounted unit in hand — at one unit at a time it
         integrates at once. Any other phase (DEFERRED) goes straight to
-        `_integrate_unit`, whose teardown arm closes the worktree."""
+        `_integrate_unit`, whose teardown arm closes the worktree.
+
+        A worker run (`workerrun`) stops at BUILT on every landing path — the
+        first drive and each `_finish_inflight` recovery arm alike: no dispatch
+        stamp, no enqueue, no lane step. Its coordinator integrates the unit from
+        the kept worktree. A DEFERRED unit still takes the teardown arm."""
         if task.phase is not Phase.BUILT:
             self._integrate_unit(task, unit)
+            return
+        if self.state.worker_of:
             return
         self._record_dispatch(task)
         self._enqueue_for_integration(task)
@@ -1983,6 +1985,11 @@ class Engine:
         raise RunStopped(graceful=True)
 
     def _loop(self) -> None:
+        if self.state.worker_of:
+            # Ahead of `_finish_inflight`: its restart arm drives an unmounted unit
+            # in place when the run is not isolated, which for a worker is the main
+            # checkout its coordinator's integration lane writes.
+            self._require_worker_shape()
         self._finish_inflight()
         self._clear_accept_baseline()
         if self.state.replay_of:
@@ -2040,16 +2047,14 @@ class Engine:
         registered re-drives nothing new here: `_finish_inflight` recovered it,
         and a BUILT unit is settled."""
         self._check_stop_request()
-        key = self.state.story_filter or ""
-        if not key or not self._isolated:
-            raise RuntimeError(
-                "a worker run needs its seeded unit and worktree isolation "
-                f"(unit {key!r}, isolated {self._isolated})"
-            )
+        key = self._require_worker_shape()
         task = self.state.tasks.get(key)
         if task is None:
-            self._refuse_gated_story(key)
+            # Bind first: an epic-level `gate:` token reads the epic from the
+            # binding (`TicketsEngine._gate_binding`). Neither registers the task,
+            # so a pause from either leaves the unit re-askable on resume.
             self._bind_worker_unit(key)
+            self._refuse_gated_story(key)
             task = StoryTask(story_key=key, epic=0, dispatch_base=self.state.worker_base)
             self.state.tasks[key] = task
             self._work_clock_open(task, restart=True)
@@ -2072,6 +2077,18 @@ class Engine:
                 branch=task.branch,
                 worktree=task.worktree_path,
             )
+
+    def _require_worker_shape(self) -> str:
+        """A worker run's seeded unit key; raises when the run has no seeded unit
+        or is not worktree-isolated. The CLI refuses both at launch and resume;
+        this is the engine's backstop, asked before any recovery arm runs."""
+        key = self.state.story_filter or ""
+        if not key or not self._isolated:
+            raise RuntimeError(
+                "a worker run needs its seeded unit and worktree isolation "
+                f"(unit {key!r}, isolated {self._isolated})"
+            )
+        return key
 
     def _bind_worker_unit(self, key: str) -> None:
         """Bind a worker run's seeded unit before its task is registered. Workers

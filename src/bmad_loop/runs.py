@@ -4152,15 +4152,24 @@ def worker_held(run_dir: Path) -> bool:
     that is not a run id (it cannot name a coordinator this could rule out). A
     coordinator dir that is gone releases: that worker is an orphan, which the
     coordinator's own cleanup reclaims. False for every non-worker run and for a
-    worker whose own state cannot be read (the callers' state gates refuse it)."""
+    worker whose own state cannot be read (the callers' state gates refuse it).
+
+    Only an absent coordinator dir releases. A dir that exists without a
+    readable ``state.json`` is a run to recover, not proof the run is gone
+    (as :func:`_run_dir_names` reads it), and a dir whose existence cannot be
+    probed holds too."""
     state = _state_or_none(run_dir)
     if state is None or not state.worker_of:
         return False
     if not is_valid_run_id(state.worker_of):
         return True
     parent = run_dir.parent / state.worker_of
-    if not is_run(parent):
+    try:
+        parent.lstat()
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
     pstate = _state_or_none(parent)
     return not (pstate is not None and pstate.finished)
 
