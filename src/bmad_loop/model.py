@@ -2018,8 +2018,9 @@ class RunState:
     # reads back empty.
     workers: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Parallel fan-out only: the coordinator's drain in progress
-    # (`coordinator.Drain.to_dict`: reason, trigger_unit, stage, pause_reason,
-    # reset_at, limit_class), None when not draining. Persisted so a crashed
+    # (`coordinator.Drain.to_dict`: reason, trigger_unit, pause_reason,
+    # reset_at, limit_class, and lane — the lane pause's stage, reason,
+    # story_key, reset_at, limit_class, or None), None when not draining. Persisted so a crashed
     # coordinator does not forget it; cleared by the next resume.
     draining: dict[str, Any] | None = None
     tasks: dict[str, StoryTask] = field(default_factory=dict)

@@ -90,6 +90,14 @@ class CheckpointFlowMixin(_MixinBase):
         False, so the done_checkpoint still fires."""
         raise NotImplementedError
 
+    def _graceful_stop_pending(self) -> bool:
+        """Whether a graceful stop is pending, so :meth:`_after_story` skips the
+        done_checkpoint and lets the stop end the run. Base: the stop-request
+        file is still on disk (the loop-head check consumes it next). An engine
+        that consumes the request earlier and keeps it as state of its own
+        extends this."""
+        return graceful_stop_requested(self.run_dir)
+
     # ------------------------------------------------------------ escalations
 
     def _repause_inrun_escalation(self) -> None:
@@ -296,7 +304,7 @@ class CheckpointFlowMixin(_MixinBase):
         # loop-head check will end the run as `stopped` on the next iteration, so
         # pausing here would strand it `paused` instead — the stop must win (see
         # the plan's "done_checkpoint + graceful after same story" disposition).
-        graceful = graceful_stop_requested(self.run_dir)
+        graceful = self._graceful_stop_pending()
         if self._schedule_complete() or self._max_stories_reached() or graceful:
             fields: dict[str, Any] = {"story_key": task.story_key, "checkpoint": "story"}
             if graceful:

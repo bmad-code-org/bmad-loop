@@ -35,7 +35,11 @@ config-digest drift. :func:`merge_drain` keeps the strongest (``pause`` ==
 ``usage-limit`` == ``policy-drift`` > ``stop``; a tie keeps the first, so the
 first pause cause names the pause and a second usage-limited worker never
 pauses the run again), and :func:`drain_pause` words the one pause it settles
-into.
+into. A pause the lane raises is recorded on the drain apart from its cause
+(:class:`LanePause`, the first one kept): it freezes the lane until the resume
+and is the pause the drain settles into, with any blocking worker run still
+named in its reason; :func:`drain_usage_facts` gives a settled pause usage-limit
+facts only when it is itself a usage-limit pause.
 """
 
 from __future__ import annotations
@@ -254,29 +258,64 @@ _DRAIN_PRIORITY: Final[Mapping[str, int]] = {
 
 
 @dataclass(frozen=True)
-class Drain:
-    """A coordinator drain in progress (``RunState.draining``): why it started
-    (``reason``) and the unit whose event started it (``trigger_unit``, "" for a
-    stop request or a config drift). A drain raised by the coordinator's own lane
-    step carries that pause's ``stage``/``pause_reason`` verbatim, re-raised once
-    the drain settles; ``pause_reason`` alone (no ``stage``) is the policy-drift
-    cause. ``reset_at``/``limit_class`` are a usage-limit pause's facts."""
+class LanePause:
+    """A pause the coordinator's own integration lane raised (a merge-back
+    escalation or conflict, a story checkpoint) while a drain stands or workers
+    run: its ``stage``, ``reason`` and ``story_key`` verbatim, and its usage-limit
+    facts when it is itself a usage-limit pause. Recorded on the drain apart from
+    the drain's cause, so neither folds the other away."""
 
-    reason: DrainReason
-    trigger_unit: str
-    stage: str = ""
-    pause_reason: str = ""
+    stage: str
+    reason: str
+    story_key: str
     reset_at: str | None = None
     limit_class: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "stage": self.stage,
+            "reason": self.reason,
+            "story_key": self.story_key,
+            "reset_at": self.reset_at,
+            "limit_class": self.limit_class,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> LanePause:
+        return cls(
+            stage=str(d.get("stage") or ""),
+            reason=str(d.get("reason") or ""),
+            story_key=str(d.get("story_key") or ""),
+            reset_at=_opt_str(d.get("reset_at")),
+            limit_class=_opt_str(d.get("limit_class")),
+        )
+
+
+@dataclass(frozen=True)
+class Drain:
+    """A coordinator drain in progress (``RunState.draining``): why it started
+    (``reason``) and the unit whose event started it (``trigger_unit``, "" for a
+    stop request or a config drift). ``pause_reason`` is the policy-drift cause;
+    ``reset_at``/``limit_class`` are a usage-limit cause's facts. ``lane`` is the
+    pause the coordinator's own lane step raised (:class:`LanePause`), recorded
+    whatever the drain's cause: the lane stays frozen while it stands, and it is
+    the pause the drain settles into."""
+
+    reason: DrainReason
+    trigger_unit: str
+    pause_reason: str = ""
+    reset_at: str | None = None
+    limit_class: str | None = None
+    lane: LanePause | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
             "reason": self.reason,
             "trigger_unit": self.trigger_unit,
-            "stage": self.stage,
             "pause_reason": self.pause_reason,
             "reset_at": self.reset_at,
             "limit_class": self.limit_class,
+            "lane": self.lane.to_dict() if self.lane is not None else None,
         }
 
     @classmethod
@@ -287,13 +326,18 @@ class Drain:
         reason: DrainReason = (
             cast(DrainReason, raw) if isinstance(raw, str) and raw in DRAIN_REASONS else "pause"
         )
+        lane = d.get("lane")
         return cls(
             reason=reason,
             trigger_unit=str(d.get("trigger_unit") or ""),
-            stage=str(d.get("stage") or ""),
             pause_reason=str(d.get("pause_reason") or ""),
             reset_at=_opt_str(d.get("reset_at")),
             limit_class=_opt_str(d.get("limit_class")),
+            lane=(
+                LanePause.from_dict(cast(Mapping[str, Any], lane))
+                if isinstance(lane, Mapping)
+                else None
+            ),
         )
 
 
@@ -302,15 +346,19 @@ def _opt_str(raw: object) -> str | None:
 
 
 def merge_drain(current: Drain | None, incoming: Drain) -> Drain:
-    """The drain that stands once ``incoming`` arrives: ``incoming`` wins only
-    when its priority is strictly higher (``pause`` == ``usage-limit`` ==
-    ``policy-drift`` > ``stop``), so a tie keeps the first cause — the run-wide
-    usage-limit latch, and why a graceful stop never downgrades a pause."""
+    """The drain that stands once ``incoming`` arrives: ``incoming``'s cause wins
+    only when its priority is strictly higher (``pause`` == ``usage-limit`` ==
+    ``policy-drift`` > ``stop``), so a tie keeps the first cause and its facts —
+    the run-wide usage-limit latch, and why a graceful stop never downgrades a
+    pause. The lane pause is merged apart from the cause: the first one recorded
+    stands (the lane is frozen behind it), whichever drain brought it."""
     if current is None:
         return incoming
-    if _DRAIN_PRIORITY[incoming.reason] > _DRAIN_PRIORITY[current.reason]:
-        return incoming
-    return current
+    winner = (
+        incoming if _DRAIN_PRIORITY[incoming.reason] > _DRAIN_PRIORITY[current.reason] else current
+    )
+    lane = current.lane or incoming.lane
+    return winner if winner.lane == lane else replace(winner, lane=lane)
 
 
 _BLOCKING: Final[frozenset[str]] = frozenset({"paused", "dead", "stopped", "faulted"})
@@ -350,16 +398,18 @@ def drain_pause(
 ) -> tuple[str, str, str]:
     """``(reason, stage, story_key)`` of the pause a settled ``drain`` raises.
 
-    A drain raised by the coordinator's own lane step (``stage`` set) re-raises
-    its pause verbatim. Any other pauses at ``worker-drain``: the reason lists
-    every paused, dead, stopped or faulted worker run in dispatch order with its
-    remedy (`_remedy`) — then the built units still waiting behind them — and
-    ends with ``bmad-loop resume <parent>``. A usage-limit drain's reason starts with
+    With no lane pause it pauses at ``worker-drain``: the reason lists every
+    paused, dead, stopped or faulted worker run in dispatch order with its remedy
+    (`_remedy`) — then the built units still waiting behind them — and ends with
+    ``bmad-loop resume <parent>``. A usage-limit drain's reason starts with
     :data:`~bmad_loop.escalation.USAGE_LIMIT_REASON_PREFIX`; a policy drift's
     leads with its cause. ``story_key`` is the trigger unit, else the first
-    blocking worker's, else ""."""
-    if drain.stage:
-        return drain.pause_reason, drain.stage, drain.trigger_unit
+    blocking worker's, else "".
+
+    A lane pause (``drain.lane``) is the pause raised: its stage, key and reason
+    verbatim, the reason followed by that worker-drain wording (``; also: ...``)
+    whenever a worker run blocks or a policy drift stands, so neither cause hides
+    the other."""
     ordered = _dispatch_order(workers)
     blocking = [r for r in ordered if r.state in _BLOCKING]
     parts: list[str] = []
@@ -383,5 +433,31 @@ def drain_pause(
     else:
         tail = f"then bmad-loop resume {parent_run_id}"
     body = "; ".join(parts) if parts else "worker runs drained"
+    worker_reason = f"{lead}{body}; {tail}"
+    lane = drain.lane
+    if lane is not None:
+        if blocking or drain.reason == "policy-drift":
+            return f"{lane.reason}; also: {worker_reason}", lane.stage, lane.story_key
+        return lane.reason, lane.stage, lane.story_key
     key = drain.trigger_unit or (blocking[0].story_key if blocking else "")
-    return f"{lead}{body}; {tail}", PAUSE_WORKER_DRAIN, key
+    return worker_reason, PAUSE_WORKER_DRAIN, key
+
+
+def drain_usage_facts(drain: Drain) -> tuple[str | None, str | None] | None:
+    """The usage-limit facts ``(reset_at, limit_class)`` the pause a settled
+    ``drain`` raises carries, or None when it carries none.
+
+    A lane pause decides alone, since it is the pause raised: its own facts when
+    it is itself a usage-limit pause, else none — an escalation or a checkpoint
+    waits on a human, and facts on it would let ``resolve --at-reset`` resume
+    straight over it (the usage-limited worker run keeps its own facts, and the
+    reason names it). With no lane pause, a usage-limit drain (or one that
+    recorded facts) carries them."""
+    lane = drain.lane
+    if lane is not None:
+        if lane.reset_at or lane.limit_class:
+            return lane.reset_at, lane.limit_class
+        return None
+    if drain.reason == "usage-limit" or drain.reset_at or drain.limit_class:
+        return drain.reset_at, drain.limit_class
+    return None

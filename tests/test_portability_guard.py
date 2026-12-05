@@ -1882,12 +1882,14 @@ JOURNAL_KINDS = frozenset(
         "worker-handoff",
         # tickets_engine.py, the coordinator's drain/stop/resume: a drain started
         # or cleared (`reason` dropped by name, `story_key` routed — the trigger
-        # unit), a graceful stop noted under a pause drain, a worker run stopped
-        # by the hard-stop fan-out (`outcome` kind-benign) or failing to stop
-        # (`error` routed by name; engine.py's guard too), and a resumed
+        # unit), a pause the lane raised recorded on the drain (`stage` benign,
+        # `story_key` routed), a graceful stop noted under a pause drain, a worker
+        # run stopped by the hard-stop fan-out (`outcome` kind-benign) or failing
+        # to stop (`error` routed by name; engine.py's guard too), and a resumed
         # coordinator's worker re-adopted (`liveness` a closed token) or
         # re-dispatched (`mode` fresh | resume).
         "drain-started",
+        "drain-lane-paused",
         "drain-cleared",
         "drain-stop-noted",
         "worker-stop",

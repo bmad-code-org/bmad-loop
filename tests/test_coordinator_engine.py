@@ -38,6 +38,7 @@ from bmad_loop.coordinator import (
     HOLD_EPIC_BARRIER,
     HOLD_POLICY_DRIFT,
     HOLD_PREREQUISITE_PENDING,
+    Drain,
 )
 from bmad_loop.coordinator_io import WorkerAdoptionError, WorkerHandle, WorkerSpawnRequest
 from bmad_loop.engine import RunPaused
@@ -47,6 +48,7 @@ from bmad_loop.model import (
     PAUSE_ESCALATION,
     PAUSE_PLAN_CHECKPOINT,
     PAUSE_SPEC_APPROVAL,
+    PAUSE_STORY_CHECKPOINT,
     PAUSE_WORKER_DRAIN,
     Phase,
     RunState,
@@ -829,14 +831,14 @@ def test_lane_pause_waits_for_running_workers(project_v7):
     real_step = engine._integration_lane_step
     raised: list[str] = []
 
-    def step(built=None):
+    def step(built=None, *, limit=None):
         queue = engine.state.integration_queue
         head = engine.state.tasks.get(queue[0]) if queue else None
         if not raised and head is not None and head.story_key == "1.1":
             if head.phase is Phase.BUILT:
                 raised.append("1.1")
                 raise RunPaused("boom", PAUSE_ESCALATION, "1.1")
-        return real_step(built)
+        return real_step(built, limit=limit)
 
     engine._integration_lane_step = step  # type: ignore[method-assign]
 
@@ -853,7 +855,247 @@ def test_lane_pause_waits_for_running_workers(project_v7):
     assert state.tasks["1.2"].phase == Phase.BUILT
     [started] = _kinds(engine, "drain-started")
     assert (started["reason"], started["story_key"]) == ("pause", "1.1")
+    [lane] = _kinds(engine, "drain-lane-paused")
+    assert (lane["stage"], lane["story_key"]) == (PAUSE_ESCALATION, "1.1")
     assert len(_kinds(engine, "run-paused")) == 1
+
+
+def _escalate_in_lane(engine: TicketsEngine, key: str) -> list[str]:
+    """Make the lane's merge-back of ``key`` escalate once, as a real one does:
+    the task goes ESCALATED (saved) and a `RunPaused` at ``escalation`` leaves
+    the entry queued, so the next unfrozen step retires it as terminal and moves
+    on. Returns the list the escalation is recorded in."""
+    real_step = engine._integration_lane_step
+    raised: list[str] = []
+
+    def step(built=None, *, limit=None):
+        queue = engine.state.integration_queue
+        head = engine.state.tasks.get(queue[0]) if queue else None
+        if not raised and head is not None and head.story_key == key:
+            if head.phase is Phase.BUILT:
+                raised.append(key)
+                head.phase = Phase.ESCALATED
+                engine._save()
+                raise RunPaused(f"merge-back of {key} escalated", PAUSE_ESCALATION, key)
+        return real_step(built, limit=limit)
+
+    engine._integration_lane_step = step  # type: ignore[method-assign]
+    return raised
+
+
+def _usage_pause(spawner: FakeWorkerSpawner, key: str) -> None:
+    spawner.pause(
+        key,
+        f"{USAGE_LIMIT_REASON_PREFIX}dev session parked (5-hour limit)",
+        usage=("2026-12-04T05:00:00+00:00", "five-hour"),
+        stage="usage-limit",
+    )
+
+
+def test_lane_pause_under_a_usage_limit_drain_freezes_the_lane(project_v7):
+    """`1.3`'s worker pauses on a usage limit (a `usage-limit` drain) while `1.4`
+    still runs; then `1.1` and `1.2` are built and `1.1`'s merge-back escalates.
+    The lane pause is recorded on the standing drain, so the lane freezes:
+    `1.2` is not merged while `1.4` runs, nor after. The run settles into
+    `1.1`'s escalation (stage and key), still naming `1.3`'s usage-limited
+    worker run, with no usage-limit facts on the pause (an `--at-reset` resume
+    must never run over an escalation); the drain keeps its first cause and
+    reset facts.
+    Ablation (performed): drop `_step_lane`'s lane-pause freeze, or have
+    `merge_drain` keep the standing drain whole on a tie (dropping the lane
+    pause) — `1.2` is merged onto the target and this FAILS."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=tuple(ticket_row(k) for k in ("1.1", "1.2", "1.3", "1.4")),
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            _usage_pause(spawner, "1.3")
+        if n == 5:
+            spawner.complete("1.2")
+            spawner.complete("1.1")
+        if n == 9:
+            spawner.complete("1.4")
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(on_tick), max_parallel=4
+    )
+    raised = _escalate_in_lane(engine, "1.1")
+
+    summary = engine.run()
+
+    assert summary.paused and raised == ["1.1"]
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.3", "1.4"]
+    state = load_state(engine.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_ESCALATION, "1.1")
+    reason = state.paused_reason or ""
+    assert reason.startswith("merge-back of 1.1 escalated; also: ")
+    assert spawner.request("1.3").run_id in reason
+    assert state.paused_reset_at is None and state.paused_limit_class is None
+    assert state.tasks["1.2"].phase == Phase.BUILT
+    assert not _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert state.workers["1.4"]["state"] == "built"
+    assert state.draining is not None
+    drain = Drain.from_dict(state.draining)
+    assert (drain.reason, drain.trigger_unit) == ("usage-limit", "1.3")
+    assert drain.reset_at == "2026-12-04T05:00:00+00:00"
+    assert drain.lane is not None and drain.lane.story_key == "1.1"
+    assert len(_kinds(engine, "run-paused")) == 1
+
+
+def test_lane_pause_after_the_last_worker_settles_the_standing_drain(project_v7):
+    """`1.2`'s worker pauses on a usage limit; then the last running worker,
+    `1.1`, is built and its merge-back escalates with nothing left running. The
+    lane pause still goes through the standing drain, which settles at once:
+    the pause is `1.1`'s escalation and its reason still names `1.2`'s
+    usage-limited worker run and its remedy, which a bare re-raise dropped.
+    Ablation (performed): re-raise whenever no worker runs (ignore the standing
+    drain) — `1.2`'s run is missing from the reason and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            _usage_pause(spawner, "1.2")
+        if n == 5:
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    raised = _escalate_in_lane(engine, "1.1")
+
+    summary = engine.run()
+
+    assert summary.paused and raised == ["1.1"]
+    state = load_state(engine.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_ESCALATION, "1.1")
+    b_run = spawner.request("1.2").run_id
+    assert f"worker run {b_run} for 1.2 paused: {USAGE_LIMIT_REASON_PREFIX}" in (
+        state.paused_reason or ""
+    )
+    assert f"bmad-loop resume {engine.state.run_id} resumes it" in (state.paused_reason or "")
+    assert state.paused_reset_at is None
+    assert state.draining is not None
+    drain = Drain.from_dict(state.draining)
+    assert (drain.reason, drain.reset_at) == ("usage-limit", "2026-12-04T05:00:00+00:00")
+    assert len(_kinds(engine, "run-paused")) == 1
+
+
+@pytest.mark.parametrize(
+    "drain",
+    [
+        Drain("pause", "1.1"),
+        Drain("policy-drift", "", pause_reason="policy changed"),
+    ],
+    ids=["pause", "policy-drift"],
+)
+def test_graceful_stop_with_nothing_pending_never_ends_a_standing_pause_drain(project_v7, drain):
+    """A graceful stop that lands once nothing is pending (no worker running, the
+    lane empty) but a pause drain stands is only noted: the run still pauses
+    as the drain settles, and the stop never ends it `stopped`.
+    Ablation (performed): check for pending work before the standing drain
+    (the old order) — `RunStopped` is raised and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=FakeWorkerSpawner(), clock=TickClock()
+    )
+    engine.run_dir.mkdir(parents=True, exist_ok=True)
+    engine.state.draining = drain.to_dict()
+    assert not engine._pending_work()
+    _lodge(engine, "graceful")
+
+    engine._check_stop_while_coordinating()
+
+    [noted] = _kinds(engine, "drain-stop-noted")
+    assert noted["reason"] == drain.reason
+    assert engine._drain() == drain
+    assert not (engine.run_dir / STOP_REQUEST_FILE).exists()
+    with pytest.raises(RunPaused) as paused:
+        engine._settle_drain(drain)
+    assert paused.value.stage == PAUSE_WORKER_DRAIN
+
+
+def test_graceful_stop_skips_the_done_checkpoint_of_a_unit_landed_under_it(project_v7):
+    """`1.1` (done_checkpoint) and `1.2` run, `1.3` is still eligible, and a
+    graceful stop lands: the coordinator consumes it into a `stop` drain. When
+    `1.1` lands, its done_checkpoint is skipped as a sequential run's is before a
+    graceful stop (`checkpoint-skip-last`, reason `graceful-stop`), and the run
+    ends `stopped`, not paused at the story checkpoint.
+    Ablation (performed): drop the stop-drain arm of `_graceful_stop_pending` —
+    the run pauses at `story-checkpoint` and this FAILS."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(
+            ticket_row("1.1", done_checkpoint=True),
+            ticket_row("1.2"),
+            ticket_row("1.3"),
+        ),
+    )
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            _lodge(holder["engine"], "graceful")
+        if n == 5:
+            spawner.complete("1.1")
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    holder["engine"] = engine
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    state = load_state(engine.run_dir)
+    assert state.stopped and state.paused_stage is None
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+    assert _on_target(project_v7, engine, spawner.commits["1.2"])
+    skips = _kinds(engine, "checkpoint-skip-last")
+    assert [(e["story_key"], e.get("reason")) for e in skips] == [("1.1", "graceful-stop")]
+    assert _kinds(engine, "checkpoint-pause") == []
+
+
+@pytest.mark.parametrize("b_escalates", [True, False], ids=["b-escalates", "b-clean"])
+def test_done_checkpoint_pauses_before_the_next_head_integrates(project_v7, b_escalates):
+    """`1.1` (done_checkpoint) and `1.2` are built in the same tick, `1.3` still
+    eligible. The lane retires one head at a time and runs `_after_story` for
+    it first, so `1.1`'s story-checkpoint pause lands before `1.2` is merged:
+    `1.2` stays BUILT and queued whether its merge-back would escalate (the
+    checkpoint is never lost to its pause) or land cleanly.
+    Ablation (performed): step the lane unbounded in `_drain_lane` — with
+    `b-escalates` the run pauses on `1.2`'s escalation and `1.1`'s checkpoint is
+    skipped, with `b-clean` `1.2` is merged first; both FAIL."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(
+            ticket_row("1.1", done_checkpoint=True),
+            ticket_row("1.2"),
+            ticket_row("1.3"),
+        ),
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.2")
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    raised = _escalate_in_lane(engine, "1.2") if b_escalates else []
+
+    summary = engine.run()
+
+    assert summary.paused and raised == []
+    state = load_state(engine.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_STORY_CHECKPOINT, "1.1")
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+    assert not _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert state.tasks["1.2"].phase == Phase.BUILT
+    assert state.integration_queue == ["1.2"]
+    assert [e["story_key"] for e in _kinds(engine, "checkpoint-pause")] == ["1.1"]
 
 
 def test_graceful_stop_drains_and_integrates_running_workers(project_v7):

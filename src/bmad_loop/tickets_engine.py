@@ -150,9 +150,11 @@ from .coordinator import (
     HOLD_PICK_PAUSE,
     HOLD_POLICY_DRIFT,
     Drain,
+    LanePause,
     WorkerRecord,
     coordination_config_ok,
     drain_pause,
+    drain_usage_facts,
     free_slot,
     merge_drain,
     pending_integration_keys,
@@ -662,9 +664,10 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         request (a graceful one with work pending becomes a ``stop`` drain); poll
         the running worker runs, adopting each BUILT or DEFERRED unit whose worker
         exited (a paused, dead or faulted one starts a drain); drain the
-        integration lane in dispatch order (`_after_story` for every unit it
-        retires; a pause it raises while workers run becomes a drain); then
-        settle a standing drain or admit.
+        integration lane in dispatch order (`_after_story` for each unit it
+        retires, before the next head integrates; a pause it raises while
+        workers run or a drain stands is recorded on the drain as its lane
+        pause); then settle a standing drain or admit.
 
         Admission has two paths. With nothing pending (no worker running, the
         lane empty) it is the sequential pick, epic-boundary gate and run end
@@ -679,8 +682,8 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         tick, a ``stop`` drain stops the run gracefully and any other pauses it
         once (:func:`~bmad_loop.coordinator.drain_pause`): at ``worker-drain``
         naming each worker run and its remedy, or with the lane's own pause
-        re-raised verbatim. A config-digest drift is the ``policy-drift``
-        drain.
+        re-raised (any blocking worker run still named in its reason). A
+        config-digest drift is the ``policy-drift`` drain.
 
         While `_settling` (``max_parallel`` is 1 and the run resumed with
         parallel units not landed) nothing is admitted: running workers are
@@ -719,16 +722,37 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
 
     def _start_drain(self, incoming: Drain) -> None:
         """Merge ``incoming`` into the standing drain (`merge_drain`), persisting
-        and journaling `drain-started` only when the stored drain changed."""
+        it only when the stored drain changed: `drain-started` when its cause
+        changed, `drain-lane-paused` when a lane pause was first recorded."""
         current = self._drain()
         merged = merge_drain(current, incoming)
         if merged == current:
             return
         self.state.draining = merged.to_dict()
         self._save()
-        self.journal.append(
-            "drain-started", reason=merged.reason, story_key=merged.trigger_unit or None
-        )
+        if current is None or (merged.reason, merged.trigger_unit) != (
+            current.reason,
+            current.trigger_unit,
+        ):
+            self.journal.append(
+                "drain-started", reason=merged.reason, story_key=merged.trigger_unit or None
+            )
+        lane = merged.lane
+        if lane is not None and (current is None or current.lane is None):
+            self.journal.append(
+                "drain-lane-paused", stage=lane.stage, story_key=lane.story_key or None
+            )
+
+    def _graceful_stop_pending(self) -> bool:
+        """A graceful stop is also pending when the coordinator already consumed
+        the request into a ``stop`` drain (`_check_stop_while_coordinating`): a
+        unit the lane lands under it skips its done_checkpoint, as a sequential
+        run's last story before a graceful stop does. A stored ``stop`` drain
+        means no pause stands (`merge_drain` keeps a pause above a stop)."""
+        if super()._graceful_stop_pending():
+            return True
+        drain = self._drain()
+        return drain is not None and drain.reason == "stop"
 
     def _pending_work(self) -> bool:
         return bool(self.state.in_flight_keys() or self.state.integration_queue)
@@ -737,57 +761,70 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         """`_check_stop_request`, with a graceful stop that finds work pending
         turned into a ``stop`` drain (running workers finish and integrate, then
         the run stops). Under a standing pause drain the stop is only journaled
-        (`drain-stop-noted`): the run still pauses. A hard stop propagates."""
+        (`drain-stop-noted`) whether or not work is still pending: the run still
+        pauses, as the drain settles. A hard stop propagates."""
         try:
             self._check_stop_request()
         except RunStopped as stop:
-            if not stop.graceful or not self._pending_work():
+            if not stop.graceful:
                 raise
             current = self._drain()
             if current is not None and current.reason != "stop":
                 self.journal.append("drain-stop-noted", reason=current.reason)
                 return
+            if not self._pending_work():
+                raise
             self._start_drain(Drain("stop", ""))
 
     def _step_lane(self) -> bool:
         """`_drain_lane`, unless a pause the lane raised already stands (the lane
-        stays frozen until the resume, as a sequential run's would). A
-        `RunPaused` out of the lane while any worker runs becomes a drain that
-        re-raises it once the workers settle; with none running it propagates."""
+        stays frozen until the resume, as a sequential run's would), whatever
+        drain recorded it. A `RunPaused` out of the lane is recorded on the drain
+        as its lane pause (:class:`~bmad_loop.coordinator.LanePause`, starting a
+        ``pause`` drain when none stands), and the drain re-raises it once the
+        workers settle; only with no drain standing and no worker running does
+        it propagate at once, as a sequential run's would."""
         drain = self._drain()
-        if drain is not None and drain.stage:
+        if drain is not None and drain.lane is not None:
             return False
         try:
             return self._drain_lane()
         except RunPaused as p:
-            if not self.state.in_flight_keys():
+            if self._drain() is None and not self.state.in_flight_keys():
                 raise
             usage = p.usage_limit
+            key = p.story_key or ""
             self._start_drain(
                 Drain(
                     "pause",
-                    p.story_key or "",
-                    stage=p.stage,
-                    pause_reason=p.reason,
-                    reset_at=usage.reset_at if usage is not None else None,
-                    limit_class=usage.limit_class if usage is not None else None,
+                    key,
+                    lane=LanePause(
+                        p.stage,
+                        p.reason,
+                        key,
+                        reset_at=usage.reset_at if usage is not None else None,
+                        limit_class=usage.limit_class if usage is not None else None,
+                    ),
                 )
             )
             return False
 
     def _settle_drain(self, drain: Drain) -> NoReturn:
-        """End a drain that has nothing left to wait for: a ``stop`` stops the
-        run gracefully; anything else pauses once (`drain_pause`), carrying a
-        usage limit's reset facts."""
+        """End a drain that has nothing left to wait for: a ``stop`` with no lane
+        pause stops the run gracefully; anything else pauses once
+        (`drain_pause`: a lane pause leads, any blocking worker run still named),
+        carrying usage-limit facts only when that pause is itself a usage-limit
+        one (`drain_usage_facts`)."""
         self._save()
-        if drain.reason == "stop":
+        if drain.reason == "stop" and drain.lane is None:
             raise RunStopped(graceful=True)
         reason, stage, key = drain_pause(
             drain, self._worker_records(), parent_run_id=self.state.run_id
         )
         pause = RunPaused(reason, stage, key or None)
-        if drain.reason == "usage-limit" or drain.reset_at or drain.limit_class:
-            pause.usage_limit = UsageLimitPause(drain.reset_at, drain.limit_class)
+        facts = drain_usage_facts(drain)
+        if facts is not None:
+            pause.usage_limit = UsageLimitPause(*facts)
         raise pause
 
     def _resume_coordination(self) -> None:
@@ -1097,14 +1134,16 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 self._start_drain(Drain("pause", key))
 
     def _drain_lane(self) -> bool:
-        """Step the integration lane until it makes no progress, running
-        `_after_story` for every unit it retires (except an escalated one), as
-        `Engine._loop` does after each story; then settle the worker records.
-        Returns whether anything was retired."""
+        """Step the integration lane one retired head at a time until it makes no
+        progress, running `_after_story` for each unit it retires (except an
+        escalated one) before the next head integrates, as `Engine._loop` does
+        after each story — so a done_checkpoint pause lands before anything
+        behind it is merged, and is never lost to a later head's pause. Then
+        settle the worker records. Returns whether anything was retired."""
         progressed = False
         try:
             while True:
-                retired = self._integration_lane_step()
+                retired = self._integration_lane_step(limit=1)
                 if not retired:
                     break
                 progressed = True

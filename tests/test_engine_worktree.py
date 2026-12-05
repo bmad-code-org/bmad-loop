@@ -10945,6 +10945,26 @@ def test_lane_holds_a_built_unit_behind_an_unfinished_head(project):
     assert b.phase == Phase.DONE
 
 
+def test_lane_step_limit_retires_one_head_and_leaves_the_rest_queued(project):
+    """``limit=1`` integrates and retires only the head, leaving the BUILT unit
+    behind it unmerged and queued for the next step; the default still drains
+    the lane in one call.
+
+    Ablation (performed): ignore ``limit`` in the loop condition — `b` is
+    integrated by the first call and this FAILS."""
+    a = StoryTask(story_key="a", epic=1, phase=Phase.BUILT, dispatch_seq=1, worktree_path="unused")
+    b = StoryTask(story_key="b", epic=1, phase=Phase.BUILT, dispatch_seq=2, worktree_path="unused")
+    engine, integrated = _lane_seam(project, [a, b], ["a", "b"])
+
+    assert engine._integration_lane_step(limit=1) == ["a"]
+    assert integrated == ["a"]
+    assert engine.state.integration_queue == ["b"]
+    assert engine.state.integration_cursor == 1
+    assert b.phase == Phase.BUILT
+    assert engine._integration_lane_step() == ["b"]
+    assert integrated == ["a", "b"]
+
+
 def test_enqueue_orders_by_dispatch_seq(project):
     """The lane queue is kept in ascending dispatch order whatever the enqueue
     order, and enqueueing a key already queued leaves it in place."""

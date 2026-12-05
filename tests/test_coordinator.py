@@ -13,9 +13,11 @@ from bmad_loop.coordinator import (
     DRAIN_REASONS,
     WORKER_STATES,
     Drain,
+    LanePause,
     WorkerRecord,
     coordination_config_ok,
     drain_pause,
+    drain_usage_facts,
     free_slot,
     merge_drain,
     pending_integration_keys,
@@ -249,16 +251,37 @@ def test_merge_drain_priority_and_tie_keeps_first(current, incoming, expected):
     assert merge_drain(current, incoming) == expected
 
 
+_LANE = LanePause("escalation", "merge-back escalated", "A")
+
+
+def test_merge_drain_records_a_lane_pause_apart_from_the_cause():
+    """A lane pause arriving on a tie keeps the standing cause and its usage
+    facts, and is recorded beside it; a later lane pause never replaces the
+    first; a cause that outranks the standing one carries the recorded lane
+    pause with it.
+    Ablation (performed): return `current` on a tie (the old merge) — the lane
+    pause is dropped and this FAILS."""
+    usage = Drain("usage-limit", "W1", reset_at="2026-12-04T05:00:00Z", limit_class="five-hour")
+    merged = merge_drain(usage, Drain("pause", "A", lane=_LANE))
+    assert merged == replace(usage, lane=_LANE)
+    other = LanePause("story-checkpoint", "review B", "B")
+    assert merge_drain(merged, Drain("pause", "B", lane=other)) == merged
+    stop_with_none = merge_drain(Drain("stop", ""), Drain("pause", "A", lane=_LANE))
+    assert stop_with_none == Drain("pause", "A", lane=_LANE)
+    assert merge_drain(Drain("pause", "A", lane=_LANE), Drain("stop", "")).lane == _LANE
+
+
 def test_drain_round_trips_and_unknown_reason_reads_pause():
     drain = Drain(
         "usage-limit",
         "1.2",
-        stage="dev",
         pause_reason="why",
         reset_at="2026-12-04T10:00:00Z",
         limit_class="weekly",
+        lane=LanePause("escalation", "boom", "1.1", reset_at="r", limit_class="c"),
     )
     assert Drain.from_dict(drain.to_dict()) == drain
+    assert Drain.from_dict(replace(drain, lane=None).to_dict()).lane is None
     assert DRAIN_REASONS == {"pause", "usage-limit", "stop", "policy-drift"}
     assert Drain.from_dict({"reason": "bogus"}).reason == "pause"
     assert Drain.from_dict({}) == Drain("pause", "")
@@ -368,9 +391,66 @@ def test_drain_pause_usage_limit_reason_starts_with_the_prefix():
 
 
 def test_drain_pause_reraises_a_lane_pause_verbatim():
-    workers = {"B": _w("B", 1, "dead")}
-    drain = Drain("pause", "A", stage="escalation", pause_reason="boom")
+    workers = {"B": _w("B", 1, "built")}
+    drain = Drain("pause", "A", lane=LanePause("escalation", "boom", "A"))
     assert drain_pause(drain, workers, parent_run_id="P") == ("boom", "escalation", "A")
+
+
+def test_drain_pause_leads_with_the_lane_pause_and_keeps_blockers_visible():
+    """A lane pause recorded under a usage-limit drain: the pause raised is the
+    lane's (stage, key, reason first), and the usage-limited worker run and its
+    remedy still follow in the reason.
+    Ablation (performed): return the lane pause verbatim whatever blocks — W1's
+    run drops out of the reason and this FAILS."""
+    workers = {
+        "W1": _w("W1", 1, "paused", "usage limit hit", "usage-limit"),
+        "A": _w("A", 2, "built"),
+    }
+    w1_run = workers["W1"].run_id
+    drain = Drain("usage-limit", "W1", reset_at="r", limit_class="five-hour", lane=_LANE)
+    reason, stage, key = drain_pause(drain, workers, parent_run_id="P")
+    assert (stage, key) == ("escalation", "A")
+    assert reason.startswith("merge-back escalated; also: " + USAGE_LIMIT_REASON_PREFIX)
+    assert f"worker run {w1_run} for W1 paused: usage limit hit" in reason
+    assert reason.endswith("then bmad-loop resume P")
+
+
+def test_drain_pause_keeps_a_policy_drift_cause_visible_behind_a_lane_pause():
+    drain = Drain("policy-drift", "", pause_reason="policy changed", lane=_LANE)
+    reason, stage, key = drain_pause(drain, {}, parent_run_id="P")
+    assert (stage, key) == ("escalation", "A")
+    assert reason.startswith("merge-back escalated; also: policy changed; ")
+
+
+@pytest.mark.parametrize(
+    ("drain", "expected"),
+    [
+        pytest.param(
+            Drain("usage-limit", "W1", reset_at="r", limit_class="five-hour"),
+            ("r", "five-hour"),
+            id="usage-limit-drain",
+        ),
+        pytest.param(Drain("usage-limit", "W1"), (None, None), id="usage-limit-no-facts"),
+        pytest.param(Drain("pause", "W1"), None, id="plain-pause"),
+        pytest.param(
+            Drain("usage-limit", "W1", reset_at="r", limit_class="five-hour", lane=_LANE),
+            None,
+            id="lane-escalation-over-usage-limit",
+        ),
+        pytest.param(
+            Drain("pause", "W1", lane=replace(_LANE, reset_at="r2", limit_class="weekly")),
+            ("r2", "weekly"),
+            id="lane-usage-limit",
+        ),
+    ],
+)
+def test_drain_usage_facts_follow_the_pause_raised(drain, expected):
+    """Usage-limit facts ride a settled pause only when that pause is itself a
+    usage-limit one: a lane escalation over a usage-limit drain carries none, so
+    `resolve --at-reset` never resumes over it.
+    Ablation (performed): fall through to the drain's own facts when a lane
+    pause carries none — `lane-escalation-over-usage-limit` FAILS."""
+    assert drain_usage_facts(drain) == expected
 
 
 def test_drain_pause_policy_drift_leads_with_its_cause():

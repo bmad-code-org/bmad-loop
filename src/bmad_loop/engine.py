@@ -1813,7 +1813,9 @@ class Engine:
                 return
         queue.append(task.story_key)
 
-    def _integration_lane_step(self, built: Mapping[str, UnitWorkspace] | None = None) -> list[str]:
+    def _integration_lane_step(
+        self, built: Mapping[str, UnitWorkspace] | None = None, *, limit: int | None = None
+    ) -> list[str]:
         """Drain the integration lane from its head, in dispatch order.
 
         A BUILT head is merged onto the target (`_integrate_unit`, through the
@@ -1824,12 +1826,15 @@ class Engine:
         nothing behind it integrates first. A RunPaused out of the merge-back (an
         escalation) propagates with the entry still queued; the next step
         retires it as terminal. Never calls `_after_story`: callers do.
+        ``limit`` caps the heads retired by this call (None: until the lane
+        holds or empties), so a caller can run `_after_story` for one head
+        before the next integrates.
 
         Returns the keys retired by this call, in retirement order; empty means
         no progress."""
         retired: list[str] = []
         queue = self.state.integration_queue
-        while queue:
+        while queue and (limit is None or len(retired) < limit):
             key = queue[0]
             task = self.state.tasks.get(key)
             if task is not None and task.phase is Phase.BUILT:
