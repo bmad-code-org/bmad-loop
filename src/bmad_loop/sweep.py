@@ -2825,6 +2825,7 @@ class SweepEngine(Engine):
             if self._recover_inflight_bundle(task):
                 continue
             self._ensure_bundle_intent(task)  # every refusal raises RunPaused
+            self._record_dispatch(task)  # idempotent: a stamped bundle keeps its order
             self._save()
             self._emit("pre_bundle", task)
             self._run_story(task)
@@ -3470,6 +3471,10 @@ class SweepEngine(Engine):
         # name `_ensure_bundle_intent` recovers back out of the story key.
         written = bundle if name == bundle.name else replace(bundle, name=name)
         task.bundle_file = str(self._write_intent(written, dirname))
+        # Stamped before the drive, as `Engine._loop` stamps a story, so a host
+        # lost between the BUILT save and `_land_driven_unit` leaves the order
+        # (and the queue entry the run-end drain retires) on disk.
+        self._record_dispatch(task)
         self._save()
         self._emit("pre_bundle", task)
         self._run_story(task)
