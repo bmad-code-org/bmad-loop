@@ -329,7 +329,7 @@ def test_every_publication_site_journals_its_unpinned_observations(
     flow = _artifact_flow(tmp_path)
     flow.state.target_branch = "main"
     flow._open_unit_workspace = lambda *_a, **_k: SimpleNamespace(
-        path=tmp_path / "wt", branch="bmad-loop/dw-fix"
+        path=tmp_path / "wt", branch="bmad-loop/dw-fix", dispatch_base=""
     )
     root = flow.paths.implementation_artifacts
     task = StoryTask(story_key="dw-fix", epic=0, dw_ids=["DW-1"])

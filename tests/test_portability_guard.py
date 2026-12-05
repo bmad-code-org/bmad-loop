@@ -164,18 +164,20 @@ VERIFY_COMMANDS_SANCTIONED_CALLER = "_verify_review_commands"
 # already spells exactly that composition inline, so it is the shape a new gate
 # would be copied from.
 #
-# Two sanctioned positions, keyed file -> the ONE enclosing function, because the
-# two are different functions in different modules: `verify_commands_outcome` is
-# the review/CLI composition point, `_verify_commands_with_results` the dev side's
+# Sanctioned positions, keyed file -> its enclosing functions: `verify_commands_outcome`
+# is the review/CLI composition point, `_verify_commands_with_results` the dev side's
 # (which must keep its own spelling — it retains the results for the hook payload
-# between the two calls, which is the whole reason it does not use the wrapper).
+# between the two calls, which is the whole reason it does not use the wrapper), and
+# `_verify_integration_candidate` the integration candidate's, whose root is the
+# composed candidate worktree by construction (never `paths.project` or the review
+# root), and which must neither void nor mint the dev side's verify-reuse token.
 #
 # Deliberately NOT extended to `run_verify_commands`: the spec forbids it, and its
 # three callers legitimately run on two different roots, so a guard there would be
 # an allowlist that grows with every caller until it means nothing.
-VERIFY_CLASSIFY_CHOKEPOINT = {
-    "verify.py": "verify_commands_outcome",
-    "engine.py": "_verify_commands_with_results",
+VERIFY_CLASSIFY_CHOKEPOINT: dict[str, frozenset[str]] = {
+    "verify.py": frozenset({"verify_commands_outcome"}),
+    "engine.py": frozenset({"_verify_commands_with_results", "_verify_integration_candidate"}),
 }
 
 # Files where resolving a raw `task.spec_file` / `task.dispatched_spec_file` with a
@@ -680,6 +682,12 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # rides the by-name benign row.
     "integration-lock-wait": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
     "integration-lock-timeout": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
+    # worktree_flow.py candidate integration: where the move was seen (`compose`
+    # or `advance`), a fixed enum. Kind-scoped because `at` is generic.
+    "target-moved": frozenset({"at"}),
+    # The candidate verify decision: its mode (skipped | reused | ran), the
+    # pass result (a bool or None) and the decision's cause, all fixed enums.
+    "candidate-verify": frozenset({"verify", "verify_ok", "cause"}),
 }
 
 # Every OTHER field name journalled today: a declared inventory, not a per-name
@@ -2504,6 +2512,12 @@ JOURNAL_KINDS = frozenset(
         # worktree_flow.py
         "accepted-spec-delivery-unreachable",
         "accepted-spec-write-unreachable",
+        # candidate integration: the composed candidate, the target's advance to
+        # it, and a target head that moved under a unit being integrated.
+        "candidate-advanced",
+        "candidate-composed",
+        "candidate-verify",
+        "target-moved",
         "isolated-ledger-writes-uncarried",
         "isolation-flip-orphan-preserved",
         "merge-preflight-refused",
@@ -4101,15 +4115,15 @@ def _scan_source(src: str, rel: str):
         and _names_verify_commands_outcome(call.func, verify_command_aliases)
     }
 
-    # The same collection for the classifier half. `.get(rel)` is None in every
-    # file that has no sanctioned position, and no function is named None, so the
-    # set comes out empty there — which is what makes the file half of the filter
-    # bite without a second membership test here.
+    # The same collection for the classifier half. `.get(rel, ())` is empty in
+    # every file that has no sanctioned position, so the set comes out empty
+    # there — which is what makes the file half of the filter bite without a
+    # second membership test here.
     sanctioned_classify_calls = {
         id(call)
         for fn in ast.walk(tree)
         if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and fn.name == VERIFY_CLASSIFY_CHOKEPOINT.get(rel)
+        and fn.name in VERIFY_CLASSIFY_CHOKEPOINT.get(rel, ())
         for call in _function_body_nodes(fn)
         if isinstance(call, ast.Call)
         and _names_verify_classifier(call.func, verify_classifier_aliases)
@@ -5279,7 +5293,7 @@ def test_verify_commands_outcome_called_only_from_the_review_chokepoint():
 def _verify_classify_offenders(findings) -> list[tuple[str, int, str]]:
     """The classifier half's invariant as a filter: a
     ``verify_command_results_outcome`` call is sanctioned only in a
-    ``VERIFY_CLASSIFY_CHOKEPOINT`` file AND only inside that file's one listed
+    ``VERIFY_CLASSIFY_CHOKEPOINT`` file AND only inside one of that file's listed
     enclosing function."""
     return [
         (rel, ln, txt)
@@ -5290,7 +5304,8 @@ def _verify_classify_offenders(findings) -> list[tuple[str, int, str]]:
 
 def test_verify_command_results_outcome_called_only_from_its_two_compositions():
     """``verify_command_results_outcome`` is callable only from
-    ``verify.verify_commands_outcome`` and ``Engine._verify_commands_with_results``.
+    ``verify.verify_commands_outcome``, ``Engine._verify_commands_with_results`` and
+    ``Engine._verify_integration_candidate``.
 
     The sibling guard above fences the WRAPPER, which on its own leaves #695 fully
     reachable: a fourth review gate that skips `verify_commands_outcome` and writes
@@ -5300,8 +5315,9 @@ def test_verify_command_results_outcome_called_only_from_its_two_compositions():
     that composition inline for its own (good) reason — it keeps the results
     between the two calls to build the hook payload.
 
-    Two sanctioned positions rather than one because the two compositions are
-    genuinely different functions in different modules; the pair is listed in
+    Several sanctioned positions rather than one because the compositions are
+    genuinely different functions (the integration candidate's runs in the
+    candidate worktree it is handed, not a root it picks); they are listed in
     ``VERIFY_CLASSIFY_CHOKEPOINT`` and both halves — file and enclosing function —
     are required.
 
@@ -5309,9 +5325,10 @@ def test_verify_command_results_outcome_called_only_from_its_two_compositions():
     three callers legitimately run on two roots."""
     offenders = _verify_classify_offenders(_of("verifyclassify"))
     assert not offenders, (
-        "verify_command_results_outcome called outside its two sanctioned "
+        "verify_command_results_outcome called outside its sanctioned "
         "compositions (verify.verify_commands_outcome, "
-        "Engine._verify_commands_with_results) — a review gate must reach the "
+        "Engine._verify_commands_with_results, "
+        "Engine._verify_integration_candidate) — a review gate must reach the "
         "commands through verify._verify_review_commands so its cwd stays "
         "repo_root (#695):\n"
         + "\n".join(f"  {rel}:{ln}: {txt.strip()}" for rel, ln, txt in offenders)
@@ -7954,12 +7971,12 @@ VERIFY_CLASSIFY_SCOPE_CASES = [
     # ... which is the half a NAME-ONLY collection would lose: each sanctioned
     # function name, in the OTHER file, is an offender. Note where that half is
     # actually enforced — `sanctioned_classify_calls` keys the enclosing name off
-    # `VERIFY_CLASSIFY_CHOKEPOINT.get(rel)`, so a call in the wrong file never
+    # `VERIFY_CLASSIFY_CHOKEPOINT.get(rel, ())`, so a call in the wrong file never
     # enters the set at all. The `rel in VERIFY_CLASSIFY_CHOKEPOINT` test in
     # `_verify_classify_offenders` is therefore belt-and-braces, kept for symmetry
     # with the wrapper filter (where it IS load-bearing, since that sanctioned
     # caller is a bare name). ABLATION for these two rows: relax the collection to
-    # `fn.name in set(VERIFY_CLASSIFY_CHOKEPOINT.values())` — dropping the filter's
+    # `fn.name in set().union(*VERIFY_CLASSIFY_CHOKEPOINT.values())` — dropping the filter's
     # redundant file test does NOT redden them, and mistaking one for the other
     # would leave the real keying untested.
     (

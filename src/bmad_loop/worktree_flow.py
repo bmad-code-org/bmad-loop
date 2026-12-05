@@ -26,6 +26,7 @@ import difflib
 import json
 import posixpath
 import secrets
+import time
 from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
@@ -92,8 +93,11 @@ from .platform_util import atomic_write_text, filesystem_type, root_identity_rec
 from .workspace import (
     UnitWorkspace,
     Workspace,
+    candidate_worktree_path,
     close_unit_workspace,
+    discard_candidate_worktree,
     discard_worktree,
+    open_candidate_worktree,
     unit_worktrees_dir,
 )
 
@@ -104,7 +108,7 @@ if TYPE_CHECKING:
     from .adapters.profile import CLIProfile, WorkspaceTrustSpec
     from .bmadconfig import ProjectPaths
     from .journal import Journal
-    from .model import RunState, StoryTask
+    from .model import RunState, StoryTask, VerifyOutcome
     from .plugins import PluginRegistry
     from .policy import Policy
 
@@ -1848,6 +1852,17 @@ class _AcceptedSpecEnds:
     faulted: bool = False
 
 
+@dataclass(frozen=True)
+class _Candidate:
+    """A composed integration candidate: the detached worktree at ``path`` whose
+    HEAD ``sha`` is the unit's commit composed onto ``target_before``, the target
+    head it was composed on. The target advances to ``sha`` by fast-forward only."""
+
+    path: Path
+    sha: str
+    target_before: str
+
+
 class WorktreeFlow:
     """Provision, drive, integrate and reclaim per-unit git worktrees.
 
@@ -1889,6 +1904,7 @@ class WorktreeFlow:
         unit_branch_epic: Callable[[StoryTask], str | None] = lambda task: None,
         sprint_board: Callable[[], bool] | None = None,
         hard_stop: Callable[[], NoReturn] | None = None,
+        verify_candidate: Callable[[StoryTask, Path], VerifyOutcome] | None = None,
     ) -> None:
         self.paths = paths
         self.policy = policy
@@ -1918,6 +1934,9 @@ class WorktreeFlow:
         # The unit branch's epic segment (`workspace.unit_branch_name`); None —
         # every mode but tickets — keeps the two-segment name.
         self._unit_branch_epic = unit_branch_epic
+        # Runs `[verify] commands` on a composed integration candidate
+        # (`Engine._verify_integration_candidate`); None skips the candidate verify.
+        self._verify_candidate = verify_candidate
         # Whether this run keeps a v6 sprint board (`Engine._has_sprint_board`).
         # None reads the persisted source's `SourceTraits.sprint_board`.
         self._sprint_board = sprint_board or (
@@ -2709,6 +2728,9 @@ class WorktreeFlow:
             )
             return
         task.worktree_path = str(unit.path)
+        # Stamped once: a restart re-cut keeps the first dispatch's base.
+        if task.dispatch_base is None and unit.dispatch_base:
+            task.dispatch_base = unit.dispatch_base
         # The mount's mint-time identity (DW-446), taken before any session runs
         # and persisted with `worktree_path`: every mount writer's pin compares the
         # mount it opens against this record, never a per-write `lstat`.
@@ -3673,6 +3695,335 @@ class WorktreeFlow:
             cause=exc,
         )
 
+    def _candidate_landed(self, task: StoryTask) -> bool:
+        """Whether the recorded integration candidate is already on the target.
+
+        The candidate record is saved before the target moves, so on a replay a
+        ``candidate_sha`` that is an ancestor of the target head proves the advance
+        happened: nothing is left to merge. An unreadable target head reads False —
+        the replay recomposes, which is safe over a landed result."""
+        record = task.integration_candidate
+        sha = str(record.get("candidate_sha") or "") if isinstance(record, dict) else ""
+        if not sha:
+            return False
+        repo = self.paths.repo_root
+        try:
+            head = verify.ref_revision(repo, f"refs/heads/{self.state.target_branch}")
+        except verify.GitError:
+            return False
+        return verify.is_ancestor(repo, sha, head)
+
+    def _prepare_candidate(
+        self,
+        task: StoryTask,
+        unit: UnitWorkspace,
+        *,
+        source: str,
+        strategy: str,
+        replay: bool,
+    ) -> _Candidate:
+        """Compose ``source`` onto the target's current head in a fresh detached
+        candidate worktree with the configured ``strategy``, and record the result
+        on the task (write-ahead: saved before the target moves).
+
+        The main checkout is never touched here; a failure keeps the unit branch,
+        preserves the candidate and escalates (`_escalate_candidate_failure`)."""
+        repo = self.paths.repo_root
+        target = self.state.target_branch
+        path: Path | None = None
+        target_before: str | None = None
+        try:
+            target_before = verify.ref_revision(repo, f"refs/heads/{target}")
+            if task.dispatch_base and task.dispatch_base != target_before:
+                self.journal.append(
+                    "target-moved",
+                    story_key=task.story_key,
+                    branch=unit.branch,
+                    target=target,
+                    expected=task.dispatch_base,
+                    head=target_before,
+                    at="compose",
+                )
+            path = open_candidate_worktree(repo, self.run_dir, task.story_key, target_before)
+            verify.merge_branch(
+                path,
+                source,
+                strategy=strategy,
+                message=self.merge_message(task),
+                allow_empty_squash=replay,
+            )
+            sha = verify.rev_parse_head(path)
+            task.integration_candidate = {
+                "target_before": target_before,
+                "candidate_sha": sha,
+                "composed_at": time.time(),
+                "verify": "skipped",
+                "verify_ok": None,
+            }
+            self._save()
+            self.journal.append(
+                "candidate-composed",
+                story_key=task.story_key,
+                branch=unit.branch,
+                target=target,
+                strategy=strategy,
+                target_before=target_before,
+                candidate=sha,
+                dispatch_base=task.dispatch_base,
+                path=str(path),
+            )
+            self._verify_candidate_or_escalate(
+                task, unit, path=path, sha=sha, source=source, target_before=target_before
+            )
+            return _Candidate(path=path, sha=sha, target_before=target_before)
+        except (verify.GitError, OSError) as e:
+            self._escalate_candidate_failure(task, unit, e, path, target_before, strategy=strategy)
+
+    def _verify_candidate_or_escalate(
+        self,
+        task: StoryTask,
+        unit: UnitWorkspace,
+        *,
+        path: Path,
+        sha: str,
+        source: str,
+        target_before: str,
+    ) -> None:
+        """Decide whether the composed candidate runs ``[verify]`` before the target
+        advances to it (``[scm] verify_candidate``), record the decision on the task
+        and journal it (``candidate-verify``).
+
+        ``if-moved`` reuses the unit's own post-session verify when the target is
+        still the unit's dispatch base AND the candidate's tree equals the unit
+        commit's: the candidate then carries exactly the bytes that gate passed. A
+        moved target, a differing tree (a hook-rewritten squash) or a tree-read
+        fault runs the commands on the seeded candidate instead. A failing pass
+        keeps the unit branch, preserves the candidate and escalates; nothing has
+        touched the target. A hard stop raises out of the verifier with the
+        candidate still recorded, and the resume recomposes it. A provisioning
+        fault (``verify.GitError``) propagates to the compose-failure escalation."""
+        repo = self.paths.repo_root
+        target = self.state.target_branch
+        configured = self.policy.scm.verify_candidate
+        outcome: VerifyOutcome | None = None
+        mode: str
+        ok: bool | None
+        if configured == "never":
+            mode, ok, cause = "skipped", None, "never"
+        elif not self.policy.verify.commands:
+            mode, ok, cause = "skipped", None, "no-commands"
+        elif self._verify_candidate is None:
+            mode, ok, cause = "skipped", None, "no-verifier"
+        else:
+            reused = False
+            if (
+                configured == "if-moved"
+                and task.dispatch_base
+                and target_before == task.dispatch_base
+            ):
+                try:
+                    reused = verify.revision_tree_oid(repo, sha) == verify.revision_tree_oid(
+                        repo, source
+                    )
+                except verify.GitError:
+                    reused = False  # unreadable trees prove nothing: run verify
+            if reused:
+                mode, ok, cause = "reused", True, "unmoved"
+            else:
+                if configured == "always":
+                    cause = "always"
+                elif not task.dispatch_base:
+                    cause = "no-dispatch-base"
+                elif target_before != task.dispatch_base:
+                    cause = "moved"
+                else:
+                    cause = "tree-differs"
+                # The same gitignored inputs a unit's own verify sees.
+                provision_worktree(
+                    path,
+                    (),
+                    self.paths.repo_root,
+                    seed_files=list(
+                        dict.fromkeys(
+                            [*self.policy.scm.worktree_seed, *self._registry.seed_files()]
+                        )
+                    ),
+                    seed_globs=self._registry.seed_globs(),
+                    on_degraded=lambda msg: self._exclude_degraded(task.story_key, msg),
+                    project=self.paths.project,
+                    user_roots=self.policy.skills.user_roots,
+                )
+                outcome = self._verify_candidate(task, path)
+                mode, ok = "ran", outcome.ok
+        record = task.integration_candidate
+        if isinstance(record, dict):
+            record["verify"] = mode
+            record["verify_ok"] = ok
+        self._save()
+        self.journal.append(
+            "candidate-verify",
+            story_key=task.story_key,
+            target_before=target_before,
+            dispatch_base=task.dispatch_base,
+            candidate=sha,
+            verify=mode,
+            verify_ok=ok,
+            cause=cause,
+        )
+        if outcome is None or outcome.ok:
+            return
+        run_id = self.state.run_id
+        reason = (
+            f"the integration candidate for {unit.branch} on {target} failed [verify] "
+            f"({cause}: dispatch base {(task.dispatch_base or '?')[:12]}, target "
+            f"{target_before[:12]}): {outcome.reason}. Nothing was merged: the target is "
+            "unchanged, the unit branch is kept, and the failing candidate is preserved "
+            f"at {path}. Fix the incompatibility on the kept branch, then `bmad-loop "
+            f"resolve {run_id} --adopt-branch` re-composes and re-verifies it, or "
+            f"`bmad-loop resolve {run_id}` re-drives the story"
+        )
+        if outcome.env_fault:
+            reason = (
+                "an environment fault stopped [verify] on the integration candidate — " + reason
+            )
+        self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
+
+    def _escalate_candidate_failure(
+        self,
+        task: StoryTask,
+        unit: UnitWorkspace,
+        exc: BaseException,
+        path: Path | None,
+        target_before: str | None,
+        *,
+        strategy: str | None = None,
+    ) -> NoReturn:
+        """Keep the unit branch and escalate a failure composing its candidate.
+
+        The candidate worktree is left in place for inspection. Composition never
+        touches the target checkout, so the reason never asks the operator to repair
+        it: the candidate is disposable and a resume recomposes it. The middle clause
+        names the failure class with the same phrases the main-checkout arms of
+        `merge_local` use (#619), and git's own text is passed through.
+        ``target_before`` is the compose base when it was read; ``strategy`` the
+        configured or replayed merge strategy the compose used."""
+        target = self.state.target_branch
+        e = exc
+        if isinstance(e, verify.MergeForeignStateError):
+            # Subclass of MergePreflightError, so it must precede that arm.
+            middle = (
+                "a merge this run did not start was found in progress in the "
+                "candidate and was left untouched"
+            )
+        elif isinstance(e, verify.MergePreflightError):
+            middle = "the merge was refused by git before it started"
+            if (
+                strategy == "ff"
+                and target_before
+                and task.dispatch_base
+                and target_before != task.dispatch_base
+            ):
+                middle += (
+                    '; merge_strategy = "ff" cannot land a unit whose base the target '
+                    f"has moved past (dispatch base {task.dispatch_base[:12]}, target "
+                    f"{target_before[:12]}); use merge or squash, or rebase the kept "
+                    "branch onto the target by hand"
+                )
+        elif isinstance(e, verify.MergeCommitRefusedError):
+            if e.restored:
+                middle = (
+                    "the merge resolved cleanly, but git refused to COMMIT it (a "
+                    "`pre-merge-commit` or `commit-msg` hook, or commit signing) and it "
+                    "was rolled back, so the target checkout is back as it was"
+                )
+            elif e.staged:
+                middle = (
+                    "the merge resolved cleanly, but git refused to COMMIT it and the "
+                    "squash result is left STAGED in the candidate"
+                )
+            else:
+                middle = (
+                    "the merge resolved cleanly, but git refused to COMMIT it and the "
+                    "candidate is left MID-MERGE"
+                )
+        elif isinstance(e, verify.MergeConflictError):
+            middle = "content conflict against the target: resolve it by hand"
+        elif isinstance(e, verify.MergeHalfAppliedError):
+            middle = (
+                "the merge failed PART-WAY THROUGH the candidate checkout (usually a "
+                "clean/smudge filter that cannot run)"
+            )
+        elif isinstance(e, verify.MergeResidueUnreadError):
+            middle = "the merge failed and the candidate's checkout state is UNVERIFIED"
+        elif isinstance(e, (verify.GitSpawnError, OSError)):
+            middle = "git or the filesystem failed (fix the underlying fault)"
+        else:
+            middle = "the merge failed, and the failure was not classified"
+        reason = (
+            f"merge of {unit.branch} into {target} failed while composing the "
+            "integration candidate"
+            + (f" on {target_before[:12]}" if target_before else "")
+            + (f" at {path}" if path else "")
+            + " — the target checkout was not touched and the candidate is preserved "
+            f"for inspection: {middle}; then `bmad-loop resume {self.state.run_id}`. {e}"
+        )
+        self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
+        raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
+
+    def _integration_candidate(
+        self,
+        task: StoryTask,
+        unit: UnitWorkspace,
+        *,
+        source: str,
+        strategy: str,
+        replay: bool,
+    ) -> _Candidate:
+        """Compose the candidate and check the target did not move meanwhile.
+
+        A compare-and-swap pre-check: after each compose the target head is re-read,
+        and a head other than the compose base recomposes once on the new head
+        (`target-moved`, at=advance). A second move keeps the unit branch, preserves
+        the last candidate and escalates — the run never races an operator committing
+        to the target. A move after this check makes the `--ff-only` advance refuse
+        (the `MergePreflightError` arm of `merge_local`)."""
+        repo = self.paths.repo_root
+        target = self.state.target_branch
+        cand: _Candidate | None = None
+        head = ""
+        for _round in range(2):
+            cand = self._prepare_candidate(
+                task, unit, source=source, strategy=strategy, replay=replay
+            )
+            try:
+                head = verify.ref_revision(repo, f"refs/heads/{target}")
+            except verify.GitError as e:
+                self._escalate_candidate_failure(
+                    task, unit, e, cand.path, cand.target_before, strategy=strategy
+                )
+            if head == cand.target_before:
+                return cand
+            self.journal.append(
+                "target-moved",
+                story_key=task.story_key,
+                branch=unit.branch,
+                target=target,
+                expected=cand.target_before,
+                head=head,
+                at="advance",
+            )
+        assert cand is not None
+        self.keep_branch_and_escalate(
+            task,
+            unit,
+            f"the target {target} moved again while {unit.branch} was being integrated "
+            f"(candidate composed on {cand.target_before[:12]}, target now at "
+            f"{head[:12]}): nothing was merged, the unit branch is kept and the last "
+            f"candidate is preserved at {cand.path}; stop committing to {target} while "
+            f"a run integrates, then `bmad-loop resume {self.state.run_id}`",
+        )  # always raises RunPaused
+        raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
+
     def merge_local(
         self,
         task: StoryTask,
@@ -3682,7 +4033,18 @@ class WorktreeFlow:
         replay_strategy: str | None = None,
         first_integration: bool = False,
     ) -> None:
-        """Merge a DONE unit's branch into the target branch from the main repo."""
+        """Merge a DONE unit's branch into the target branch from the main repo.
+
+        An ordinary unit (no ``dw_ids``, a known target) integrates through a
+        candidate: its commit is composed onto the target's latest head in a
+        detached worktree under the run dir with the configured strategy
+        (`_integration_candidate`), then the main checkout fast-forwards to it
+        (`--ff-only`). The target therefore never advances to anything but a
+        composed candidate, and a compose failure never touches the main checkout.
+        A ``dw_ids`` (sweep bundle) unit merges its commit directly with the
+        configured strategy, as its integration receipt binds that strategy and
+        source to the target's reflog transition. Runs inside the caller's
+        `integration_guard`."""
         self.require_target_checked_out(task)
         self.require_target_not_mid_merge(task)
         if first_integration:
@@ -3908,6 +4270,24 @@ class WorktreeFlow:
                 "replays the integration receipt and parks them again"
             )
 
+        # An ordinary unit is composed onto the latest target in a detached candidate
+        # worktree first, and the target then fast-forwards to the candidate: the main
+        # checkout only ever takes an `--ff-only` advance, and a conflict or refused
+        # commit stays in the disposable candidate. Receipt-carrying (`dw_ids`) units
+        # keep the direct merge — their receipt binds the configured strategy and the
+        # unit's own commit to the target's reflog transition. On a replay, a recorded
+        # candidate already on the target proves the advance landed.
+        candidate: _Candidate | None = None
+        advance_strategy = merge_strategy
+        if not task.dw_ids and target:
+            if replay and self._candidate_landed(task):
+                landed = True
+            else:
+                candidate = self._integration_candidate(
+                    task, unit, source=source, strategy=merge_strategy, replay=replay
+                )
+                merge_ref = candidate.sha
+                advance_strategy = "ff"
         try:
             if landed:
                 collision_plan = verify.IncomingCollisionPlan((), (), ())
@@ -4337,7 +4717,7 @@ class WorktreeFlow:
                 squash_staged_tree = verify.merge_branch(
                     repo,
                     merge_ref,
-                    strategy=merge_strategy,
+                    strategy=advance_strategy,
                     message=self.merge_message(task),
                     allow_empty_squash=(
                         replay or (bool(task.dw_ids) and source == task.baseline_commit)
@@ -4381,6 +4761,19 @@ class WorktreeFlow:
                 f"paths. Clear that clash, then `bmad-loop resume {self.state.run_id}`. "
                 f"{e}"
             )
+            if candidate is not None:
+                # The `--ff-only` advance refuses when the target moved after the
+                # compare-and-swap pre-check (during the collision reconcile).
+                try:
+                    head = verify.ref_revision(repo, f"refs/heads/{target}")
+                except verify.GitError:
+                    head = candidate.target_before  # unreadable: skip the clause
+                if head != candidate.target_before:
+                    reason = (
+                        f"the target {target} moved during integration (candidate "
+                        f"composed on {candidate.target_before[:12]}, target now at "
+                        f"{head[:12]}); the candidate is preserved at {candidate.path}. " + reason
+                    )
             if tolerated:
                 # Corrective, not duplicative: only this arm knows the merge died at
                 # git's pre-flight, and only the callback above knows which paths the
@@ -4818,6 +5211,16 @@ class WorktreeFlow:
             self._save()
             verify.discard_integration_state(self.run_dir, completed_attempt)
         else:
+            if candidate is not None:
+                self.journal.append(
+                    "candidate-advanced",
+                    story_key=task.story_key,
+                    branch=unit.branch,
+                    target=self.state.target_branch,
+                    target_before=candidate.target_before,
+                    candidate=candidate.sha,
+                )
+                discard_candidate_worktree(self.paths.repo_root, candidate.path, self.run_dir)
             self.journal.append(
                 "unit-merged",
                 story_key=task.story_key,
@@ -5342,7 +5745,11 @@ class WorktreeFlow:
         escalate. Shared by every merge-back failure path: a target dirtied with
         stray work, a merge git refused at pre-flight, a merge that died part-way
         through its checkout, a merge whose COMMIT git refused, a genuine content
-        conflict, and a failure nothing classified. Its ``changes.patch`` records
+        conflict, and a failure nothing classified — in the main checkout, or (for an
+        ordinary unit, whose ``dw_ids`` is empty) while composing its integration
+        candidate, which is then left in place for inspection
+        (`_escalate_candidate_failure`), as is the candidate of a target that moved
+        twice during integration. Its ``changes.patch`` records
         pinned-config edits as the DEFERRED arm's does (DW-501); the worktree is kept,
         so the pinned-config record stays."""
         close_unit_workspace(
@@ -5487,6 +5894,17 @@ class WorktreeFlow:
                 self.journal.append(
                     "worktree-kept", story_key=task.story_key, path=task.worktree_path
                 )
+        # Integration candidates: a landed unit's is leaked scaffolding (a crash
+        # between the advance and its discard); an escalated unit's was preserved
+        # for inspection, so leave it and say where.
+        for task in self.state.tasks.values():
+            cand_path = candidate_worktree_path(self.run_dir, task.story_key)
+            if not cand_path.is_dir():
+                continue
+            if task.phase in (Phase.DONE, Phase.AWAITING_OPERATOR):
+                discard_candidate_worktree(repo, cand_path, self.run_dir)
+            elif task.terminal:
+                self.journal.append("worktree-kept", story_key=task.story_key, path=str(cand_path))
         verify.worktree_prune(repo)
         worktrees_parent = unit_worktrees_dir(self.run_dir)
         if worktrees_parent.is_dir() and not any(worktrees_parent.iterdir()):
@@ -5541,4 +5959,5 @@ class WorktreeFlow:
             branch=task.branch,
             path=wt,
             baseline=task.baseline_commit or "",
+            dispatch_base=task.dispatch_base or "",
         )

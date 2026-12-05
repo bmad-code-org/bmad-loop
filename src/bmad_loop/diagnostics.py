@@ -296,6 +296,27 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
         "source": "commit",
     },
     "resume-unit-merge": {"target": "branch", "operation_id": "operation", "source": "commit"},
+    # Candidate integration (`WorktreeFlow._prepare_candidate` / `merge_local`): the
+    # target branch, the head the candidate was composed on, the candidate commit,
+    # the unit's dispatch base, and a moved target's expected head (`head` is
+    # routed by name), all in the `commit` namespace so one revision gets one alias.
+    "candidate-composed": {
+        "target": "branch",
+        "target_before": "commit",
+        "candidate": "commit",
+        "dispatch_base": "commit",
+    },
+    "candidate-advanced": {
+        "target": "branch",
+        "target_before": "commit",
+        "candidate": "commit",
+    },
+    "target-moved": {"target": "branch", "expected": "commit"},
+    "candidate-verify": {
+        "target_before": "commit",
+        "dispatch_base": "commit",
+        "candidate": "commit",
+    },
     # The replay's refusal of an ordinary unit's bare `unit-merged` row: the unit's
     # commit and the target `head` it was checked against (`head` is routed by name).
     "unit-merged-unverified": {"target": "branch", "commit_sha": "commit"},

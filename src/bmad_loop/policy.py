@@ -60,6 +60,7 @@ TICKETS_THOROUGH_REVIEW_MODES = {"never", "high-risk", "always"}
 ISOLATION_MODES = {"none", "worktree"}
 BRANCH_PER_MODES = {"story", "run"}
 MERGE_STRATEGIES = {"ff", "merge", "squash"}
+VERIFY_CANDIDATE_MODES = {"always", "if-moved", "never"}
 DEV_SKILLS = {"bmad-dev-auto"}
 
 # Backend names are registry keys (adapters/multiplexer.py), never paths or
@@ -709,6 +710,12 @@ class ScmPolicy:
     branch_per: str = "story"  # story | run (worktree mode only)
     target_branch: str = ""  # "" = the branch checked out at run start
     merge_strategy: str = "merge"  # ff | merge | squash
+    # verify_candidate (worktree mode): whether integration re-runs [verify]
+    # commands on the candidate composed on the latest target. if-moved runs them
+    # only when the target moved since the unit's dispatch base, or when the
+    # composed tree differs from the unit's commit; always runs them; never skips
+    # them.
+    verify_candidate: str = "if-moved"  # if-moved | always | never
     delete_branch: bool = True  # delete the unit branch after a successful merge
     keep_failed: bool = True  # keep a failed unit's worktree+branch for inspection
     # rollback_on_failure governs in-place (isolation = "none") recovery after a
@@ -1415,6 +1422,7 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         branch_per=_typed_str(scm_d, "scm", "branch_per", ScmPolicy.branch_per),
         target_branch=_typed_str(scm_d, "scm", "target_branch", ScmPolicy.target_branch),
         merge_strategy=_typed_str(scm_d, "scm", "merge_strategy", ScmPolicy.merge_strategy),
+        verify_candidate=_typed_str(scm_d, "scm", "verify_candidate", ScmPolicy.verify_candidate),
         delete_branch=_typed_bool(scm_d, "scm", "delete_branch", ScmPolicy.delete_branch),
         keep_failed=_typed_bool(scm_d, "scm", "keep_failed", ScmPolicy.keep_failed),
         rollback_on_failure=_typed_bool(
@@ -1450,6 +1458,11 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         raise PolicyError(
             f"scm.merge_strategy must be one of {sorted(MERGE_STRATEGIES)}: "
             f"got {scm.merge_strategy!r}"
+        )
+    if scm.verify_candidate not in VERIFY_CANDIDATE_MODES:
+        raise PolicyError(
+            f"scm.verify_candidate must be one of {sorted(VERIFY_CANDIDATE_MODES)}: "
+            f"got {scm.verify_candidate!r}"
         )
     if scm.failed_diff_max_mb < 1:
         raise PolicyError(f"scm.failed_diff_max_mb must be >= 1: got {scm.failed_diff_max_mb}")
@@ -1795,6 +1808,7 @@ isolation = "none"           # none | worktree
 branch_per = "story"         # story | run (worktree mode only; "run" forces delete_branch = false)
 target_branch = ""           # "" = the branch checked out at run start
 merge_strategy = "merge"     # ff | merge | squash (worktree mode merges the unit branch into target locally)
+verify_candidate = "if-moved"  # if-moved | always | never (worktree mode: run [verify] on the composed integration candidate; if-moved = only when the target moved since the unit was cut)
 delete_branch = true         # delete the unit branch after a successful merge
 keep_failed = true           # keep a failed unit's worktree+branch for inspection
 rollback_on_failure = false  # in-place (isolation="none") recovery after a failed attempt. false = never touch the tree; pause with manual recovery steps. true = auto-revert the attempt's tracked changes + remove only the untracked files this run created (WARNING: discards the attempt's uncommitted work; never a blanket git clean). Governs unattended/stopped attempts only: a resolved escalation's re-drive always auto-recovers regardless (reverts the failed source, keeps the corrected spec). Prefer isolation="worktree" to avoid touching your main checkout.

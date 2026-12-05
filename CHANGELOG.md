@@ -9,6 +9,8 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Add `[scm] verify_candidate` (`if-moved` default): re-run `[verify]` on the candidate a
+  unit is composed into when the target moved since the unit was cut.
 - Run enabled bundled plugins' project self-check in `bmad-loop validate`
   (`plugins.validate`), so TEA enabled with `require_tea` on but not installed fails
   validate rather than the run's start. Project plugins' modules are still never imported.
@@ -171,6 +173,8 @@ breaking changes may land in a minor release.
 
 ### Changed
 
+- Integrate worktree units through a detached candidate composed on the latest target,
+  then fast-forward the target; a stale base no longer lands unverified.
 - Leave a bus-owned `BMAD_LOOP_*` declarative-hook variable with no value unset in the
   hook env, rather than inherited from the orchestrator's environment.
 - Name the project hook config in `validate`'s `hooks.registered` problem and
