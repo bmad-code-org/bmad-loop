@@ -29,7 +29,9 @@ import pytest
 from conftest import FakeTicketTree, V7Layout, git, ticket_row
 from test_tickets_engine import _builds, _MountTree, _policy
 
-from bmad_loop import runs, verify, workerrun
+from bmad_loop import runs
+from bmad_loop import tickets_engine as tickets_engine_mod
+from bmad_loop import verify, workerrun
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.bmadconfig import load_paths
 from bmad_loop.coordinator import (
@@ -37,7 +39,7 @@ from bmad_loop.coordinator import (
     HOLD_POLICY_DRIFT,
     HOLD_PREREQUISITE_PENDING,
 )
-from bmad_loop.coordinator_io import WorkerHandle, WorkerSpawnRequest
+from bmad_loop.coordinator_io import WorkerAdoptionError, WorkerHandle, WorkerSpawnRequest
 from bmad_loop.engine import RunPaused
 from bmad_loop.escalation import USAGE_LIMIT_REASON_PREFIX
 from bmad_loop.journal import Journal, load_state, save_state
@@ -1024,6 +1026,217 @@ def test_resume_integrates_an_adopted_unit_only_behind_its_head(project_v7):
     assert state.tasks["1.2"].phase == Phase.BUILT
     assert spawner.resumes == []
     assert _kinds(engine, "resume-integrate") == []
+
+
+# ------------------------------------------------- faulted worker records
+
+
+def _fault_adoption_of(monkeypatch, key: str) -> dict[str, bool]:
+    """Make `adopt_worker_unit` refuse ``key`` while the returned flag is on."""
+    real = tickets_engine_mod.adopt_worker_unit
+    on = {"on": True}
+
+    def adopt(**kw: Any) -> StoryTask:
+        if on["on"] and kw["story_key"] == key:
+            raise WorkerAdoptionError("its worktree could not be moved (simulated)")
+        return real(**kw)
+
+    monkeypatch.setattr(tickets_engine_mod, "adopt_worker_unit", adopt)
+    return on
+
+
+def _write_garbage_outcome(spawner: FakeWorkerSpawner, key: str) -> None:
+    req = spawner.request(key)
+    worker_dir = runs.run_dir_for(req.project, req.run_id)
+    worker_dir.mkdir(parents=True, exist_ok=True)
+    (worker_dir / workerrun.WORKER_OUTCOME_FILE).write_text("{torn", encoding="utf-8")
+
+
+def test_refused_adoption_drains_siblings_then_pauses_and_resume_retries(project_v7, monkeypatch):
+    """`1.1`'s worker exits BUILT but its adoption is refused while `1.2` still
+    runs. The record turns `faulted` (`worker-faulted`) and starts a pause drain
+    instead of pausing on the spot: nothing more is admitted, `1.2` is still
+    polled and adopted, and only then does the run pause once at `worker-drain`
+    naming `1.1`'s fault and the parent resume that retries it. That resume
+    re-adopts `1.1` and both units land in dispatch order.
+    Ablation (performed): raise `RunPaused` at once on `WorkerAdoptionError` in
+    `_poll_workers` — the run pauses before `1.2` is adopted and this FAILS."""
+    tree = _tree(
+        project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3"))
+    )
+    spawner = FakeWorkerSpawner()
+    refusing = _fault_adoption_of(monkeypatch, "1.1")
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1")
+        if n == 6:
+            spawner.complete("1.2")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    assert first.run().paused
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
+    a_run = spawner.request("1.1").run_id
+    state = load_state(first.run_dir)
+    assert state.workers["1.2"]["state"] == "built"
+    assert state.paused_stage == PAUSE_WORKER_DRAIN and state.paused_story_key == "1.1"
+    reason = state.paused_reason or ""
+    assert f"{a_run} for 1.1 faulted: its unit cannot be adopted" in reason
+    assert "bmad-loop resume test-run retries it" in reason
+    assert "built and waiting behind them: 1.2" in reason
+    assert "resolve" not in reason
+    assert state.workers["1.1"]["state"] == "faulted"
+    assert state.workers["1.2"]["state"] == "built"
+    assert state.tasks["1.2"].phase == Phase.BUILT
+    assert not _on_target(project_v7, first, spawner.commits["1.2"])
+    [faulted] = _kinds(first, "worker-faulted")
+    assert (faulted["story_key"], faulted["run_id"]) == ("1.1", a_run)
+    assert "simulated" in faulted["error"]
+    assert len(_kinds(first, "run-paused")) == 1
+
+    refusing["on"] = False
+
+    def resumed_tick(n: int) -> None:
+        del n
+        for key in spawner.running():
+            if key not in spawner.commits:
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(resumed_tick), state=_resumed(first)
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert spawner.resumes == []
+    final = load_state(engine.run_dir)
+    assert final.tasks["1.1"].phase == final.tasks["1.2"].phase == Phase.DONE
+    assert _landed_order(project_v7, engine, spawner)[:2] == ["1.1", "1.2"]
+
+
+def test_unreadable_outcome_drains_siblings_then_pauses(project_v7):
+    """`1.1`'s worker exits leaving a torn `worker-outcome.json` while `1.2`
+    runs: `1.1` turns `faulted` and drains; `1.2` is adopted; the run pauses
+    once at `worker-drain` naming the unreadable outcome.
+    Ablation (performed): raise `RunPaused` at once on `WorkerOutcomeError` in
+    `_poll_workers` — the run pauses before `1.2` is adopted and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.die("1.1")
+            _write_garbage_outcome(spawner, "1.1")
+        if n == 6:
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    assert engine.run().paused
+    state = load_state(engine.run_dir)
+    assert state.workers["1.2"]["state"] == "built"
+    assert state.paused_stage == PAUSE_WORKER_DRAIN and state.paused_story_key == "1.1"
+    reason = state.paused_reason or ""
+    assert "faulted: unreadable worker-outcome.json" in reason
+    assert "built and waiting behind them: 1.2" in reason
+    assert state.workers["1.1"]["state"] == "faulted"
+    assert state.workers["1.2"]["state"] == "built"
+    assert [e["story_key"] for e in _kinds(engine, "worker-faulted")] == ["1.1"]
+    assert len(_kinds(engine, "run-paused")) == 1
+
+
+def test_resume_faults_an_unreadable_worker_and_still_readopts_the_rest(project_v7):
+    """A hard-stopped coordinator is resumed with `1.1`'s worker dead behind a
+    torn `worker-outcome.json` and `1.2`'s still alive. The re-adoption marks
+    `1.1` `faulted` and goes on to re-adopt `1.2`, which is then adopted when it
+    finishes; the run pauses at `worker-drain` naming `1.1`.
+    Ablation (performed): raise `RunPaused` at once on `WorkerOutcomeError` in
+    `_readopt_workers` — `1.2` is never re-adopted and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def first_tick(n: int) -> None:
+        if n == 2:
+            _lodge(holder["engine"], "hard")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(first_tick))
+    holder["engine"] = first
+    first.run()
+    before = load_state(first.run_dir)
+    old = {r.unit: r for r in spawner.requests}
+    w1 = runs.run_dir_for(project_v7.project, old["1.1"].run_id)
+    w1.mkdir(parents=True, exist_ok=True)
+    save_state(
+        w1,
+        RunState(
+            run_id=old["1.1"].run_id,
+            project=str(project_v7.project),
+            started_at="now",
+            source="tickets",
+            worker_of=before.run_id,
+            worker_slot=old["1.1"].slot,
+            worker_slots=2,
+            worker_base=old["1.1"].base,
+            tasks={"1.1": StoryTask(story_key="1.1", epic=0)},
+        ),
+    )
+    _write_garbage_outcome(spawner, "1.1")
+    spawner.forced[old["1.2"].run_id] = "alive"
+
+    def resumed_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(resumed_tick), state=_resumed(first)
+    )
+
+    summary = engine.run()
+
+    assert summary.paused
+    readopted = [(e["story_key"], e["liveness"]) for e in _kinds(engine, "worker-readopted")]
+    assert readopted == [("1.2", "alive")]
+    assert spawner.resumes == []
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_WORKER_DRAIN and state.paused_story_key == "1.1"
+    assert "faulted: unreadable worker-outcome.json" in (state.paused_reason or "")
+    assert state.workers["1.1"]["state"] == "faulted"
+    assert state.workers["1.2"]["state"] == "built"
+
+
+def test_a_deferred_unit_its_worker_tore_down_retires_without_pausing(project_v7):
+    """Under ``keep_failed = false`` a worker removes its DEFERRED unit's tree
+    itself. The coordinator adopts it unmounted and the lane retires it; `1.2`
+    lands behind it and the run never pauses at `worker-drain`.
+    Ablation (performed): drop `adopt_worker_unit`'s torn-down arm — the
+    adoption is refused, the run pauses and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", Phase.DEFERRED)
+            req = spawner.request("1.1")
+            tree_dir = unit_worktrees_dir(runs.run_dir_for(req.project, req.run_id))
+            verify.worktree_remove(req.project, tree_dir / safe_segment("1.1"), force=True)
+        if n == 5:
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == Phase.DEFERRED
+    assert state.tasks["1.1"].worktree_path == ""
+    assert state.workers["1.1"]["state"] == "integrated"
+    assert state.tasks["1.2"].phase == Phase.DONE
+    assert _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert _kinds(engine, "worker-faulted") == []
 
 
 # ------------------------------------- resume under a lowered max_parallel

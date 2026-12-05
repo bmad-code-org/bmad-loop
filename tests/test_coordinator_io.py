@@ -187,12 +187,85 @@ def test_adopt_tolerates_a_tree_a_crashed_adoption_already_moved(project):
 
 
 def test_adopt_refuses_a_tree_gone_from_both_places(project):
+    """A BUILT unit needs its tree to integrate: gone from both places, it is
+    refused.
+    Ablation (performed): drop the ``Phase.DEFERRED`` gate on the torn-down arm
+    — the BUILT unit is adopted unmounted and this FAILS (DID NOT RAISE)."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     verify.worktree_remove(project.project, src, force=True)
     assert not src.exists()
 
     with pytest.raises(coordinator_io.WorkerAdoptionError, match="is gone"):
         _adopt(project, worker_dir, parent_dir, base=base)
+
+
+def test_adopt_admits_a_deferred_unit_its_worker_tore_down(project):
+    """Under ``keep_failed = false`` a worker's DEFERRED unit has its tree
+    removed by the worker itself: it lands nothing, so it is adopted unmounted,
+    its spec spelling still anchored on the gone mount, and the handoff row
+    records the empty mount.
+    Ablation (performed): drop the torn-down arm — the adoption raises "is gone"
+    and this FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project, phase=Phase.DEFERRED)
+    verify.worktree_remove(project.project, src, force=True)
+    assert not src.exists()
+
+    task = _adopt(project, worker_dir, parent_dir, seq=4, base=base)
+
+    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
+    assert task.phase == Phase.DEFERRED
+    assert task.worktree_path == "" and task.worktree_identity is None
+    assert task.spec_file is not None and Path(task.spec_file) == src / _SPEC_REL
+    assert task.dispatch_seq == 4 and task.dispatch_base == base
+    assert not dst.exists()
+    [handoff] = [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+    assert handoff["from_worktree"] == str(src) and handoff["worktree"] == ""
+
+
+def test_adopt_raises_an_io_fault_as_an_adoption_error_with_the_tree_moved_back(
+    project, monkeypatch
+):
+    """An OSError after the move (here the handoff journal write: a full disk)
+    moves the tree back and is raised as `WorkerAdoptionError`, the coordinator's
+    one refusal to drain on.
+    Ablation (performed): drop the OSError/ValueError normalization — the bare
+    OSError escapes and `pytest.raises` FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    state_before = (worker_dir / "state.json").read_bytes()
+
+    def full_disk(*_a, **_kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(coordinator_io, "_journal_handoff", full_disk)
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="No space left") as exc:
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert isinstance(exc.value.__cause__, OSError)
+    _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
+
+
+def test_adopt_raises_an_unparseable_worker_state_as_an_adoption_error(project):
+    worker_dir, parent_dir, _src, base = _worker_unit(project)
+    (worker_dir / "state.json").write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="JSONDecodeError"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+
+def test_adopt_lets_a_non_exception_propagate_with_the_tree_moved_back(project, monkeypatch):
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    state_before = (worker_dir / "state.json").read_bytes()
+
+    def interrupted(*_a, **_kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(coordinator_io, "_journal_handoff", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
 
 
 def test_adopt_admits_a_deferred_unit(project):

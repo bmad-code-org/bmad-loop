@@ -14,19 +14,23 @@ A :class:`WorkerRecord` is the coordinator's durable view of one worker run,
 persisted in ``RunState.workers`` keyed by story key. Its ``state`` moves
 ``running`` → (``built`` | ``deferred`` | ``paused`` | ``dead``) once the worker
 exits, and a built/deferred unit becomes ``integrated`` once the lane retires
-it. ``stopped`` is a worker the coordinator stopped.
+it. ``stopped`` is a worker the coordinator stopped. ``faulted`` is an exited
+worker whose outcome the coordinator could not take — an unreadable
+``worker-outcome.json``, or a BUILT/DEFERRED unit whose adoption was refused —
+so it drains like a paused one, and the resume retries it.
 
 A *drain* (:class:`Drain`, persisted as ``RunState.draining``) is how the
 coordinator stops without cancelling work: it admits nothing more, lets every
 running worker reach its built or terminal boundary, adopts and persists each
 outcome, integrates what the lane can in dispatch order (a paused worker's
 placeholder at the lane head holds everything behind it), then pauses or
-stops. Its triggers are a worker run that paused or died, a pause raised by
-the coordinator's own lane step, a graceful stop request, and a config-digest
-drift. :func:`merge_drain` keeps the strongest (``pause`` == ``usage-limit`` ==
-``policy-drift`` > ``stop``; a tie keeps the first, so the first pause cause
-names the pause and a second usage-limited worker never pauses the run again),
-and :func:`drain_pause` words the one pause it settles into.
+stops. Its triggers are a worker run that paused, died or faulted, a pause
+raised by the coordinator's own lane step, a graceful stop request, and a
+config-digest drift. :func:`merge_drain` keeps the strongest (``pause`` ==
+``usage-limit`` == ``policy-drift`` > ``stop``; a tie keeps the first, so the
+first pause cause names the pause and a second usage-limited worker never
+pauses the run again), and :func:`drain_pause` words the one pause it settles
+into.
 """
 
 from __future__ import annotations
@@ -38,7 +42,9 @@ from typing import Any, Final, Literal, cast, get_args
 from .escalation import USAGE_LIMIT_REASON_PREFIX
 from .model import PAUSE_WORKER_DRAIN
 
-WorkerState = Literal["running", "built", "deferred", "paused", "dead", "stopped", "integrated"]
+WorkerState = Literal[
+    "running", "built", "deferred", "paused", "dead", "stopped", "faulted", "integrated"
+]
 WORKER_STATES: Final[frozenset[str]] = frozenset(get_args(WorkerState))
 
 # Why the coordinator did not admit a ready ticket this tick (journaled as
@@ -54,7 +60,7 @@ HOLD_PICK_PAUSE: Final = "pick-pause"
 """A pick-time gate (dirty initiative, tree lookup, ignored plan, ledger gate)
 would pause on the next ticket; it waits until nothing is pending."""
 HOLD_DRAINING: Final = "draining"
-"""A worker run paused or died: nothing new is admitted."""
+"""A worker run paused, died or faulted: nothing new is admitted."""
 HOLD_MAX_STORIES: Final = "max-stories"
 """The run's ``--max-stories`` cap is reached."""
 HOLD_POLICY_DRIFT: Final = "policy-drift"
@@ -286,7 +292,7 @@ def merge_drain(current: Drain | None, incoming: Drain) -> Drain:
     return current
 
 
-_BLOCKING: Final[frozenset[str]] = frozenset({"paused", "dead", "stopped"})
+_BLOCKING: Final[frozenset[str]] = frozenset({"paused", "dead", "stopped", "faulted"})
 
 
 def _dispatch_order(records: Mapping[str, WorkerRecord]) -> list[WorkerRecord]:
@@ -303,10 +309,12 @@ def drain_pause(
 
     A drain raised by the coordinator's own lane step (``stage`` set) re-raises
     its pause verbatim. Any other pauses at ``worker-drain``: the reason lists
-    every paused, dead or stopped worker run in dispatch order with its remedy —
-    ``bmad-loop resolve <run>`` for a paused one (its escalation stays in its
-    own run), a re-dispatch by ``bmad-loop resume <parent>`` for a dead or
-    stopped one — then the built units still waiting behind them, and ends with
+    every paused, dead, stopped or faulted worker run in dispatch order with its
+    remedy — ``bmad-loop resolve <run>`` for a paused one (its escalation stays
+    in its own run), a re-dispatch by ``bmad-loop resume <parent>`` for a dead or
+    stopped one, a retry by ``bmad-loop resume <parent>`` for a faulted one (its
+    detail says what to repair first) — then the built units still waiting
+    behind them, and ends with
     ``bmad-loop resume <parent>``. A usage-limit drain's reason starts with
     :data:`~bmad_loop.escalation.USAGE_LIMIT_REASON_PREFIX`; a policy drift's
     leads with its cause. ``story_key`` is the trigger unit, else the first
@@ -321,6 +329,8 @@ def drain_pause(
         detail = f": {r.detail}" if r.detail else ""
         if r.state == "paused":
             parts.append(f"{what} paused{detail} — bmad-loop resolve {r.run_id}")
+        elif r.state == "faulted":
+            parts.append(f"{what} faulted{detail} — bmad-loop resume {parent_run_id} retries it")
         else:
             verb = "died" if r.state == "dead" else "was stopped"
             parts.append(

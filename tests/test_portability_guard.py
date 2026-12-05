@@ -1894,6 +1894,10 @@ JOURNAL_KINDS = frozenset(
         "worker-stop-error",
         "worker-readopted",
         "worker-redispatched",
+        # tickets_engine.py `_fault_worker`: an exited worker whose outcome the
+        # coordinator could not take (unreadable outcome or run state, a refused
+        # adoption) — `story_key` and `error` routed by name, `run_id` benign.
+        "worker-faulted",
         # a resume that lowered max_parallel to 1 over parallel units not yet
         # landed: the coordinator settles them first (`count` benign).
         "coordinator-settling",

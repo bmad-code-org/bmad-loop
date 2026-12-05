@@ -39,7 +39,7 @@ from typing import IO, Protocol
 
 from . import envvars, runs, statemachine, verify
 from .journal import Journal, load_state, state_lock
-from .model import RunState, StoryTask
+from .model import Phase, RunState, StoryTask
 from .platform_util import detach_kwargs, root_identity_record, safe_segment
 from .unitreplay import rehomed
 from .workspace import unit_worktrees_dir
@@ -48,7 +48,9 @@ from .workspace import unit_worktrees_dir
 class WorkerAdoptionError(Exception):
     """A worker run's unit cannot be adopted by its coordinator; nothing was
     moved (or, when the worktree could not be moved back, the message names
-    where it is)."""
+    where it is). An I/O fault (``OSError``) or an unparseable worker state
+    (``ValueError``) met during adoption is raised as this too, once the tree is
+    back, so the coordinator has one refusal to drain on."""
 
 
 @dataclass(frozen=True)
@@ -203,12 +205,16 @@ def adopt_worker_unit(
     (`statemachine.check_worker_adoption`: BUILT or DEFERRED) and cut from
     ``dispatch_base``. Its worktree is moved to
     ``<parent_run_dir>/worktrees/<key>`` (a tree already there with the source
-    gone is a crash retry, already moved). The copy goes through the persisted
-    form, its absolute spec spellings re-homed onto the new mount, and carries
-    the coordinator's ``dispatch_seq``/``dispatch_base``. The worker's journal
-    gets ``worker-handoff``. Any failure after the move moves the tree back — a
+    gone is a crash retry, already moved). A DEFERRED unit whose tree is gone
+    from both places was torn down by its own worker (``keep_failed = false``):
+    it lands nothing, so it is adopted unmounted (``worktree_path`` cleared, the
+    handoff row's ``worktree`` empty); a BUILT one is refused. The copy goes
+    through the persisted form, its absolute spec spellings re-homed onto the
+    new mount, and carries the coordinator's ``dispatch_seq``/``dispatch_base``.
+    The worker's journal gets ``worker-handoff``. Any failure after the move moves the tree back — a
     repair write, so a failed move-back raises naming both paths. Raises
-    :class:`WorkerAdoptionError`."""
+    :class:`WorkerAdoptionError`, an ``OSError``/``ValueError`` included (after
+    the move-back); anything that is not an ``Exception`` propagates as is."""
     moved: tuple[Path, Path, Path] | None = None  # (code root, src, dst)
     try:
         with state_lock(worker_run_dir):
@@ -235,7 +241,13 @@ def adopt_worker_unit(
             )
             src: Path | None = Path(task.worktree_path) if task.worktree_path else None
             dst = unit_worktrees_dir(parent_run_dir) / safe_segment(story_key)
-            if src is not None:
+            torn_down = (
+                src is not None
+                and task.phase is Phase.DEFERRED
+                and not os.path.lexists(src)
+                and not dst.is_dir()
+            )
+            if src is not None and not torn_down:
                 if os.path.lexists(src):
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     # Recorded BEFORE the move: a move that raises can still have
@@ -267,6 +279,10 @@ def adopt_worker_unit(
             mount = worker.mount_project(copy)
             if mount is not None:
                 copy.rebase_spec_paths_on(mount)
+            if torn_down:
+                # Spec spellings stay anchored (absolute) on the gone mount above.
+                copy.worktree_path = ""
+                copy.worktree_identity = None
             _journal_handoff(worker_run_dir, worker, parent_run_id, story_key, src, copy)
     except BaseException as exc:
         if moved is not None and os.path.lexists(moved[2]):
@@ -281,6 +297,11 @@ def adopt_worker_unit(
                     f"was {src_path} — move it back with "
                     f"`git worktree move {dst_path} {src_path}`"
                 ) from restore_exc
+        if isinstance(exc, (OSError, ValueError)):
+            raise WorkerAdoptionError(
+                f"adopting {story_key} from worker run dir {worker_run_dir} failed "
+                f"({type(exc).__name__}: {exc})"
+            ) from exc
         raise
     return copy
 

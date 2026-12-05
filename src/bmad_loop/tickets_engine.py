@@ -59,22 +59,23 @@ run-end retrospective and pick-time pauses are thereby met only at zero in
 flight.
 
 A coordinator never cancels a worker to pause: it *drains*
-(``RunState.draining``). A worker run that paused or died, a pause the
-coordinator's own lane raised while workers run, a graceful stop with work
-pending, or a config-digest drift stops admission; running workers finish and
-are adopted, the lane integrates what it can in dispatch order, then the run
-pauses once (at ``worker-drain`` naming each worker run and its remedy, or the
-lane's own pause re-raised) or, for a stop, stops gracefully. A hard stop
-reaches every running worker run (``coordinator_io.stop_worker_runs``) before
-the coordinator's own session teardown. A resume clears the drain and re-adopts
-each worker run: a live or unverifiable one is waited on, a finished one
-adopted, a never-composed one spawned afresh, an escalated one left for
-``bmad-loop resolve <worker>``, any other resumed. The resume's replay pass
-leaves queued BUILT units to the lane, so none lands ahead of its dispatch
-order. A resume under a lowered ``max_parallel = 1`` still coordinates while the
-run holds parallel units not yet landed (``TicketsEngine._settling``): it admits
-nothing new, lands those units in dispatch order, then hands over to the
-sequential pick loop. Under an ``[scm]`` config that cannot coordinate at all it
+(``RunState.draining``). A worker run that paused, died or faulted (its
+outcome unreadable or its unit's adoption refused), a pause the coordinator's
+own lane raised while workers run, a graceful stop with work pending, or a
+config-digest drift stops admission; running workers finish and are adopted,
+the lane integrates what it can in dispatch order, then the run pauses once (at
+``worker-drain`` naming each worker run and its remedy, or the lane's own pause
+re-raised) or, for a stop, stops gracefully. A hard stop reaches every running
+worker run (``coordinator_io.stop_worker_runs``) before the coordinator's own
+session teardown. A resume clears the drain and re-adopts each worker run: a
+live or unverifiable one is waited on, a finished one adopted, a never-composed
+one spawned afresh, an escalated one left for ``bmad-loop resolve <worker>``, a
+faulted one retried, any other resumed. The resume's replay pass leaves queued
+BUILT units to the lane, so none lands ahead of its dispatch order. A resume
+under a lowered ``max_parallel = 1`` still coordinates while the run holds
+parallel units not yet landed (``TicketsEngine._settling``): it admits nothing
+new, lands those units in dispatch order, then hands over to the sequential
+pick loop. Under an ``[scm]`` config that cannot coordinate at all it
 pauses at ``worker-drain`` instead of building past them.
 
 Checkpoints follow upstream's contract through the checkpoint mixin. A refined
@@ -434,6 +435,10 @@ def _live_config_digest(project: Path) -> str:
     return live_config_digest(project)
 
 
+def _unreadable_outcome_detail(error: Exception) -> str:
+    return f"unreadable worker-outcome.json ({error}); inspect it"
+
+
 def _str_or_none(raw: object) -> str | None:
     return raw if isinstance(raw, str) and raw else None
 
@@ -615,8 +620,8 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
 
     def _inflight_owned_elsewhere(self, task: StoryTask) -> bool:
         """A coordinator's placeholder for a unit a worker run still holds
-        (running, paused, dead or stopped) is that worker's to finish, never
-        `_finish_inflight`'s."""
+        (running, paused, dead, stopped or faulted) is that worker's to finish,
+        never `_finish_inflight`'s."""
         record = self.state.workers.get(task.story_key)
         return record is not None and record.get("state") not in (
             "built",
@@ -638,10 +643,10 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         re-adopted or re-dispatched). Then each tick, in order: honor a stop
         request (a graceful one with work pending becomes a ``stop`` drain); poll
         the running worker runs, adopting each BUILT or DEFERRED unit whose worker
-        exited (a paused or dead one starts a drain); drain the integration lane
-        in dispatch order (`_after_story` for every unit it retires; a pause it
-        raises while workers run becomes a drain); then settle a standing drain
-        or admit.
+        exited (a paused, dead or faulted one starts a drain); drain the
+        integration lane in dispatch order (`_after_story` for every unit it
+        retires; a pause it raises while workers run becomes a drain); then
+        settle a standing drain or admit.
 
         Admission has two paths. With nothing pending (no worker running, the
         lane empty) it is the sequential pick, epic-boundary gate and run end
@@ -787,10 +792,17 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         * dead and never composed as a run (no ``state.json``) → a fresh spawn
           under a new run id in the same slot, dispatch order and base
           (`worker-redispatched`, ``fresh``);
+        * dead with an unreadable outcome or run state → ``faulted`` plus a
+          pause drain (`_fault_worker`), and the next worker is still re-adopted;
+          the next resume retries it;
         * dead with its story still escalated → ``paused`` plus a pause drain:
           only ``bmad-loop resolve <worker>`` re-arms it;
         * dead otherwise (paused short of an escalation, stopped, crashed) →
-          ``bmad-loop resume <worker>`` (`worker-redispatched`, ``resume``)."""
+          ``bmad-loop resume <worker>`` (`worker-redispatched`, ``resume``).
+
+        A ``faulted`` record (an earlier coordinator could not take its outcome)
+        is retried the same way: a BUILT/DEFERRED outcome goes back to
+        ``running`` and the first poll adopts it again."""
         for key in self._unsettled_worker_keys():
             record = WorkerRecord.from_dict(key, self.state.workers[key])
             run_dir = runs.run_dir_for(self.paths.project, record.run_id)
@@ -812,7 +824,11 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             if not runs.is_run(run_dir):
                 self._redispatch_fresh(record)
                 continue
-            outcome = self._read_outcome_or_pause(record, run_dir)
+            try:
+                outcome = workerrun.read_worker_outcome(run_dir)
+            except workerrun.WorkerOutcomeError as e:
+                self._fault_worker(record, _unreadable_outcome_detail(e))
+                continue
             phase = outcome.get("phase") if outcome is not None else None
             if phase in ("built", "deferred"):
                 self._put_worker(replace(record, state="running"))
@@ -820,14 +836,9 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 continue
             try:
                 worker_state = load_state(run_dir)
-            except Exception as e:
-                self._save()
-                raise RunPaused(
-                    f"worker run {record.run_id} for {key}: its state cannot be read "
-                    f"({e}); inspect it, then bmad-loop resume {self.state.run_id}",
-                    PAUSE_WORKER_DRAIN,
-                    key,
-                ) from e
+            except Exception as e:  # noqa: BLE001 — a fault this worker drains on, visibly
+                self._fault_worker(record, f"its run state cannot be read ({e}); inspect it")
+                continue
             if resume_skipped_escalation_keys(worker_state):
                 reason = worker_state.paused_reason or "escalated"
                 self._put_worker(replace(record, state="paused", detail=reason))
@@ -876,18 +887,20 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             "worker-redispatched", story_key=fresh.story_key, run_id=fresh.run_id, mode="fresh"
         )
 
-    def _read_outcome_or_pause(self, record: WorkerRecord, run_dir: Path) -> dict[str, Any] | None:
-        try:
-            return workerrun.read_worker_outcome(run_dir)
-        except workerrun.WorkerOutcomeError as e:
-            self._save()
-            raise RunPaused(
-                f"worker run {record.run_id} for {record.story_key} left an unreadable "
-                f"worker-outcome.json ({e}); inspect it, then "
-                f"bmad-loop resume {self.state.run_id}",
-                PAUSE_WORKER_DRAIN,
-                record.story_key,
-            ) from e
+    def _fault_worker(self, record: WorkerRecord, detail: str) -> None:
+        """Record an exited worker run whose outcome the coordinator cannot take
+        (an unreadable ``worker-outcome.json`` or run state, a refused adoption)
+        as ``faulted`` with ``detail`` (`worker-faulted`), and start a pause
+        drain: its siblings keep being polled and adopted, the drain settles
+        into a ``worker-drain`` pause naming it (`drain_pause`), and the resume
+        retries it (`_readopt_workers`)."""
+        self._put_worker(replace(record, state="faulted", detail=detail))
+        self._worker_handles.pop(record.story_key, None)
+        self.journal.append(
+            "worker-faulted", story_key=record.story_key, run_id=record.run_id, error=detail
+        )
+        self._save()
+        self._start_drain(Drain("pause", record.story_key))
 
     def _fan_out_hard_stop(self) -> None:
         """Stop every running worker run (and any this process holds a handle
@@ -951,14 +964,19 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         paused or outcome-less one keeps its reason in the record's ``detail``
         and starts a drain (``usage-limit`` when the worker paused on a usage
         limit, carrying its reset facts; else ``pause``). An unreadable outcome
-        or a refused adoption pauses at ``worker-drain``."""
+        or a refused adoption marks the record ``faulted`` and starts a pause
+        drain (`_fault_worker`); the rest are still polled."""
         for key in self.state.in_flight_keys():
             record = WorkerRecord.from_dict(key, self.state.workers[key])
             run_dir = runs.run_dir_for(self.paths.project, record.run_id)
             liveness = self._worker_spawner.liveness(run_dir, self._worker_handles.get(key))
             outcome: dict[str, Any] | None = None
             if liveness == "dead":
-                outcome = self._read_outcome_or_pause(record, run_dir)
+                try:
+                    outcome = workerrun.read_worker_outcome(run_dir)
+                except workerrun.WorkerOutcomeError as e:
+                    self._fault_worker(record, _unreadable_outcome_detail(e))
+                    continue
             phase = outcome.get("phase") if outcome is not None else None
             pause = outcome.get("pause") if outcome is not None else None
             state = worker_state_from_observation(
@@ -981,13 +999,8 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                         dispatch_base=record.dispatch_base,
                     )
                 except WorkerAdoptionError as e:
-                    self._save()
-                    raise RunPaused(
-                        f"worker run {record.run_id} for {key}: its unit cannot be "
-                        f"adopted ({e}); bmad-loop resume {self.state.run_id} retries",
-                        PAUSE_WORKER_DRAIN,
-                        key,
-                    ) from e
+                    self._fault_worker(record, f"its unit cannot be adopted ({e})")
+                    continue
                 self.state.tasks[key] = task
             elif state == "paused":
                 assert isinstance(pause, dict)

@@ -289,6 +289,30 @@ def test_drain_pause_names_every_blocking_worker_and_its_remedy():
     assert not reason.startswith(USAGE_LIMIT_REASON_PREFIX)
 
 
+def test_a_faulted_record_round_trips():
+    rec = replace(_rec("1.1", state="faulted"), detail="its unit cannot be adopted (gone)")
+    assert WorkerRecord.from_dict("1.1", rec.to_dict()) == rec
+
+
+def test_drain_pause_names_a_faulted_worker_with_the_parent_resume_retry():
+    """A ``faulted`` worker (its outcome could not be taken) blocks the drain
+    and is named with its detail and the parent resume that retries it, never a
+    per-worker ``resolve``.
+    Ablation (performed): drop ``faulted`` from `_BLOCKING` — the reason reads
+    "worker runs drained" and this FAILS."""
+    workers = {
+        "A": _w("A", 1, "faulted", "unreadable worker-outcome.json (bad); inspect it"),
+        "B": _w("B", 2, "built"),
+    }
+    a_run = workers["A"].run_id
+    reason, stage, key = drain_pause(Drain("pause", ""), workers, parent_run_id="P")
+    assert (stage, key) == (model.PAUSE_WORKER_DRAIN, "A")
+    assert f"{a_run} for A faulted: unreadable worker-outcome.json (bad); inspect it" in reason
+    assert "bmad-loop resume P retries it" in reason
+    assert "resolve" not in reason
+    assert "built and waiting behind them: B" in reason
+
+
 def test_drain_pause_usage_limit_reason_starts_with_the_prefix():
     workers = {"A": _w("A", 1, "paused", "usage limit hit")}
     reason, stage, key = drain_pause(Drain("usage-limit", "A"), workers, parent_run_id="P")
