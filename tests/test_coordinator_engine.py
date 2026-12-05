@@ -548,7 +548,7 @@ def test_coordinator_integrates_in_dispatch_order_when_completion_is_inverted(pr
     # adopted, but held BUILT behind the unfinished lane head
     assert seen_b == [(Phase.BUILT, True)]
     [held] = _kinds(engine, "integration-held")
-    assert (held["head"], held["waiting"]) == ("1.1", ["1.2"])
+    assert (held["head_key"], held["waiting"]) == ("1.1", ["1.2"])
     state = load_state(engine.run_dir)
     assert state.tasks["1.1"].phase == state.tasks["1.2"].phase == Phase.DONE
     assert state.tasks["1.1"].dispatch_seq == 1 and state.tasks["1.2"].dispatch_seq == 2
