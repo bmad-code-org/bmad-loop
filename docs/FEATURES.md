@@ -315,7 +315,8 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - A finished unit merges into the target branch with `ff`, `merge` or `squash`; on success the worktree is removed and, by default, the branch deleted.
   - A deferred unit's diff is saved to `.bmad-loop/runs/<run-id>/failed/<unit>/changes.patch`; its worktree and branch stay with `keep_failed`. An escalated unit's worktree stays mounted.
   - A failed merge-back keeps the unit's branch and worktree and escalates; if the main checkout is off the target branch, the run pauses (`merge-target-not-checked-out`).
-- **Config:** `[scm] isolation`, `[scm] branch_per`, `[scm] target_branch`, `[scm] merge_strategy`, `[scm] delete_branch`, `[scm] keep_failed`, `[scm] seed_adapter_defaults`, `[scm] worktree_seed`, `[scm] failed_diff_max_mb`, `[scm] failed_diff_unlimited`, `[scm] commit_message_template`; `bmad-loop resolve <run-id> --adopt-branch`
+  - Merge-back is serialized across concurrent runs on one repository by a lock in the git common dir; a run that waits longer than `integration_lock_timeout_min` pauses, and resume retries. A merge already in progress in the main checkout pauses the run (`merge-target-mid-merge`) and is never aborted.
+- **Config:** `[scm] isolation`, `[scm] branch_per`, `[scm] target_branch`, `[scm] merge_strategy`, `[scm] delete_branch`, `[scm] keep_failed`, `[scm] seed_adapter_defaults`, `[scm] worktree_seed`, `[scm] failed_diff_max_mb`, `[scm] failed_diff_unlimited`, `[scm] commit_message_template`, `[scm] integration_lock_timeout_min`; `bmad-loop resolve <run-id> --adopt-branch`
 - **Tested by:** `tests/test_engine_worktree.py`, `tests/test_sweep.py`, `tests/test_policy.py`
 - **Docs:** [[scm] settings](reference/configuration.md#scm), [Worktree merge-back failures](escalations-guide.md#worktree-merge-back-failures), [Adopt the kept branch](escalations-guide.md#adopt-the-kept-branch), [Run directory](reference/run-state.md#run-directory)
 

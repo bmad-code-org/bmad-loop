@@ -674,6 +674,12 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     "run-end-ticket-mark": frozenset({"target"}),
     # tickets_engine.py: the unversioned store's closed layout token (`T2`/`T6`).
     "store-unversioned": frozenset({"layout"}),
+    # integrationlock.py: the wait's timeout seconds (a float), the holder's pid
+    # (an int) and its run id (the `run_id` shape, benign by name). `lock` and
+    # `holder_unread` are dropped by name, `holder_story_key` aliased; `waited_s`
+    # rides the by-name benign row.
+    "integration-lock-wait": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
+    "integration-lock-timeout": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
 }
 
 # Every OTHER field name journalled today: a declared inventory, not a per-name
@@ -1706,6 +1712,22 @@ JOURNAL_KINDS = frozenset(
         # run's pinned target (`WorktreeFlow.require_target_checked_out`). `story_key`,
         # `branch`, `target_branch` and `checked_out_branch` alias by name.
         "merge-target-not-checked-out",
+        # A merge the run did not start is in progress in the main checkout
+        # (`WorktreeFlow.require_target_not_mid_merge`). `story_key`, `branch` and
+        # `target_branch` alias by name.
+        "merge-target-mid-merge",
+        # integrationlock.py: the cross-run integration lock was contended
+        # (`integration-lock-wait`), then taken (`-acquired`) or given up on
+        # (`-timeout`), or left on a hard stop request (`-interrupted`);
+        # `-holder-unwritten` is the holder record's write fault.
+        # `lock`/`holder_unread`/`error` drop by name, `story_key` and
+        # `holder_story_key` alias; the numbers and `holder_run_id` are
+        # kind-scoped benign.
+        "integration-lock-wait",
+        "integration-lock-acquired",
+        "integration-lock-timeout",
+        "integration-lock-interrupted",
+        "integration-lock-holder-unwritten",
         # DW-523. A dispatch-site `environment` pause whose resume re-probe passed
         # (`env-fault-cleared`, from `Engine._take_env_dispatch_pause`), and the
         # no-rollback dev re-dispatch that follows (`resume-env-dispatch`, from

@@ -20,6 +20,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -3253,7 +3254,42 @@ def test_every_supported_major_has_a_codec():
     assert set(opencode_http._PROTOCOLS) == set(SUPPORTED)
 
 
-def test_html_health_reports_protocol_mismatch(tmp_path, fake_opencode):
+def _deadline_after_first_html(monkeypatch, adapter):
+    """Make `_await_healthy`'s deadline fall on the fake server's first HTML
+    answer instead of on the wall clock.
+
+    The fault reads the LAST probe before the deadline, and an HTML answer never
+    reads healthy, so the poll always runs to its deadline. Any fixed deadline
+    races the fake server's start-up: 0.5 s and then 3 s both lost to a loaded
+    Windows runner. Here the adapter module's clock jumps past every deadline
+    once a probe has answered HTML, and the 60 s deadline is only a backstop
+    for a server that never starts. One attempt is enough, because a retry
+    would only repeat the same verdict."""
+    seen = threading.Event()
+
+    class _Clock:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return time.monotonic() + (1e6 if seen.is_set() else 0.0)
+
+    for protocol in opencode_http._PROTOCOLS.values():
+        real_health = protocol.health
+
+        def health(self, client, _real=real_health):
+            probe = _real(self, client)
+            if probe.html:
+                seen.set()
+            return probe
+
+        monkeypatch.setattr(protocol, "health", health)
+    monkeypatch.setattr(opencode_http, "time", _Clock())
+    monkeypatch.setattr(opencode_http, "SPAWN_ATTEMPTS", 1)
+    adapter.health_timeout_s = 60.0
+
+
+def test_html_health_reports_protocol_mismatch(tmp_path, fake_opencode, monkeypatch):
     """A server whose health route answers the web-UI HTML shell speaks another
     API than `--version` said; the give-up error says that instead of #847's bare
     "did not become healthy in time".
@@ -3261,7 +3297,7 @@ def test_html_health_reports_protocol_mismatch(tmp_path, fake_opencode):
     ABLATION: drop the `if html:` fault in `_await_healthy` and this reddens."""
     launcher, rec = fake_opencode
     adapter = make_adapter(tmp_path, binary=str(launcher))
-    adapter.health_timeout_s = 0.5
+    _deadline_after_first_html(monkeypatch, adapter)
 
     with pytest.raises(OpencodeServerError) as excinfo:
         adapter.start_session(make_spec(tmp_path, rec, "html-health"))
@@ -4726,12 +4762,12 @@ def test_v2_dispatch_renders_form_created_of_this_session_only(tmp_path):
     assert [r["type"] for r in read_jsonl(event_path)] == ["form.created", "form.cancelled"]
 
 
-def test_v2_html_health_reports_protocol_mismatch(tmp_path, v2_fake):
+def test_v2_html_health_reports_protocol_mismatch(tmp_path, v2_fake, monkeypatch):
     """`--version` said 2.x but `/api/info` answers the web-UI HTML shell: the
     give-up error names the mismatch on the 2.x health endpoint."""
     launcher, rec = v2_fake
     adapter = make_adapter(tmp_path, binary=str(launcher))
-    adapter.health_timeout_s = 0.5
+    _deadline_after_first_html(monkeypatch, adapter)
 
     with pytest.raises(OpencodeServerError) as excinfo:
         adapter.start_session(make_spec(tmp_path, rec, "html-health"))
