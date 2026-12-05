@@ -264,8 +264,10 @@ def test_drain_round_trips_and_unknown_reason_reads_pause():
     assert Drain.from_dict({}) == Drain("pause", "")
 
 
-def _w(key: str, seq: int, state, detail: str = "") -> WorkerRecord:
-    return WorkerRecord(key, f"2026010{seq}-000000-aaaa", seq, 0, seq, "base", state, detail)
+def _w(key: str, seq: int, state, detail: str = "", pause_stage: str = "") -> WorkerRecord:
+    return WorkerRecord(
+        key, f"2026010{seq}-000000-aaaa", seq, 0, seq, "base", state, detail, pause_stage
+    )
 
 
 def test_drain_pause_names_every_blocking_worker_and_its_remedy():
@@ -273,7 +275,7 @@ def test_drain_pause_names_every_blocking_worker_and_its_remedy():
     workers = {
         "C": _w("C", 3, "dead"),
         "B": _w("B", 2, "built"),
-        "A": _w("A", 1, "paused", "escalated: x"),
+        "A": _w("A", 1, "paused", "escalated: x", model.PAUSE_ESCALATION),
     }
     a_run, c_run = workers["A"].run_id, workers["C"].run_id
     reason, stage, key = drain_pause(Drain("pause", "A"), workers, parent_run_id="P")
@@ -311,6 +313,51 @@ def test_drain_pause_names_a_faulted_worker_with_the_parent_resume_retry():
     assert "bmad-loop resume P retries it" in reason
     assert "resolve" not in reason
     assert "built and waiting behind them: B" in reason
+
+
+def test_a_paused_record_round_trips_its_pause_stage_and_reads_one_without_it():
+    rec = replace(_rec("1.1", state="paused"), pause_stage=model.PAUSE_PLAN_CHECKPOINT)
+    assert WorkerRecord.from_dict("1.1", rec.to_dict()) == rec
+    legacy = {k: v for k, v in rec.to_dict().items() if k != "pause_stage"}
+    assert WorkerRecord.from_dict("1.1", legacy).pause_stage == ""
+
+
+@pytest.mark.parametrize("stage", [model.PAUSE_PLAN_CHECKPOINT, model.PAUSE_SPEC_APPROVAL])
+def test_drain_pause_sends_an_approval_stage_to_the_worker_own_resume(stage):
+    """A worker paused at an approval stage is approved only by resuming that
+    worker run (the parent resume never resumes it): the remedy names
+    ``bmad-loop resume <worker>``, never ``resolve`` (which refuses the stage)
+    nor the parent resume as its answer.
+    Ablation (performed): drop the `APPROVAL_STAGES` arm of `_remedy` — the
+    remedy reads "bmad-loop resume P resumes it" and this FAILS."""
+    workers = {"A": _w("A", 1, "paused", "plan checkpoint for A (spec /w/a.md)", stage)}
+    a_run = workers["A"].run_id
+    reason, stage_out, key = drain_pause(Drain("pause", "A"), workers, parent_run_id="P")
+    assert (stage_out, key) == (model.PAUSE_WORKER_DRAIN, "A")
+    assert "(spec /w/a.md) — review its plan, then " in reason
+    assert f"bmad-loop resume {a_run} to approve it" in reason
+    assert "resolve" not in reason
+    assert "resume P resumes it" not in reason
+    assert reason.endswith("then bmad-loop resume P")
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [model.PAUSE_ENVIRONMENT, model.PAUSE_STORY_GATE, "usage-limit", ""],
+    ids=["environment", "story-gate", "usage-limit", "unknown"],
+)
+def test_drain_pause_leaves_any_other_worker_pause_to_the_parent_resume(stage):
+    """A worker paused short of an escalation or an approval (an environment
+    fault, a story gate, a usage limit, an unrecorded stage) is resumed by the
+    parent resume, so the remedy names no per-worker command.
+    Ablation (performed): render every paused record with `resolve` again — this
+    FAILS."""
+    workers = {"A": _w("A", 1, "paused", "env probe failed", stage)}
+    a_run = workers["A"].run_id
+    reason, _, _ = drain_pause(Drain("pause", "A"), workers, parent_run_id="P")
+    assert "paused: env probe failed — bmad-loop resume P resumes it" in reason
+    assert "resolve" not in reason
+    assert f"resume {a_run}" not in reason
 
 
 def test_drain_pause_usage_limit_reason_starts_with_the_prefix():

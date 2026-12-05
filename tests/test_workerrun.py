@@ -626,3 +626,44 @@ def test_worker_resume_refuses_a_non_worktree_isolation(project, capsys, monkeyp
     assert f"cannot resume {_WORKER}" in err
     assert 'a worker run needs [scm] isolation = "worktree"' in err
     assert len(built) == 1
+
+
+def test_worker_resume_approves_its_plan_while_its_coordinator_is_paused(
+    project, capsys, monkeypatch
+):
+    """The approval of a worker paused at a plan checkpoint is the operator's
+    own `bmad-loop resume <worker>` (the coordinator's resume never gives it):
+    that resume is admitted while the coordinator sits paused at `worker-drain`,
+    composes the worker's engine with its pause cleared, and leaves the
+    coordinator untouched for its own resume to adopt the result."""
+    root, head = _worker_project(project, monkeypatch, capsys)
+    _set_slot(monkeypatch)
+    built: list[dict] = []
+
+    class _Recording(_StubEngine):
+        def __init__(self, **kw):
+            built.append(kw)
+
+    monkeypatch.setattr(cli, "TicketsEngine", _Recording)
+    monkeypatch.setattr(cli, "_make_adapters", lambda *a, **k: {r: None for r in cli.ROLES})
+    assert cli.main(_worker_argv(root, base=head)) == ExitCode.OK
+    capsys.readouterr()
+    worker_dir = runs.run_dir_for(root, _WORKER)
+    worker = load_state(worker_dir)
+    worker.record_pause("plan checkpoint for 1.1: review the spec", "plan-checkpoint", _UNIT)
+    save_state(worker_dir, worker)
+    coord_dir = runs.run_dir_for(root, _COORD)
+    coord = load_state(coord_dir)
+    coord.record_pause(f"worker run {_WORKER} for 1.1 paused", "worker-drain", _UNIT)
+    save_state(coord_dir, coord)
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "dead")
+    monkeypatch.setattr(cli, "_reject_store_topology", lambda *_a, **_k: None)
+
+    rc = cli.main(["resume", "--project", str(root), _WORKER])
+
+    assert rc == ExitCode.OK, capsys.readouterr().err
+    assert len(built) == 2
+    resumed = built[1]["state"]
+    assert resumed.run_id == _WORKER and resumed.worker_of == _COORD
+    assert resumed.paused_stage is None
+    assert load_state(coord_dir).paused_stage == "worker-drain"

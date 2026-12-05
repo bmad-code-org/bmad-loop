@@ -17,7 +17,12 @@ exits, and a built/deferred unit becomes ``integrated`` once the lane retires
 it. ``stopped`` is a worker the coordinator stopped. ``faulted`` is an exited
 worker whose outcome the coordinator could not take — an unreadable
 ``worker-outcome.json``, or a BUILT/DEFERRED unit whose adoption was refused —
-so it drains like a paused one, and the resume retries it.
+so it drains like a paused one, and the resume retries it. A ``paused`` record
+keeps its worker's pause stage (``pause_stage``): an escalation is answered by
+``bmad-loop resolve <worker>``, an approval stage (:data:`APPROVAL_STAGES`) only
+by the operator's own ``bmad-loop resume <worker>`` — a coordinator resume never
+resumes it, or it would approve a plan nobody reviewed — and any other pause by
+the coordinator's resume.
 
 A *drain* (:class:`Drain`, persisted as ``RunState.draining``) is how the
 coordinator stops without cancelling work: it admits nothing more, lets every
@@ -40,7 +45,12 @@ from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, cast, get_args
 
 from .escalation import USAGE_LIMIT_REASON_PREFIX
-from .model import PAUSE_WORKER_DRAIN
+from .model import (
+    PAUSE_ESCALATION,
+    PAUSE_PLAN_CHECKPOINT,
+    PAUSE_SPEC_APPROVAL,
+    PAUSE_WORKER_DRAIN,
+)
 
 WorkerState = Literal[
     "running", "built", "deferred", "paused", "dead", "stopped", "faulted", "integrated"
@@ -69,12 +79,20 @@ a new worker would refuse it."""
 
 _SETTLED: Final[frozenset[str]] = frozenset({"built", "deferred"})
 
+APPROVAL_STAGES: Final[frozenset[str]] = frozenset({PAUSE_PLAN_CHECKPOINT, PAUSE_SPEC_APPROVAL})
+"""The worker pause stages that gate on a human approval (a plan checkpoint,
+including the owed plan review that reuses its stage, and a spec approval).
+Resuming such a worker IS the approval, so only the operator's own
+``bmad-loop resume <worker>`` may do it, never the coordinator's resume."""
+
 
 @dataclass(frozen=True)
 class WorkerRecord:
     """One worker run as the coordinator tracks it. ``pid`` is 0 until the
     process is spawned; ``detail`` is operator-facing free text kept in state
-    only (a pause reason, or why the worker ended without an outcome)."""
+    only (a pause reason, or why the worker ended without an outcome);
+    ``pause_stage`` is a ``paused`` worker's own pause stage ("" when unknown or
+    not paused), which picks its remedy (`drain_pause`)."""
 
     story_key: str
     run_id: str
@@ -84,6 +102,7 @@ class WorkerRecord:
     dispatch_base: str
     state: WorkerState
     detail: str = ""
+    pause_stage: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """The persisted shape; the story key is the dict key it is stored under."""
@@ -95,6 +114,7 @@ class WorkerRecord:
             "dispatch_base": self.dispatch_base,
             "state": self.state,
             "detail": self.detail,
+            "pause_stage": self.pause_stage,
         }
 
     @classmethod
@@ -117,6 +137,7 @@ class WorkerRecord:
             dispatch_base=str(d.get("dispatch_base", "")),
             state=state,
             detail=str(d.get("detail", "")),
+            pause_stage=str(d.get("pause_stage") or ""),
         )
 
 
@@ -302,6 +323,28 @@ def _dispatch_order(records: Mapping[str, WorkerRecord]) -> list[WorkerRecord]:
     )
 
 
+def _remedy(r: WorkerRecord, parent_run_id: str) -> str:
+    """What answers one blocking worker record in a ``worker-drain`` pause.
+
+    A paused worker's remedy follows its own pause stage: an escalation stays in
+    its own run (``bmad-loop resolve <run>``); an approval stage
+    (:data:`APPROVAL_STAGES`) is approved only by the operator resuming that
+    worker run (``bmad-loop resume <run>``) after reviewing the plan, before the
+    parent resume adopts it; any other pause (a usage limit, an environment
+    fault, a story gate) is resumed by ``bmad-loop resume <parent>``. A faulted
+    one is retried by the parent resume (its detail says what to repair first);
+    a dead or stopped one is re-dispatched by it."""
+    if r.state == "paused":
+        if r.pause_stage == PAUSE_ESCALATION:
+            return f"bmad-loop resolve {r.run_id}"
+        if r.pause_stage in APPROVAL_STAGES:
+            return f"review its plan, then bmad-loop resume {r.run_id} to approve it"
+        return f"bmad-loop resume {parent_run_id} resumes it"
+    if r.state == "faulted":
+        return f"bmad-loop resume {parent_run_id} retries it"
+    return f"bmad-loop resume {parent_run_id} re-dispatches it"
+
+
 def drain_pause(
     drain: Drain, workers: Mapping[str, WorkerRecord], *, parent_run_id: str
 ) -> tuple[str, str, str]:
@@ -310,12 +353,8 @@ def drain_pause(
     A drain raised by the coordinator's own lane step (``stage`` set) re-raises
     its pause verbatim. Any other pauses at ``worker-drain``: the reason lists
     every paused, dead, stopped or faulted worker run in dispatch order with its
-    remedy — ``bmad-loop resolve <run>`` for a paused one (its escalation stays
-    in its own run), a re-dispatch by ``bmad-loop resume <parent>`` for a dead or
-    stopped one, a retry by ``bmad-loop resume <parent>`` for a faulted one (its
-    detail says what to repair first) — then the built units still waiting
-    behind them, and ends with
-    ``bmad-loop resume <parent>``. A usage-limit drain's reason starts with
+    remedy (`_remedy`) — then the built units still waiting behind them — and
+    ends with ``bmad-loop resume <parent>``. A usage-limit drain's reason starts with
     :data:`~bmad_loop.escalation.USAGE_LIMIT_REASON_PREFIX`; a policy drift's
     leads with its cause. ``story_key`` is the trigger unit, else the first
     blocking worker's, else ""."""
@@ -327,15 +366,10 @@ def drain_pause(
     for r in blocking:
         what = f"worker run {r.run_id} for {r.story_key}"
         detail = f": {r.detail}" if r.detail else ""
-        if r.state == "paused":
-            parts.append(f"{what} paused{detail} — bmad-loop resolve {r.run_id}")
-        elif r.state == "faulted":
-            parts.append(f"{what} faulted{detail} — bmad-loop resume {parent_run_id} retries it")
-        else:
-            verb = "died" if r.state == "dead" else "was stopped"
-            parts.append(
-                f"{what} {verb}{detail} — bmad-loop resume {parent_run_id} re-dispatches it"
-            )
+        verb = {"paused": "paused", "faulted": "faulted", "dead": "died"}.get(
+            r.state, "was stopped"
+        )
+        parts.append(f"{what} {verb}{detail} — {_remedy(r, parent_run_id)}")
     waiting = [r.story_key for r in ordered if r.state in _SETTLED]
     if waiting:
         parts.append("built and waiting behind them: " + ", ".join(waiting))

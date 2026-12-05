@@ -69,8 +69,10 @@ re-raised) or, for a stop, stops gracefully. A hard stop reaches every running
 worker run (``coordinator_io.stop_worker_runs``) before the coordinator's own
 session teardown. A resume clears the drain and re-adopts each worker run: a
 live or unverifiable one is waited on, a finished one adopted, a never-composed
-one spawned afresh, an escalated one left for ``bmad-loop resolve <worker>``, a
-faulted one retried, any other resumed. The resume's replay pass leaves queued
+one spawned afresh, an escalated one left for ``bmad-loop resolve <worker>``,
+one paused at an approval stage (a plan checkpoint, a spec approval) left for
+the operator's own ``bmad-loop resume <worker>`` (resuming it is the approval),
+a faulted one retried, any other resumed. The resume's replay pass leaves queued
 BUILT units to the lane, so none lands ahead of its dispatch order. A resume
 under a lowered ``max_parallel = 1`` still coordinates while the run holds
 parallel units not yet landed (``TicketsEngine._settling``): it admits nothing
@@ -141,6 +143,7 @@ from . import deferredwork, gates, runs, skill_locate, ticketlayout, ticketstore
 from .adapters.base import SessionResult, SpecSnapshot
 from .checkpoints import CheckpointFlags, CheckpointFlowMixin
 from .coordinator import (
+    APPROVAL_STAGES,
     HOLD_DRAINING,
     HOLD_MAX_STORIES,
     HOLD_PICK_HALT,
@@ -190,6 +193,7 @@ from .frontmatter import frontmatter_fault, is_frontmatter_only, parse_frontmatt
 from .journal import load_state
 from .model import (
     PAUSE_EPIC_BOUNDARY,
+    PAUSE_ESCALATION,
     PAUSE_SPEC_APPROVAL,
     PAUSE_STORY_GATE,
     PAUSE_TICKET_TREE,
@@ -437,6 +441,20 @@ def _live_config_digest(project: Path) -> str:
 
 def _unreadable_outcome_detail(error: Exception) -> str:
     return f"unreadable worker-outcome.json ({error}); inspect it"
+
+
+def _approval_spec_hint(worker_state: RunState, key: str) -> str:
+    """`` (spec <path>)``: where the worker run paused at an approval stage keeps
+    the spec to review (in its own worktree, resolved on its own mount), or ""
+    when its task records none. A path that cannot be resolved says so instead:
+    the hint only points the operator at what to review."""
+    task = worker_state.tasks.get(key)
+    if task is None or not task.spec_file:
+        return ""
+    try:
+        return f" (spec {runs.task_spec_path(task, worker_state)})"
+    except (OSError, ValueError) as e:
+        return f" (its spec path cannot be resolved: {e})"
 
 
 def _str_or_none(raw: object) -> str | None:
@@ -797,8 +815,15 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
           the next resume retries it;
         * dead with its story still escalated → ``paused`` plus a pause drain:
           only ``bmad-loop resolve <worker>`` re-arms it;
-        * dead otherwise (paused short of an escalation, stopped, crashed) →
-          ``bmad-loop resume <worker>`` (`worker-redispatched`, ``resume``).
+        * dead and paused at an approval stage (`APPROVAL_STAGES`: a plan
+          checkpoint, an owed plan review, a spec approval) → ``paused`` plus a
+          pause drain, never resumed here: resuming it is the approval, which
+          only the operator's own ``bmad-loop resume <worker>`` gives — so a hard
+          stop or crash that left the record unsettled never approves it
+          silently. Once the operator resumed it, it reads alive or built above;
+        * dead otherwise (paused short of an escalation or an approval, stopped,
+          crashed) → ``bmad-loop resume <worker>`` (`worker-redispatched`,
+          ``resume``).
 
         A ``faulted`` record (an earlier coordinator could not take its outcome)
         is retried the same way: a BUILT/DEFERRED outcome goes back to
@@ -841,7 +866,9 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 continue
             if resume_skipped_escalation_keys(worker_state):
                 reason = worker_state.paused_reason or "escalated"
-                self._put_worker(replace(record, state="paused", detail=reason))
+                self._put_worker(
+                    replace(record, state="paused", detail=reason, pause_stage=PAUSE_ESCALATION)
+                )
                 self._save()
                 self._start_drain(
                     Drain(
@@ -852,6 +879,15 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                     )
                 )
                 continue
+            stage = worker_state.paused_stage or ""
+            if stage in APPROVAL_STAGES:
+                detail = (worker_state.paused_reason or stage) + _approval_spec_hint(
+                    worker_state, key
+                )
+                self._put_worker(replace(record, state="paused", detail=detail, pause_stage=stage))
+                self._save()
+                self._start_drain(Drain("pause", key))
+                continue
             handle = self._worker_spawner.resume(
                 self.paths.project,
                 record.run_id,
@@ -860,7 +896,9 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 slots=self._worker_slots(),
             )
             self._worker_handles[key] = handle
-            self._put_worker(replace(record, state="running", pid=handle.pid, detail=""))
+            self._put_worker(
+                replace(record, state="running", pid=handle.pid, detail="", pause_stage="")
+            )
             self._save()
             self.journal.append(
                 "worker-redispatched", story_key=key, run_id=record.run_id, mode="resume"
@@ -879,13 +917,29 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
     def _redispatch_fresh(self, record: WorkerRecord) -> None:
         """Spawn a worker whose run was never composed again, under a new run id
         in the record's slot, dispatch order and base."""
-        fresh = replace(record, run_id=self._new_worker_run_id(), pid=0, state="running", detail="")
+        fresh = replace(
+            record,
+            run_id=self._new_worker_run_id(),
+            pid=0,
+            state="running",
+            detail="",
+            pause_stage="",
+        )
         self._put_worker(fresh)
         self._save()
         self._spawn_worker(fresh)
         self.journal.append(
             "worker-redispatched", story_key=fresh.story_key, run_id=fresh.run_id, mode="fresh"
         )
+
+    @staticmethod
+    def _worker_spec_hint(run_dir: Path, key: str) -> str:
+        """`_approval_spec_hint` from the worker run's own state; a state that
+        cannot be read says so in the hint (it only names a path to review)."""
+        try:
+            return _approval_spec_hint(load_state(run_dir), key)
+        except Exception as e:  # noqa: BLE001 — named in the pause reason, visibly
+            return f" (its spec path cannot be read: {e})"
 
     def _fault_worker(self, record: WorkerRecord, detail: str) -> None:
         """Record an exited worker run whose outcome the coordinator cannot take
@@ -894,7 +948,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         drain: its siblings keep being polled and adopted, the drain settles
         into a ``worker-drain`` pause naming it (`drain_pause`), and the resume
         retries it (`_readopt_workers`)."""
-        self._put_worker(replace(record, state="faulted", detail=detail))
+        self._put_worker(replace(record, state="faulted", detail=detail, pause_stage=""))
         self._worker_handles.pop(record.story_key, None)
         self.journal.append(
             "worker-faulted", story_key=record.story_key, run_id=record.run_id, error=detail
@@ -962,10 +1016,12 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         from its ``worker-outcome.json`` (never its exit code): a BUILT or
         DEFERRED unit is adopted (`adopt_worker_unit`) into ``state.tasks``; a
         paused or outcome-less one keeps its reason in the record's ``detail``
-        and starts a drain (``usage-limit`` when the worker paused on a usage
-        limit, carrying its reset facts; else ``pause``). An unreadable outcome
-        or a refused adoption marks the record ``faulted`` and starts a pause
-        drain (`_fault_worker`); the rest are still polled."""
+        (a paused one its pause stage in ``pause_stage``, and at an approval
+        stage the spec to review) and starts a drain (``usage-limit`` when the
+        worker paused on a usage limit, carrying its reset facts; else
+        ``pause``). An unreadable outcome or a refused adoption marks the record
+        ``faulted`` and starts a pause drain (`_fault_worker`); the rest are
+        still polled."""
         for key in self.state.in_flight_keys():
             record = WorkerRecord.from_dict(key, self.state.workers[key])
             run_dir = runs.run_dir_for(self.paths.project, record.run_id)
@@ -987,6 +1043,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             if state == "running":
                 continue
             detail = ""
+            pause_stage = ""
             if state in ("built", "deferred"):
                 try:
                     task = adopt_worker_unit(
@@ -1005,13 +1062,16 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             elif state == "paused":
                 assert isinstance(pause, dict)
                 detail = str(pause.get("reason") or "paused")
+                pause_stage = str(pause.get("stage") or "")
+                if pause_stage in APPROVAL_STAGES:
+                    detail += self._worker_spec_hint(run_dir, key)
             elif outcome is None:
                 detail = f"worker run {record.run_id} exited without an outcome"
                 if self._config_drifted():
                     detail += f" ({_POLICY_DRIFT_REASON})"
             else:
                 detail = f"worker run {record.run_id} ended in phase {phase or 'none'}"
-            self._put_worker(replace(record, state=state, detail=detail))
+            self._put_worker(replace(record, state=state, detail=detail, pause_stage=pause_stage))
             self._worker_handles.pop(key, None)
             self.journal.append(
                 "worker-finished",

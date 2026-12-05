@@ -45,6 +45,8 @@ from bmad_loop.escalation import USAGE_LIMIT_REASON_PREFIX
 from bmad_loop.journal import Journal, load_state, save_state
 from bmad_loop.model import (
     PAUSE_ESCALATION,
+    PAUSE_PLAN_CHECKPOINT,
+    PAUSE_SPEC_APPROVAL,
     PAUSE_WORKER_DRAIN,
     Phase,
     RunState,
@@ -75,9 +77,11 @@ class FakeWorkerSpawner:
       binding); and ``worker-outcome.json`` through `workerrun`. Returns the
       unit commit sha (also in ``commits[key]``).
     * ``die(key)`` makes the worker exit with no outcome file.
-    * ``pause(key, reason, *, usage=None)`` leaves a worker run paused on an
-      escalation (its task ESCALATED, ``paused_*`` set, ``usage=(reset_at,
-      limit_class)`` the usage-limit facts) with its outcome written.
+    * ``pause(key, reason, *, usage=None, stage=PAUSE_ESCALATION)`` leaves a
+      worker run paused (``paused_*`` set, ``usage=(reset_at, limit_class)`` the
+      usage-limit facts) with its outcome written: on an escalation its task is
+      ESCALATED; at any other ``stage`` it waits at DEV_VERIFY with a spec (a
+      plan checkpoint also sets ``plan_checkpoint_pending``).
 
     ``liveness`` reads ``"alive"`` for a spawned worker until it is completed,
     paused, killed or stopped, ``"dead"`` after; ``forced[run_id]`` overrides
@@ -200,20 +204,30 @@ class FakeWorkerSpawner:
         self.forced.pop(req.run_id, None)
         self.events.append(("die", key))
 
-    def pause(self, key: str, reason: str, *, usage: tuple[str, str] | None = None) -> None:
+    def pause(
+        self,
+        key: str,
+        reason: str,
+        *,
+        usage: tuple[str, str] | None = None,
+        stage: str = PAUSE_ESCALATION,
+    ) -> None:
         req = self.request(key)
         project = req.project
         parent = load_state(runs.run_dir_for(project, req.parent_run_id))
         worker_dir = runs.run_dir_for(project, req.run_id)
         worker_dir.mkdir(parents=True, exist_ok=True)
+        escalated = stage == PAUSE_ESCALATION
         task = StoryTask(
             story_key=key,
             epic=0,
-            phase=Phase.ESCALATED,
+            phase=Phase.ESCALATED if escalated else Phase.DEV_VERIFY,
             attempt=1,
             baseline_commit=req.base,
             dispatch_base=req.base,
             ticket=parent.tasks[key].ticket,
+            spec_file=None if escalated else str(worker_dir / f"spec-{key}.md"),
+            plan_checkpoint_pending=stage == PAUSE_PLAN_CHECKPOINT,
         )
         state = RunState(
             run_id=req.run_id,
@@ -233,7 +247,7 @@ class FakeWorkerSpawner:
         )
         state.record_pause(
             reason,
-            PAUSE_ESCALATION,
+            stage,
             key,
             reset_at=usage[0] if usage else None,
             limit_class=usage[1] if usage else None,
@@ -1237,6 +1251,133 @@ def test_a_deferred_unit_its_worker_tore_down_retires_without_pausing(project_v7
     assert state.tasks["1.2"].phase == Phase.DONE
     assert _on_target(project_v7, engine, spawner.commits["1.2"])
     assert _kinds(engine, "worker-faulted") == []
+
+
+# ------------------------------------------- workers paused at an approval
+
+
+def _plan_pause(spawner: FakeWorkerSpawner, key: str, stage: str = PAUSE_PLAN_CHECKPOINT) -> str:
+    """Pause ``key``'s worker at ``stage``; returns the spec path it names."""
+    spawner.pause(key, f"plan checkpoint for {key}: review the spec, then resume", stage=stage)
+    req = spawner.request(key)
+    return str(runs.run_dir_for(req.project, req.run_id) / f"spec-{key}.md")
+
+
+@pytest.mark.parametrize("stage", [PAUSE_PLAN_CHECKPOINT, PAUSE_SPEC_APPROVAL])
+def test_a_worker_paused_for_approval_is_never_resumed_by_the_parent(project_v7, stage):
+    """`1.1`'s worker pauses at an approval stage while `1.2` runs. The drain
+    settles into a `worker-drain` pause naming `1.1`'s spec and its own
+    `bmad-loop resume <worker>`, never `resolve` (it refuses the stage). The
+    parent's resume does NOT resume that worker — resuming it is the approval —
+    so the run pauses on it again. Once the operator resumed the worker and it
+    built its unit, the next parent resume adopts it and both units land in
+    dispatch order.
+    Ablation (performed): delete the `APPROVAL_STAGES` arm of `_readopt_workers`
+    — the parent resume re-dispatches `1.1` (`spawner.resumes`) and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    spec: list[str] = []
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spec.append(_plan_pause(spawner, "1.1", stage))
+        if n == 6:
+            spawner.complete("1.2")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    assert first.run().paused
+    a_run = spawner.request("1.1").run_id
+    state = load_state(first.run_dir)
+    assert state.paused_stage == PAUSE_WORKER_DRAIN and state.paused_story_key == "1.1"
+    reason = state.paused_reason or ""
+    assert f"(spec {spec[0]}) — review its plan, then bmad-loop resume {a_run}" in reason
+    assert "resolve" not in reason
+    assert "built and waiting behind them: 1.2" in reason
+    assert state.workers["1.1"]["state"] == "paused"
+    assert state.workers["1.1"]["pause_stage"] == stage
+
+    again, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(first)
+    )
+
+    assert again.run().paused
+    assert spawner.resumes == []
+    state = load_state(again.run_dir)
+    assert state.paused_stage == PAUSE_WORKER_DRAIN and state.paused_story_key == "1.1"
+    assert f"bmad-loop resume {a_run} to approve it" in (state.paused_reason or "")
+    assert state.workers["1.1"]["state"] == "paused"
+    assert state.tasks["1.2"].phase == Phase.BUILT
+    assert not _on_target(project_v7, again, spawner.commits["1.2"])
+
+    # the operator reviewed the plan and ran `bmad-loop resume <worker>`: it built
+    spawner.complete("1.1")
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(again)
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert spawner.resumes == []
+    final = load_state(engine.run_dir)
+    assert final.tasks["1.1"].phase == final.tasks["1.2"].phase == Phase.DONE
+    assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.2"]
+
+
+def test_a_hard_stop_never_lets_the_parent_resume_approve_a_plan(project_v7):
+    """`1.1`'s worker pauses at a plan checkpoint, then a hard stop lands while
+    `1.2` still runs: the run stops with `1.1`'s record `paused` and its drain
+    never settled, so no pause ever named the plan. The resume reads the worker
+    run's own pause stage and keeps it paused (no `spawner.resume` for it); `1.2`
+    is re-dispatched and adopted, and the run pauses on `1.1` naming its own
+    `bmad-loop resume <worker>`.
+    Ablation (performed): delete the `APPROVAL_STAGES` arm of `_readopt_workers`
+    — the resume re-dispatches `1.1`, silently approving its plan, and this
+    FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def first_tick(n: int) -> None:
+        if n == 3:
+            _plan_pause(spawner, "1.1")
+        if n == 5:
+            _lodge(holder["engine"], "hard")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(first_tick))
+    holder["engine"] = first
+    first.run()
+    before = load_state(first.run_dir)
+    assert before.stopped and not before.paused_stage
+    assert before.workers["1.1"]["state"] == "paused"
+    assert before.workers["1.2"]["state"] == "stopped"
+    a_run = spawner.request("1.1").run_id
+
+    def resumed_tick(n: int) -> None:
+        del n
+        for key in spawner.running():
+            if key == "1.2" and key not in spawner.commits:
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(resumed_tick), state=_resumed(first)
+    )
+
+    summary = engine.run()
+
+    assert summary.paused
+    assert a_run not in [r[1] for r in spawner.resumes]
+    assert [r.unit for r in spawner.requests].count("1.1") == 1
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_WORKER_DRAIN and state.paused_story_key == "1.1"
+    assert f"bmad-loop resume {a_run} to approve it" in (state.paused_reason or "")
+    assert state.workers["1.1"]["state"] == "paused"
+    assert state.workers["1.1"]["pause_stage"] == PAUSE_PLAN_CHECKPOINT
+    assert state.workers["1.2"]["state"] == "built"
+    assert (
+        load_state(runs.run_dir_for(project_v7.project, a_run)).tasks["1.1"].plan_checkpoint_pending
+    )
 
 
 # ------------------------------------- resume under a lowered max_parallel
