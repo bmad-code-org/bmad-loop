@@ -4981,7 +4981,7 @@ def test_worker_never_touches_the_target(project_v7):
     merge, candidate or integration row is journaled, and the BUILT unit's
     worktree stays on disk for its coordinator.
     Ablations (performed, cumulatively): (1) delete the worker early return in
-    `Engine._run_isolated` and the unit enters the lane — this FAILS (the run
+    `Engine._land_driven_unit` and the unit enters the lane — this FAILS (the run
     crashes with `WorkerIntegrationRefused`); (2) also delete the
     `_refuse_worker_integration` call in `merge_local` — this FAILS the same way,
     refused one step later by `_integration_candidate`'s own call; (3) also make
@@ -5132,6 +5132,128 @@ def test_worker_find_fault_pauses_and_records_the_pause(project_v7):
     assert outcome["phase"] is None and outcome["finished"] is False
     assert outcome["pause"] is not None
     assert (outcome["pause"]["stage"], outcome["pause"]["story_key"]) == (PAUSE_TICKET_TREE, "1.1")
+
+
+def _resume_worker(engine: TicketsEngine, *, policy: Policy | None = None):
+    """Rebuild a worker engine over its persisted state, as `cli.cmd_resume`
+    does (the pause/crash flags cleared), with an adapter that has no sessions."""
+    state = load_state(engine.run_dir)
+    state.clear_pause()
+    idle = MockAdapter([])
+    resumed = TicketsEngine(
+        paths=engine.paths,
+        policy=policy or engine.policy,
+        adapter=idle,
+        run_dir=engine.run_dir,
+        journal=Journal(engine.run_dir),
+        state=state,
+        ticket_tree_factory=engine._ticket_tree_factory,
+    )
+    return resumed, idle
+
+
+def _crash_after_session(engine: TicketsEngine) -> None:
+    """The host dies in the post-session window: the session completed and its
+    result is on disk, so a resume replays it (`resume-verify`)."""
+    original = engine._emit
+
+    def crashing_emit(stage, *args, **kwargs):
+        if stage == "post_session":
+            raise RuntimeError("host died in the post-session window")
+        return original(stage, *args, **kwargs)
+
+    engine._emit = crashing_emit  # type: ignore[method-assign]
+
+
+def test_resumed_worker_recovery_landing_stops_at_built(project_v7):
+    """A worker resumed into a `_finish_inflight` recovery arm (here the
+    recorded-session replay) lands its unit at BUILT and stops there, as a first
+    drive does: no crash, no dispatch stamp, no queue entry, no integration row,
+    the target untouched, and `worker-built` journaled.
+    Ablation (performed): drop the `worker_of` return from
+    `Engine._land_driven_unit` and the resume crashes with
+    `WorkerIntegrationRefused` — this FAILS."""
+    main = project_v7.project
+    _, engine, _ = _built_worker(project_v7)
+    target = engine.state.target_branch
+    target_sha = verify.rev_parse_revision(main, f"refs/heads/{target}")
+    _crash_after_session(engine)
+    assert engine.run().crashed
+    crashed = load_state(engine.run_dir).tasks["1.1"]
+    assert crashed.phase == Phase.DEV_RUNNING and crashed.worktree_path
+
+    resumed, idle = _resume_worker(engine)
+    resumed.run()
+
+    assert idle.sessions == []
+    state = load_state(engine.run_dir)
+    task = state.tasks["1.1"]
+    assert not state.crashed, state.crash_error
+    assert state.finished
+    assert task.phase == Phase.BUILT and task.commit_sha
+    assert task.dispatch_seq is None and state.integration_queue == []
+    assert verify.rev_parse_revision(main, f"refs/heads/{target}") == target_sha
+    kinds = [str(e.get("kind")) for e in resumed.journal.entries()]
+    assert "resume-verify" in kinds
+    assert [k for k in kinds if k.startswith(_INTEGRATION_KINDS)] == []
+    assert [e["story_key"] for e in _kinds(resumed, "worker-built")] == ["1.1"]
+    outcome = workerrun.read_worker_outcome(engine.run_dir)
+    assert outcome is not None and outcome["phase"] == "built"
+
+
+@pytest.mark.parametrize("token", ["1", "epic-cart"])
+def test_worker_epic_gate_refuses_the_seeded_unit(project_v7, token):
+    """An epic-level `gate:` token (by id or by folder) stops a worker before its
+    unit is registered or any session runs: the gate reads the epic from the
+    binding, so the unit is bound first.
+    Ablation (performed): gate before `_bind_worker_unit` in `_worker_loop` and
+    the binding is absent, the epic token matches nothing and the unit builds —
+    this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    engine, adapter = _worker_engine(project_v7, tree, script=[_builds(project_v7, tree, plan)])
+    _gate_ledger(engine, project_v7, f"gate: {token}")
+    engine.state.worker_base = verify.rev_parse_head(project_v7.project)
+
+    summary = engine.run()
+
+    assert summary.paused
+    state = load_state(engine.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_STORY_GATE, "1.1")
+    assert state.tasks == {} and adapter.sessions == []
+
+
+def test_resumed_worker_refuses_a_non_isolated_policy_before_recovery(project_v7):
+    """A worker resumed under `isolation = "none"` crashes before any
+    `_finish_inflight` arm runs: no session, no restart, and the main checkout is
+    untouched — its restart arm would otherwise drive the unit in place, in the
+    checkout the coordinator's lane writes.
+    Ablation (performed): drop the `_require_worker_shape` call at the top of
+    `Engine._loop` and the restart arm launches a dev session in the main
+    checkout — this FAILS."""
+    main = project_v7.project
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    engine, _ = _worker_engine(project_v7, tree, script=[_builds(project_v7, tree, plan)])
+    _crash_after_session(engine)
+    assert engine.run().crashed
+    # the recorded result is lost, so only the restart arm could recover the unit
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.DEV_RUNNING
+    head, src = verify.rev_parse_head(main), (main / "src.txt").read_text(encoding="utf-8")
+    in_place = dataclasses.replace(engine.policy, scm=ScmPolicy(isolation="none"))
+    resumed, idle = _resume_worker(engine, policy=in_place)
+    resumed._pending_salvage_session = lambda task: None  # type: ignore[method-assign]
+    resumed._resumable_session = lambda task: None  # type: ignore[method-assign]
+
+    summary = resumed.run()
+
+    assert summary.crashed
+    assert "worktree isolation" in (load_state(engine.run_dir).crash_error or "")
+    assert idle.sessions == []
+    assert "resume-restart" not in [str(e.get("kind")) for e in resumed.journal.entries()]
+    assert verify.rev_parse_head(main) == head
+    assert (main / "src.txt").read_text(encoding="utf-8") == src
 
 
 def test_worker_deferred_unit_writes_outcome(project_v7):

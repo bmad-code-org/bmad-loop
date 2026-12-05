@@ -485,3 +485,44 @@ def test_worker_launch_composes_a_seeded_tickets_run(project, capsys, monkeypatc
     assert state.store_topology == {"layout": "T1", "pinned": "by-the-coordinator"}
     out = capsys.readouterr().out
     assert f"worker of {_COORD}, slot 2/3" in out and "stub summary" in out
+
+
+def test_worker_resume_refuses_a_non_worktree_isolation(project, capsys, monkeypatch):
+    """A worker resumes only as it launched: with `[scm] isolation` edited away
+    from `"worktree"` while it was down, `resume` refuses before any engine is
+    composed, where `_finish_inflight`'s restart arm would otherwise drive its
+    unit in the main checkout its coordinator's lane writes.
+
+    Ablation (performed): delete the `state.worker_of` refusal in
+    `_prepare_resume_locked` -> the resume composed an engine and this FAILED."""
+    root, head = _worker_project(project, monkeypatch, capsys)
+    _set_slot(monkeypatch)
+    built: list[dict] = []
+
+    class _Recording(_StubEngine):
+        def __init__(self, **kw):
+            built.append(kw)
+
+    monkeypatch.setattr(cli, "TicketsEngine", _Recording)
+    monkeypatch.setattr(cli, "_make_adapters", lambda *a, **k: {r: None for r in cli.ROLES})
+    assert cli.main(_worker_argv(root, base=head)) == ExitCode.OK
+    assert len(built) == 1
+    capsys.readouterr()
+    policy = root / ".bmad-loop" / "policy.toml"
+    text = policy.read_text(encoding="utf-8")
+    assert 'isolation = "worktree"' in text
+    policy.write_text(
+        text.replace('isolation = "worktree"', 'isolation = "none"'), encoding="utf-8"
+    )
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "dead")
+    # The sandbox coordinator pins a placeholder store topology; pass that later
+    # gate so the ablation below reaches the engine.
+    monkeypatch.setattr(cli, "_reject_store_topology", lambda *_a, **_k: None)
+
+    rc = cli.main(["resume", "--project", str(root), _WORKER])
+
+    assert rc == ExitCode.FAILURE
+    err = capsys.readouterr().err
+    assert f"cannot resume {_WORKER}" in err
+    assert 'a worker run needs [scm] isolation = "worktree"' in err
+    assert len(built) == 1

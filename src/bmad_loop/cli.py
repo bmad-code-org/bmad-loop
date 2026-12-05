@@ -4770,6 +4770,16 @@ def _pinned_config_digest(
     return state_digest if pinned is None else pinned
 
 
+def _worker_isolation_refusal(pol) -> str | None:
+    """Why a worker run (`workerrun`) cannot run under ``pol``, or None. A worker
+    builds only in its own worktree: under any other isolation its unit would be
+    driven in the main checkout its coordinator's integration lane writes. Asked
+    at launch and on every resume, ahead of any write."""
+    if pol.scm.isolation == "worktree":
+        return None
+    return f'a worker run needs [scm] isolation = "worktree" (policy has {pol.scm.isolation!r})'
+
+
 def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
     """Launch a parallel fan-out WORKER run (`workerrun`): one ticket unit, built
     to BUILT on the coordinator's pinned dispatch base, and nothing else.
@@ -4796,12 +4806,8 @@ def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
     if (refusal := workerrun.parent_refusal(parent)) is not None:
         print(f"error: cannot start a worker of {w.worker_of}: {refusal}", file=sys.stderr)
         return ExitCode.FAILURE
-    if pol.scm.isolation != "worktree":
-        print(
-            f'error: a worker run needs [scm] isolation = "worktree" '
-            f"(policy has {pol.scm.isolation!r})",
-            file=sys.stderr,
-        )
+    if (refusal := _worker_isolation_refusal(pol)) is not None:
+        print(f"error: {refusal}", file=sys.stderr)
         return ExitCode.FAILURE
     try:
         paths = runs.paths_for_state(bmadconfig.load_paths(project, want_tickets=True), parent)
@@ -6832,6 +6838,11 @@ def _prepare_resume_locked(project: Path, run_dir: Path, *, accept_baseline: boo
     # (BmadConfigError).
     run_paths = runs.paths_for_state(paths, state)
     pol = policy_mod.load(_policy_path(project))
+    # A worker resumes only as it launched: `_finish_inflight`'s restart arm would
+    # otherwise drive its unit in the main checkout. Ahead of every side effect.
+    if state.worker_of and (refusal := _worker_isolation_refusal(pol)) is not None:
+        print(f"cannot resume {run_dir.name}: {refusal}", file=sys.stderr)
+        return 1
     # Resume re-reads config.yaml and policy.toml from disk, so it is a second
     # entrypoint into the same engine and gets the same refusal — a run started
     # before the override was added must not finish its remaining stories through

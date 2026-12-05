@@ -77,8 +77,10 @@ def test_reclaimable_spares_a_held_worker(tmp_path):
     Ablation (performed): drop `and not worker_held(run_dir)` from `reclaimable`
     -> the held worker read reclaimable and this FAILED; in `worker_held`, read an
     unreadable coordinator as released (`pstate is None or ...`) -> the corrupt
-    row read reclaimable and FAILED; drop the `if not is_run(parent): return
-    False` release -> the orphan read held and FAILED."""
+    row read reclaimable and FAILED; drop the absent-dir release
+    (`FileNotFoundError: return False`) -> the orphan read held and FAILED;
+    release on `not is_run(parent)` instead of an absent dir -> the coordinator
+    dir without a state.json read released and FAILED."""
     coord = _state_run(tmp_path, _COORD, source="tickets")
     worker = _state_run(tmp_path, _WORKER, finished=True, worker_of=_COORD)
     assert not runs.reclaimable(worker)
@@ -89,6 +91,10 @@ def test_reclaimable_spares_a_held_worker(tmp_path):
     (coord / STATE_FILE).write_text("{ not json", encoding="utf-8")
     assert runs.is_run(coord), "premise: the coordinator is a run, unreadable"
     assert not runs.reclaimable(worker)  # unreadable coordinator: held
+
+    (coord / STATE_FILE).unlink()
+    assert coord.is_dir() and not runs.is_run(coord), "premise: dir without state"
+    assert not runs.reclaimable(worker)  # a run to recover, not a gone one: held
 
     orphan = _state_run(
         tmp_path, "20260101-000002-dddd", finished=True, worker_of="20260101-000009-ffff"
