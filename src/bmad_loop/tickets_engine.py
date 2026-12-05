@@ -515,6 +515,9 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         self._admission_noted: set[tuple[str, str]] = set()
         # Latched once the config digest drifted: nothing more is admitted.
         self._policy_drifted = False
+        # Set once `_resume_coordination` cleared any drain an earlier process
+        # left: from then on `state.draining` is this process' own.
+        self._coordination_resumed = False
 
     # ------------------------------------------------------------------ tree
 
@@ -737,9 +740,15 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         the request into a ``stop`` drain (`_check_stop_while_coordinating`): a
         unit the lane lands under it skips its done_checkpoint, as a sequential
         run's last story before a graceful stop does. A stored ``stop`` drain
-        means no pause stands (`merge_drain` keeps a pause above a stop)."""
+        means no pause stands (`merge_drain` keeps a pause above a stop). Only
+        a drain this process recorded counts: one an earlier process left is
+        stale until `_resume_coordination` clears it, and a unit the resume's
+        replay pass or `_finish_inflight` lands before that keeps its
+        checkpoint."""
         if super()._graceful_stop_pending():
             return True
+        if not self._coordination_resumed:
+            return False
         drain = self._drain()
         return drain is not None and drain.reason == "stop"
 
@@ -822,6 +831,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         worker run not yet built, deferred or integrated is re-adopted in
         dispatch order (`_readopt_workers`)."""
         self._clear_stale_drain()
+        self._coordination_resumed = True
         self._readopt_workers()
 
     def _readopt_workers(self) -> None:

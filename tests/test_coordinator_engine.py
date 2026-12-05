@@ -54,6 +54,7 @@ from bmad_loop.model import (
     Phase,
     RunState,
     StoryTask,
+    TicketBinding,
 )
 from bmad_loop.platform_util import root_identity_record, safe_segment
 from bmad_loop.policy import Policy, ScmPolicy
@@ -2039,3 +2040,49 @@ def test_resume_refuses_to_run_leftover_workers_sequentially_without_a_coordinat
     assert "parallel units 1.2 are not landed yet" in (state.paused_reason or "")
     assert 'isolation = "worktree"' in (state.paused_reason or "")
     assert not state.finished
+
+
+def test_a_stop_drain_left_by_an_earlier_process_never_skips_a_done_checkpoint(project_v7):
+    """A ``stop`` drain persisted by an earlier coordinator process (a graceful
+    stop that settled, or one cut short by a hard stop or a crash) is stale
+    until this process' resume clears it (`_resume_coordination`). A unit the
+    resume's replay pass or `_finish_inflight` lands before that must not read
+    it as a pending graceful stop: its done_checkpoint still pauses. Once this
+    process resumed coordination, a stored ``stop`` drain is its own and skips
+    the checkpoint (`test_graceful_stop_skips_the_done_checkpoint_of_a_unit_landed_under_it`).
+    Ablation (performed): read the stored drain in `_graceful_stop_pending`
+    whether or not this process resumed coordination — `1.1`'s checkpoint is
+    skipped (`checkpoint-skip-last`, reason `graceful-stop`) and this FAILS."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(ticket_row("1.1", done_checkpoint=True), ticket_row("1.2")),
+    )
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=FakeWorkerSpawner(), clock=TickClock(lambda _n: None)
+    )
+    engine.state.draining = Drain("stop", "").to_dict()
+    task = StoryTask(
+        story_key="1.1",
+        epic=1,
+        phase=Phase.DONE,
+        ticket=TicketBinding(
+            ref="1.1",
+            id="1",
+            epic_slug="epic-1",
+            epic_id="1",
+            title="t",
+            plan="",
+            risk="low",
+            refined=False,
+            plan_checkpoint=False,
+            done_checkpoint=True,
+            hitl=False,
+        ),
+    )
+    engine.state.tasks["1.1"] = task
+
+    with pytest.raises(RunPaused) as caught:
+        engine._after_story(task)
+
+    assert caught.value.stage == PAUSE_STORY_CHECKPOINT
+    assert _kinds(engine, "checkpoint-skip-last") == []
