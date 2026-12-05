@@ -171,6 +171,7 @@ from .coordinator_io import (
     WorkerSpawnRequest,
     adopt_worker_unit,
     stop_worker_runs,
+    worker_liveness,
     worker_log_path,
 )
 from .engine import (
@@ -421,18 +422,6 @@ COORDINATOR_TICK_S: Final = 2.0
 """Seconds a parallel coordinator sleeps between ticks (`TicketsEngine._coordinate`)."""
 
 _POLICY_DRIFT_REASON: Final = "policy or profiles changed mid-run (config digest mismatch)"
-
-
-def _recorded_pid_alive(pid: int) -> bool:
-    """Whether a worker's recorded pid names a live process (`_readopt_workers`'
-    probe for a worker run that has not written its pid file yet). A probe that
-    raises reads alive: never re-dispatch over a worker that may still run."""
-    from .process_host import get_process_host
-
-    try:
-        return get_process_host().is_alive(pid)
-    except Exception:  # noqa: BLE001 — unverifiable is not dead
-        return True
 
 
 def _live_config_digest(project: Path) -> str:
@@ -839,9 +828,10 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         """Re-adopt each unfinished worker run of a resumed coordinator, in
         dispatch order, from its liveness, its run dir and its own state:
 
-        * alive, or ``unknown`` (incl. no pid file yet while the recorded pid is
-          alive) → ``running`` (`worker-readopted`); never re-dispatched, so a
-          worker is never driven twice;
+        * alive, or ``unknown`` (incl. a pid file not yet naming the recorded
+          pid while that pid is alive, `_worker_liveness`) → ``running``
+          (`worker-readopted`); never re-dispatched, so a worker is never driven
+          twice;
         * dead with a BUILT/DEFERRED outcome → ``running``, so the first poll
           adopts it as for any exited worker;
         * dead and never composed as a run (no ``state.json``) → a fresh spawn
@@ -868,14 +858,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         for key in self._unsettled_worker_keys():
             record = WorkerRecord.from_dict(key, self.state.workers[key])
             run_dir = runs.run_dir_for(self.paths.project, record.run_id)
-            liveness = self._worker_spawner.liveness(run_dir, self._worker_handles.get(key))
-            if (
-                liveness == "dead"
-                and record.pid
-                and runs.read_pid_identity(run_dir)[0] is None
-                and _recorded_pid_alive(record.pid)
-            ):
-                liveness = "unknown"
+            liveness = self._worker_liveness(record, run_dir)
             if liveness != "dead":
                 self._put_worker(replace(record, state="running"))
                 self._save()
@@ -934,12 +917,37 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             )
             self._worker_handles[key] = handle
             self._put_worker(
-                replace(record, state="running", pid=handle.pid, detail="", pause_stage="")
+                replace(
+                    record,
+                    state="running",
+                    pid=handle.pid,
+                    pid_identity=handle.identity,
+                    detail="",
+                    pause_stage="",
+                )
             )
             self._save()
             self.journal.append(
                 "worker-redispatched", story_key=key, run_id=record.run_id, mode="resume"
             )
+
+    def _worker_liveness(self, record: WorkerRecord, run_dir: Path) -> str:
+        """``record``'s liveness (`coordinator_io.worker_liveness`): the
+        spawner's read, except that a worker this process holds no launch handle
+        for reads ``unknown``, not ``dead``, while its run's pid file does not
+        name its recorded pid and that pid still names the launched process —
+        a re-adopted worker still composing, or relaunched over its previous
+        engine's stale pid file. Shared by `_readopt_workers` and
+        `_poll_workers`, so the first poll after a resume never reads dead what
+        the re-adoption just read unknown."""
+        handle = self._worker_handles.get(record.story_key)
+        return worker_liveness(
+            self._worker_spawner.liveness(run_dir, handle),
+            run_dir,
+            pid=record.pid,
+            identity=record.pid_identity,
+            handle=handle,
+        )
 
     def _unsettled_worker_keys(self) -> list[str]:
         """Worker record keys not built, deferred or integrated, in dispatch order."""
@@ -958,6 +966,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             record,
             run_id=self._new_worker_run_id(),
             pid=0,
+            pid_identity=None,
             state="running",
             detail="",
             pause_stage="",
@@ -995,18 +1004,27 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
 
     def _fan_out_hard_stop(self) -> None:
         """Stop every running worker run (and any this process holds a handle
-        for) through the spawner, recording each ``stopped`` (`worker-stop`)."""
+        for) through the spawner with its launch handle, recording each
+        ``stopped`` (`worker-stop`). The records are saved before they are
+        journaled, so a journal that cannot be written loses no ``stopped``
+        record (`Engine._fan_out_hard_stop_guarded` reports that fault)."""
         if not self.state.workers:
             return
         keys = list(dict.fromkeys([*self.state.in_flight_keys(), *self._worker_handles]))
-        for key, run_id, outcome, error in stop_worker_runs(
-            self.paths.project, self.state, spawner=self._worker_spawner, keys=keys
-        ):
+        results = stop_worker_runs(
+            self.paths.project,
+            self.state,
+            spawner=self._worker_spawner,
+            keys=keys,
+            handles=self._worker_handles,
+        )
+        for key, *_ in results:
             self._worker_handles.pop(key, None)
+        self._save()
+        for key, run_id, outcome, error in results:
             self.journal.append("worker-stop", story_key=key, run_id=run_id, outcome=outcome)
             if error is not None:
                 self.journal.append("worker-stop-error", story_key=key, error=error)
-        self._save()
 
     def _replay_defers_to_lane(self, task: StoryTask) -> bool:
         """A coordinator's queued BUILT unit integrates through the lane, in
@@ -1062,7 +1080,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         for key in self.state.in_flight_keys():
             record = WorkerRecord.from_dict(key, self.state.workers[key])
             run_dir = runs.run_dir_for(self.paths.project, record.run_id)
-            liveness = self._worker_spawner.liveness(run_dir, self._worker_handles.get(key))
+            liveness = self._worker_liveness(record, run_dir)
             outcome: dict[str, Any] | None = None
             if liveness == "dead":
                 try:
@@ -1286,7 +1304,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             )
         )
         self._worker_handles[key] = handle
-        self._put_worker(replace(record, pid=handle.pid))
+        self._put_worker(replace(record, pid=handle.pid, pid_identity=handle.identity))
         self._save()
 
     def _new_worker_run_id(self) -> str:

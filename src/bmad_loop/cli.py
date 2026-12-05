@@ -10920,46 +10920,66 @@ def cmd_stop(args: argparse.Namespace) -> int:
     except (runs.StopRunError, ProcessHostError) as e:
         print(str(e), file=sys.stderr)
         return 1
-    _stop_live_workers(project, run_dir)
+    workers_ok = _stop_live_workers(project, run_dir)
     if not stopped:
         print(f"run {args.run_id} already finished", file=sys.stderr)
         return 1
     print(f"run {args.run_id} stopped")
-    return 0
+    return 0 if workers_ok else 1
 
 
-def _stop_live_workers(project: Path, run_dir: Path) -> None:
+def _stop_live_workers(project: Path, run_dir: Path) -> bool:
     """After a hard stop of a parallel coordinator, stop each of its worker runs
-    whose engine is not dead, so a coordinator that died first cannot orphan
-    live workers (a live coordinator stops them itself on its way down; a second
+    that may still run, so a coordinator that died first cannot orphan live
+    workers (a live coordinator stops them itself on its way down; a second
     stop of a finished worker answers ``already-finished``). One line per
-    worker. ``unknown`` liveness counts as live: a hard stop of a worker that
-    may still run is the safe answer. The parent's state is not written here
-    (its engine stays the single writer of it): its resume reads each stopped
-    worker dead and re-dispatches it. ``--graceful`` never comes here: the
-    coordinator drains instead."""
-    from .coordinator_io import ProcessWorkerSpawner, stop_worker_runs
+    worker. A worker may still run when its liveness
+    (`coordinator_io.worker_liveness`) is not ``dead``: ``unknown`` counts, and
+    so does a worker whose run has not published its pid file yet while the
+    process its record names is alive — a hard stop of a worker that may still
+    run is the safe answer. The parent's state is not written here (its engine
+    stays the single writer of it): its resume reads each stopped worker dead
+    and re-dispatches it. ``--graceful`` never comes here: the coordinator
+    drains instead.
+
+    Returns False when any worker could not be stopped (each still attempted,
+    the error on stderr), so ``stop`` exits 1 rather than report success over
+    a worker that may still run. A parent state that cannot be read is a
+    warning only: the parent itself was stopped."""
+    from .coordinator import WorkerRecord
+    from .coordinator_io import ProcessWorkerSpawner, stop_worker_runs, worker_liveness
 
     try:
         state = load_state(run_dir)
     except Exception as e:  # noqa: BLE001 — observation degrades, visibly
         print(f"warning: cannot read run state to stop its worker runs: {e}", file=sys.stderr)
-        return
+        return True
     if not state.workers:
-        return
-    keys = [
-        key
-        for key, record in state.workers.items()
-        if record.get("state") not in ("built", "deferred", "integrated")
-        and runs.engine_liveness(runs.run_dir_for(project, str(record.get("run_id", "")))) != "dead"
-    ]
+        return True
+    keys: list[str] = []
+    for key, raw in state.workers.items():
+        record = WorkerRecord.from_dict(key, raw)
+        if record.state in ("built", "deferred", "integrated"):
+            continue
+        worker_dir = runs.run_dir_for(project, record.run_id)
+        liveness = worker_liveness(
+            runs.engine_liveness(worker_dir),
+            worker_dir,
+            pid=record.pid,
+            identity=record.pid_identity,
+        )
+        if liveness != "dead":
+            keys.append(key)
+    ok = True
     for key, run_id, outcome, error in stop_worker_runs(
         project, state, spawner=ProcessWorkerSpawner(), keys=keys
     ):
         if error is not None:
+            ok = False
             print(f"worker run {run_id} ({key}): could not be stopped: {error}", file=sys.stderr)
         else:
             print(f"worker run {run_id} ({key}): {outcome}")
+    return ok
 
 
 def _cmd_cancel_graceful(run_dir: Path, run_id: str) -> int:

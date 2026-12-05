@@ -154,10 +154,22 @@ def test_worker_record_round_trips():
         dispatch_base="deadbeef",
         state="built",
         detail="why",
+        pid_identity=1733.25,
     )
     d = rec.to_dict()
     assert "story_key" not in d
     assert WorkerRecord.from_dict("1.2", d) == rec
+
+
+@pytest.mark.parametrize(("raw", "want"), [(17, 17.0), (True, None), ("1.5", None), (None, None)])
+def test_a_malformed_pid_identity_reads_as_none(raw, want):
+    """An identity that is not a number reads unknown, never a value a live
+    process could match (absent, as in a record written before it was kept)."""
+    d = _rec("1.1").to_dict()
+    d["pid_identity"] = raw
+    assert WorkerRecord.from_dict("1.1", d).pid_identity == want
+    del d["pid_identity"]
+    assert WorkerRecord.from_dict("1.1", d).pid_identity is None
 
 
 @pytest.mark.parametrize("state", sorted(WORKER_STATES))

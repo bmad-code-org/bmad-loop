@@ -93,7 +93,10 @@ Resuming such a worker IS the approval, so only the operator's own
 @dataclass(frozen=True)
 class WorkerRecord:
     """One worker run as the coordinator tracks it. ``pid`` is 0 until the
-    process is spawned; ``detail`` is operator-facing free text kept in state
+    process is spawned; ``pid_identity`` is that process's identity
+    (`ProcessHost.identity`) sampled at spawn, None when unknown (a record
+    written before it was kept, or a host that cannot read one), so a reused pid
+    is never taken for the worker; ``detail`` is operator-facing free text kept in state
     only (a pause reason, or why the worker ended without an outcome);
     ``pause_stage`` is a ``paused`` worker's own pause stage ("" when unknown or
     not paused), which picks its remedy (`drain_pause`)."""
@@ -107,6 +110,7 @@ class WorkerRecord:
     state: WorkerState
     detail: str = ""
     pause_stage: str = ""
+    pid_identity: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """The persisted shape; the story key is the dict key it is stored under."""
@@ -119,6 +123,7 @@ class WorkerRecord:
             "state": self.state,
             "detail": self.detail,
             "pause_stage": self.pause_stage,
+            "pid_identity": self.pid_identity,
         }
 
     @classmethod
@@ -132,6 +137,7 @@ class WorkerRecord:
             else "dead"
         )
         seq = d.get("dispatch_seq")
+        ident = d.get("pid_identity")
         return cls(
             story_key=key,
             run_id=str(d.get("run_id", "")),
@@ -142,6 +148,11 @@ class WorkerRecord:
             state=state,
             detail=str(d.get("detail", "")),
             pause_stage=str(d.get("pause_stage") or ""),
+            pid_identity=(
+                float(ident)
+                if isinstance(ident, int | float) and not isinstance(ident, bool)
+                else None
+            ),
         )
 
 

@@ -16,11 +16,19 @@ task is copied, re-homed, into the coordinator's state, where the integration
 lane lands it in dispatch order. The worker's ``state.json`` is never written;
 its journal gets one ``worker-handoff`` pointer.
 
+:func:`worker_liveness` is the one liveness read of a worker record, shared
+by the coordinator (re-adopting and polling) and ``bmad-loop stop``: a worker
+run publishes its pid file only once composed, so in its first seconds — or
+after a resume relaunched it over the previous engine's stale pid file — its
+run reads ``dead`` while the process the record names still runs.
+
 :func:`stop_worker_runs` is the hard-stop fan-out: a coordinator's own hard
 stop (`TicketsEngine._fan_out_hard_stop`, ahead of its session teardown) and
 ``bmad-loop stop`` of a coordinator (for the live workers of a parent that is
-already dead) both stop each worker run through ``runs.stop_run``. A graceful
-stop never reaches a worker: the coordinator drains instead. Cleanup needs no
+already dead) both stop each worker run through ``WorkerSpawner.stop``: its
+engine through ``runs.stop_run`` once it published its pid, else the launched
+process itself (`ProcessWorkerSpawner.stop`). A graceful stop never reaches a
+worker: the coordinator drains instead. Cleanup needs no
 code here: a worker run is spared by ``runs.worker_held`` while its coordinator
 is unfinished, and the coordinator's ``candidates/`` and adopted ``worktrees/``
 lie under its own run dir, which ``runs.reconcile_orphan_worktrees`` covers.
@@ -32,12 +40,14 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Protocol
+from typing import IO, Final, Protocol
 
 from . import envvars, runs, statemachine, verify
+from .coordinator import WorkerRecord
 from .journal import Journal, load_state, state_lock
 from .model import Phase, RunState, StoryTask
 from .platform_util import detach_kwargs, root_identity_record, safe_segment
@@ -69,14 +79,24 @@ class WorkerSpawnRequest:
     log_path: Path
 
 
+WORKER_STOP_WAIT_S: Final = 10.0
+"""Seconds `ProcessWorkerSpawner.stop` waits for a launched worker process to
+exit after a terminate, and again after a force-kill, before it refuses."""
+
+_WORKER_STOP_POLL_S: Final = 0.1
+
+
 @dataclass(frozen=True)
 class WorkerHandle:
     """A started worker run; ``proc`` is None for a worker this process did not
-    start (liveness then reads the worker run's pid file)."""
+    start (liveness then reads the worker run's pid file). ``identity`` is the
+    launched process's `ProcessHost.identity`, sampled at launch (None when the
+    host cannot read one)."""
 
     run_id: str
     pid: int
     proc: subprocess.Popen[bytes] | None = None
+    identity: float | None = None
 
 
 class WorkerSpawner(Protocol):
@@ -88,7 +108,60 @@ class WorkerSpawner(Protocol):
 
     def liveness(self, run_dir: Path, handle: WorkerHandle | None) -> str: ...
 
-    def stop(self, run_dir: Path) -> str: ...
+    def stop(
+        self, run_dir: Path, handle: WorkerHandle | None, *, pid: int, identity: float | None
+    ) -> str: ...
+
+
+def _launch_identity(pid: int) -> float | None:
+    """The identity of a process this one just launched (its child, so its pid
+    cannot have been reused yet). None when the host cannot read one: the
+    record then degrades to a bare existence probe for liveness, and a stop
+    without the launch handle refuses to signal it (`ProcessWorkerSpawner.stop`)."""
+    from .process_host import get_process_host
+
+    try:
+        return get_process_host().identity(pid)
+    except Exception:  # noqa: BLE001 — unknown identity is the documented fail-closed value
+        return None
+
+
+def _recorded_pid_alive(pid: int, identity: float | None) -> bool:
+    """Whether a worker record's pid still names its launched process. A pid
+    whose identity no longer matches (reused) reads gone; one whose identity
+    cannot be read, and a probe that raises, read alive: never treat a worker
+    that may still run as exited."""
+    from .process_host import get_process_host
+
+    try:
+        return get_process_host().liveness_of(pid, identity) != "dead"
+    except Exception:  # noqa: BLE001 — unverifiable is not dead
+        return True
+
+
+def worker_liveness(
+    observed: str,
+    run_dir: Path,
+    *,
+    pid: int,
+    identity: float | None,
+    handle: WorkerHandle | None = None,
+) -> str:
+    """A worker record's liveness from the ``observed`` read of its run
+    (`WorkerSpawner.liveness`, or ``runs.engine_liveness`` without a spawner).
+
+    ``dead`` reads ``unknown`` instead when this process holds no launch handle
+    for it, the run's pid file does not name the record's ``pid`` (no pid file
+    yet — a worker publishes it only once composed — or the previous engine's
+    stale one under a resumed run), and that recorded pid still names the
+    launched process (`_recorded_pid_alive`). An exited worker still reads
+    ``dead``: its recorded pid is gone, or its own pid file names it and the
+    observed read governs."""
+    if observed != "dead" or not pid or (handle is not None and handle.proc is not None):
+        return observed
+    if runs.read_pid_identity(run_dir)[0] == pid:
+        return observed
+    return "unknown" if _recorded_pid_alive(pid, identity) else observed
 
 
 def _open_log(log_path: Path) -> IO[bytes]:
@@ -132,22 +205,108 @@ class ProcessWorkerSpawner:
         proc = self._launch(
             argv, req.project, req.log_path, envvars.child_env_with_slot(req.slot, req.slots)
         )
-        return WorkerHandle(req.run_id, proc.pid, proc)
+        return WorkerHandle(req.run_id, proc.pid, proc, _launch_identity(proc.pid))
 
     def resume(
         self, project: Path, run_id: str, log_path: Path, *, slot: int, slots: int
     ) -> WorkerHandle:
         argv = [sys.executable, "-m", "bmad_loop", "resume", "--project", str(project), run_id]
         proc = self._launch(argv, project, log_path, envvars.child_env_with_slot(slot, slots))
-        return WorkerHandle(run_id, proc.pid, proc)
+        return WorkerHandle(run_id, proc.pid, proc, _launch_identity(proc.pid))
 
     def liveness(self, run_dir: Path, handle: WorkerHandle | None) -> str:
         if handle is not None and handle.proc is not None:
             return "alive" if handle.proc.poll() is None else "dead"
         return runs.engine_liveness(run_dir)
 
-    def stop(self, run_dir: Path) -> str:
-        return "stopped" if runs.stop_run(run_dir) else "already-finished"
+    def stop(
+        self, run_dir: Path, handle: WorkerHandle | None, *, pid: int, identity: float | None
+    ) -> str:
+        """Hard-stop one worker run: ``stopped`` | ``already-finished``, or raise.
+
+        Once its engine has published its pid (`runs.engine_liveness` is not
+        ``dead``), through ``runs.stop_run``, as any run. Before that — a fresh
+        worker composing, or a resume relaunched over the previous engine's
+        stale pid file, where ``stop_run`` would mark a run ``stopped`` that is
+        about to start — the launched process itself is terminated: through
+        ``handle`` (this process's own child) or else the recorded ``pid``,
+        which is signalled only while its ``identity`` proves it the launched
+        process. ``stopped`` only once that process is seen gone; one still
+        running past the grace window, or a recorded pid that cannot be proven
+        the worker's, raises `runs.StopRunError` (never reported stopped). With
+        no launched process left, a composed run is settled by ``stop_run``
+        and an uncomposed one is ``already-finished``."""
+        if runs.engine_liveness(run_dir) != "dead":
+            return _stop_run(run_dir)
+        proc = handle.proc if handle is not None else None
+        if proc is not None:
+            if proc.poll() is None:
+                # Our own unreaped child: its pid cannot be reused while it runs.
+                _stop_launched(proc.pid, alive=lambda: proc.poll() is None, ours=lambda: True)
+                return "stopped"
+        elif worker_liveness("dead", run_dir, pid=pid, identity=identity) != "dead":
+            from .process_host import get_process_host
+
+            host = get_process_host()
+            if identity is None or not host.alive_and_ours(pid, identity):
+                raise runs.StopRunError(
+                    f"worker pid {pid} is running before its run published a pid file and "
+                    "cannot be verified as the launched worker process; stop it yourself"
+                )
+            _stop_launched(
+                pid,
+                alive=lambda: _recorded_pid_alive(pid, identity),
+                ours=lambda: host.alive_and_ours(pid, identity),
+            )
+            return "stopped"
+        if runs.is_run(run_dir):
+            return _stop_run(run_dir)
+        return "already-finished"
+
+
+def _stop_run(run_dir: Path) -> str:
+    return "stopped" if runs.stop_run(run_dir) else "already-finished"
+
+
+def _stop_launched(pid: int, *, alive: Callable[[], bool], ours: Callable[[], bool]) -> None:
+    """Terminate a launched worker process proven to be ``pid`` and wait for
+    ``alive()`` to read False; past `WORKER_STOP_WAIT_S` force-kill it (the
+    whole tree on Windows) while ``ours()`` still proves it the launched
+    process, and raise `runs.StopRunError` if it still runs (or can no longer be
+    proven ours, so is never force-killed). A worker that published its pid in
+    between takes the terminate as its own hard stop (the launched process is
+    the engine)."""
+    from .process_host import get_process_host
+
+    host = get_process_host()
+    try:
+        host.terminate(pid)
+    except ProcessLookupError:
+        return
+    if _gone_within(alive):
+        return
+    if not ours():
+        raise runs.StopRunError(
+            f"worker pid {pid} did not exit after a terminate and can no longer be verified "
+            "as the launched worker process, so it was not force-killed; stop it yourself"
+        )
+    try:
+        host.force_kill(pid)
+    except ProcessLookupError:
+        return
+    if not _gone_within(alive):
+        raise runs.StopRunError(
+            f"worker pid {pid} did not exit after a terminate and a force-kill; stop it yourself"
+        )
+
+
+def _gone_within(alive: Callable[[], bool]) -> bool:
+    deadline = time.monotonic() + WORKER_STOP_WAIT_S
+    while alive():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_WORKER_STOP_POLL_S)
+    return True
 
 
 def stop_worker_runs(
@@ -156,10 +315,13 @@ def stop_worker_runs(
     *,
     spawner: WorkerSpawner,
     keys: Iterable[str] | None = None,
+    handles: Mapping[str, WorkerHandle] | None = None,
 ) -> list[tuple[str, str, str, str | None]]:
     """Stop the worker runs of the coordinator ``state`` named by ``keys``
     (default: every running record) through ``spawner.stop``, one at a time, so
-    one that cannot be stopped never spares the rest. A stopped worker's record
+    one that cannot be stopped never spares the rest. Each stop gets the
+    record's launch handle from ``handles`` (the coordinator's own; none from
+    ``bmad-loop stop``) and its recorded pid and identity. A stopped worker's record
     is marked ``stopped`` in ``state`` (saving it is the caller's call); a failed stop leaves
     it as it was. Returns ``(story_key, run_id, outcome, error)`` per worker:
     ``outcome`` is the spawner's token (``stopped`` | ``already-finished``) or
@@ -172,8 +334,14 @@ def stop_worker_runs(
         if record is None:
             continue
         run_id = str(record.get("run_id", ""))
+        rec = WorkerRecord.from_dict(key, record)
         try:
-            outcome = spawner.stop(runs.run_dir_for(project, run_id))
+            outcome = spawner.stop(
+                runs.run_dir_for(project, run_id),
+                (handles or {}).get(key),
+                pid=rec.pid,
+                identity=rec.pid_identity,
+            )
         except (runs.StopRunError, ProcessHostError, OSError) as e:
             out.append((key, run_id, "error", str(e)))
             continue

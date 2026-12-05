@@ -19828,6 +19828,52 @@ def test_hard_stop_wins_over_pending_graceful_stop(project, monkeypatch):
     assert "stop-request-discarded" in [e["kind"] for e in engine.journal.entries()]
 
 
+@pytest.mark.parametrize("arm", ["hard-stop", "keyboard-interrupt"])
+def test_a_worker_stop_fault_the_journal_cannot_record_never_skips_the_stop(
+    project, monkeypatch, capsys, arm
+):
+    """The coordinator's worker fan-out fails and the same fault (a full run
+    dir) fails its `worker-stop-error` journal line: the line goes to stderr
+    instead, and the stop still kills the run session and records `stopped`
+    on both the hard-stop and the KeyboardInterrupt arm.
+    Ablation (performed): drop the inner try around the `worker-stop-error`
+    append in `_fan_out_hard_stop_guarded` — the OSError escapes the stop arm
+    before the session kill and this FAILS on both arms."""
+    killed = []
+    monkeypatch.setattr("bmad_loop.engine.kill_session", lambda rid: killed.append(rid))
+    engine, _ = make_engine(project, [])
+
+    def fan_out():
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(engine, "_fan_out_hard_stop", fan_out)
+    append = engine.journal.append
+
+    def failing_append(kind, **fields):
+        if kind == "worker-stop-error":
+            raise OSError("journal write failed")
+        return append(kind, **fields)
+
+    monkeypatch.setattr(engine.journal, "append", failing_append)
+
+    def stopping_loop():
+        if arm == "hard-stop":
+            raise RunStopped()
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(engine, "_loop", stopping_loop)
+
+    summary = engine.run()
+
+    assert not summary.crashed
+    assert killed == ["test-run"]
+    assert load_state(engine.run_dir).stopped
+    assert [e["kind"] for e in engine.journal.entries()].count("run-stop") == 1
+    err = capsys.readouterr().err
+    assert "stopping the worker runs failed (no space left on device)" in err
+    assert "journal write failed" in err
+
+
 def test_signal_stop_consumes_the_lodged_hard_request(project, monkeypatch):
     """A bare ``RunStopped()`` — the signal handler's shape — with the hard request
     ``stop_run`` lodges before signalling: the file is consumed, not journaled as

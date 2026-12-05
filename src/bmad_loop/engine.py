@@ -1372,11 +1372,21 @@ class Engine:
 
     def _fan_out_hard_stop_guarded(self) -> None:
         """:meth:`_fan_out_hard_stop`, its failure journaled (`worker-stop-error`)
-        so it never masks the stop it runs inside."""
+        so it never masks the stop it runs inside. That journal line is best
+        effort too: the fault that failed the fan-out (a full or replaced run
+        dir) usually fails it as well, and it is then printed to stderr (the
+        parked control pane) so the session kill and ``stopped`` still run."""
         try:
             self._fan_out_hard_stop()
         except Exception as exc:  # noqa: BLE001 — the stop must still record
-            self.journal.append("worker-stop-error", error=str(exc))
+            try:
+                self.journal.append("worker-stop-error", error=str(exc))
+            except Exception as journal_exc:  # noqa: BLE001 — visible on stderr instead
+                print(
+                    f"bmad-loop: stopping the worker runs failed ({exc}); "
+                    f"the journal could not record it ({journal_exc})",
+                    file=sys.stderr,
+                )
 
     def _replay_defers_to_lane(self, task: StoryTask) -> bool:
         """Whether the resume's replay pass leaves BUILT ``task`` to the

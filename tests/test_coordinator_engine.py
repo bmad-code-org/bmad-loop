@@ -39,6 +39,7 @@ from bmad_loop.coordinator import (
     HOLD_POLICY_DRIFT,
     HOLD_PREREQUISITE_PENDING,
     Drain,
+    WorkerRecord,
 )
 from bmad_loop.coordinator_io import WorkerAdoptionError, WorkerHandle, WorkerSpawnRequest
 from bmad_loop.engine import RunPaused
@@ -128,7 +129,10 @@ class FakeWorkerSpawner:
             return self.forced[run_dir.name]
         return "dead" if run_dir.name in self._dead else "alive"
 
-    def stop(self, run_dir: Path) -> str:
+    def stop(
+        self, run_dir: Path, handle: WorkerHandle | None, *, pid: int, identity: float | None
+    ) -> str:
+        del handle, pid, identity
         self.stops.append(run_dir)
         self._dead.add(run_dir.name)
         return "stopped"
@@ -308,7 +312,7 @@ def _no_real_spawner(monkeypatch):
 def _no_real_pid_probe(monkeypatch):
     """The fake spawner's pids are made up: a resumed coordinator must never probe
     the real process table for them."""
-    monkeypatch.setattr("bmad_loop.tickets_engine._recorded_pid_alive", lambda pid: False)
+    monkeypatch.setattr("bmad_loop.coordinator_io._recorded_pid_alive", lambda pid, identity: False)
 
 
 def _scm(max_parallel: int) -> ScmPolicy:
@@ -1245,6 +1249,172 @@ def test_resume_readopts_live_workers_and_redispatches_dead_ones(project_v7):
     assert final.workers["1.3"]["run_id"] == fresh.run_id
     assert final.workers["1.3"]["dispatch_seq"] == old_seq3
     assert {final.tasks[k].phase for k in ("1.1", "1.2", "1.3")} == {Phase.DONE}
+
+
+def _hard_stopped_with_one_worker(
+    layout: V7Layout, tree: FakeTicketTree, spawner: FakeWorkerSpawner
+) -> tuple[TicketsEngine, WorkerSpawnRequest]:
+    """A coordinator hard-stopped with `1.1`'s worker spawned (record
+    ``stopped``, its fake process stopped)."""
+    holder: dict[str, TicketsEngine] = {}
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            _lodge(holder["engine"], "hard")
+
+    first, _, _ = make_coordinator(layout, tree, spawner=spawner, clock=TickClock(on_tick))
+    holder["engine"] = first
+    first.run()
+    return first, spawner.request("1.1")
+
+
+def test_resume_keeps_waiting_on_a_worker_that_has_not_published_its_pid(project_v7, monkeypatch):
+    """DW-667: a resumed coordinator re-adopts `1.1`'s worker whose run reads
+    dead (no pid file yet: it is still composing) while the pid its record names
+    is alive — `worker-readopted` ``unknown``. The first poll, in the same tick,
+    must read it the same way: no ``dead`` record, no worker-drain pause. Once
+    that process exits with its unit built, the poll reads it dead and adopts it.
+    Ablation (performed): call `self._worker_spawner.liveness` directly in
+    `_poll_workers` (no `_worker_liveness`) — the first poll records the worker
+    dead, the run pauses at worker-drain, and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+    first, req = _hard_stopped_with_one_worker(project_v7, tree, spawner)
+    worker_dir = runs.run_dir_for(project_v7.project, req.run_id)
+    assert not (worker_dir / runs.PID_FILE).exists()
+    pid = load_state(first.run_dir).workers["1.1"]["pid"]
+    assert pid
+    alive = {pid}
+    probed: list[int] = []
+
+    def recorded(p: int, identity: float | None) -> bool:
+        del identity
+        probed.append(p)
+        return p in alive
+
+    monkeypatch.setattr("bmad_loop.coordinator_io._recorded_pid_alive", recorded)
+    spawner.forced[req.run_id] = "dead"
+
+    def resumed_tick(n: int) -> None:
+        if n <= 2:
+            state = load_state(holder["engine"].run_dir)
+            assert state.workers["1.1"]["state"] == "running", n
+        if n == 2:
+            alive.clear()  # the recorded process exits, its unit built
+            spawner.complete("1.1")
+
+    holder: dict[str, TicketsEngine] = {}
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(resumed_tick), state=_resumed(first)
+    )
+    holder["engine"] = engine
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    readopted = [(e["story_key"], e["liveness"]) for e in _kinds(engine, "worker-readopted")]
+    assert readopted == [("1.1", "unknown")]
+    assert not _kinds(engine, "worker-redispatched") and not spawner.resumes
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    assert probed and set(probed) == {pid}
+    final = load_state(engine.run_dir)
+    assert final.finished and final.tasks["1.1"].phase == Phase.DONE
+
+
+def test_poll_reads_dead_a_worker_whose_pid_file_names_its_recorded_pid(project_v7, monkeypatch):
+    """The recorded-pid fallback never masks an exit: `1.1`'s run reads dead and
+    its own pid file names the recorded pid, so the poll reads it dead even
+    while that pid probes alive (a reused pid) — it ends without an outcome and
+    the run pauses at worker-drain naming it.
+    Ablation (performed): drop the `read_pid_identity(run_dir)[0] == pid` check
+    in `coordinator_io.worker_liveness` — the worker reads unknown forever and
+    this FAILS on the tick clock's deadlock guard."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+    monkeypatch.setattr("bmad_loop.coordinator_io._recorded_pid_alive", lambda pid, identity: True)
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            req = spawner.request("1.1")
+            worker_dir = runs.run_dir_for(project_v7.project, req.run_id)
+            worker_dir.mkdir(parents=True, exist_ok=True)
+            pid = load_state(engine.run_dir).workers["1.1"]["pid"]
+            (worker_dir / runs.PID_FILE).write_text(f"{pid} 1.0", encoding="utf-8")
+            spawner.die("1.1")
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(on_tick, limit=10)
+    )
+
+    summary = engine.run()
+
+    assert summary.paused
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_WORKER_DRAIN
+    assert state.workers["1.1"]["state"] == "dead"
+    assert "exited without an outcome" in state.workers["1.1"]["detail"]
+
+
+def test_hard_stop_passes_each_worker_its_launch_handle_and_recorded_identity(project_v7):
+    """The coordinator's own hard stop hands each worker's stop the launch
+    handle it holds and the record's pid and spawn identity, so a worker that
+    has not published its pid file is stopped through its own process."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    seen: list[tuple[WorkerHandle | None, int, float | None]] = []
+
+    class Spawner(FakeWorkerSpawner):
+        def spawn(self, req: WorkerSpawnRequest) -> WorkerHandle:
+            handle = super().spawn(req)
+            return dataclasses.replace(handle, identity=123.5)
+
+        def stop(
+            self, run_dir: Path, handle: WorkerHandle | None, *, pid: int, identity: float | None
+        ) -> str:
+            seen.append((handle, pid, identity))
+            return super().stop(run_dir, handle, pid=pid, identity=identity)
+
+    spawner = Spawner()
+    first, req = _hard_stopped_with_one_worker(project_v7, tree, spawner)
+
+    [(handle, pid, identity)] = seen
+    assert handle is not None and handle.run_id == req.run_id and handle.identity == 123.5
+    assert pid == handle.pid and identity == 123.5
+    record = load_state(first.run_dir).workers["1.1"]
+    assert (record["pid"], record["pid_identity"], record["state"]) == (pid, 123.5, "stopped")
+
+
+def test_hard_stop_saves_stopped_records_before_journaling_them(project_v7, monkeypatch):
+    """The fan-out saves the ``stopped`` records before it journals them, so a
+    journal that cannot be written (a full run dir) loses no stopped record.
+    Ablation (performed): move `self._save()` back after the journal loop in
+    `_fan_out_hard_stop` — the record stays ``running`` on disk and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+    state = RunState(
+        run_id="test-run",
+        project=str(project_v7.project),
+        started_at="now",
+        initiative=project_v7.initiative,
+        initiative_folder=str(project_v7.initiative_folder),
+        target_branch=verify.current_branch(project_v7.project),
+    )
+    state.workers["1.1"] = WorkerRecord(
+        "1.1", "20991231-000000-0001", 1, 4242, 1, "", "running"
+    ).to_dict()
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=state
+    )
+    engine._save()
+
+    def failing_append(kind: str, **fields: Any) -> None:
+        raise OSError(f"cannot journal {kind}")
+
+    monkeypatch.setattr(engine.journal, "append", failing_append)
+
+    with pytest.raises(OSError, match="worker-stop"):
+        engine._fan_out_hard_stop()
+
+    assert load_state(engine.run_dir).workers["1.1"]["state"] == "stopped"
 
 
 def test_resume_integrates_an_adopted_unit_only_behind_its_head(project_v7):

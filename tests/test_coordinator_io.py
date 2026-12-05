@@ -1,12 +1,15 @@
 """`coordinator_io`: the parallel coordinator's I/O half. `adopt_worker_unit` is
 driven against a real worktree on the sandbox `project`, built by hand into a
 saved worker run (no engine, no session); `ProcessWorkerSpawner` is pinned with
-a recording `Popen`, so no process is ever started."""
+a recording `Popen` for its launches. Only its stop tests start a process: a
+sleeping python child standing in for a worker run, killed on teardown."""
 
 from __future__ import annotations
 
 import subprocess
 import sys
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,7 @@ from bmad_loop import coordinator_io, envvars, platform_util, runs, statemachine
 from bmad_loop.journal import Journal, load_state, save_state
 from bmad_loop.model import Phase, RunState, StoryTask
 from bmad_loop.platform_util import root_identity_record, safe_segment
+from bmad_loop.process_host import get_process_host
 from bmad_loop.workspace import unit_worktrees_dir
 
 _PARENT = "20990101-000000-c0de"
@@ -401,6 +405,233 @@ def test_liveness_reads_an_owned_proc_else_the_run(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("stopped", "want"), [(True, "stopped"), (False, "already-finished")])
 def test_stop_maps_stop_run(tmp_path, monkeypatch, stopped, want):
+    """A worker whose engine published its pid is stopped as any run."""
+    monkeypatch.setattr(runs, "engine_liveness", lambda _run_dir: "alive")
     monkeypatch.setattr(runs, "stop_run", lambda _run_dir: stopped)
 
-    assert coordinator_io.ProcessWorkerSpawner().stop(tmp_path) == want
+    assert coordinator_io.ProcessWorkerSpawner().stop(tmp_path, None, pid=0, identity=None) == want
+
+
+# ------------------------------------------------------------------ liveness + stop
+
+
+def _no_stop_run(run_dir: Path) -> bool:
+    raise AssertionError(f"stop_run called for {run_dir}")
+
+
+@pytest.fixture
+def child() -> Iterator[subprocess.Popen[bytes]]:
+    """A sleeping python child standing in for a launched worker process."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=30)
+
+
+@pytest.mark.parametrize(
+    ("observed", "pid_file", "handle", "recorded_alive", "want"),
+    [
+        ("alive", None, False, False, "alive"),
+        ("unknown", None, False, False, "unknown"),
+        ("dead", None, False, True, "unknown"),  # still composing: no pid file yet
+        ("dead", "999", False, True, "unknown"),  # the previous engine's stale pid file
+        ("dead", None, False, False, "dead"),  # the recorded process is gone
+        ("dead", "4242", False, True, "dead"),  # its own pid file names it
+        ("dead", None, True, True, "dead"),  # the launch handle's poll() governs
+    ],
+)
+def test_worker_liveness_reads_a_recorded_pid_only_before_its_pid_file(
+    tmp_path, monkeypatch, observed, pid_file, handle, recorded_alive, want
+):
+    """`worker_liveness` turns an observed ``dead`` into ``unknown`` only while
+    no launch handle is held, the run's pid file does not name the recorded pid,
+    and that pid still names the launched process; an exited worker reads dead.
+    Ablations (performed): drop the `read_pid_identity(run_dir)[0] == pid`
+    check — the own-pid-file row reads unknown and FAILS; drop the handle check
+    — the handle row reads unknown and FAILS; drop the fallback altogether —
+    the two unknown-from-dead rows read dead and FAIL."""
+    if pid_file is not None:
+        (tmp_path / runs.PID_FILE).write_text(f"{pid_file} 1.0", encoding="utf-8")
+    probed: list[tuple[int, float | None]] = []
+
+    def recorded(pid: int, identity: float | None) -> bool:
+        probed.append((pid, identity))
+        return recorded_alive
+
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", recorded)
+    held = coordinator_io.WorkerHandle(_WORKER, 4242, _FakeProc(0)) if handle else None  # type: ignore[arg-type]
+
+    got = coordinator_io.worker_liveness(observed, tmp_path, pid=4242, identity=7.5, handle=held)
+
+    assert got == want
+    assert probed in ([], [(4242, 7.5)])
+    assert coordinator_io.worker_liveness("dead", tmp_path, pid=0, identity=None) == "dead"
+
+
+def test_recorded_pid_alive_tells_a_reused_pid_from_the_launched_process(child):
+    """The record's spawn identity is the reuse guard: the launched process
+    reads alive under its own identity and gone under another one."""
+    identity = get_process_host().identity(child.pid)
+    if identity is None:
+        pytest.skip("this host cannot read a process identity")
+
+    assert coordinator_io._recorded_pid_alive(child.pid, identity)
+    assert not coordinator_io._recorded_pid_alive(child.pid, identity + 1000.0)
+
+
+def test_stop_terminates_a_launched_worker_before_its_pid_file(tmp_path, monkeypatch, child):
+    """A fresh worker still composing (no state.json, no pid file) is stopped
+    through its launch handle and reported ``stopped`` only once it is gone.
+    Ablation (performed): revert `ProcessWorkerSpawner.stop` to
+    `runs.stop_run`-only — `load_state` raises FileNotFoundError on the empty
+    run dir, the process lives on, and this FAILS."""
+    monkeypatch.setattr(coordinator_io, "WORKER_STOP_WAIT_S", 1.0)
+    monkeypatch.setattr(runs, "stop_run", _no_stop_run)
+    handle = coordinator_io.WorkerHandle(_WORKER, child.pid, child)
+
+    outcome = coordinator_io.ProcessWorkerSpawner().stop(
+        tmp_path, handle, pid=child.pid, identity=None
+    )
+
+    assert outcome == "stopped"
+    assert child.poll() is not None
+
+
+def test_stop_over_a_stale_pid_file_kills_the_relaunch_and_never_marks_it_stopped(
+    tmp_path, monkeypatch, child
+):
+    """A resume relaunched a worker over its previous engine's dead pid file:
+    `runs.stop_run` would mark the run ``stopped`` (and the relaunch would clear
+    that and run on), so the relaunched process is terminated through its handle
+    and the run state is never written.
+    Ablation (performed): revert `ProcessWorkerSpawner.stop` to
+    `runs.stop_run`-only — the stop_run guard trips, and this FAILS."""
+    (tmp_path / runs.PID_FILE).write_text("999999 1.0", encoding="utf-8")
+    (tmp_path / "state.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(runs, "engine_liveness", lambda _run_dir: "dead")
+    monkeypatch.setattr(runs, "stop_run", _no_stop_run)
+    handle = coordinator_io.WorkerHandle(_WORKER, child.pid, child)
+
+    outcome = coordinator_io.ProcessWorkerSpawner().stop(
+        tmp_path, handle, pid=child.pid, identity=None
+    )
+
+    assert outcome == "stopped"
+    assert child.poll() is not None
+    assert (tmp_path / "state.json").read_text(encoding="utf-8") == "{}"
+
+
+def test_stop_refuses_a_recorded_pid_it_cannot_verify(tmp_path, monkeypatch, child):
+    """Without a launch handle (``bmad-loop stop`` of a dead coordinator) and
+    without a spawn identity, a live recorded pid cannot be proven the worker's:
+    the stop raises `StopRunError` and sends no signal, never ``stopped``.
+    Ablation (performed): drop the `identity is None` refusal — the child is
+    terminated, ``stopped`` is returned, and this FAILS."""
+    monkeypatch.setattr(coordinator_io, "WORKER_STOP_WAIT_S", 1.0)
+    monkeypatch.setattr(runs, "stop_run", _no_stop_run)
+
+    with pytest.raises(runs.StopRunError, match=f"worker pid {child.pid}"):
+        coordinator_io.ProcessWorkerSpawner().stop(tmp_path, None, pid=child.pid, identity=None)
+
+    assert child.poll() is None
+
+
+def test_stop_terminates_a_verified_recorded_pid(tmp_path, monkeypatch, child):
+    """Without a launch handle but with the record's spawn identity matching,
+    the recorded pid is terminated and ``stopped`` once it is gone."""
+    identity = get_process_host().identity(child.pid)
+    if identity is None:
+        pytest.skip("this host cannot read a process identity")
+    reaper = threading.Thread(target=child.wait, daemon=True)  # not ours in production
+    reaper.start()
+    monkeypatch.setattr(coordinator_io, "WORKER_STOP_WAIT_S", 1.0)
+    monkeypatch.setattr(runs, "stop_run", _no_stop_run)
+
+    outcome = coordinator_io.ProcessWorkerSpawner().stop(
+        tmp_path, None, pid=child.pid, identity=identity
+    )
+
+    assert outcome == "stopped"
+    reaper.join(timeout=30)
+    assert child.returncode is not None
+
+
+def test_stop_of_an_exited_uncomposed_worker_is_already_finished(tmp_path, monkeypatch):
+    """A launched worker that exited before composing has nothing left to stop."""
+    monkeypatch.setattr(runs, "stop_run", _no_stop_run)
+    gone = coordinator_io.WorkerHandle(_WORKER, 1, _FakeProc(0))  # type: ignore[arg-type]
+
+    spawner = coordinator_io.ProcessWorkerSpawner()
+    assert spawner.stop(tmp_path, gone, pid=1, identity=None) == "already-finished"
+
+
+def test_stop_worker_runs_hands_each_stop_its_handle_and_record(tmp_path):
+    """`stop_worker_runs` passes each worker's launch handle (when held) and its
+    record's pid and spawn identity, marks a stopped one ``stopped`` and leaves a
+    failed one as it was, still stopping the rest."""
+    calls: list[tuple[str, coordinator_io.WorkerHandle | None, int, float | None]] = []
+
+    class Spawner:
+        def stop(self, run_dir, handle, *, pid, identity):
+            calls.append((run_dir.name, handle, pid, identity))
+            if run_dir.name == "r1":
+                raise runs.StopRunError("wedged")
+            return "stopped"
+
+    state = RunState(run_id=_PARENT, project=str(tmp_path), started_at="now")
+    state.workers = {
+        "1.1": {"run_id": "r1", "slot": 1, "pid": 11, "state": "running", "pid_identity": 1.5},
+        "1.2": {"run_id": "r2", "slot": 2, "pid": 22, "state": "running"},
+    }
+    handle = coordinator_io.WorkerHandle("r2", 22)
+
+    out = coordinator_io.stop_worker_runs(
+        tmp_path,
+        state,
+        spawner=Spawner(),  # type: ignore[arg-type]
+        handles={"1.2": handle},
+    )
+
+    assert calls == [("r1", None, 11, 1.5), ("r2", handle, 22, None)]
+    assert out == [("1.1", "r1", "error", "wedged"), ("1.2", "r2", "stopped", None)]
+    assert state.workers["1.1"]["state"] == "running"
+    assert state.workers["1.2"]["state"] == "stopped"
+
+
+class _FakeHost:
+    """Records signals; ``alive`` reads True until a force-kill lands."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def terminate(self, pid: int) -> None:
+        self.calls.append("terminate")
+
+    def force_kill(self, pid: int) -> None:
+        self.calls.append("force_kill")
+
+
+@pytest.mark.parametrize("ours", [True, False])
+def test_stop_launched_force_kills_a_wedged_worker_only_while_proven_ours(monkeypatch, ours):
+    """A launched worker ignoring the terminate is force-killed past the grace
+    window only while it is still proven the launched process; otherwise the
+    stop refuses (`StopRunError`) and sends no force-kill.
+    Ablation (performed): drop the `ours()` check in `_stop_launched` — the
+    unproven row force-kills and this FAILS."""
+    host = _FakeHost()
+    monkeypatch.setattr("bmad_loop.process_host.get_process_host", lambda: host)
+    monkeypatch.setattr(coordinator_io, "WORKER_STOP_WAIT_S", 0.05)
+
+    def alive() -> bool:
+        return "force_kill" not in host.calls
+
+    if ours:
+        coordinator_io._stop_launched(4242, alive=alive, ours=lambda: True)
+        assert host.calls == ["terminate", "force_kill"]
+    else:
+        with pytest.raises(runs.StopRunError, match="not force-killed"):
+            coordinator_io._stop_launched(4242, alive=alive, ours=lambda: False)
+        assert host.calls == ["terminate"]

@@ -4903,6 +4903,104 @@ def test_cmd_stop_fans_out_to_live_workers_of_a_dead_parent(tmp_path, monkeypatc
     assert f"run {parent} stopped" in out
 
 
+def _worker_rec(run_id, slot, state, *, pid=0):
+    return {
+        "run_id": run_id,
+        "slot": slot,
+        "pid": pid,
+        "dispatch_seq": slot,
+        "dispatch_base": "",
+        "state": state,
+        "detail": "",
+    }
+
+
+def _stop_parent(tmp_path, parent):
+    return cli.cmd_stop(
+        argparse.Namespace(
+            project=str(tmp_path), run_id=parent, graceful=False, cancel_graceful=False
+        )
+    )
+
+
+def test_cmd_stop_reaches_a_worker_that_has_not_published_its_pid(tmp_path, monkeypatch, capsys):
+    """A worker of a dead coordinator still composing (its run reads dead: no
+    pid file yet) while the pid its record names is alive is still stopped,
+    handed that recorded pid; a worker whose recorded pid is gone is skipped.
+    Ablation (performed): revert `_stop_live_workers`' filter to
+    `runs.engine_liveness(...) != "dead"` — no worker is stopped and this FAILS."""
+    from bmad_loop import coordinator_io, runs
+
+    parent = "20260101-000000-aaaa"
+    w1, w2 = "20260101-000001-bbbb", "20260101-000002-cccc"
+    _make_run_with_state(
+        tmp_path,
+        parent,
+        source="tickets",
+        workers={
+            "1.1": _worker_rec(w1, 1, "running", pid=4242),
+            "1.2": _worker_rec(w2, 2, "running", pid=4343),
+        },
+    )
+    monkeypatch.setattr(runs, "stop_run", lambda run_dir: run_dir.name == parent)
+    monkeypatch.setattr(runs, "engine_liveness", lambda _run_dir: "dead")
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: pid == 4242)
+    stops: list[tuple[str, object, int, object]] = []
+
+    def stop(self, run_dir, handle, *, pid, identity):
+        stops.append((run_dir.name, handle, pid, identity))
+        return "stopped"
+
+    monkeypatch.setattr(coordinator_io.ProcessWorkerSpawner, "stop", stop)
+
+    assert _stop_parent(tmp_path, parent) == 0
+
+    assert stops == [(w1, None, 4242, None)]
+    assert f"worker run {w1} (1.1): stopped" in capsys.readouterr().out
+
+
+def test_cmd_stop_exits_1_when_a_worker_cannot_be_stopped(tmp_path, monkeypatch, capsys):
+    """A worker stop that fails is reported on stderr and fails the exit code,
+    and the remaining workers are still stopped. The unverifiable case is real:
+    a worker with no pid file whose recorded pid is alive but carries no spawn
+    identity is refused (`StopRunError`), never signalled or reported stopped.
+    Ablation (performed): make `cmd_stop` return 0 regardless of
+    `_stop_live_workers` — rc is 0 and this FAILS."""
+    from bmad_loop import coordinator_io, runs
+
+    parent = "20260101-000000-aaaa"
+    w1, w2 = "20260101-000001-bbbb", "20260101-000002-cccc"
+    _make_run_with_state(
+        tmp_path,
+        parent,
+        source="tickets",
+        workers={
+            "1.1": _worker_rec(w1, 1, "running", pid=4242),
+            "1.2": _worker_rec(w2, 2, "running"),
+        },
+    )
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w2 else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: pid == 4242)
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert stopped == [parent, w2]
+    assert f"worker run {w2} (1.2): stopped" in captured.out
+    assert f"run {parent} stopped" in captured.out
+    assert f"worker run {w1} (1.1): could not be stopped: worker pid 4242" in captured.err
+
+
 # --- graceful stop: `stop --graceful` / `--cancel-graceful` + the status field ---
 
 
