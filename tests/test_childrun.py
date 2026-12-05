@@ -100,6 +100,34 @@ def test_completed_child_reports_its_output_and_rc(tmp_path):
     assert run == childrun.ChildRun(3, "out\n", "err\n")
 
 
+def test_env_overlay_lays_over_the_childs_env_while_installed(tmp_path, monkeypatch):
+    """An installed overlay wins over the inherited env and over an explicit
+    ``env``, and leaves the other entries alone; reset, the child inherits as
+    before.
+    Ablation (performed): pass ``env`` straight to ``Popen`` in `run_child` and
+    the child prints the stale ``9`` — this FAILS."""
+    script = tmp_path / "env.py"
+    script.write_text(
+        "import os\nprint(os.environ.get('BMAD_LOOP_SLOT', '-'), os.environ.get('KEEP', '-'))\n",
+        encoding="utf-8",
+    )
+    command = f'"{sys.executable}" "{script}"'
+    monkeypatch.setenv("BMAD_LOOP_SLOT", "9")
+    monkeypatch.setenv("KEEP", "k")
+    token = childrun.install_env_overlay({"BMAD_LOOP_SLOT": "2"})
+    try:
+        inherited = childrun.run_child(command, cwd=tmp_path, timeout=30)
+        explicit = childrun.run_child(
+            command, cwd=tmp_path, timeout=30, env={**os.environ, "KEEP": "e"}
+        )
+    finally:
+        childrun.reset_env_overlay(token)
+    after = childrun.run_child(command, cwd=tmp_path, timeout=30)
+    assert (inherited.returncode, inherited.stdout.split()) == (0, ["2", "k"])
+    assert (explicit.returncode, explicit.stdout.split()) == (0, ["2", "e"])
+    assert (after.returncode, after.stdout.split()) == (0, ["9", "k"])
+
+
 def test_pending_hard_stop_spawns_nothing(tmp_path, monkeypatch):
     """A hard request already pending interrupts before spawn: nothing starts.
 
