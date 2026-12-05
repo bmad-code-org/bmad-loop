@@ -374,7 +374,7 @@ bmad-loop stop [--project PROJECT] [--graceful | --cancel-graceful] run_id
 
 - Hard stop: exits 0 once the engine is stopped, or marks a non-finished run with a dead engine `stopped`. A finished run prints `already finished` and exits 1. Exits 1 if the engine's process identity cannot be verified.
 - `--graceful` exits 0 when the request is lodged or one is already pending; exits 1 when the run is finished or its engine is provably dead (use `resume`).
-- On a parallel tickets run, a graceful stop admits nothing new and lets the running worker runs finish and land before stopping. A hard stop also stops every worker run that is still building, printing `worker run <id> (<ticket>): stopped` (or `already-finished`) for each, even when the parent's engine is already dead.
+- On a parallel tickets run, a graceful stop admits nothing new and lets the running worker runs finish and land before stopping. A hard stop also stops every worker run that is still building, printing `worker run <id> (<ticket>): stopped` (or `already-finished`) for each, even when the parent's engine is already dead. A worker that cannot be stopped prints `could not be stopped: <why>` and the stop exits 1; the others are still stopped.
 - `--cancel-graceful` exits 1 when nothing was pending.
 
 ### `delete`
@@ -587,7 +587,7 @@ Each task: `story_key`, `epic`, `phase`, `attempt`, `review_cycle`, `dev_usage_r
 
 `ticket` (per task): `ref`, `id`, `epic_slug`, `epic_id`, `title`, `plan` (the absolute plan path recorded at the pick), `done_pending` (bool: a shared-store `done` mark is still owed), `park_pending` (the owed park's reason, or null) and `commit_pending` (bool: under `mark_done = "never"`, the store-repository commit of the `built` plan is still owed). It is null for a task with no ticket. A plan's live status is not part of the document, because it is not in `state.json`; the text board reads it.
 
-`worker` (per task): the coordinator's record of the worker run building the unit, copied from the run's own `state.json`: `slot`, `run_id`, `dispatch_seq`, `dispatch_base` and `state` (`running`, `built`, `deferred`, `paused`, `dead`, `stopped` or `integrated`). It is null for a task with no worker run, which is every task of a serial run. The worker run's own state is not read: run `status --json` on `worker.run_id` for it. `paused_story_key` still names the story the pause names.
+`worker` (per task): the coordinator's record of the worker run building the unit, copied from the run's own `state.json`: `slot`, `run_id`, `dispatch_seq`, `dispatch_base` and `state` (`running`, `built`, `deferred`, `paused`, `faulted`, `dead`, `stopped` or `integrated`). It is null for a task with no worker run, which is every task of a serial run. The worker run's own state is not read: run `status --json` on `worker.run_id` for it. `paused_story_key` still names the story the pause names.
 
 These objects and the parallel fields above are additive, so the schema version stays 1. Tickets pause stages (`ticket-hitl`, `ticket-refine`, `ticket-tree`) are new values of `paused_stage`, an open string; tickets runs also pause at `plan-checkpoint`, `story-checkpoint`, `epic-boundary`, `escalation` and `story-gate`.
 

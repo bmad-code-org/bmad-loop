@@ -14,7 +14,8 @@ breaking changes may land in a minor release.
   its prerequisites have landed, and lands on the target in dispatch order through a
   composed candidate (`[scm] verify_candidate`). A worker pause, usage limit or graceful stop
   drains: no new admissions, running tickets finish and land; a resume with `max_parallel`
-  lowered to 1 lands the workers' tickets before building the rest serially. A worker's
+  lowered to 1 lands the workers' tickets before building the rest serially. A worker
+  paused for plan or spec approval waits for its own `resume`. A worker's
   sessions and `[verify]` commands get `BMAD_LOOP_SLOT` / `BMAD_LOOP_SLOTS`.
 - Show parallel workers: `status --json` `max_parallel`, `in_flight`, `draining`,
   `worker_of`, `worker_slot` and a per-task `worker`; `list` nests worker runs under their
