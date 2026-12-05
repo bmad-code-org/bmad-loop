@@ -14,6 +14,7 @@ import dataclasses
 import hashlib
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,7 @@ from conftest import (
     write_ticket_tree,
 )
 
-from bmad_loop import runs, tickets_engine, tickets_source, verify
+from bmad_loop import childrun, runs, tickets_engine, tickets_source, verify, workerrun
 from bmad_loop.adapters.base import SessionResult, SessionSpec
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.bmadconfig import active_initiative, load_paths
@@ -4878,3 +4879,440 @@ def test_unit_ref_renders_in_all_six_tea_prompts_for_a_ticket(project_v7, monkey
         assert "for `1.1`." in spec.prompt, spec.task_id
         assert "use it as the explicit story target" in spec.prompt, spec.task_id
         assert "{unit_ref}" not in spec.prompt, spec.task_id
+
+
+# --------------------------------------------------------------- worker runs
+#
+# A worker run (`workerrun`) is a tickets run with `state.worker_of` set: it
+# builds its one seeded unit (`story_filter`) on the coordinator-pinned dispatch
+# base and stops at BUILT, never touching the target. Real git, mock adapter.
+
+
+def _worker_engine(
+    layout: V7Layout,
+    tree: FakeTicketTree,
+    *,
+    script: list | None = None,
+    policy: Policy | None = None,
+    **state_fields,
+):
+    """A worker of `coord-run` (slot 1 of 2) building `1.1` under worktree
+    isolation, pinned like `WorkerSeed` pins one: the target is the main
+    checkout's branch and the dispatch base is its HEAD sha."""
+    main = layout.project
+    pol = policy or dataclasses.replace(
+        _policy(), scm=ScmPolicy(isolation="worktree", delete_branch=False)
+    )
+    fields: dict = {
+        "worker_of": "coord-run",
+        "worker_slot": 1,
+        "worker_slots": 2,
+        "story_filter": "1.1",
+        "max_stories": 1,
+        "target_branch": verify.current_branch(main),
+        "worker_base": verify.rev_parse_head(main),
+    }
+    fields.update(state_fields)
+    engine, adapter = make_engine(layout, tree, policy=pol, script=script, **fields)
+    engine._ticket_tree_factory = lambda root, pin, folder=None: (  # type: ignore[method-assign]
+        tree if root == main else _MountTree(tree, main, root)
+    )
+    return engine, adapter
+
+
+def _built_worker(layout: V7Layout):
+    tree = _tree(layout, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    engine, adapter = _worker_engine(layout, tree, script=[_builds(layout, tree, plan)])
+    return tree, engine, adapter
+
+
+def test_worker_stops_at_built_and_writes_its_outcome(project_v7):
+    """A worker drives its seeded unit to BUILT on the pinned dispatch base and
+    stops: no dispatch stamp, no integration-queue entry, the run finished, and
+    `worker-outcome.json` names the BUILT unit, its slot and its commit.
+    Ablation (performed): drop the `_write_worker_outcome` call from
+    `_run_inner`'s finally and `read_worker_outcome` returns None — this FAILS."""
+    _, engine, adapter = _built_worker(project_v7)
+    base = engine.state.worker_base
+
+    engine.run()
+
+    state = load_state(engine.run_dir)
+    task = state.tasks["1.1"]
+    assert len(adapter.sessions) == 1
+    assert task.phase == Phase.BUILT and task.commit_sha
+    assert task.dispatch_base == base
+    assert task.dispatch_seq is None
+    assert state.finished and not state.paused and not state.crashed
+    assert state.integration_queue == []
+    outcome = workerrun.read_worker_outcome(engine.run_dir)
+    assert outcome is not None
+    assert (outcome["phase"], outcome["unit"], outcome["slot"], outcome["slots"]) == (
+        "built",
+        "1.1",
+        1,
+        2,
+    )
+    assert (outcome["worker_of"], outcome["dispatch_base"]) == ("coord-run", base)
+    assert (outcome["branch"], outcome["commit_sha"]) == (task.branch, task.commit_sha)
+    assert outcome["finished"] is True and outcome["pause"] is None
+    [start] = _kinds(engine, "worker-start")
+    assert (start["story_key"], start["worker_of"], start["slot"], start["slots"]) == (
+        "1.1",
+        "coord-run",
+        1,
+        2,
+    )
+    assert start["dispatch_base"] == base
+    [built] = _kinds(engine, "worker-built")
+    assert (built["story_key"], built["commit_sha"], built["branch"]) == (
+        "1.1",
+        task.commit_sha,
+        task.branch,
+    )
+
+
+_INTEGRATION_KINDS = ("target-branch", "merge-", "candidate-", "unit-merge", "integration-")
+
+
+def test_worker_never_touches_the_target(project_v7):
+    """The worker's whole run leaves the main checkout alone: the target ref, HEAD,
+    the tracked `src.txt` and the dirty set are as they were, no target-branch,
+    merge, candidate or integration row is journaled, and the BUILT unit's
+    worktree stays on disk for its coordinator.
+    Ablations (performed, cumulatively): (1) delete the worker early return in
+    `Engine._land_driven_unit` and the unit enters the lane — this FAILS (the run
+    crashes with `WorkerIntegrationRefused`); (2) also delete the
+    `_refuse_worker_integration` call in `merge_local` — this FAILS the same way,
+    refused one step later by `_integration_candidate`'s own call; (3) also make
+    `_refuse_worker_integration` a no-op and the unit lands DONE with the target
+    advanced to its commit — this FAILS on the target-ref assertion."""
+    main = project_v7.project
+    _, engine, _ = _built_worker(project_v7)
+    target = engine.state.target_branch
+    target_sha = verify.rev_parse_revision(main, f"refs/heads/{target}")
+    head = verify.rev_parse_head(main)
+    src = (main / "src.txt").read_text(encoding="utf-8")
+    dirty = verify.dirty_paths(main)
+
+    engine.run()
+
+    state = load_state(engine.run_dir)
+    task = state.tasks["1.1"]
+    assert not state.crashed, state.crash_error
+    assert verify.rev_parse_revision(main, f"refs/heads/{target}") == target_sha
+    assert verify.rev_parse_head(main) == head
+    assert verify.current_branch(main) == target
+    assert (main / "src.txt").read_text(encoding="utf-8") == src
+    assert verify.dirty_paths(main) == dirty
+    assert task.phase == Phase.BUILT
+    kinds = [str(e.get("kind")) for e in engine.journal.entries()]
+    assert [k for k in kinds if k.startswith(_INTEGRATION_KINDS)] == []
+    assert task.worktree_path and Path(task.worktree_path).is_dir()
+    assert (Path(task.worktree_path) / "src.txt").read_text(encoding="utf-8") == "cart model\n"
+
+
+def test_worker_unit_opens_on_the_pinned_base_not_the_target(project_v7):
+    """The unit worktree opens on the coordinator-pinned `worker_base` even after
+    the target moved past it: the unit commit's parent is the pinned base, and the
+    target's newer file is absent from the unit.
+    Ablation (performed): open the unit on `self.state.target_branch` alone in
+    `WorktreeFlow.run_isolated` and the unit is cut from the moved target — this
+    FAILS."""
+    main = project_v7.project
+    _, engine, _ = _built_worker(project_v7)
+    base = engine.state.worker_base
+    (main / "later.txt").write_bytes(b"landed by a sibling\n")
+    git(main, "add", "later.txt")
+    git(main, "commit", "-q", "-m", "the target moves past the pinned base")
+    assert verify.rev_parse_head(main) != base
+
+    engine.run()
+
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.BUILT and task.commit_sha
+    assert verify.rev_parse_revision(main, f"{task.commit_sha}^") == base
+    assert not (Path(task.worktree_path) / "later.txt").exists()
+
+
+def test_worker_ensure_target_branch_never_checks_out(project_v7):
+    """A worker with no pinned target and a configured `scm.target_branch` still
+    creates and checks out nothing in the main repo.
+    Ablation (performed): delete the `worker_of` guard in
+    `WorktreeFlow.ensure_target_branch` and `feature-x` is created and checked
+    out — this FAILS."""
+    main = project_v7.project
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    pol = dataclasses.replace(
+        _policy(),
+        scm=ScmPolicy(isolation="worktree", delete_branch=False, target_branch="feature-x"),
+    )
+    branch = verify.current_branch(main)
+    engine, _ = _worker_engine(project_v7, tree, policy=pol, target_branch="")
+
+    engine._worktree_flow.ensure_target_branch()
+
+    assert not verify.branch_exists(main, "feature-x")
+    assert verify.current_branch(main) == branch
+    assert engine.state.target_branch == ""
+    assert _kinds(engine, "target-branch") == []
+
+
+def test_worker_session_env_carries_the_slot(project_v7):
+    """Every session a worker starts carries its slot pair; an ordinary run's
+    sessions carry neither name.
+    Ablation (performed): drop the `**self._worker_slot_env()` merge from the
+    session env and the worker's session has no `BMAD_LOOP_SLOT` — this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    worker, worker_adapter = _worker_engine(project_v7, tree)
+    spec = _probe_session(worker, worker_adapter, _bound(worker, tree), role="dev")
+    assert (spec.env.get("BMAD_LOOP_SLOT"), spec.env.get("BMAD_LOOP_SLOTS")) == ("1", "2")
+
+    plain, plain_adapter = make_engine(project_v7, tree)
+    spec = _probe_session(plain, plain_adapter, _bound(plain, tree), role="dev")
+    assert "BMAD_LOOP_SLOT" not in spec.env and "BMAD_LOOP_SLOTS" not in spec.env
+
+
+def test_worker_verify_commands_see_the_persisted_slot(project_v7, tmp_path, monkeypatch):
+    """A worker's verify commands see the slot pair persisted on its run, not the
+    one its process env carries: a worker resumed from an operator's shell (or
+    the TUI) has none, or a stale one, yet its sessions get the persisted pair,
+    so its commands must too. Outside the run, the process env is back in force.
+    Ablation (performed): drop the `install_env_overlay` call from `Engine.run`
+    and the command records the process env's stale `7 9` — this FAILS."""
+    record = tmp_path / "slot.txt"
+    script = tmp_path / "slot.py"
+    script.write_text(
+        "import os, sys\n"
+        "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
+        "    f.write(os.environ.get('BMAD_LOOP_SLOT', '-') + ' '"
+        " + os.environ.get('BMAD_LOOP_SLOTS', '-') + '\\n')\n",
+        encoding="utf-8",
+    )
+    command = f'"{sys.executable}" "{script}" "{record}"'
+    pol = dataclasses.replace(
+        _policy(),
+        scm=ScmPolicy(isolation="worktree", delete_branch=False),
+        verify=VerifyPolicy(commands=(command,)),
+    )
+    monkeypatch.setenv("BMAD_LOOP_SLOT", "7")
+    monkeypatch.setenv("BMAD_LOOP_SLOTS", "9")
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    engine, _ = _worker_engine(
+        project_v7, tree, script=[_builds(project_v7, tree, plan)], policy=pol
+    )
+
+    engine.run()
+
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == Phase.BUILT, state.crash_error
+    lines = record.read_text(encoding="utf-8").splitlines()
+    assert lines and set(lines) == {"1 2"}
+    after = childrun.run_child(command, cwd=tmp_path, timeout=30)
+    assert after.returncode == 0
+    assert record.read_text(encoding="utf-8").splitlines()[-1] == "7 9"
+
+
+def test_resumed_built_worker_runs_no_session(project_v7):
+    """A worker resumed after its unit reached BUILT (the host died before
+    `finished` was stamped) re-drives nothing: no session, the unit stays BUILT,
+    the run finishes, and the outcome file is published again.
+    Ablation (performed): register and drive a fresh task even when the unit is
+    already registered (`_worker_loop`'s `task is None` guard → `True`) and a dev
+    session launches — this FAILS."""
+    _, engine, _ = _built_worker(project_v7)
+    engine.run()
+    outcome = workerrun.read_worker_outcome(engine.run_dir)
+    assert outcome is not None and outcome["phase"] == "built"
+    (engine.run_dir / workerrun.WORKER_OUTCOME_FILE).unlink()
+
+    # the host died past the BUILT save, before `finished` was stamped
+    state = load_state(engine.run_dir)
+    state.finished = False
+    save_state(engine.run_dir, state)
+    state = load_state(engine.run_dir)
+    idle = MockAdapter([])
+    resumed = TicketsEngine(
+        paths=engine.paths,
+        policy=engine.policy,
+        adapter=idle,
+        run_dir=engine.run_dir,
+        journal=Journal(engine.run_dir),
+        state=state,
+        ticket_tree_factory=engine._ticket_tree_factory,
+    )
+    resumed.run()
+
+    assert idle.sessions == []
+    state = load_state(engine.run_dir)
+    task = state.tasks["1.1"]
+    assert state.finished and not state.crashed, state.crash_error
+    assert task.phase == Phase.BUILT
+    again = workerrun.read_worker_outcome(engine.run_dir)
+    assert again is not None
+    assert (again["phase"], again["commit_sha"]) == ("built", task.commit_sha)
+
+
+def test_worker_find_fault_pauses_and_records_the_pause(project_v7):
+    """A `find` fault binding the seeded unit pauses the worker at `ticket-tree`
+    with no task registered and no session, and the outcome file carries the
+    pause (phase None)."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    tree.faults["find"] = TicketsCrashed("tickets.py died")
+    engine, adapter = _worker_engine(project_v7, tree)
+
+    summary = engine.run()
+
+    assert summary.paused
+    state = load_state(engine.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_TICKET_TREE, "1.1")
+    assert state.tasks == {} and adapter.sessions == []
+    outcome = workerrun.read_worker_outcome(engine.run_dir)
+    assert outcome is not None
+    assert outcome["phase"] is None and outcome["finished"] is False
+    assert outcome["pause"] is not None
+    assert (outcome["pause"]["stage"], outcome["pause"]["story_key"]) == (PAUSE_TICKET_TREE, "1.1")
+
+
+def _resume_worker(engine: TicketsEngine, *, policy: Policy | None = None):
+    """Rebuild a worker engine over its persisted state, as `cli.cmd_resume`
+    does (the pause/crash flags cleared), with an adapter that has no sessions."""
+    state = load_state(engine.run_dir)
+    state.clear_pause()
+    idle = MockAdapter([])
+    resumed = TicketsEngine(
+        paths=engine.paths,
+        policy=policy or engine.policy,
+        adapter=idle,
+        run_dir=engine.run_dir,
+        journal=Journal(engine.run_dir),
+        state=state,
+        ticket_tree_factory=engine._ticket_tree_factory,
+    )
+    return resumed, idle
+
+
+def _crash_after_session(engine: TicketsEngine) -> None:
+    """The host dies in the post-session window: the session completed and its
+    result is on disk, so a resume replays it (`resume-verify`)."""
+    original = engine._emit
+
+    def crashing_emit(stage, *args, **kwargs):
+        if stage == "post_session":
+            raise RuntimeError("host died in the post-session window")
+        return original(stage, *args, **kwargs)
+
+    engine._emit = crashing_emit  # type: ignore[method-assign]
+
+
+def test_resumed_worker_recovery_landing_stops_at_built(project_v7):
+    """A worker resumed into a `_finish_inflight` recovery arm (here the
+    recorded-session replay) lands its unit at BUILT and stops there, as a first
+    drive does: no crash, no dispatch stamp, no queue entry, no integration row,
+    the target untouched, and `worker-built` journaled.
+    Ablation (performed): drop the `worker_of` return from
+    `Engine._land_driven_unit` and the resume crashes with
+    `WorkerIntegrationRefused` — this FAILS."""
+    main = project_v7.project
+    _, engine, _ = _built_worker(project_v7)
+    target = engine.state.target_branch
+    target_sha = verify.rev_parse_revision(main, f"refs/heads/{target}")
+    _crash_after_session(engine)
+    assert engine.run().crashed
+    crashed = load_state(engine.run_dir).tasks["1.1"]
+    assert crashed.phase == Phase.DEV_RUNNING and crashed.worktree_path
+
+    resumed, idle = _resume_worker(engine)
+    resumed.run()
+
+    assert idle.sessions == []
+    state = load_state(engine.run_dir)
+    task = state.tasks["1.1"]
+    assert not state.crashed, state.crash_error
+    assert state.finished
+    assert task.phase == Phase.BUILT and task.commit_sha
+    assert task.dispatch_seq is None and state.integration_queue == []
+    assert verify.rev_parse_revision(main, f"refs/heads/{target}") == target_sha
+    kinds = [str(e.get("kind")) for e in resumed.journal.entries()]
+    assert "resume-verify" in kinds
+    assert [k for k in kinds if k.startswith(_INTEGRATION_KINDS)] == []
+    assert [e["story_key"] for e in _kinds(resumed, "worker-built")] == ["1.1"]
+    outcome = workerrun.read_worker_outcome(engine.run_dir)
+    assert outcome is not None and outcome["phase"] == "built"
+
+
+@pytest.mark.parametrize("token", ["1", "epic-cart"])
+def test_worker_epic_gate_refuses_the_seeded_unit(project_v7, token):
+    """An epic-level `gate:` token (by id or by folder) stops a worker before its
+    unit is registered or any session runs: the gate reads the epic from the
+    binding, so the unit is bound first.
+    Ablation (performed): gate before `_bind_worker_unit` in `_worker_loop` and
+    the binding is absent, the epic token matches nothing and the unit builds —
+    this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    engine, adapter = _worker_engine(project_v7, tree, script=[_builds(project_v7, tree, plan)])
+    _gate_ledger(engine, project_v7, f"gate: {token}")
+    engine.state.worker_base = verify.rev_parse_head(project_v7.project)
+
+    summary = engine.run()
+
+    assert summary.paused
+    state = load_state(engine.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_STORY_GATE, "1.1")
+    assert state.tasks == {} and adapter.sessions == []
+
+
+def test_resumed_worker_refuses_a_non_isolated_policy_before_recovery(project_v7):
+    """A worker resumed under `isolation = "none"` crashes before any
+    `_finish_inflight` arm runs: no session, no restart, and the main checkout is
+    untouched — its restart arm would otherwise drive the unit in place, in the
+    checkout the coordinator's lane writes.
+    Ablation (performed): drop the `_require_worker_shape` call at the top of
+    `Engine._loop` and the restart arm launches a dev session in the main
+    checkout — this FAILS."""
+    main = project_v7.project
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    engine, _ = _worker_engine(project_v7, tree, script=[_builds(project_v7, tree, plan)])
+    _crash_after_session(engine)
+    assert engine.run().crashed
+    # the recorded result is lost, so only the restart arm could recover the unit
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.DEV_RUNNING
+    head, src = verify.rev_parse_head(main), (main / "src.txt").read_text(encoding="utf-8")
+    in_place = dataclasses.replace(engine.policy, scm=ScmPolicy(isolation="none"))
+    resumed, idle = _resume_worker(engine, policy=in_place)
+    resumed._pending_salvage_session = lambda task: None  # type: ignore[method-assign]
+    resumed._resumable_session = lambda task: None  # type: ignore[method-assign]
+
+    summary = resumed.run()
+
+    assert summary.crashed
+    assert "worktree isolation" in (load_state(engine.run_dir).crash_error or "")
+    assert idle.sessions == []
+    assert "resume-restart" not in [str(e.get("kind")) for e in resumed.journal.entries()]
+    assert verify.rev_parse_head(main) == head
+    assert (main / "src.txt").read_text(encoding="utf-8") == src
+
+
+def test_worker_deferred_unit_writes_outcome(project_v7):
+    """A unit whose dev legs all crash ends DEFERRED, not BUILT: the worker
+    records it without crashing and the outcome names the defer."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    crashed = [SessionResult(status="crashed")] * 6
+    engine, adapter = _worker_engine(project_v7, tree, script=crashed)
+
+    engine.run()
+
+    state = load_state(engine.run_dir)
+    task = state.tasks["1.1"]
+    assert not state.crashed, state.crash_error
+    assert task.phase == Phase.DEFERRED, task.phase
+    assert _kinds(engine, "worker-built") == []
+    outcome = workerrun.read_worker_outcome(engine.run_dir)
+    assert outcome is not None
+    assert outcome["phase"] == "deferred" and outcome["defer_reason"]
+    assert outcome["commit_sha"] is None

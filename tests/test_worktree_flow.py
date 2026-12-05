@@ -1768,7 +1768,7 @@ def test_ensure_target_branch_pins_current_branch(project):
         project.repo_root,
         policy=_policy(isolation="worktree"),
         paths=project,
-        state=SimpleNamespace(target_branch="", run_id="r", tasks={}),
+        state=SimpleNamespace(target_branch="", run_id="r", tasks={}, worker_of=None),
     )
     flow.ensure_target_branch()
     assert flow.state.target_branch == "main"
@@ -1781,7 +1781,7 @@ def test_ensure_target_branch_noop_when_not_isolated(project):
         project.repo_root,
         policy=_policy(isolation="none"),
         paths=project,
-        state=SimpleNamespace(target_branch="", run_id="r", tasks={}),
+        state=SimpleNamespace(target_branch="", run_id="r", tasks={}, worker_of=None),
     )
     flow.ensure_target_branch()
     assert flow.state.target_branch == ""
@@ -1794,7 +1794,7 @@ def test_ensure_target_branch_creates_configured_branch(project):
         project.repo_root,
         policy=_policy(isolation="worktree", target_branch="release"),
         paths=project,
-        state=SimpleNamespace(target_branch="", run_id="r", tasks={}),
+        state=SimpleNamespace(target_branch="", run_id="r", tasks={}, worker_of=None),
     )
     flow.ensure_target_branch()
     assert flow.state.target_branch == "release"
@@ -1810,7 +1810,7 @@ def test_ensure_target_branch_detached_head_pauses(project):
         project.repo_root,
         policy=_policy(isolation="worktree"),
         paths=project,
-        state=SimpleNamespace(target_branch="", run_id="r", tasks={}),
+        state=SimpleNamespace(target_branch="", run_id="r", tasks={}, worker_of=None),
     )
     with pytest.raises(_Pause) as excinfo:
         flow.ensure_target_branch()

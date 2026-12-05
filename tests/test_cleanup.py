@@ -64,6 +64,44 @@ def test_reclaimable_finished_or_stopped(tmp_path):
     assert not runs.reclaimable(plain)
 
 
+_COORD, _WORKER = "20260101-000000-c0de", "20260101-000001-beef"
+
+
+def test_reclaimable_spares_a_held_worker(tmp_path):
+    """A finished worker run is never reclaimable while its coordinator is
+    unfinished: the coordinator integrates from the worker's BUILT worktree. An
+    orphan worker (its coordinator dir is gone) is reclaimable; a coordinator
+    whose state cannot be read holds (fail closed); a finished coordinator
+    releases.
+
+    Ablation (performed): drop `and not worker_held(run_dir)` from `reclaimable`
+    -> the held worker read reclaimable and this FAILED; in `worker_held`, read an
+    unreadable coordinator as released (`pstate is None or ...`) -> the corrupt
+    row read reclaimable and FAILED; drop the absent-dir release
+    (`FileNotFoundError: return False`) -> the orphan read held and FAILED;
+    release on `not is_run(parent)` instead of an absent dir -> the coordinator
+    dir without a state.json read released and FAILED."""
+    coord = _state_run(tmp_path, _COORD, source="tickets")
+    worker = _state_run(tmp_path, _WORKER, finished=True, worker_of=_COORD)
+    assert not runs.reclaimable(worker)
+
+    _state_run(tmp_path, _COORD, source="tickets", finished=True)
+    assert runs.reclaimable(worker)  # the coordinator finished: released
+
+    (coord / STATE_FILE).write_text("{ not json", encoding="utf-8")
+    assert runs.is_run(coord), "premise: the coordinator is a run, unreadable"
+    assert not runs.reclaimable(worker)  # unreadable coordinator: held
+
+    (coord / STATE_FILE).unlink()
+    assert coord.is_dir() and not runs.is_run(coord), "premise: dir without state"
+    assert not runs.reclaimable(worker)  # a run to recover, not a gone one: held
+
+    orphan = _state_run(
+        tmp_path, "20260101-000002-dddd", finished=True, worker_of="20260101-000009-ffff"
+    )
+    assert runs.reclaimable(orphan)
+
+
 def test_reclaimable_excludes_live(tmp_path):
     run_dir = _state_run(tmp_path, "20260101-000000-aaaa", stopped=True)
     runs.write_pid(run_dir)  # our own (alive) pid
@@ -209,6 +247,33 @@ def test_reconcile_stale_worktrees_finished_only(project):
     assert stp_wt.exists()  # stopped run is resumable — left intact
     assert {p.name for p in handled} == {"u"} and len(handled) == 1
     assert fault is None
+
+
+def test_reconcile_stale_worktrees_spares_a_held_worker(project):
+    """A FINISHED worker run's worktree survives the stale reconcile while its
+    coordinator run is unfinished — it is the BUILT unit the coordinator still
+    integrates — and is reclaimed once the coordinator is finished.
+
+    Ablation (performed): drop `or worker_held(run_dir)` from
+    `reconcile_stale_worktrees` -> the held worker's worktree was reclaimed on the
+    first pass and this FAILED."""
+    repo = project.project
+    _state_run(repo, _COORD, source="tickets")
+    worker = _state_run(repo, _WORKER, finished=True, worker_of=_COORD)
+    wt = worker / "worktrees" / "u"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "wb", "main")
+
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert handled == [] and fault is None
+
+    _state_run(repo, _COORD, source="tickets", finished=True)
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+
+    assert not wt.exists()
+    assert [p.name for p in handled] == ["u"] and fault is None
 
 
 # ------------------------------------------------------------- retention

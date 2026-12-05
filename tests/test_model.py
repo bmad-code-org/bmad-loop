@@ -133,6 +133,50 @@ def test_run_state_replay_of_round_trips_and_defaults_empty():
     assert RunState.from_dict(d).replay_of == ""
 
 
+def test_run_state_worker_fields_round_trip_and_default_none():
+    """A worker run's four pins survive the state round trip, an ordinary run (and
+    a state.json from before the fields existed) reads back all None, and a
+    persisted slot that is not an int fails loud rather than reading as unset.
+
+    Ablation (performed): drop `"worker_slot": self.worker_slot` from `to_dict`
+    -> the slot read back None and this FAILED; drop the `not isinstance(raw,
+    int)` check in `_optional_int` -> the string slot read back "2" with no
+    ValueError and this FAILED."""
+    state = _state(repo_root="/code")
+    assert (state.worker_of, state.worker_slot, state.worker_slots, state.worker_base) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    state.worker_of = "20260101-000000-beef"
+    state.worker_slot, state.worker_slots = 2, 3
+    state.worker_base = "a" * 40
+
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert (back.worker_of, back.worker_slot, back.worker_slots, back.worker_base) == (
+        "20260101-000000-beef",
+        2,
+        3,
+        "a" * 40,
+    )
+    d = _state(repo_root="/code").to_dict()
+    for key in ("worker_of", "worker_slot", "worker_slots", "worker_base"):
+        del d[key]
+    old = RunState.from_dict(d)
+    assert (old.worker_of, old.worker_slot, old.worker_slots, old.worker_base) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    for bad in ("2", True, 2.0):
+        d = state.to_dict()
+        d["worker_slot"] = bad
+        with pytest.raises(ValueError, match="worker slot"):
+            RunState.from_dict(d)
+
+
 def test_mint_time_root_identities_round_trip_as_two_int_lists():
     """DW-446: `RunState.run_dir_identity` and `StoryTask.worktree_identity` persist
     as a two-int JSON list (or null) and read back as the same tuple.

@@ -46,10 +46,17 @@ from . import (
     ticketstore,
     verify,
     waitspans,
+    workerrun,
 )
 from .adapters.base import CodingCLIAdapter, SessionResult, SessionSpec, SpecSnapshot
 from .bmadconfig import ProjectPaths
-from .childrun import ChildInterrupted, install_stop_probe, reset_stop_probe
+from .childrun import (
+    ChildInterrupted,
+    install_env_overlay,
+    install_stop_probe,
+    reset_env_overlay,
+    reset_stop_probe,
+)
 from .escalation import (
     REVIEW_TIMEOUT_STATUSES,
     Action,
@@ -105,6 +112,7 @@ from .model import (
 )
 from .mountpaths import rebased_project
 from .platform_util import (
+    UnconfinedWriteError,
     atomic_replace,
     atomic_write_text,
     atomic_write_text_confined,
@@ -1309,6 +1317,12 @@ class Engine:
         # only reads; consuming stays with the hard-stop arm below.
         probe_token = None
         runner_token = None
+        # A worker run's persisted slot pair, laid over every operator command's
+        # env (`childrun.install_env_overlay`) on the same outermost-only rule. A
+        # launched worker's process env already carries it; a resumed one's need
+        # not (an operator's shell, the TUI), and its verify commands must still
+        # see the slot its sessions get.
+        env_token = None
         nested_probe: _HardStopProbe | None = None
         if self._is_nested:
             nested_probe = _hard_stop_probe.get()
@@ -1318,6 +1332,9 @@ class Engine:
             probe = _HardStopProbe([self.run_dir])
             probe_token = _hard_stop_probe.set(probe)
             runner_token = install_stop_probe(probe)
+            slot_env = self._worker_slot_env()
+            if slot_env:
+                env_token = install_env_overlay(slot_env)
         try:
             return self._run_inner()
         finally:
@@ -1331,6 +1348,8 @@ class Engine:
                 pass
             if nested_probe is not None:
                 nested_probe.dirs.remove(self.run_dir)
+            if env_token is not None:
+                reset_env_overlay(env_token)
             if runner_token is not None:
                 reset_stop_probe(runner_token)
             if probe_token is not None:
@@ -1382,10 +1401,18 @@ class Engine:
                 # target-branch setup can raise RunPaused (detached HEAD, unborn
                 # repo), so it must sit inside the pause handler, not before it.
                 self._emit_run_boundary("pre_run")
-                self._ensure_target_branch()
-                self._prune_preserve_refs()
+                # A worker run (`workerrun`) skips the target checkout, the
+                # preserve-ref prune and the post-landing replay: repo-wide ref
+                # retention and every landing belong to its coordinator, and
+                # concurrent prunes from sibling workers would race. The carry
+                # replay still runs (a DEFERRED unit's harvest), minus its BUILT
+                # integration arm.
+                if not self.state.worker_of:
+                    self._ensure_target_branch()
+                    self._prune_preserve_refs()
                 self._replay_unlatched_ledger_carries()
-                self._replay_post_landing_writes()
+                if not self.state.worker_of:
+                    self._replay_post_landing_writes()
                 self._loop()
                 # A hard request that landed after `_loop`'s head check reaches none
                 # of the raise sites on an exhausted-queue return: sites A and B live
@@ -1408,7 +1435,10 @@ class Engine:
                 # unpublished bundle source), and a run recorded finished refuses
                 # `bmad-loop resume`, the very remedy the pause names. A BUILT unit
                 # must integrate (or pause) before GC, which skips it silently.
-                self._require_integration_drained()
+                # A worker finishes with its unit BUILT on purpose (its coordinator
+                # integrates it), so the drain check would pause it.
+                if not self.state.worker_of:
+                    self._require_integration_drained()
                 self._gc_run_worktrees()
                 # Never stamp `finished` over an unresolved escalation (DW-386). A
                 # `resume` past an ESCALATED task skips it and can drain the queue, but
@@ -1589,9 +1619,15 @@ class Engine:
                     with contextlib.suppress(Exception):
                         self.journal.append("stop-request-discarded")
                 self._save()
+                if self.state.worker_of:
+                    self._write_worker_outcome()
         finally:
             self._restore_stop_signals()
         summary = self.summary()
+        if self.state.worker_of:
+            # The coordinator owns operator notification; the journal and
+            # worker-outcome.json carry everything this run did.
+            return summary
         if self._graceful_stopped:
             body = [summary.render()]
             if self._graceful_remaining is not None:
@@ -1715,8 +1751,9 @@ class Engine:
 
     def _run_isolated(self, task: StoryTask, drive: Callable[[StoryTask], None]) -> None:
         unit = self._worktree_flow.run_isolated(task, drive)
-        if unit is not None:
-            self._land_driven_unit(task, unit)
+        if unit is None:
+            return
+        self._land_driven_unit(task, unit)
 
     def _failed_diff_max_bytes(self) -> int | None:
         return self._worktree_flow.failed_diff_max_bytes()
@@ -1837,9 +1874,16 @@ class Engine:
         BUILT unit joins the integration lane (dispatch-ordered) and the lane is
         stepped with the mounted unit in hand — at one unit at a time it
         integrates at once. Any other phase (DEFERRED) goes straight to
-        `_integrate_unit`, whose teardown arm closes the worktree."""
+        `_integrate_unit`, whose teardown arm closes the worktree.
+
+        A worker run (`workerrun`) stops at BUILT on every landing path — the
+        first drive and each `_finish_inflight` recovery arm alike: no dispatch
+        stamp, no enqueue, no lane step. Its coordinator integrates the unit from
+        the kept worktree. A DEFERRED unit still takes the teardown arm."""
         if task.phase is not Phase.BUILT:
             self._integrate_unit(task, unit)
+            return
+        if self.state.worker_of:
             return
         self._record_dispatch(task)
         self._enqueue_for_integration(task)
@@ -1958,6 +2002,11 @@ class Engine:
         raise RunStopped(graceful=True)
 
     def _loop(self) -> None:
+        if self.state.worker_of:
+            # Ahead of `_finish_inflight`: its restart arm drives an unmounted unit
+            # in place when the run is not isolated, which for a worker is the main
+            # checkout its coordinator's integration lane writes.
+            self._require_worker_shape()
         self._finish_inflight()
         self._clear_accept_baseline()
         if self.state.replay_of:
@@ -1965,6 +2014,9 @@ class Engine:
             # `_finish_inflight`'s reverify arm just drove — no `_pick_next`, no
             # run-end retrospective, no auto-sweep. `_run_inner` still GCs, runs the
             # DW-386 escalation check and records `finished`.
+            return
+        if self.state.worker_of:
+            self._worker_loop()
             return
         while True:
             # First statement of the loop body: one site covers every story
@@ -2000,6 +2052,91 @@ class Engine:
             self._save()
             self._run_story(task)
             self._after_story(task)
+
+    def _worker_loop(self) -> None:
+        """A worker run's whole loop (`workerrun`): bind the seeded unit
+        (``story_filter``), drive it to BUILT, and return.
+
+        Never picks, crosses an epic boundary, runs the run-end retrospective,
+        auto-sweeps, steps the integration lane or runs `_after_story`; never
+        enqueues into ``integration_queue`` or stamps ``dispatch_seq`` — the
+        coordinator assigns both. A resumed worker whose unit is already
+        registered re-drives nothing new here: `_finish_inflight` recovered it,
+        and a BUILT unit is settled."""
+        self._check_stop_request()
+        key = self._require_worker_shape()
+        task = self.state.tasks.get(key)
+        if task is None:
+            # Bind first: an epic-level `gate:` token reads the epic from the
+            # binding (`TicketsEngine._gate_binding`). Neither registers the task,
+            # so a pause from either leaves the unit re-askable on resume.
+            self._bind_worker_unit(key)
+            self._refuse_gated_story(key)
+            task = StoryTask(story_key=key, epic=0, dispatch_base=self.state.worker_base)
+            self.state.tasks[key] = task
+            self._work_clock_open(task, restart=True)
+            self.journal.append("story-start", story_key=key)
+            self.journal.append(
+                "worker-start",
+                story_key=key,
+                worker_of=self.state.worker_of,
+                slot=self.state.worker_slot,
+                slots=self.state.worker_slots,
+                dispatch_base=self.state.worker_base,
+            )
+            self._save()
+            self._run_story(task)
+        if task.phase == Phase.BUILT:
+            self.journal.append(
+                "worker-built",
+                story_key=key,
+                commit_sha=task.commit_sha,
+                branch=task.branch,
+                worktree=task.worktree_path,
+            )
+
+    def _require_worker_shape(self) -> str:
+        """A worker run's seeded unit key; raises when the run has no seeded unit
+        or is not worktree-isolated. The CLI refuses both at launch and resume;
+        this is the engine's backstop, asked before any recovery arm runs."""
+        key = self.state.story_filter or ""
+        if not key or not self._isolated:
+            raise RuntimeError(
+                "a worker run needs its seeded unit and worktree isolation "
+                f"(unit {key!r}, isolated {self._isolated})"
+            )
+        return key
+
+    def _bind_worker_unit(self, key: str) -> None:
+        """Bind a worker run's seeded unit before its task is registered. Workers
+        build tickets only (the CLI refuses every other source), so the base engine
+        refuses; `TicketsEngine` overrides it."""
+        raise RuntimeError("worker runs build tickets only")
+
+    def _worker_slot_env(self) -> dict[str, str]:
+        """A worker run's slot pair for its sessions' env (`envvars.slot_env`);
+        ``{}`` for every other run. A mux pane does not inherit the engine's own
+        process env, so sessions get it explicitly from state; operator commands
+        get it from the env overlay `run` installs."""
+        slot, slots = self.state.worker_slot, self.state.worker_slots
+        if slot is None or slots is None:
+            return {}
+        return envvars.slot_env(slot, slots)
+
+    def _write_worker_outcome(self) -> None:
+        """Publish a worker run's ``worker-outcome.json`` from its current state.
+        Called from `_run_inner`'s finally after the last save, so it must never
+        raise: a write fault is journaled (``worker-outcome-unwritten``) and
+        printed, and the coordinator reads the absent file as "not finished"."""
+        try:
+            workerrun.write_worker_outcome(self.run_dir, workerrun.build_worker_outcome(self.state))
+        except (OSError, UnconfinedWriteError) as e:
+            with contextlib.suppress(Exception):
+                self.journal.append("worker-outcome-unwritten", error=str(e))
+            print(
+                f"warning: run {self.state.run_id}: worker-outcome.json not written: {e}",
+                file=sys.stderr,
+            )
 
     def _dispatched_count(self) -> int:
         """Stories this run has dispatched, counted durably from run state so the
@@ -2446,6 +2583,9 @@ class Engine:
                     # The carry commits onto whatever the main checkout has out.
                     self._worktree_flow.require_integration_target(task)
                     self._carry_harvested_deferrals(task)
+                continue
+            if self.state.worker_of and task.phase is Phase.BUILT:
+                # A worker never integrates: its BUILT unit is the coordinator's.
                 continue
             publication_pending = (
                 bool(task.dw_ids)
@@ -9834,6 +9974,8 @@ class Engine:
             "BMAD_LOOP_EVENTS_DIR": str(events_dir_for(self.paths.project, self.run_dir.name)),
             "BMAD_LOOP_TASK_ID": task_id,
             "BMAD_LOOP_STORY_KEY": task.story_key,
+            # A worker run's slot pair (`workerrun`); empty for every other run.
+            **self._worker_slot_env(),
         }
         # engine-variant env seam: StoriesEngine adds BMAD_LOOP_SPEC_FOLDER so the
         # dev adapter resolves the story spec deterministically by id instead of

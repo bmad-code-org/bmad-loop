@@ -455,6 +455,20 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         self._picked[decision.ref] = ticket_binding(found)
         return TicketRef(key=decision.ref, row=decision.row)
 
+    def _bind_worker_unit(self, key: str) -> None:
+        """A worker run's (`workerrun`) bind of its seeded ticket: `_dispatch_ref`
+        without the dirty-initiative gate. Pick-time admission (hitl, refine, plan
+        checkpoint, dependencies, a dirty initiative) is the coordinator's, and the
+        main checkout may be mid-integration under its lane, so the worker asks only
+        what it alone can: the tree lookup (a fault pauses with no task recorded)
+        and the ignored-plan gate. `_run_story` then attaches the binding."""
+        try:
+            found = self.ticket_tree.find(key)
+        except TicketsError as e:
+            self._pause_ticket_pick(Halt("tree-fault", key, None, f"tickets.py {e.kind}: {e}"))
+        self._gate_ignored_plan(key, None, Path(found.plan))
+        self._picked[key] = ticket_binding(found)
+
     def _gate_ignored_plan(self, ref: str, row: TicketRow | None, plan: Path) -> None:
         """Pause at ``ticket-tree``, before the picked ticket is opened, when a
         worktree unit's mark could not ride its commit: the store is tracked in

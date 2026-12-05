@@ -380,6 +380,9 @@ REFUSAL_HELPER_DEFS = {
     # DW-368: a story's edit to a pinned tracked hook config; test_worktree_flow.py
     ("worktree_flow.py", "_refuse_pinned_config_edits"),
     ("worktree_flow.py", "_refuse_refused_residue"),
+    # a worker run reaching an integration entry point; test_tickets_engine.py
+    # test_worker_never_touches_the_target (ablation of the merge_local refusal)
+    ("worktree_flow.py", "_refuse_worker_integration"),
 }
 
 # Every #414-family call site — `bmadconfig.worktree_isolation_conflict`, sole
@@ -404,6 +407,9 @@ ISOLATION_CONFLICT_CALLERS = {
     ("cli.py", "cmd_validate"): 1,  # reports a Finding rather than aborting
     ("cli.py", "_prepare_resume_locked"): 1,  # behind both `resume` and the re-arm
     ("cli.py", "_warn_preflight_would_abort"): 1,  # the dry-run honesty banner
+    # a parallel fan-out worker launch, before its run dir is minted;
+    # test_workerrun.py test_worker_refuses_an_isolation_conflict
+    ("cli.py", "_cmd_run_worker"): 1,
     ("cli.py", "factory"): 1,  # `_sweep_factory`'s closure: raises — no rc channel
     ("tui/app.py", "_guarded"): 1,  # the pre-launch toast guard
     ("tui/app.py", "_do_rearm"): 1,
@@ -1086,6 +1092,11 @@ JOURNAL_BENIGN_FIELDS = frozenset(
         # kept unit to (`unit-replay-handoff`).
         "replay_of",
         "replay_run",
+        # A parallel fan-out worker run's coordinator (`worker-start`, a run id)
+        # and its slot pair (small ints).
+        "worker_of",
+        "slot",
+        "slots",
         # `at-reset-wait-start` (DW-591): the pause's recorded reset — always an
         # ISO-8601 instant (`usagereset.resolved_reset` admitted it).
         "reset_at",
@@ -1822,6 +1833,9 @@ JOURNAL_KINDS = frozenset(
         "resume-adopt",
         "resume-defer",
         "resume-integrate",
+        "worker-start",
+        "worker-built",
+        "worker-outcome-unwritten",
         "resume-ledger-carry",
         "resume-review",
         "resume-unit-merge",
