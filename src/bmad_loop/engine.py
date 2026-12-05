@@ -50,7 +50,13 @@ from . import (
 )
 from .adapters.base import CodingCLIAdapter, SessionResult, SessionSpec, SpecSnapshot
 from .bmadconfig import ProjectPaths
-from .childrun import ChildInterrupted, install_stop_probe, reset_stop_probe
+from .childrun import (
+    ChildInterrupted,
+    install_env_overlay,
+    install_stop_probe,
+    reset_env_overlay,
+    reset_stop_probe,
+)
 from .escalation import (
     REVIEW_TIMEOUT_STATUSES,
     Action,
@@ -1311,6 +1317,12 @@ class Engine:
         # only reads; consuming stays with the hard-stop arm below.
         probe_token = None
         runner_token = None
+        # A worker run's persisted slot pair, laid over every operator command's
+        # env (`childrun.install_env_overlay`) on the same outermost-only rule. A
+        # launched worker's process env already carries it; a resumed one's need
+        # not (an operator's shell, the TUI), and its verify commands must still
+        # see the slot its sessions get.
+        env_token = None
         nested_probe: _HardStopProbe | None = None
         if self._is_nested:
             nested_probe = _hard_stop_probe.get()
@@ -1320,6 +1332,9 @@ class Engine:
             probe = _HardStopProbe([self.run_dir])
             probe_token = _hard_stop_probe.set(probe)
             runner_token = install_stop_probe(probe)
+            slot_env = self._worker_slot_env()
+            if slot_env:
+                env_token = install_env_overlay(slot_env)
         try:
             return self._run_inner()
         finally:
@@ -1333,6 +1348,8 @@ class Engine:
                 pass
             if nested_probe is not None:
                 nested_probe.dirs.remove(self.run_dir)
+            if env_token is not None:
+                reset_env_overlay(env_token)
             if runner_token is not None:
                 reset_stop_probe(runner_token)
             if probe_token is not None:
@@ -2099,7 +2116,8 @@ class Engine:
     def _worker_slot_env(self) -> dict[str, str]:
         """A worker run's slot pair for its sessions' env (`envvars.slot_env`);
         ``{}`` for every other run. A mux pane does not inherit the engine's own
-        process env, so sessions get it explicitly from state."""
+        process env, so sessions get it explicitly from state; operator commands
+        get it from the env overlay `run` installs."""
         slot, slots = self.state.worker_slot, self.state.worker_slots
         if slot is None or slots is None:
             return {}

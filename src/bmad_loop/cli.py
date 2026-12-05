@@ -4703,8 +4703,10 @@ def _worker_args(args: argparse.Namespace) -> WorkerArgs | int | None:
     validated :class:`WorkerArgs`; or :attr:`ExitCode.USAGE` after printing why.
 
     The slot pair comes from the process env (``BMAD_LOOP_SLOT`` /
-    ``BMAD_LOOP_SLOTS``, set by the coordinator), never from flags, so ``[verify]``
-    children inherit it too."""
+    ``BMAD_LOOP_SLOTS``, set by the coordinator), never from flags. The engine
+    persists it and lays it over every operator command's env itself
+    (`childrun.install_env_overlay`), so ``[verify]`` children see it on a resume
+    from any shell too."""
     worker_of = getattr(args, "worker_of", None)
     unit = getattr(args, "worker_unit", None)
     base = getattr(args, "worker_base", None)

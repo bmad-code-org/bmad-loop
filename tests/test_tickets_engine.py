@@ -14,6 +14,7 @@ import dataclasses
 import hashlib
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,7 @@ from conftest import (
     write_ticket_tree,
 )
 
-from bmad_loop import runs, tickets_engine, tickets_source, verify, workerrun
+from bmad_loop import childrun, runs, tickets_engine, tickets_source, verify, workerrun
 from bmad_loop.adapters.base import SessionResult, SessionSpec
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.bmadconfig import active_initiative, load_paths
@@ -5071,6 +5072,47 @@ def test_worker_session_env_carries_the_slot(project_v7):
     plain, plain_adapter = make_engine(project_v7, tree)
     spec = _probe_session(plain, plain_adapter, _bound(plain, tree), role="dev")
     assert "BMAD_LOOP_SLOT" not in spec.env and "BMAD_LOOP_SLOTS" not in spec.env
+
+
+def test_worker_verify_commands_see_the_persisted_slot(project_v7, tmp_path, monkeypatch):
+    """A worker's verify commands see the slot pair persisted on its run, not the
+    one its process env carries: a worker resumed from an operator's shell (or
+    the TUI) has none, or a stale one, yet its sessions get the persisted pair,
+    so its commands must too. Outside the run, the process env is back in force.
+    Ablation (performed): drop the `install_env_overlay` call from `Engine.run`
+    and the command records the process env's stale `7 9` — this FAILS."""
+    record = tmp_path / "slot.txt"
+    script = tmp_path / "slot.py"
+    script.write_text(
+        "import os, sys\n"
+        "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
+        "    f.write(os.environ.get('BMAD_LOOP_SLOT', '-') + ' '"
+        " + os.environ.get('BMAD_LOOP_SLOTS', '-') + '\\n')\n",
+        encoding="utf-8",
+    )
+    command = f'"{sys.executable}" "{script}" "{record}"'
+    pol = dataclasses.replace(
+        _policy(),
+        scm=ScmPolicy(isolation="worktree", delete_branch=False),
+        verify=VerifyPolicy(commands=(command,)),
+    )
+    monkeypatch.setenv("BMAD_LOOP_SLOT", "7")
+    monkeypatch.setenv("BMAD_LOOP_SLOTS", "9")
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    engine, _ = _worker_engine(
+        project_v7, tree, script=[_builds(project_v7, tree, plan)], policy=pol
+    )
+
+    engine.run()
+
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == Phase.BUILT, state.crash_error
+    lines = record.read_text(encoding="utf-8").splitlines()
+    assert lines and set(lines) == {"1 2"}
+    after = childrun.run_child(command, cwd=tmp_path, timeout=30)
+    assert after.returncode == 0
+    assert record.read_text(encoding="utf-8").splitlines()[-1] == "7 9"
 
 
 def test_resumed_built_worker_runs_no_session(project_v7):
