@@ -1,0 +1,367 @@
+"""`coordinator`: the pure half of the parallel fan-out coordinator — worker
+records, slots, the integration-lane settle and the classification of an
+observed worker run. No I/O."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from bmad_loop import model
+from bmad_loop.coordinator import (
+    DRAIN_REASONS,
+    WORKER_STATES,
+    Drain,
+    WorkerRecord,
+    coordination_config_ok,
+    drain_pause,
+    free_slot,
+    merge_drain,
+    pending_integration_keys,
+    settle_after_lane,
+    stranded_parallel_reason,
+    unsettled_parallel_state,
+    unsettled_parallel_units,
+    worker_state_from_observation,
+)
+from bmad_loop.escalation import USAGE_LIMIT_REASON_PREFIX
+
+
+def _rec(key: str, *, slot: int = 1, seq: int | None = 1, state="running") -> WorkerRecord:
+    return WorkerRecord(
+        story_key=key,
+        run_id=f"run-{key}",
+        slot=slot,
+        pid=100 + slot,
+        dispatch_seq=seq,
+        dispatch_base="abc123",
+        state=state,
+    )
+
+
+# ------------------------------------------------------------------ free_slot
+
+
+def test_free_slot_is_the_lowest_slot_no_running_record_holds():
+    workers = {"1.1": _rec("1.1", slot=1), "1.3": _rec("1.3", slot=3)}
+    assert free_slot(workers, 3) == 2
+    assert free_slot({}, 3) == 1
+
+
+@pytest.mark.parametrize("state", sorted(WORKER_STATES - {"running"}))
+def test_only_a_running_record_holds_a_slot(state):
+    """A worker that exited (built, deferred, paused, dead, stopped, integrated)
+    frees its slot for the next admission."""
+    workers = {"1.1": _rec("1.1", slot=1, state=state), "1.2": _rec("1.2", slot=2)}
+    assert free_slot(workers, 2) == 1
+
+
+def test_free_slot_is_none_at_the_in_flight_cap():
+    workers = {"1.1": _rec("1.1", slot=1), "1.2": _rec("1.2", slot=2)}
+    assert free_slot(workers, 2) is None
+    assert free_slot(workers, 3) == 3
+    assert free_slot({}, 0) is None
+
+
+# ------------------------------------------------- pending_integration_keys
+
+
+def test_pending_integration_keys_is_exactly_the_queue():
+    """The queue is the pending set; the cursor is an order proof and filters
+    nothing."""
+    assert pending_integration_keys(["1.1", "1.2"], 0) == frozenset({"1.1", "1.2"})
+    assert pending_integration_keys(["1.1", "1.2"], 99) == frozenset({"1.1", "1.2"})
+    assert pending_integration_keys([], 5) == frozenset()
+
+
+# -------------------------------------------------------- settle_after_lane
+
+
+@pytest.mark.parametrize("state", ["built", "deferred"])
+def test_settle_marks_a_retired_unit_integrated(state):
+    workers = {"1.1": _rec("1.1", seq=1, state=state), "1.2": _rec("1.2", seq=2, state=state)}
+    out = settle_after_lane(workers, ["1.2"], 1)
+    assert out["1.1"].state == "integrated"
+    assert out["1.1"] == replace(workers["1.1"], state="integrated")
+    # still queued: untouched
+    assert out["1.2"] is workers["1.2"]
+
+
+def test_settle_needs_the_cursor_to_have_reached_the_seq():
+    """A built unit popped off the queue but past the cursor is not retired."""
+    workers = {"1.1": _rec("1.1", seq=3, state="built")}
+    assert settle_after_lane(workers, [], 2)["1.1"].state == "built"
+    assert settle_after_lane(workers, [], 3)["1.1"].state == "integrated"
+
+
+def test_settle_leaves_a_seqless_record_alone():
+    workers = {"1.1": _rec("1.1", seq=None, state="built")}
+    assert settle_after_lane(workers, [], 99)["1.1"].state == "built"
+
+
+@pytest.mark.parametrize("state", ["running", "paused", "dead", "stopped", "integrated"])
+def test_settle_touches_only_built_or_deferred(state):
+    workers = {"1.1": _rec("1.1", seq=1, state=state)}
+    out = settle_after_lane(workers, [], 5)
+    assert out["1.1"] is workers["1.1"]
+
+
+def test_settle_does_not_mutate_its_input():
+    workers = {"1.1": _rec("1.1", seq=1, state="built")}
+    settle_after_lane(workers, [], 1)
+    assert workers["1.1"].state == "built"
+
+
+# ------------------------------------------- worker_state_from_observation
+
+
+@pytest.mark.parametrize(
+    ("liveness", "outcome_phase", "paused", "expected"),
+    [
+        pytest.param("alive", None, False, "running", id="alive"),
+        pytest.param("unknown", None, False, "running", id="unknown-liveness"),
+        pytest.param("alive", "built", False, "running", id="alive-with-outcome"),
+        pytest.param("dead", "built", False, "built", id="dead-built"),
+        pytest.param("dead", "deferred", False, "deferred", id="dead-deferred"),
+        pytest.param("dead", "built", True, "built", id="dead-built-wins-over-pause"),
+        pytest.param("dead", None, True, "paused", id="dead-paused-no-phase"),
+        pytest.param("dead", "escalated", True, "paused", id="dead-paused-escalated"),
+        pytest.param("dead", None, False, "dead", id="dead-no-outcome"),
+        pytest.param("dead", "escalated", False, "dead", id="dead-unadoptable-phase"),
+        pytest.param("dead", "done", False, "dead", id="dead-done-phase"),
+    ],
+)
+def test_worker_state_from_observation(liveness, outcome_phase, paused, expected):
+    state = worker_state_from_observation(
+        outcome_phase=outcome_phase, paused=paused, liveness=liveness
+    )
+    assert state == expected
+
+
+# ---------------------------------------------------------------- WorkerRecord
+
+
+def test_worker_record_round_trips():
+    rec = WorkerRecord(
+        story_key="1.2",
+        run_id="20261204-000000-beef",
+        slot=2,
+        pid=4242,
+        dispatch_seq=7,
+        dispatch_base="deadbeef",
+        state="built",
+        detail="why",
+    )
+    d = rec.to_dict()
+    assert "story_key" not in d
+    assert WorkerRecord.from_dict("1.2", d) == rec
+
+
+@pytest.mark.parametrize("state", sorted(WORKER_STATES))
+def test_every_known_state_round_trips(state):
+    rec = _rec("1.1", state=state)
+    assert WorkerRecord.from_dict("1.1", rec.to_dict()).state == state
+
+
+@pytest.mark.parametrize("raw", ["zombie", "", None, 3, "RUNNING"])
+def test_an_unknown_state_reads_as_dead(raw):
+    d = _rec("1.1").to_dict()
+    d["state"] = raw
+    assert WorkerRecord.from_dict("1.1", d).state == "dead"
+    del d["state"]
+    assert WorkerRecord.from_dict("1.1", d).state == "dead"
+
+
+@pytest.mark.parametrize("raw", [True, False, "3", 3.0, None])
+def test_a_malformed_seq_reads_as_none(raw):
+    d = _rec("1.1").to_dict()
+    d["dispatch_seq"] = raw
+    assert WorkerRecord.from_dict("1.1", d).dispatch_seq is None
+
+
+@pytest.mark.parametrize("raw", [True, "2", 2.0, None])
+def test_malformed_slot_and_pid_read_as_zero(raw):
+    d = _rec("1.1").to_dict()
+    d["slot"] = raw
+    d["pid"] = raw
+    back = WorkerRecord.from_dict("1.1", d)
+    assert (back.slot, back.pid) == (0, 0)
+
+
+def test_a_sparse_dict_reads_back_with_defaults():
+    back = WorkerRecord.from_dict("1.1", {})
+    assert back == WorkerRecord(
+        story_key="1.1",
+        run_id="",
+        slot=0,
+        pid=0,
+        dispatch_seq=None,
+        dispatch_base="",
+        state="dead",
+        detail="",
+    )
+
+
+# ----------------------------------------------------------------- Drain
+
+
+@pytest.mark.parametrize(
+    ("current", "incoming", "expected"),
+    [
+        pytest.param(None, Drain("stop", ""), Drain("stop", ""), id="none-takes-incoming"),
+        pytest.param(
+            Drain("stop", ""), Drain("pause", "A"), Drain("pause", "A"), id="pause-beats-stop"
+        ),
+        pytest.param(
+            Drain("pause", "A"), Drain("stop", ""), Drain("pause", "A"), id="stop-never-downgrades"
+        ),
+        pytest.param(
+            Drain("pause", "A"),
+            Drain("usage-limit", "B"),
+            Drain("pause", "A"),
+            id="tie-keeps-first-pause",
+        ),
+        pytest.param(
+            Drain("usage-limit", "A"),
+            Drain("usage-limit", "B"),
+            Drain("usage-limit", "A"),
+            id="usage-limit-latch",
+        ),
+        pytest.param(
+            Drain("stop", ""), Drain("stop", "other"), Drain("stop", ""), id="stop-tie-keeps-first"
+        ),
+        pytest.param(
+            Drain("policy-drift", "", pause_reason="drift"),
+            Drain("pause", "A"),
+            Drain("policy-drift", "", pause_reason="drift"),
+            id="drift-tie-keeps-first",
+        ),
+        pytest.param(
+            Drain("stop", ""),
+            Drain("policy-drift", "", pause_reason="drift"),
+            Drain("policy-drift", "", pause_reason="drift"),
+            id="drift-beats-stop",
+        ),
+    ],
+)
+def test_merge_drain_priority_and_tie_keeps_first(current, incoming, expected):
+    assert merge_drain(current, incoming) == expected
+
+
+def test_drain_round_trips_and_unknown_reason_reads_pause():
+    drain = Drain(
+        "usage-limit",
+        "1.2",
+        stage="dev",
+        pause_reason="why",
+        reset_at="2026-12-04T10:00:00Z",
+        limit_class="weekly",
+    )
+    assert Drain.from_dict(drain.to_dict()) == drain
+    assert DRAIN_REASONS == {"pause", "usage-limit", "stop", "policy-drift"}
+    assert Drain.from_dict({"reason": "bogus"}).reason == "pause"
+    assert Drain.from_dict({}) == Drain("pause", "")
+
+
+def _w(key: str, seq: int, state, detail: str = "") -> WorkerRecord:
+    return WorkerRecord(key, f"2026010{seq}-000000-aaaa", seq, 0, seq, "base", state, detail)
+
+
+def test_drain_pause_names_every_blocking_worker_and_its_remedy():
+    # inserted out of dispatch order: the reason must still follow dispatch_seq
+    workers = {
+        "C": _w("C", 3, "dead"),
+        "B": _w("B", 2, "built"),
+        "A": _w("A", 1, "paused", "escalated: x"),
+    }
+    a_run, c_run = workers["A"].run_id, workers["C"].run_id
+    reason, stage, key = drain_pause(Drain("pause", "A"), workers, parent_run_id="P")
+    assert stage == model.PAUSE_WORKER_DRAIN == "worker-drain"
+    assert key == "A"
+    assert "escalated: x" in reason
+    assert f"bmad-loop resolve {a_run}" in reason
+    assert f"{c_run} for C died" in reason
+    assert "bmad-loop resume P re-dispatches it" in reason
+    assert "built and waiting behind them: B" in reason
+    assert reason.index(a_run) < reason.index(c_run)
+    assert reason.endswith("bmad-loop resume P")
+    assert not reason.startswith(USAGE_LIMIT_REASON_PREFIX)
+
+
+def test_drain_pause_usage_limit_reason_starts_with_the_prefix():
+    workers = {"A": _w("A", 1, "paused", "usage limit hit")}
+    reason, stage, key = drain_pause(Drain("usage-limit", "A"), workers, parent_run_id="P")
+    assert reason.startswith(USAGE_LIMIT_REASON_PREFIX)
+    assert (stage, key) == (model.PAUSE_WORKER_DRAIN, "A")
+
+
+def test_drain_pause_reraises_a_lane_pause_verbatim():
+    workers = {"B": _w("B", 1, "dead")}
+    drain = Drain("pause", "A", stage="escalation", pause_reason="boom")
+    assert drain_pause(drain, workers, parent_run_id="P") == ("boom", "escalation", "A")
+
+
+def test_drain_pause_policy_drift_leads_with_its_cause():
+    drain = Drain("policy-drift", "", pause_reason="policy changed")
+    reason, stage, key = drain_pause(drain, {}, parent_run_id="P")
+    assert reason.startswith("policy changed; ")
+    assert "restore them, then bmad-loop resume P" in reason
+    assert (stage, key) == (model.PAUSE_WORKER_DRAIN, "")
+
+
+# ------------------------------------------------ leftover parallel state
+
+
+def _persisted(**states: str) -> dict[str, dict]:
+    return {k: _rec(k, seq=i + 1, state=st).to_dict() for i, (k, st) in enumerate(states.items())}
+
+
+@pytest.mark.parametrize(
+    ("workers", "queue", "units"),
+    [
+        # never dispatched a worker: a sequential run's own queue is not parallel state
+        ({}, [], []),
+        ({}, ["1.1"], []),
+        # every worker landed, the lane empty: nothing left to coordinate
+        (_persisted(**{"1.1": "integrated", "1.2": "integrated"}), [], []),
+        # queued units first (dispatch order), then other unsettled records by key
+        (_persisted(**{"1.1": "running", "1.2": "built"}), ["1.1", "1.2"], ["1.1", "1.2"]),
+        (
+            _persisted(**{"1.3": "paused", "1.1": "integrated", "1.2": "built"}),
+            ["1.2"],
+            ["1.2", "1.3"],
+        ),
+        (_persisted(**{"1.2": "stopped", "1.1": "dead"}), [], ["1.1", "1.2"]),
+        # a queued key with every record integrated still needs the lane
+        (_persisted(**{"1.1": "integrated"}), ["1.1"], ["1.1"]),
+    ],
+)
+def test_unsettled_parallel_units(workers, queue, units):
+    assert unsettled_parallel_units(workers, queue) == units
+    assert unsettled_parallel_state(workers, queue) is bool(units)
+
+
+@pytest.mark.parametrize(
+    ("isolation", "branch_per", "merge_strategy", "ok"),
+    [
+        ("worktree", "story", "merge", True),
+        ("worktree", "story", "squash", True),
+        ("worktree", "story", "ff", False),
+        ("worktree", "run", "merge", False),
+        ("none", "story", "merge", False),
+    ],
+)
+def test_coordination_config_ok(isolation, branch_per, merge_strategy, ok):
+    assert (
+        coordination_config_ok(
+            isolation=isolation, branch_per=branch_per, merge_strategy=merge_strategy
+        )
+        is ok
+    )
+
+
+def test_stranded_parallel_reason_names_the_units_and_the_settings_to_restore():
+    reason = stranded_parallel_reason("r1", ["1.2", "1.3"])
+    assert reason.startswith("run r1: its parallel units 1.2, 1.3 are not landed yet")
+    assert 'isolation = "worktree"' in reason and 'branch_per = "story"' in reason

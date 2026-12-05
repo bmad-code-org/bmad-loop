@@ -1365,6 +1365,27 @@ class Engine:
         ``escalation.unresolved_escalation_keys``, which resolve's admission shares."""
         return next(iter(unresolved_escalation_keys(self.state)), None)
 
+    def _fan_out_hard_stop(self) -> None:
+        """Stop the worker runs this run coordinates, ahead of its own session
+        teardown on a hard stop. A no-op here; a parallel coordinator
+        (`TicketsEngine`) stops each running worker run."""
+
+    def _fan_out_hard_stop_guarded(self) -> None:
+        """:meth:`_fan_out_hard_stop`, its failure journaled (`worker-stop-error`)
+        so it never masks the stop it runs inside."""
+        try:
+            self._fan_out_hard_stop()
+        except Exception as exc:  # noqa: BLE001 — the stop must still record
+            self.journal.append("worker-stop-error", error=str(exc))
+
+    def _replay_defers_to_lane(self, task: StoryTask) -> bool:
+        """Whether the resume's replay pass leaves BUILT ``task`` to the
+        integration lane. False here; a parallel coordinator (`TicketsEngine`)
+        answers True for a queued unit, so it never lands ahead of an unfinished
+        unit dispatched before it."""
+        del task
+        return False
+
     def _kill_run_session(self) -> None:
         """Tear down this run's agent session, journaling a kill the
         ownership gate refused (`runs.foreign_session_refusal`).
@@ -1526,7 +1547,9 @@ class Engine:
                     # Hard stop: the loop was interrupted inside adapter.run() (a
                     # signal), or unwound on either side of it because a hard stop
                     # request was honored — so the agent window may still be live.
-                    # Tear the whole run session down.
+                    # Stop a coordinator's worker runs first, then tear the whole
+                    # run session down.
+                    self._fan_out_hard_stop_guarded()
                     self._kill_run_session()
                     if self._is_nested:
                         raise  # nested auto-sweep: let the owner record the stop
@@ -1553,6 +1576,7 @@ class Engine:
                 # handler. Persist a controlled stop rather than letting the
                 # engine disappear with stale state.
                 self._stopping = True  # swallow stop signals landing mid-teardown
+                self._fan_out_hard_stop_guarded()
                 try:
                     self._kill_run_session()
                 except (
@@ -2018,6 +2042,14 @@ class Engine:
         if self.state.worker_of:
             self._worker_loop()
             return
+        self._pick_loop()
+
+    def _pick_loop(self) -> None:
+        """The sequential pick loop: pick a story, drive it, repeat until the
+        picker runs dry or ``max_stories`` is reached. `_loop` enters it after
+        `_finish_inflight`; a tickets coordinator that resumed with leftover
+        parallel work under ``max_parallel = 1`` enters it once that work has
+        landed (`TicketsEngine._loop`)."""
         while True:
             # First statement of the loop body: one site covers every story
             # boundary this base loop reaches — between stories, right after
@@ -2587,6 +2619,8 @@ class Engine:
             if self.state.worker_of and task.phase is Phase.BUILT:
                 # A worker never integrates: its BUILT unit is the coordinator's.
                 continue
+            if task.phase is Phase.BUILT and self._replay_defers_to_lane(task):
+                continue
             publication_pending = (
                 bool(task.dw_ids)
                 and not task.artifact_publication_complete
@@ -2967,12 +3001,22 @@ class Engine:
             self.state.accept_baseline = False
             self._save()
 
+    def _inflight_owned_elsewhere(self, task: StoryTask) -> bool:
+        """Whether another run owns driving ``task`` to completion, so
+        `_finish_inflight` must leave it alone. Always False here; a parallel
+        coordinator (`TicketsEngine`) answers True for a unit a live or stopped
+        worker run still holds, whose task here is only a placeholder."""
+        del task
+        return False
+
     def _finish_inflight(self) -> None:
         """Complete or roll back tasks interrupted by a pause or crash."""
         for task in list(self.state.tasks.values()):
             # A BUILT unit runs no session again: it belongs to the resume replay
             # pass (`_replay_unlatched_ledger_carries`) and the integration lane.
             if task.settled:
+                continue
+            if self._inflight_owned_elsewhere(task):
                 continue
             # The engine drives this task again. Carry-on arms keep counting the
             # same attempt; the restart arm below zeroes `restart_worked_s` once

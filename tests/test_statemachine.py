@@ -3,6 +3,7 @@ import pytest
 from bmad_loop.model import TERMINAL_PHASES, Phase, StoryTask
 from bmad_loop.sprintstatus import STATUS_ORDER
 from bmad_loop.statemachine import (
+    ADOPTABLE_WORKER_PHASES,
     BOARD_REGRESSIONS,
     PLAN_AWAITING_OPERATOR,
     PLAN_STATUS_ORDER,
@@ -16,6 +17,7 @@ from bmad_loop.statemachine import (
     check_board_regression,
     check_initiative_close,
     check_plan_transition,
+    check_worker_adoption,
 )
 from bmad_loop.ticketmodel import PLAN_STATUSES
 
@@ -512,3 +514,21 @@ def test_initiative_close_refused_is_an_illegal_transition():
         "billing: initiative in-progress -> done is not a legal close: "
         "not drained: 2 of 3 tickets done or dropped"
     )
+
+
+def test_adoptable_worker_phases_are_exactly_built_and_deferred():
+    assert ADOPTABLE_WORKER_PHASES == {Phase.BUILT, Phase.DEFERRED}
+
+
+@pytest.mark.parametrize("phase", [Phase.BUILT, Phase.DEFERRED])
+def test_worker_adoption_accepts_a_built_or_deferred_unit(phase):
+    check_worker_adoption("1.1", phase)
+
+
+@pytest.mark.parametrize("phase", sorted(set(Phase) - {Phase.BUILT, Phase.DEFERRED}, key=str))
+def test_worker_adoption_refuses_every_other_phase(phase):
+    """An escalated or paused worker unit stays owned by its own run; a PENDING
+    or DONE one is not a unit the lane can land. Ablation (performed): make
+    `check_worker_adoption` a no-op and this FAILS."""
+    with pytest.raises(IllegalTransition, match="1.1"):
+        check_worker_adoption("1.1", phase)

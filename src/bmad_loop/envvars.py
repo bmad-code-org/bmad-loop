@@ -157,3 +157,9 @@ def slot_env(slot: int, slots: int) -> dict[str, str]:
     """The producer side of :func:`worker_slot_env`: the env entries that carry
     a worker's slot pair to a child process or session."""
     return {SLOT: str(slot), SLOTS: str(slots)}
+
+
+def child_env_with_slot(slot: int, slots: int) -> dict[str, str]:
+    """A child process's whole environment: this process's, with the worker
+    slot pair (:func:`slot_env`) set — what a coordinator hands a worker run."""
+    return {**os.environ, **slot_env(slot, slots)}
