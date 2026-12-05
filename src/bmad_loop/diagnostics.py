@@ -298,6 +298,10 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
     "resume-unit-merge": {"target": "branch", "operation_id": "operation", "source": "commit"},
     # A BUILT unit's resumed integration (`_replay_unlatched_ledger_carries`).
     "resume-integrate": {"target": "branch", "source": "commit"},
+    # The integration-lane head built units wait behind (`_journal_lane_hold`): a
+    # story key, in the `story` namespace its `waiting` list uses. Named `head_key`
+    # because the by-name `head` route is the `commit` namespace.
+    "integration-held": {"head_key": "story"},
     # Candidate integration (`WorktreeFlow._prepare_candidate` / `merge_local`): the
     # target branch, the head the candidate was composed on, the candidate commit,
     # the unit's dispatch base, and a moved target's expected head (`head` is

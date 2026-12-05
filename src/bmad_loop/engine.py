@@ -1798,7 +1798,7 @@ class Engine:
         if not waiting or (head, waiting) == self._lane_held_last:
             return
         self.journal.append(
-            "integration-held", head=head, head_phase=str(task.phase), waiting=list(waiting)
+            "integration-held", head_key=head, head_phase=str(task.phase), waiting=list(waiting)
         )
         self._lane_held_last = (head, waiting)
 

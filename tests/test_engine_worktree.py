@@ -10727,11 +10727,13 @@ def test_built_unit_without_ledger_writes_integrates_once_on_resume(project):
     whatever its carry payload: the payload gate used to `continue` on an empty
     one, and the resumed run's GC then discarded the branch with the work on it.
     A tracked board rides the unit commit, and the crashed state is stripped of
-    every payload field, so nothing but the BUILT bypass admits the unit.
+    every payload field.
 
-    Ablation: drop the `task.phase is not Phase.BUILT and` bypass from the replay
-    pass's payload gate and `resume-integrate` is absent (the run-end drain merges
-    it instead), so this FAILS.
+    Ablation: dropping the `task.phase is not Phase.BUILT and` bypass from the
+    replay pass's payload gate does NOT fail this test — the recorded commit, the
+    absent `unit-merged` row and the still-mounted worktree satisfy the gate's
+    landing-owed clause on their own. The bypass is pinned by
+    `test_built_unit_without_ledger_writes_and_a_removed_worktree_replays_on_resume`.
     """
     commit_sprint(project, {"1-1-a": "ready-for-dev"})
     engine, _ = make_engine(project, [wt_dev_effect(project, "1-1-a", followup_review=False)])
@@ -10758,6 +10760,40 @@ def test_built_unit_without_ledger_writes_integrates_once_on_resume(project):
     assert task.phase == Phase.DONE and task.isolated_ledger_carried
     assert verify.is_ancestor(project.project, crashed.commit_sha, "main")
     assert final.integration_queue == [] and final.integration_cursor == 1
+
+
+def test_built_unit_without_ledger_writes_and_a_removed_worktree_replays_on_resume(project):
+    """A BUILT unit with no carry payload and no mount is still the replay
+    pass's to integrate, so the replay — not the run-end drain — reports the
+    missing source. Its landing-owed clause needs the mount, so only the BUILT
+    bypass admits this unit.
+
+    Ablation: drop the `task.phase is not Phase.BUILT and` bypass from the replay
+    pass's payload gate and `resume-integrate` is absent (the run-end drain's
+    reopen escalates instead), so this FAILS.
+    """
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(project, [wt_dev_effect(project, "1-1-a", followup_review=False)])
+    crash_at_merge_back(engine, after="commit")
+    assert engine.run().crashed
+
+    state = load_state(engine.run_dir)
+    crashed = state.tasks["1-1-a"]
+    assert crashed.phase == Phase.BUILT and crashed.commit_sha
+    _clear_carry_payload(crashed)
+    save_state(engine.run_dir, state)
+    git(project.project, "worktree", "remove", "--force", crashed.worktree_path)
+
+    resumed, _ = resume_engine(project, engine)
+    summary = resumed.run()
+
+    assert summary.paused and summary.escalated == 1 and summary.done == 0
+    assert "gone or unopenable" in summary.paused_reason
+    kinds = journal_kinds(resumed)
+    assert kinds.index("resume-integrate") < kinds.index("story-escalated")
+    assert "unit-merge-started" not in kinds
+    assert not verify.is_ancestor(project.project, crashed.commit_sha, "main")
+    assert git(project.project, "rev-parse", crashed.branch).strip() == crashed.commit_sha
 
 
 def test_built_unit_merged_before_host_loss_is_not_merged_again(project):
@@ -10898,7 +10934,7 @@ def test_lane_holds_a_built_unit_behind_an_unfinished_head(project):
     assert engine.state.integration_queue == ["a", "b"]
     held = _held_rows(engine)
     assert len(held) == 1
-    assert held[0]["head"] == "a" and held[0]["head_phase"] == str(Phase.DEV_VERIFY)
+    assert held[0]["head_key"] == "a" and held[0]["head_phase"] == str(Phase.DEV_VERIFY)
     assert held[0]["waiting"] == ["b"]
 
     a.phase = Phase.ESCALATED

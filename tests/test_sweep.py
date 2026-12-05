@@ -3746,6 +3746,49 @@ def test_isolated_bundle_saved_built_before_merge_integrates_once_on_resume(proj
     assert task.phase == Phase.DONE and task.isolated_ledger_carried
 
 
+def test_isolated_bundle_lost_before_landing_keeps_its_dispatch_order_on_resume(project):
+    """A sweep bundle is stamped with its dispatch order, and queued for
+    integration, before its session runs — as the base engine stamps a story.
+    A host lost after the BUILT save but before `_land_driven_unit` then leaves
+    the order on disk: the resume's replay integrates the bundle with no session,
+    and the run-end drain retires its queue entry, so `dispatch_seq` and
+    `integration_cursor` both read 1, as on an uninterrupted run.
+
+    Ablation: drop the `_record_dispatch` call before `_run_story` in
+    `SweepEngine` and the crashed state has no `dispatch_seq` and no queue entry,
+    so the resumed run ends with `dispatch_seq` None and the cursor at 0: FAILS."""
+    ignored_ledger(project, {"DW-1": "open"})
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan(["DW-1"])), wt_bundle_dev(project)],
+        policy=isolated_seeded_policy(project),
+    )
+
+    def host_lost(*_args, **_kwargs) -> None:
+        raise RuntimeError("host died after the BUILT save, before landing")
+
+    engine._land_driven_unit = host_lost
+
+    assert engine.run().crashed
+
+    crashed_state = load_state(engine.run_dir)
+    crashed = crashed_state.tasks["dw-fix"]
+    assert crashed.phase == Phase.BUILT and crashed.dispatch_seq == 1
+    assert crashed_state.integration_queue == ["dw-fix"]
+
+    resumed, adapter = resume_sweep(project, engine, [])
+    summary = resumed.run()
+
+    assert not summary.crashed and not summary.paused
+    assert adapter.sessions == []
+    assert journal_kinds(resumed).count("unit-merged") == 1
+    assert ledger_entries(project)["DW-1"].status.startswith("done")
+    final = load_state(resumed.run_dir)
+    task = final.tasks["dw-fix"]
+    assert task.phase == Phase.DONE and task.dispatch_seq == 1
+    assert final.integration_queue == [] and final.integration_cursor == 1
+
+
 def test_replayed_bundle_close_leaves_the_open_set_before_the_sweep_loop_reads_it(project):
     """The replay pre-pass sits in `run()`, above `_loop`, and must stay there.
 

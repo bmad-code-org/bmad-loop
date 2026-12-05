@@ -1739,8 +1739,8 @@ JOURNAL_KINDS = frozenset(
         "integration-lock-interrupted",
         "integration-lock-holder-unwritten",
         # engine.py `_journal_lane_hold`: built units wait behind an unfinished
-        # integration-lane head. `waiting` aliases as story keys (kind-scoped);
-        # `head`, a story key, rides the by-name `head` alias (commit namespace).
+        # integration-lane head. `waiting` and `head_key` alias as story keys
+        # (kind-scoped).
         "integration-held",
         # DW-523. A dispatch-site `environment` pause whose resume re-probe passed
         # (`env-fault-cleared`, from `Engine._take_env_dispatch_pause`), and the
