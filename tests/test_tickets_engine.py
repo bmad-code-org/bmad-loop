@@ -4268,11 +4268,11 @@ def test_shared_store_record_moves_with_a_renamed_project(project_v7_store_repo,
 
 def test_crash_before_merge_back_replays_merge_then_marks(project_v7_store_repo, monkeypatch):
     """Under worktree isolation a host lost after the unit committed in its mount
-    but before the merge-back leaves a DONE unit whose code is NOT on the target:
+    but before the merge-back leaves a BUILT unit whose code is NOT on the target:
     no mark may run until it is. The resume replays the merge-back first (the
     latch is a write owed after landing, like a ledger carry), then marks.
-    Ablation (performed): drop the latch from `_replay_unlatched_ledger_carries`'
-    payload test and the unit is never merged or marked — this FAILS."""
+    Ablation (performed): drop BUILT from `_replay_unlatched_ledger_carries`'
+    phase gate and the unit is never merged or marked — this FAILS."""
     layout = project_v7_store_repo
     main = layout.project
     tree = _tree(layout, ready_to_start=(ticket_row("1.1"),))
@@ -4296,18 +4296,65 @@ def test_crash_before_merge_back_replays_merge_then_marks(project_v7_store_repo,
         engine.run()
 
     task = load_state(engine.run_dir).tasks["1.1"]
-    assert task.phase == Phase.DONE and task.ticket_done_pending is True
+    assert task.phase == Phase.BUILT and task.ticket_done_pending is True
     assert not _has_unit_code(main) and tree.marks == []
 
     monkeypatch.undo()
     _marking_tree(tree, plan, monkeypatch)
     at_mark = _landed_marks(tree, main, monkeypatch)
-    _resume(engine, tree).run()
+    resumed = _resume(engine, tree)
+    resumed.run()
 
     task = load_state(engine.run_dir).tasks["1.1"]
     assert [(m.target, m.outcome) for m in tree.marks] == [("done", "written")]
     assert at_mark == [(verify.rev_parse_head(main), True)]
     assert task.ticket_done_pending is False and _plan_status(plan) == "done"
+    # the replay pass integrated it, exactly once
+    assert len(_kinds(resumed, "resume-integrate")) == 1
+    assert len(_kinds(resumed, "unit-merged")) == 1
+
+
+def test_isolated_ticket_journal_order_is_unchanged(project_v7_store_repo, monkeypatch):
+    """The max_parallel=1 regression-equivalence proof for the build/integrate
+    split in tickets mode: an isolated ticket over a shared store journals
+    exactly the rows it journalled before the split, in the same order, and
+    still marks `done` after its merge-back. The literal list was captured on
+    the pre-split engine; the split adds no live-path row."""
+    layout = project_v7_store_repo
+    main = layout.project
+    tree = _tree(layout, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    _marking_tree(tree, plan, monkeypatch)
+    engine, _ = _shared_engine(
+        layout,
+        tree,
+        isolation="worktree",
+        script=[_builds_shared(layout, tree, plan)],
+        max_stories=1,
+    )
+    engine.run()
+
+    assert [e["kind"] for e in engine.journal.entries()] == [
+        "target-branch",
+        "story-start",
+        "worktree-opened",
+        "session-start",
+        "session-end",
+        "dev-decision",
+        "review-skipped",
+        "ticket-mark-latched",
+        "story-done",
+        "candidate-composed",
+        "candidate-verify",
+        "unit-merge-started",
+        "candidate-advanced",
+        "unit-merged",
+        "ticket-mark",
+        "store-committed",
+        "run-complete",
+    ]
+    assert [(m.target, m.outcome) for m in tree.marks] == [("done", "written")]
+    assert _plan_status(plan) == "done" and _has_unit_code(main)
 
 
 def test_shared_store_adoption_latches_instead_of_marking(project_v7_store_repo, monkeypatch):

@@ -296,6 +296,12 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
         "source": "commit",
     },
     "resume-unit-merge": {"target": "branch", "operation_id": "operation", "source": "commit"},
+    # A BUILT unit's resumed integration (`_replay_unlatched_ledger_carries`).
+    "resume-integrate": {"target": "branch", "source": "commit"},
+    # The integration-lane head built units wait behind (`_journal_lane_hold`): a
+    # story key, in the `story` namespace its `waiting` list uses. Named `head_key`
+    # because the by-name `head` route is the `commit` namespace.
+    "integration-held": {"head_key": "story"},
     # Candidate integration (`WorktreeFlow._prepare_candidate` / `merge_local`): the
     # target branch, the head the candidate was composed on, the candidate commit,
     # the unit's dispatch base, and a moved target's expected head (`head` is
@@ -547,6 +553,8 @@ _JOURNAL_KIND_KEYLIST_FIELDS: dict[str, dict[str, str]] = {
     # waiting on a prerequisite (`waiting`, and per prerequisite `waiting_child`),
     # or waited on (`waiting_on`), aliased in the `initiative` namespace the
     # kind-scoped `parent`/`*_child` rows use.
+    # `integration-held`: the built story keys waiting behind the lane head.
+    "integration-held": {"waiting": "story"},
     "initiative-chain-next": {"passed_over": "initiative"},
     "initiative-chain-end": {
         "passed_over": "initiative",
@@ -1274,7 +1282,10 @@ def _scrub_entry(
         elif k in kind_keylists:
             if isinstance(v, list):
                 ns = kind_keylists[k]
-                out[k] = [pseudo.alias(x, ns=ns) for x in v]
+                out[k] = [
+                    pseudo.alias(x, ns=ns, epic=epic_by_key.get(str(x)) if ns == "story" else None)
+                    for x in v
+                ]
             else:
                 out[f"{k}_present"] = v is not None and v != ""
         elif k in kind_countlists:

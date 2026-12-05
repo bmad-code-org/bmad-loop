@@ -65,6 +65,48 @@ def test_run_state_sweep_options_version_round_trips_and_defaults_legacy():
     assert RunState.from_dict(legacy).sweep_options_digest == ""
 
 
+def test_dispatch_seq_round_trips_and_is_omitted_when_unset():
+    """`dispatch_seq` is present-only, so legacy-shaped state round-trips
+    byte-stable, and only a positive non-bool int reads back as a sequence."""
+    task = StoryTask(story_key="1-1-a", epic=1)
+    assert "dispatch_seq" not in task.to_dict()
+    assert StoryTask.from_dict(task.to_dict()).dispatch_seq is None
+    task.dispatch_seq = 3
+    assert task.to_dict()["dispatch_seq"] == 3
+    assert StoryTask.from_dict(task.to_dict()).dispatch_seq == 3
+    for bad in (True, -1, 0, "3", 2.0):
+        d = task.to_dict()
+        d["dispatch_seq"] = bad
+        assert StoryTask.from_dict(d).dispatch_seq is None, bad
+
+
+def test_integration_queue_and_cursor_round_trip_and_default_for_legacy():
+    state = _state()
+    state.integration_queue = ["1-1-a", "1-2-b"]
+    state.integration_cursor = 4
+    round_tripped = RunState.from_dict(state.to_dict())
+    assert round_tripped.integration_queue == ["1-1-a", "1-2-b"]
+    assert round_tripped.integration_cursor == 4
+    legacy = state.to_dict()
+    del legacy["integration_queue"]
+    del legacy["integration_cursor"]
+    assert RunState.from_dict(legacy).integration_queue == []
+    assert RunState.from_dict(legacy).integration_cursor == 0
+    for bad in (True, -2, "4"):
+        d = state.to_dict()
+        d["integration_cursor"] = bad
+        assert RunState.from_dict(d).integration_cursor == 0, bad
+
+
+def test_landing_phase_follows_operator_actions():
+    task = StoryTask(story_key="1-1-a", epic=1)
+    assert task.landing_phase is Phase.DONE
+    task.operator_actions = ["publish the DNS record"]
+    assert task.landing_phase is Phase.AWAITING_OPERATOR
+    # read off persisted state, so a resumed task reaches the same verdict
+    assert StoryTask.from_dict(task.to_dict()).landing_phase is Phase.AWAITING_OPERATOR
+
+
 def test_run_state_code_root_restamp_pending_round_trips_and_defaults_false():
     """The intent marker `runs.restamp_code_root` sets between the moved root and its
     journal record survives the state round trip, and a state.json from before the

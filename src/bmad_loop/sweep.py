@@ -2806,7 +2806,7 @@ class SweepEngine(Engine):
         return from `_ensure_bundle_intent` is the only way out."""
         recovered = 0
         for task in list(self.state.tasks.values()):
-            if task.terminal or not BUNDLE_KEY_RE.match(task.story_key):
+            if task.settled or not BUNDLE_KEY_RE.match(task.story_key):
                 continue
             recovered += 1
             self.journal.append(
@@ -2825,6 +2825,7 @@ class SweepEngine(Engine):
             if self._recover_inflight_bundle(task):
                 continue
             self._ensure_bundle_intent(task)  # every refusal raises RunPaused
+            self._record_dispatch(task)  # idempotent: a stamped bundle keeps its order
             self._save()
             self._emit("pre_bundle", task)
             self._run_story(task)
@@ -3267,7 +3268,7 @@ class SweepEngine(Engine):
         for attempt in range(1, 10):
             name = bundle.name if attempt == 1 else f"{bundle.name}-{attempt}"
             task = self.state.tasks.get(self._bundle_key(name, cycle))
-            if task is not None and task.terminal and task.dw_ids and set(task.dw_ids) != wanted:
+            if task is not None and task.settled and task.dw_ids and set(task.dw_ids) != wanted:
                 continue
             return name, attempt
         # Bounded, so the search is provably finite — and loud on both surfaces,
@@ -3410,7 +3411,7 @@ class SweepEngine(Engine):
         name, attempt = resolved
         key = self._bundle_key(name, cycle)
         task = self.state.tasks.get(key)
-        if task is not None and task.terminal:
+        if task is not None and task.settled:
             return key  # finished (or adjudicated) in a previous resume cycle
         if attempt > 1:
             # Below the skip deliberately: the ordinary second-resume shape has
@@ -3470,6 +3471,10 @@ class SweepEngine(Engine):
         # name `_ensure_bundle_intent` recovers back out of the story key.
         written = bundle if name == bundle.name else replace(bundle, name=name)
         task.bundle_file = str(self._write_intent(written, dirname))
+        # Stamped before the drive, as `Engine._loop` stamps a story, so a host
+        # lost between the BUILT save and `_land_driven_unit` leaves the order
+        # (and the queue entry the run-end drain retires) on disk.
+        self._record_dispatch(task)
         self._save()
         self._emit("pre_bundle", task)
         self._run_story(task)
@@ -3574,7 +3579,7 @@ class SweepEngine(Engine):
                         self._review_and_commit(task, resume_result=resumable[1])
                     finally:
                         self.workspace = prev
-                    self._integrate_unit(task, unit)
+                    self._land_driven_unit(task, unit)
                 else:
                     self._review_and_commit(task, resume_result=resumable[1])
                 return True
@@ -3602,7 +3607,7 @@ class SweepEngine(Engine):
                     self._finalize_commit_phase(task)
                 finally:
                     self.workspace = prev
-                self._integrate_unit(task, unit)
+                self._land_driven_unit(task, unit)
             else:
                 self._finalize_commit_phase(task)
             return True
@@ -3621,7 +3626,7 @@ class SweepEngine(Engine):
                     self._resume_after_dev_verify(task)
                 finally:
                     self.workspace = prev
-                self._integrate_unit(task, unit)
+                self._land_driven_unit(task, unit)
             else:
                 self._resume_after_dev_verify(task)
             return True
