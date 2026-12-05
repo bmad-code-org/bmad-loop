@@ -1235,9 +1235,17 @@ def test_integration_held_aliases_its_head_as_a_story_key():
     and a task row's `story_key` use, so a dump can match the blocked head to its
     task events.
 
+    The hold row is scrubbed first, so it mints the aliases the task rows then
+    reuse from the cache: the epic prefixes are asserted on the hold row itself,
+    with a distinct epic per key, or a route that dropped `epic` would cache an
+    unprefixed alias and the equality checks would still pass.
+
     Ablation: drop the kind's `head_key` alias row and `head_key`, an
-    identifier-shaped string, falls to `scrub_json` and ships verbatim: FAILS."""
+    identifier-shaped string, falls to `scrub_json` and ships verbatim: FAILS.
+    Ablation: pass `epic=None` on the kind-keylist route and `waiting` loses its
+    `s2-` prefix: FAILS."""
     pseudo = sanitize.Pseudonymizer(salt=b"fixed")
+    epics = {"1-1-acme-auth": 1, "1-2-acme-billing": 2}
     held = {
         "kind": "integration-held",
         "head_key": "1-1-acme-auth",
@@ -1248,10 +1256,12 @@ def test_integration_held_aliases_its_head_as_a_story_key():
     waiter = {"kind": "story-start", "story_key": "1-2-acme-billing"}
 
     row, head_task, waiting_task = (
-        diagnostics._scrub_entry(r, pseudo, {}, None) for r in (held, start, waiter)
+        diagnostics._scrub_entry(r, pseudo, epics, None) for r in (held, start, waiter)
     )
 
     assert "acme" not in json.dumps(row)
+    assert row["head_key"].startswith("s1-")
+    assert [w[:3] for w in row["waiting"]] == ["s2-"]
     assert row["head_key"] == head_task["story_key"]
     assert row["waiting"] == [waiting_task["story_key"]]
     assert row["head_phase"] == "dev_verify"
