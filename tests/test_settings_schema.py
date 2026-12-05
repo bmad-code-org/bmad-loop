@@ -113,7 +113,6 @@ HIDDEN = {
     ("gates", "on_escalation"),  # CRITICAL escalations always pause; field reserved
     ("review", "on_status_contradiction"),  # a revoked sign-off always escalates; one value
     ("sweep", "max_migration_attempts"),  # rare legacy-ledger path; no UI knob
-    ("scm", "max_parallel"),  # inert until the parallel scheduler lands
     ("adapter", "dev"),  # rendered as the adapter.dev section
     ("adapter", "review"),  # rendered as the adapter.review section
     ("adapter", "triage"),  # rendered as the adapter.triage section

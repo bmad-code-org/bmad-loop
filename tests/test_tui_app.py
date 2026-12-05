@@ -7725,6 +7725,74 @@ async def test_tui_rearm_refuses_a_sweep_run_whose_ledger_does_not_decode(
         assert "stays resumable" in toast
 
 
+_PARALLEL_TICKETS_POLICY = """\
+[scm]
+isolation = "worktree"
+max_parallel = 2
+
+[stories]
+source = "tickets"
+"""
+
+
+@pytest.mark.parametrize("parallel", [True, False], ids=["parallel", "serial"])
+async def test_tui_rearm_refuses_a_non_tickets_run_under_max_parallel(
+    project_tree, monkeypatch, parallel
+):
+    """The resume's parallel fan-out refusal (`cli._reject_parallel_source`), made
+    HERE before any write: a sprint run re-armed under a policy asking for
+    parallel tickets is refused on screen with the CLI's text, the escalation not
+    spent, no detached resume and the run dir byte-identical. The serial row
+    re-arms and resumes as before, so the refusal is not a blanket one.
+
+    Ablation (performed): delete the `runsetup.parallel_source_conflict` block
+    from `_do_rearm` — the parallel row re-arms and resumes and FAILS."""
+    from bmad_loop import runs
+    from bmad_loop.model import PAUSE_ESCALATION
+
+    install_bmad_config(project_tree)
+    _write_policy(project_tree.project, _PARALLEL_TICKETS_POLICY if parallel else "")
+    rearms: list = []
+    resumes: list = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: resumes.append(rid))
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    monkeypatch.setattr(
+        runs,
+        "rearm_escalation",
+        lambda rd, sk, **_k: rearms.append(sk) or _rearm_outcome(sk),
+    )
+    run_id = "20260611-100000-aaaa"
+    run_dir = make_run(
+        project_tree.project,
+        run_id,
+        tasks={"1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.ESCALATED)},
+        paused_stage=PAUSE_ESCALATION,
+        paused_reason="CRITICAL escalation",
+        paused_story_key="1-1-a",
+    )
+    assert load_state(run_dir).source == "sprint-status"
+    before = {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()}
+    app = BmadLoopApp(project_tree.project)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        app._do_rearm(run_id, run_dir, "1-1-a")
+        await pilot.pause()
+        if not parallel:
+            await until(pilot, lambda: rearms == ["1-1-a"] and resumes == [run_id])
+            return
+        assert rearms == [] and resumes == []
+        toast, severity = next(
+            (m, s) for m, s in notifications_with_severity(app) if "max_parallel" in m
+        )
+        assert severity == "error"
+        assert toast == (
+            f"run {run_id}: [scm] max_parallel = 2 runs tickets only, and this "
+            "run's work source is 'sprint-status'; set max_parallel = 1 to resume it"
+        )
+        assert {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()} == before
+
+
 async def test_tui_rearm_proceeds_on_a_readable_ledger(project_tree, monkeypatch):
     """The probe's happy path at this call site: a ledger that decodes is not the
     fault it screens for, so the gesture re-arms and resumes exactly as before.

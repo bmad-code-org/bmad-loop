@@ -9,6 +9,16 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
+  isolation: each runs in its own worker run, worktree and agent session, is admitted once
+  its prerequisites have landed, and lands on the target in dispatch order through a
+  composed candidate (`[scm] verify_candidate`). A worker pause, usage limit or graceful stop
+  drains: no new admissions, running tickets finish and land; a resume with `max_parallel`
+  lowered to 1 lands the workers' tickets before building the rest serially. A worker's
+  sessions and `[verify]` commands get `BMAD_LOOP_SLOT` / `BMAD_LOOP_SLOTS`.
+- Show parallel workers: `status --json` `max_parallel`, `in_flight`, `draining`,
+  `worker_of`, `worker_slot` and a per-task `worker`; `list` nests worker runs under their
+  run; `attach --story KEY`; the TUI lists every live agent and follows a worker's log.
 - Add `[scm] verify_candidate` (`if-moved` default): re-run `[verify]` on the candidate a
   unit is composed into when the target moved since the unit was cut.
 - Run enabled bundled plugins' project self-check in `bmad-loop validate`
@@ -173,6 +183,9 @@ breaking changes may land in a minor release.
 
 ### Changed
 
+- Refuse `[scm] max_parallel` above 1 at policy load unless `isolation = "worktree"`,
+  `branch_per = "story"`, `merge_strategy` is `merge` or `squash` and
+  `[stories] source = "tickets"`; it was clamped to 1.
 - Integrate worktree units through a detached candidate composed on the latest target,
   then fast-forward the target; a stale base no longer lands unverified.
 - Leave a bus-owned `BMAD_LOOP_*` declarative-hook variable with no value unset in the
@@ -245,8 +258,16 @@ breaking changes may land in a minor release.
 - Serialize worktree merge-back across concurrent runs on one repository with a lock in
   the git common dir; a run that waits longer than `[scm] integration_lock_timeout_min`
   (default 30) pauses naming the other run.
+- A crash between an isolated unit's commit and its merge-back no longer strands a unit
+  that recorded no ledger write: resume merges it back once.
 - Never abort a merge the run did not start: a main checkout with `MERGE_HEAD` set
   pauses the merge-back (`merge-target-mid-merge`) and is left intact.
+- A deferred unit's harvest carry, and a resume replaying a landed unit's writes, pause
+  when the main checkout is off the target or mid-merge instead of committing there.
+- Resuming a sweep whose bundle defer was interrupted finishes the defer instead of
+  restarting the bundle and dropping its harvested findings.
+- A hard `stop` during an integration-lock wait stops the run cleanly instead of
+  force-killing it on Windows.
 - TEA plugin: recognize TEA 4.x setup (`[modules.tea]` in BMAD's central config) and
   enforce blocking gates from the unit's scoped reports, counting only reports written
   during this gate visit. Enforce sweep bundles through a fresh `system` report, keep
