@@ -38,6 +38,7 @@ from textual.widgets.option_list import Option, OptionDoesNotExist
 
 from ... import parked_answer
 from ... import policy as policy_mod
+from ... import runs as runs_mod
 from ... import sprintstatus, stories
 from ...adapters import multiplexer
 from ...adapters.multiplexer import MultiplexerError
@@ -137,6 +138,14 @@ def _transcript_for_task(state: RunState, task_id: str) -> str | None:
     return found
 
 
+def _story_agent(
+    agents: tuple[data.ActiveAgent | data.UnreadableAgent, ...], key: str
+) -> data.ActiveAgent | None:
+    """The first live agent driving story `key`, or None: a parallel run (#229)
+    has one per in-flight worker, each on its own story."""
+    return next((a for a in agents if isinstance(a, data.ActiveAgent) and a.story_key == key), None)
+
+
 def _counter_cell(count: int, usage_relaunches: int) -> str:
     """A task row's `dev` / `review` cell: `×N`, plus `↻M` when M of those N
     sessions were uncharged usage-limit relaunches (#959) — why N can exceed its
@@ -162,6 +171,11 @@ class _PollContext:
         self.entries: list[dict[str, Any]] = []
         self.log: data.LogView | None = None
         self.log_task: str | None = None
+        # The in-flight worker runs of a parallel coordinator (#229), tailed beside
+        # the run's own journal, and the run whose log the Log pane shows: None
+        # before the first pick, else this run's id or one of its workers'.
+        self.workers = data.WorkerTails(_MAX_ENTRIES)
+        self.log_run: str | None = None
         # (parked, answerable, fault) of the parked-prompt note the Log pane last
         # rendered: a change re-renders the pane on a tick the log did not grow
         self.log_parked_note: tuple[bool, bool, str | None] = (False, False, None)
@@ -192,6 +206,10 @@ class _Snapshot:
     status: str = data.UNKNOWN
     stopping: bool = False  # selected run has a stop request pending, either mode (RUNNING only)
     agent: data.ActiveAgent | data.UnreadableAgent | None = None  # live only
+    # every live agent: the run's own, then its in-flight workers' (#229)
+    agents: tuple[data.ActiveAgent | data.UnreadableAgent, ...] = ()
+    log_run_id: str = ""  # the run whose log the Log pane shows (#229)
+    worker_faults: tuple[str, ...] = ()  # worker run files unreadable this tick (#229)
     state: RunState | None = None
     state_fault: str | None = None  # the state shown is a stale last-good read (DW-472)
     read_faults: tuple[str, ...] = ()  # run-dir files unreadable this tick (DW-475)
@@ -294,6 +312,7 @@ class DashboardScreen(Screen[None]):
         self._log_index: data.LogIndex | None = None
         self._displayed_log_task: str | None = None
         self._pin_task: str | None = None  # show this task's log instead of the active one
+        self._log_run_id = ""  # the run whose log the Log pane shows (#229)
         self._pending_jump: tuple[str, int] | None = None  # (task_id, log_pos)
         self._log_follow_tail = True  # stick to newest log lines until a jump pins us
         self._runs_fault: str | None = None  # last listing fault toasted (DW-468)
@@ -400,12 +419,21 @@ class DashboardScreen(Screen[None]):
         the attach action uses this to target the orchestrator window."""
         return self._decision
 
+    @property
+    def followed_worker_run_id(self) -> str | None:
+        """The worker run (#229) whose agent the Log pane follows, or None when it
+        shows the selected run's own log. A parked answer and attach target it."""
+        if self._log_run_id and self._log_run_id != self.selected_run_id:
+            return self._log_run_id
+        return None
+
     def _select_run(self, run_id: str) -> None:
         if self._ctx is not None and self._ctx.run_dir.name == run_id:
             return
         self._generation += 1
         self._ctx = _PollContext(self.project / RUNS_DIR / run_id)
         self._decision = None
+        self._log_run_id = ""
         self._log_index = None
         self._displayed_log_task = None
         self._pin_task = None
@@ -553,7 +581,9 @@ class DashboardScreen(Screen[None]):
         if run_id is None:
             self.notify("no run selected", severity="warning")
             return
-        self._answer_parked_worker(run_id, choice)
+        # The prompt sits in the followed agent's run: a worker run's, when the
+        # Log pane follows one of a parallel coordinator's workers (#229).
+        self._answer_parked_worker(self.followed_worker_run_id or run_id, choice)
 
     @work(thread=True, exclusive=True, group="parked-answer")
     def _answer_parked_worker(self, run_id: str, choice: parked_answer.Choice) -> None:
@@ -895,7 +925,10 @@ class DashboardScreen(Screen[None]):
         try:
             snap = _Snapshot(generation=generation)
             if rescan:
-                snap.runs, snap.runs_fault = data.discover_runs(self.project)
+                infos, snap.runs_fault = data.discover_runs(self.project)
+                # A worker run (#229) nests under its listed coordinator, whose row
+                # stands for it; an orphan worker stays a row of its own.
+                snap.runs = [top for top, _ in runs_mod.nest_worker_runs(infos)]
                 snap.project_refreshed = True
                 snap.sprint = data.sprint_overview(self.project)
                 snap.deferred = data.deferred_entries(self.project)
@@ -937,21 +970,49 @@ class DashboardScreen(Screen[None]):
                 if snap.decision is not None and ctx.decision_toasted != snap.decision[0]:
                     snap.toast_decision = True
                 ctx.decision_toasted = snap.decision[0] if snap.decision else None
-                task = pin or data.active_task_id(ctx.run_dir, ctx.entries)
-                # The live agent driving the run, gated like `stopping`: a dead run
+                # A parallel coordinator's in-flight worker runs (#229) each drive
+                # their own session; a serial run polls none.
+                polls: list[data.WorkerPoll] = []
+                if snap.state is not None and snap.state.workers:
+                    polls = ctx.workers.poll(self.project, snap.state)
+                    snap.worker_faults = ctx.workers.faults
+                # The live agents driving the run, gated like `stopping`: a dead run
                 # has no live agent, but UNKNOWN liveness is honored (cf. 3eb5c21).
-                if snap.status in (data.RUNNING, data.UNKNOWN):
-                    snap.agent = data.active_agent(
-                        ctx.entries, snap.state.policy_snapshot if snap.state else None
-                    )
+                # The run's own comes first, so with no workers `agent` is the one
+                # agent it always was.
+                snap.agents = data.active_agents(
+                    ctx.run_dir.name,
+                    ctx.entries,
+                    snap.state.policy_snapshot if snap.state else None,
+                    snap.status in (data.RUNNING, data.UNKNOWN),
+                    polls,
+                )
+                snap.agent = snap.agents[0] if snap.agents else None
+                parent_id = ctx.run_dir.name
+                log_run = parent_id
+                if pin:
+                    task = pin
+                elif isinstance(snap.agent, data.ActiveAgent) and snap.agent.run_id != parent_id:
+                    # the run's own engine has no session open: follow a worker's
+                    log_run, task = snap.agent.run_id, snap.agent.task_id
+                else:
+                    task = data.active_task_id(ctx.run_dir, ctx.entries)
+                log_state = snap.state
+                if log_run != parent_id:
+                    log_state = next((p.state for p in polls if p.run_id == log_run), None)
                 snap.log_pinned = pin is not None
-                if task != ctx.log_task:
-                    ctx.log_task = task
+                if (log_run, task) != (ctx.log_run, ctx.log_task):
+                    ctx.log_run, ctx.log_task = log_run, task
                     ctx.log = (
-                        data.LogView(ctx.run_dir / data.LOGS_DIR / f"{task}.log") if task else None
+                        data.LogView(
+                            self.project / RUNS_DIR / log_run / data.LOGS_DIR / f"{task}.log"
+                        )
+                        if task
+                        else None
                     )
                     snap.log_reset = True
                 snap.log_task = task
+                snap.log_run_id = log_run
                 live = snap.agent if isinstance(snap.agent, data.ActiveAgent) else None
                 snap.log_parked = (
                     live is not None
@@ -971,15 +1032,18 @@ class DashboardScreen(Screen[None]):
                     snap.log_index = ctx.log.index()
                 if ctx.log is not None and ctx.log.altscreen_seen:
                     snap.log_altscreen = True
-                    if snap.state is not None and task:
-                        snap.log_transcript = _transcript_for_task(snap.state, task)
+                    if log_state is not None and task:
+                        snap.log_transcript = _transcript_for_task(log_state, task)
                 elif ctx.log is not None:
                     snap.log_scan_fault = ctx.log.altscreen_scan_fault
                 attention = ctx.watcher.attention()
-                snap.read_faults = tuple(
-                    fault
-                    for fault in (ctx.journal.fault, ctx.watcher.attention_fault)
-                    if fault is not None
+                snap.read_faults = (
+                    tuple(
+                        fault
+                        for fault in (ctx.journal.fault, ctx.watcher.attention_fault)
+                        if fault is not None
+                    )
+                    + snap.worker_faults
                 )
                 if len(attention) < ctx.attention_seen:
                     snap.attention_reset = True
@@ -1044,6 +1108,7 @@ class DashboardScreen(Screen[None]):
         self._set_parked_answerable(snap.parked_answerable)
 
         self._decision = snap.decision
+        self._log_run_id = snap.log_run_id
         header = self.query_one("#runheader", RunHeader)
         if snap.run_id == self._pending_run and snap.state is None:
             header.show_starting(snap.run_id)  # launched, state.json not yet written
@@ -1059,11 +1124,11 @@ class DashboardScreen(Screen[None]):
                 agent=snap.agent,
                 state_fault=snap.state_fault,
                 read_faults=snap.read_faults,
+                agents=snap.agents,
             )
         self._apply_board(snap)
         if snap.state is not None:
-            live = snap.agent if isinstance(snap.agent, data.ActiveAgent) else None
-            self._apply_tasks(snap.state, live, running=snap.status == data.RUNNING)
+            self._apply_tasks(snap.state, snap.agents, running=snap.status == data.RUNNING)
         if snap.toast_decision and snap.decision is not None:
             self.notify(
                 snap.decision[1] or snap.decision[0],
@@ -1203,7 +1268,7 @@ class DashboardScreen(Screen[None]):
     def _apply_tasks(
         self,
         state: RunState,
-        agent: data.ActiveAgent | None = None,
+        agents: tuple[data.ActiveAgent | data.UnreadableAgent, ...] = (),
         *,
         running: bool = False,
     ) -> None:
@@ -1223,6 +1288,7 @@ class DashboardScreen(Screen[None]):
             tokens = f"{weighted:,}" if has_tokens else "-"
             raw = f"{task.tokens.total:,}" if has_tokens else "-"
             info = task.defer_reason or (task.commit_sha or "")[:12]
+            agent = _story_agent(agents, key)
             live = data.live_work_stretch(task, key, agent, now) if running else 0.0
             clock = worked_cell(
                 None if task.worked_s is None else task.worked_s + live,
@@ -1230,7 +1296,7 @@ class DashboardScreen(Screen[None]):
             )
             cells = {
                 "phase": str(task.phase),
-                "agent": self._agent_cell(task, key, agent),
+                "agent": self._agent_cell(task, key, agents),
                 "dev": _counter_cell(task.attempt, task.dev_usage_relaunches),
                 "review": _counter_cell(task.review_cycle, task.review_usage_relaunches),
                 "tokens": tokens,
@@ -1246,11 +1312,15 @@ class DashboardScreen(Screen[None]):
                 self._task_rows.add(key)
 
     @staticmethod
-    def _agent_cell(task: StoryTask, key: str, agent: data.ActiveAgent | None) -> str:
-        """The agent column for one task row. Prefer the live agent when it is
-        driving THIS task, else the last session that stamped an adapter identity
-        (#153 phase 1), else "-" (no live agent and no stamped history)."""
-        if agent is not None and agent.story_key == key:
+    def _agent_cell(
+        task: StoryTask, key: str, agents: tuple[data.ActiveAgent | data.UnreadableAgent, ...]
+    ) -> str:
+        """The agent column for one task row. Prefer the live agent driving THIS
+        task (one of a parallel run's several, #229), else the last session that
+        stamped an adapter identity (#153 phase 1), else "-" (no live agent and no
+        stamped history)."""
+        agent = _story_agent(agents, key)
+        if agent is not None:
             # The CLI-reported model (#859) when the hook sent one.
             model = agent.reported_model if agent.reported_model is not None else agent.model
             return agent_label(agent.name, model)

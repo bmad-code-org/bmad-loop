@@ -721,6 +721,21 @@ class BmadLoopApp(App[None]):
         ok, agent_live = self._mux_guarded(lambda: launch.agent_session_exists(session))
         if not ok:
             return
+        # A parallel coordinator (#229) whose own engine has no session open while
+        # the Log pane follows one of its workers: attach to that worker run's own
+        # session. A dead worker session leaves everything keyed to the parent.
+        agent_run = run_id
+        if (
+            not agent_live
+            and self._dashboard.decision_pending is None
+            and (worker := self._dashboard.followed_worker_run_id) is not None
+        ):
+            worker_session = runs.session_name(worker)
+            ok, worker_live = self._mux_guarded(lambda: launch.agent_session_exists(worker_session))
+            if not ok:
+                return
+            if worker_live:
+                agent_run, session, agent_live = worker, worker_session, True
         # A sweep blocked on a decision prompt has no agent session — the
         # human answers in the orchestrator's ctl window. Otherwise prefer the
         # live agent session, falling back to the ctl window between sessions.
@@ -748,14 +763,14 @@ class BmadLoopApp(App[None]):
             # window is the shell; select the agent's before attaching. A
             # failed select is toasted and the attach goes ahead regardless.
             try:
-                launch.select_agent_window(self.project, run_id)
+                launch.select_agent_window(self.project, agent_run)
             except MultiplexerError as e:
                 self.notify(
                     f"could not select the run's task window, attaching anyway: {e}",
                     severity="warning",
                     timeout=15,
                 )
-            target = runs.session_target(run_id)
+            target = runs.session_target(agent_run)
         else:
             # Textual captures stderr, so agent_session_exists' warning about a
             # same-named session of another project's never reaches the screen.
