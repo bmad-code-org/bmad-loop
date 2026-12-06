@@ -583,7 +583,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
     def _settling(self) -> bool:
         """``max_parallel`` is 1 now, but the run still holds parallel units
         (`unsettled_parallel_units`: a worker record not integrated, or a
-        non-empty integration queue) that only the coordinator can land: an
+        queued unit a worker run built) that only the coordinator can land: an
         operator lowered max_parallel before resuming a stopped or drained
         parallel run. The coordinator then adopts, settles and lands them in
         dispatch order and admits nothing new; once nothing is pending the

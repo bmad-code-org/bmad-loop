@@ -498,6 +498,11 @@ def _persisted(**states: str) -> dict[str, dict]:
         (_persisted(**{"1.2": "stopped", "1.1": "dead"}), [], ["1.1", "1.2"]),
         # a queued key with every record integrated still needs the lane
         (_persisted(**{"1.1": "integrated"}), ["1.1"], ["1.1"]),
+        # a queued key with no worker record is the run's own (handed over to the
+        # sequential pick loop): its sequential recovery lands it, whatever
+        # worker records an earlier coordinator left
+        (_persisted(**{"1.1": "integrated"}), ["1.2"], []),
+        (_persisted(**{"1.1": "built"}), ["1.1", "1.2"], ["1.1"]),
     ],
 )
 def test_unsettled_parallel_units(workers, queue, units):

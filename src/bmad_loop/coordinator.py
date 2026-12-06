@@ -204,14 +204,15 @@ def unsettled_parallel_units(
     workers: Mapping[str, Mapping[str, Any]], queue: Sequence[str]
 ) -> list[str]:
     """The units of a run that dispatched worker runs (``workers``, the persisted
-    ``RunState.workers``) that only a coordinator can still land: every key in
-    the integration queue, in dispatch order, then every other worker record not
-    yet ``integrated``, by key. Empty for a run that never dispatched a worker,
-    so a sequential run's own queue (a crash between build and integration)
-    stays the sequential replay pass's to finish."""
-    if not workers:
-        return []
-    queued = list(dict.fromkeys(queue))
+    ``RunState.workers``) that only a coordinator can still land: every queued
+    key a worker run built (it holds a worker record, whatever its state), in
+    dispatch order, then every other worker record not yet ``integrated``, by
+    key. Ownership is per unit: a queued key with no worker record was
+    dispatched by the run itself (a sequential run, or one a coordinator handed
+    over to the sequential pick loop), so it stays the sequential recovery's to
+    finish (a crash between build and integration) — and a run that never
+    dispatched a worker has none."""
+    queued = [k for k in dict.fromkeys(queue) if k in workers]
     rest = sorted(
         k
         for k, v in workers.items()
