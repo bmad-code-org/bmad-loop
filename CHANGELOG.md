@@ -274,6 +274,9 @@ breaking changes may land in a minor release.
   (`merge-target-mid-merge`) or is off the target: merge-back never aborts that merge,
   and a deferred unit's harvest carry or a resume's replay of a landed unit's writes
   never commits there.
+- Name `resolve <run> --adopt-branch`, or `resolve <run>` to re-drive (the only remedy for
+  a sweep), when a worktree merge-back escalates, instead of a `resume` that skips the
+  escalated story.
 - Finish a sweep bundle's interrupted defer on resume instead of restarting the bundle
   and dropping its harvested findings.
 - TEA plugin: recognize TEA 4.x setup (`[modules.tea]` in BMAD's central config) and

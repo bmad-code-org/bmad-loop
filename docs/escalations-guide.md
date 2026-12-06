@@ -73,7 +73,7 @@ A review session that disagrees with the dev pass escalates as a contradiction i
 The reason names both sides. The work is kept: uncommitted in the checkout, or on the unit's worktree branch under isolation. Editing the board or plan back to `done` and running `bmad-loop resume` does not clear it: the story stays escalated and the run pauses again. Either:
 
 - **Finish the work and re-arm.** Commit what you want kept, then `bmad-loop resolve <run-id>` ([re-arm](#re-arm-with-the-resolve-agent)). In place, commit in the checkout: the re-drive resets uncommitted changes onto a preserve ref. Under isolation, commit on the run's target branch in the main checkout: the re-drive discards the kept worktree and its branch and cuts a fresh one from the target branch, so commits left only on the kept branch do not reach it. The story re-drives from `ready-for-dev` with its attempt and review budgets reset.
-- **Accept the kept branch** (worktree isolation only): `bmad-loop resolve <run-id> --adopt-branch` ([details](#adopt-the-kept-branch)) commits and merges the work as is and advances the board or plan itself. Review and the `[verify]` commands are not re-run.
+- **Accept the kept branch** (worktree isolation only): `bmad-loop resolve <run-id> --adopt-branch` ([details](#adopt-the-kept-branch)) commits and merges the work as is and advances the board or plan itself. Review and the story's own `[verify]` pass are not re-run; `[verify]` still runs on the integration candidate per `[scm] verify_candidate`.
 
 ## Resolving an escalation
 
@@ -121,7 +121,7 @@ build-auto saves an intent-gap patch beside the plan as `<plan>.patch`. The re-a
 
 Under worktree isolation, when the escalation was a false alarm and the kept branch is good:
 
-1. `bmad-loop resolve <run-id> --adopt-branch [--story <key>]`. A warning says that review, the `[verify]` commands and `pre_commit_gate` are **not** re-run. That is the story's own pass: `[verify]` still runs on the integration candidate per `[scm] verify_candidate`.
+1. `bmad-loop resolve <run-id> --adopt-branch [--story <key>]`. A warning says that review, `pre_commit_gate` and the story's own `[verify]` pass are **not** re-run, and that `[verify]` still runs on the integration candidate per `[scm] verify_candidate`.
 2. Confirm `adopt kept branch …?`, or pass `--resume`/`--no-resume`.
 3. On resume the branch is committed and landed on the target, and the story becomes `done` (or `awaiting-operator` if it declared operator actions). No session runs.
 
