@@ -76,7 +76,8 @@ breaking changes may land in a minor release.
   each pinned to its initiative with pre-answers in
   `.bmad-loop/decisions-<initiative>.json`.
 - Ship a `bmod.toml` module record (`bmod-bmad-loop`) so BMAD v7 `bmad setup` can
-  discover, install and update-check bmad-loop.
+  discover, install and update-check bmad-loop. Its skill sources name each BMAD-METHOD
+  module folder (`skills/core-tools`, `skills/method`).
 - Add `[adapter] permission_mode = "sandboxed"` (default `bypass`): run sessions in a
   profile's non-blocking sandboxed mode instead of a full permission bypass, on claude and
   codex under Linux and macOS (`[permission_modes.<mode>]` profile table). `resolve`
@@ -115,7 +116,8 @@ breaking changes may land in a minor release.
   turn: transient errors get the stall nudge at once, account errors pause uncharged, and
   `rate_limit` is split by its message into a usage-limit pause or the quota wait. Older
   CLIs are left unregistered with a warning; re-run `bmad-loop init` to register it in
-  place (#865).
+  place (#865). A window that dies after a usage-limit or account StopFailure, or during
+  a quota wait, keeps that classification instead of being charged as a crash (#959).
 - Add the `hooks.events-incomplete` validate warning: a profile hook event whose relay is
   not registered, with the `init` that registers it or the CLI version it needs.
 - Add opt-in `[limits] usage_limit_action = "relaunch"`: a session that ends on a usage
@@ -146,7 +148,8 @@ breaking changes may land in a minor release.
   deferred-work ledger pinned by content rather than fingerprinted: any change but the
   bundle's own close declines `ledger-mismatch`, an unreadable ledger `ledger-fault`.
   Submodules and nested repositories are fingerprinted recursively; one that cannot be
-  read declines `gitlinks` with its cause and path.
+  read declines `gitlinks` with its cause and path. A reused `post_review_verify` carries
+  the reused pass's `dev`/`fix` stage and sequence, flagged `verification_reused`.
 - Add the `[plugin] read_only` manifest flag: a hook from a plugin not declared
   `read_only` voids a reusable verify pass, and the gate declines `plugin-hook`.
 - Warn on stderr at `run`, `sweep` and `resume`, and journal `hook-relay-unregistered`
@@ -157,11 +160,13 @@ breaking changes may land in a minor release.
   sweep use it as the triage plan after re-checking its sha256 and validating it against
   the live ledger; a result carrying a CRITICAL escalation is never adopted, and a
   refused adoption pauses `adopt rejected:`.
-- Add opt-in `[limits] session_start_exit` (default off): a session whose CLI maps
-  SessionStart and that delivers no hook event of any kind by `session_start_grace_s`
-  ends there non-completed and takes the existing uncharged pauses
-  (`hook channel silent:`, or `parked:` / `no work produced:` when the pane shows a
-  parked prompt or never changed) instead of waiting out `session_timeout_min`.
+- Add `[limits] session_start_grace_s` (default 120 s, 0 = off): a session whose CLI
+  maps SessionStart but sends none by then is journaled `session-start-missing`. Opt-in
+  `[limits] session_start_exit` (default off) also ends a session whose CLI maps
+  SessionStart and that delivers no hook event of any kind by then: it ends
+  non-completed and takes the existing uncharged pauses (`hook channel silent:`, or
+  `parked:` / `no work produced:` when the pane shows a parked prompt or never changed)
+  instead of waiting out `session_timeout_min`.
 - Add opt-in `[skills] user_roots` (default off): resolve a BMAD skill the project
   lacks from the user-level folders the coding CLI loads on its own (`npx skills add -g`).
   Each packaged profile declares those folders, its disabling variables and its
@@ -177,10 +182,9 @@ breaking changes may land in a minor release.
   it (codex, antigravity, whatever the switch).
 - Read opencode-http's project skills from `.agents/skills` as well as
   `.claude/skills` (new profile field `extra_skill_trees`, refused when an entry starts
-  with `-`); on opencode 2.x the `.claude/skills` copy wins a duplicate id, as
+  with `-` or `~`); on opencode 2.x the `.claude/skills` copy wins a duplicate id, as
   `validate` assumes.
-- Add a `{skill_dir}` profile prompt placeholder (the located skill folder); copilot's
-  prompt uses it.
+- Add a `{skill_dir}` profile prompt placeholder (the located skill folder).
 - Add `ctx.note(code, detail)` for in-process plugins: each note is journaled as a
   `plugin-note` entry (`plugin`, `stage`, `code`, `detail`), so a tolerated degrade is
   visible. The TEA plugin notes every blocking gate's outcome (`tea.<gate>.<outcome>`).
@@ -206,9 +210,7 @@ breaking changes may land in a minor release.
   local-scope registration is not seen.
 - **Require Codex 0.156 or newer.** Codex sessions run with `--no-daemon`, so tools and
   hooks see the session's `BMAD_LOOP_*` environment instead of a shared app-server
-  daemon's (`validate`: `adapter.codex-version`). A session whose CLI sends no
-  SessionStart within `[limits] session_start_grace_s` (default 120 s) is journaled as
-  `session-start-missing` (#901).
+  daemon's (`validate`: `adapter.codex-version`; #901).
 - **Require psmux 3.4.0 or newer (#879).** On an older psmux the backend reports
   unavailable and selection falls through: upgrade psmux.
 - Name the psmux control session `bmad-loop-ctl` again, one per project registry. A
@@ -232,16 +234,11 @@ breaking changes may land in a minor release.
   preflight unless a plugin binds an enabled review workflow.
 - Create `journal.jsonl` and `state.json` owner-only (`0600`), and write the journal as
   LF-terminated UTF-8 on every platform.
-- Make an un-enabled builtin `[python]` plugin wholly inert, run granted project plugins
-  from a verified out-of-tree snapshot, and show and toggle a project plugin's grant in
-  the TUI settings screen (#496, #497).
+- Make an un-enabled builtin `[python]` plugin wholly inert (#496, #497).
 - Restructure the docs: FEATURES.md is a feature catalog, and configuration, CLI and
   run-state references live in `docs/reference/`.
-- With `[verify] reuse_unchanged` on, `post_review_verify` may carry the reused pass's
-  `dev`/`fix` stage and sequence, flagged by the new `verification_reused` (#1002).
-- Name each BMAD-METHOD module folder in the module record's skill sources: `skills/core-tools` for `bmad`, `skills/method` for `bmad-build-auto`, `bmad-agent-po` and `bmad-retrospective`. BMAD-METHOD moved each module's skills into its own folder.
-- Refuse a leading `~` in a profile's `skill_tree`, `extra_skill_trees`, `seed_files`
-  and `hooks.config_path` at load: it is not expanded.
+- Refuse a leading `~` in a profile's `skill_tree`, `seed_files` and `hooks.config_path`
+  at load: it is not expanded.
 - Report a skill tree, or a skill the run requires linked inside it, that resolves
   outside the project or repository as `skills.tree-outside`; under worktree isolation
   a link outside the repository is refused at preflight (and named by the
@@ -260,8 +257,8 @@ breaking changes may land in a minor release.
 - Remove the legacy `[review] on_status_contradiction = "retry"` mode: it now fails to load
   with a pointer to `escalate`, and a review that walks sprint-status or a ticket plan back
   from done always pauses. 0.13.2 is the last release that honours it (#813).
-- psmux: stop refusing an `@` option value that starts with `-`; psmux 3.4.0 stores it
-  verbatim (#879).
+- psmux: stop refusing an `@` option value that starts with `-`, except `-X=value`,
+  `-t…` and `--`, which psmux 3.4.0 rewrites or rejects (#879, #905).
 
 ### Fixed
 
@@ -285,12 +282,9 @@ breaking changes may land in a minor release.
   enforcing the flat reports classic `bmad-testarch-*` skills write, seed the `bmod-tea`
   knowledge skill into worktrees, and pause the unit on an unreadable TEA config instead
   of disabling the plugin (#1065).
-- Strip leading dashes from task window names. A task id whose last 40 characters
-  start with `-` was passed to `new-window -n` as an option, so psmux created no window
-  and the session read as crashed with an empty log (#1061).
-- Fail a session launch loudly when the multiplexer exits 0 without reporting a window id
-  (psmux `new-window` printing no id), instead of reading it as a crashed session that
-  pauses with an empty log (#1061).
+- Strip leading dashes from task window names, and fail a launch loudly when the
+  multiplexer reports no window id, instead of reading the session as crashed with an
+  empty log (#1061).
 - Read BMAD v7's `quick_lenses`/`thorough_lenses` review sets in `validate` and the
   run preflight, so a v7 project is no longer required to install the deleted
   `bmad-review-adversarial-general` and `bmad-review-edge-case-hunter`. A `workflow.review`
@@ -306,16 +300,12 @@ breaking changes may land in a minor release.
   server's reply and exit 0 with nothing, which the liveness probe took for a crashed CLI
   and the control-window prune for a verified kill. That listing now counts as a failed
   probe: the session runs on and the prune reports the kill as undetermined.
-- Open agent task windows detached, so a tmux config `run` or `run-shell` that fails or
-  prints when bmad-loop starts the server lands in view-mode on the session's `shell`
-  window instead of the agent's pane, where it refused every wake nudge and TUI answer
-  until someone pressed `q`. `bmad-loop attach` and the TUI's `a` select the task window
-  before attaching, and a client already attached to the session still follows each new
-  task window.
-- Make `probe-adapter codex --probe` able to capture: Codex keys hook trust by config path,
-  so a fresh temp dir always read untrusted and the probe never launched. Its hook config
-  now lives in a stable per-user workspace under the state root; the untrusted report says
-  to open Codex there once and accept the trust prompts. Captures stay in the temp dir.
+- Open agent task windows detached in an unwatched session, so a tmux config hook's
+  view-mode lands on the `shell` window, not the agent pane; a watched session still
+  follows each task, and `bmad-loop attach` and the TUI's `a` select the task window.
+- Keep `probe-adapter codex --probe`'s hook config in a stable per-user workspace, so
+  Codex hook trust persists and the probe can launch; the untrusted report says how to
+  accept the trust prompts.
 - Keep email redaction and leak detection in `diagnose` and `probe-adapter` linear on a
   long line: an 80k-character alphanumeric run with no `@` took seconds to scan, and now
   takes milliseconds. What counts as an email is unchanged.
@@ -380,10 +370,10 @@ breaking changes may land in a minor release.
   notification, `confirm` and `status --json` (#888).
 - Show `policy.toml` deprecation notices: once on stderr as `bmad-loop: warning: …`, as a
   TUI toast, and as `validate`'s `policy.deprecated` (#835).
-- Fix `resolve <finished-run> --reverify` refusing to replay a kept unit after the project
-  was moved.
-- Fix `delete` leaving a paused run's kept worktree registered with git.
-- Fix preservation snapshots inheriting `GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE`, which let
+- Replay a kept unit with `resolve <finished-run> --reverify` after the project was
+  moved.
+- Unregister a paused run's kept worktree from git on `delete`.
+- Stop preservation snapshots inheriting `GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE`, which let
   `scm.preserve_keep` prune a fresh snapshot first.
 - Resolve a relative v6 config path against the project root, not the process cwd.
 - Cap verify-command and `[environment]`-probe output at 32 MiB per stream while it is
@@ -408,14 +398,12 @@ breaking changes may land in a minor release.
   delivered, naming the mode and how to leave it (#949).
 - psmux: start a run's session at the project root, so a Windows worktree teardown no
   longer leaves `worktrees/1` behind (#902); reach a miscased run ref's session (#904);
-  refuse option values psmux 3.4.0 mangles (#905); report an unreadable session listing
+  report an unreadable session listing
   instead of reading sessions as absent (#919); call the parked-window trailer's psmux by
   absolute path (#877); fire the stale state-root note (#660).
 - Name a displaced psmux registry that belongs to another project (or this one before a
   rename) as such in `cleanup` and the TUI, instead of calling its sessions `not migrated`
   (#906).
-- Pause a Claude session uncharged, instead of charging a dev attempt for a crash, when
-  its window dies after a usage-limit or account StopFailure or during a quota wait (#959).
 - Classify a Claude session cut off mid-response as an environment fault instead of
   charging a dev attempt when Claude Code 2.1.317 prints `Connection lost`, not `closed`,
   after `API Error`.
@@ -448,7 +436,9 @@ breaking changes may land in a minor release.
   workflows, seeds or `[python]` runs only under an operator grant (a sha256 of its
   directory, stored per machine out of tree); builtins stay trusted. Startup fails when a
   granted plugin changed or lost its executable surface, naming `plugins accept` or
-  `plugins revoke` (#496, #497).
+  `plugins revoke` (#496, #497). Granted project plugins run from a verified
+  out-of-tree snapshot, and the TUI settings screen shows and toggles a project
+  plugin's grant.
 - **Upgrade:** a project plugin listed in `[plugins] enabled` without a grant now fails
   startup, and an ungranted one with hooks, workflows or seeds is inert; run
   `bmad-loop plugins enable <name>`. This includes a project copy of `unity`.
