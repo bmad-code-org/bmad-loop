@@ -1764,11 +1764,20 @@ def _fault_adoption_of(monkeypatch, key: str) -> dict[str, bool]:
     return on
 
 
-def _write_garbage_outcome(spawner: FakeWorkerSpawner, key: str) -> None:
+def _write_garbage_outcome(spawner: FakeWorkerSpawner, key: str, kind: str = "torn") -> None:
+    """Leave ``key``'s worker run an untrustworthy ``worker-outcome.json``:
+    ``torn`` JSON, or a ``directory`` at its path (a read that raises OSError)."""
     req = spawner.request(key)
     worker_dir = runs.run_dir_for(req.project, req.run_id)
     worker_dir.mkdir(parents=True, exist_ok=True)
-    (worker_dir / workerrun.WORKER_OUTCOME_FILE).write_text("{torn", encoding="utf-8")
+    path = worker_dir / workerrun.WORKER_OUTCOME_FILE
+    if kind == "directory":
+        path.mkdir()
+    else:
+        path.write_text("{torn", encoding="utf-8")
+
+
+_UNREADABLE_OUTCOMES = pytest.mark.parametrize("outcome", ["torn", "directory"])
 
 
 def test_refused_adoption_drains_siblings_then_pauses_and_resume_retries(project_v7, monkeypatch):
@@ -1835,19 +1844,23 @@ def test_refused_adoption_drains_siblings_then_pauses_and_resume_retries(project
     assert _landed_order(project_v7, engine, spawner)[:2] == ["1.1", "1.2"]
 
 
-def test_unreadable_outcome_drains_siblings_then_pauses(project_v7):
-    """`1.1`'s worker exits leaving a torn `worker-outcome.json` while `1.2`
-    runs: `1.1` turns `faulted` and drains; `1.2` is adopted; the run pauses
-    once at `worker-drain` naming the unreadable outcome.
+@_UNREADABLE_OUTCOMES
+def test_unreadable_outcome_drains_siblings_then_pauses(project_v7, outcome):
+    """`1.1`'s worker exits leaving a torn `worker-outcome.json` (or a directory
+    at its path, whose read raises OSError) while `1.2` runs: `1.1` turns
+    `faulted` and drains; `1.2` is adopted; the run pauses once at
+    `worker-drain` naming the unreadable outcome.
     Ablation (performed): raise `RunPaused` at once on `WorkerOutcomeError` in
-    `_poll_workers` — the run pauses before `1.2` is adopted and this FAILS."""
+    `_poll_workers` — the run pauses before `1.2` is adopted and this FAILS;
+    drop the OSError arm of `workerrun.read_worker_outcome` — the ``directory``
+    row crashes the run with IsADirectoryError and FAILS."""
     tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
     spawner = FakeWorkerSpawner()
 
     def on_tick(n: int) -> None:
         if n == 3:
             spawner.die("1.1")
-            _write_garbage_outcome(spawner, "1.1")
+            _write_garbage_outcome(spawner, "1.1", outcome)
         if n == 6:
             spawner.complete("1.2")
 
@@ -1866,13 +1879,17 @@ def test_unreadable_outcome_drains_siblings_then_pauses(project_v7):
     assert len(_kinds(engine, "run-paused")) == 1
 
 
-def test_resume_faults_an_unreadable_worker_and_still_readopts_the_rest(project_v7):
+@_UNREADABLE_OUTCOMES
+def test_resume_faults_an_unreadable_worker_and_still_readopts_the_rest(project_v7, outcome):
     """A hard-stopped coordinator is resumed with `1.1`'s worker dead behind a
-    torn `worker-outcome.json` and `1.2`'s still alive. The re-adoption marks
-    `1.1` `faulted` and goes on to re-adopt `1.2`, which is then adopted when it
-    finishes; the run pauses at `worker-drain` naming `1.1`.
+    torn `worker-outcome.json` (or a directory at its path, whose read raises
+    OSError) and `1.2`'s still alive. The re-adoption marks `1.1` `faulted` and
+    goes on to re-adopt `1.2`, which is then adopted when it finishes; the run
+    pauses at `worker-drain` naming `1.1`.
     Ablation (performed): raise `RunPaused` at once on `WorkerOutcomeError` in
-    `_readopt_workers` — `1.2` is never re-adopted and this FAILS."""
+    `_readopt_workers` — `1.2` is never re-adopted and this FAILS; drop the
+    OSError arm of `workerrun.read_worker_outcome` — the ``directory`` row
+    crashes the resume with IsADirectoryError and FAILS."""
     tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
     spawner = FakeWorkerSpawner()
     holder: dict[str, TicketsEngine] = {}
@@ -1902,7 +1919,7 @@ def test_resume_faults_an_unreadable_worker_and_still_readopts_the_rest(project_
             tasks={"1.1": StoryTask(story_key="1.1", epic=0)},
         ),
     )
-    _write_garbage_outcome(spawner, "1.1")
+    _write_garbage_outcome(spawner, "1.1", outcome)
     spawner.forced[old["1.2"].run_id] = "alive"
 
     def resumed_tick(n: int) -> None:

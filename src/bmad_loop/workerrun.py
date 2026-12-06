@@ -69,8 +69,8 @@ class WorkerIntegrationRefused(RuntimeError):
 
 
 class WorkerOutcomeError(ValueError):
-    """A ``worker-outcome.json`` that exists but cannot be trusted: undecodable,
-    not a JSON object, or written under another schema version."""
+    """A ``worker-outcome.json`` that exists but cannot be trusted: unreadable,
+    undecodable, not a JSON object, or written under another schema version."""
 
 
 def is_full_sha(value: str) -> bool:
@@ -182,14 +182,21 @@ def write_worker_outcome(run_dir: Path, payload: dict[str, Any]) -> None:
 def read_worker_outcome(run_dir: Path) -> dict[str, Any] | None:
     """The worker's published outcome, or None ONLY when the file is absent.
 
-    Raises `WorkerOutcomeError` on undecodable JSON, a non-object document or a
-    ``schema_version`` other than `WORKER_OUTCOME_SCHEMA_VERSION`; any other read
-    fault (an OSError) propagates, so a fault never reads as "no outcome yet"."""
+    Raises `WorkerOutcomeError` on a file that exists but cannot be read (any
+    other OSError — a directory at the path, a permission fault — or bytes that
+    are not UTF-8), undecodable JSON, a non-object document or a
+    ``schema_version`` other than `WORKER_OUTCOME_SCHEMA_VERSION`: a fault never
+    reads as "no outcome yet", and the coordinator faults that one worker on it
+    and goes on with its siblings."""
     path = run_dir / WORKER_OUTCOME_FILE
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
+    except (OSError, UnicodeDecodeError) as e:
+        raise WorkerOutcomeError(
+            f"{path}: unreadable worker outcome ({type(e).__name__}: {e})"
+        ) from e
     try:
         payload: object = json.loads(text)
     except ValueError as e:

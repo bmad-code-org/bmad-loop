@@ -84,6 +84,26 @@ def test_read_outcome_absent_is_none_malformed_raises(tmp_path):
             workerrun.read_worker_outcome(tmp_path)
 
 
+def test_read_outcome_that_cannot_be_read_raises_an_outcome_error(tmp_path):
+    """A ``worker-outcome.json`` that exists but cannot be read — a directory at
+    the path, bytes that are not UTF-8 — raises `WorkerOutcomeError`, the one
+    error the coordinator faults a single worker on, never a bare OSError that
+    would crash it out of its poll.
+
+    Ablation (performed): drop the `except (OSError, UnicodeDecodeError)` arm
+    in `read_worker_outcome` -> the directory row raised IsADirectoryError and
+    FAILED."""
+    path = tmp_path / workerrun.WORKER_OUTCOME_FILE
+    path.mkdir()
+    with pytest.raises(workerrun.WorkerOutcomeError, match="unreadable worker outcome"):
+        workerrun.read_worker_outcome(tmp_path)
+
+    path.rmdir()
+    path.write_bytes(b"\xff\xfe{")
+    with pytest.raises(workerrun.WorkerOutcomeError, match="UnicodeDecodeError"):
+        workerrun.read_worker_outcome(tmp_path)
+
+
 def test_build_outcome_with_a_registered_task():
     """A registered unit's phase, commit, branch and worktree ride the outcome,
     with the worker's pins."""
