@@ -428,12 +428,21 @@ COORDINATOR_TICK_S: Final = 2.0
 """Seconds a parallel coordinator sleeps between ticks (`TicketsEngine._coordinate`)."""
 
 _POLICY_DRIFT_REASON: Final = "policy or profiles changed mid-run (config digest mismatch)"
+_GRANTS_DRIFT_REASON: Final = "plugin grants changed mid-run (grant digest mismatch)"
 
 
 def _live_config_digest(project: Path) -> str:
     from .runsetup import live_config_digest
 
     return live_config_digest(project)
+
+
+def _live_grants_digest(project: Path) -> str:
+    """The grant store as a worker launched now would read it, digested."""
+    from .plugins.grants import grants_digest
+    from .plugins.store import load_grants
+
+    return grants_digest(load_grants(project))
 
 
 def _unreadable_outcome_detail(error: Exception) -> str:
@@ -466,6 +475,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         worker_spawner: WorkerSpawner | None = None,
         coordinator_sleep: Callable[[float], None] = time.sleep,
         digest_probe: Callable[[], str] | None = None,
+        grants_probe: Callable[[], str] | None = None,
         **kwargs: Any,
     ):
         # `--epic`/`--story` select by epic slug and ticket ref here, not by the
@@ -515,12 +525,19 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         self._digest_probe: Callable[[], str] = digest_probe or (
             lambda: _live_config_digest(self.paths.project)
         )
+        # ...and the plugin grant store's digest, compared with the set this run
+        # stamped at launch or resume (`runs.read_trusted_grants_digest`).
+        self._grants_probe: Callable[[], str] = grants_probe or (
+            lambda: _live_grants_digest(self.paths.project)
+        )
         # story key -> handle of a worker this process started (in memory only).
         self._worker_handles: dict[str, WorkerHandle] = {}
         # (ticket, hold reason) already journaled as `admission-held`.
         self._admission_noted: set[tuple[str, str]] = set()
         # Latched once the config digest drifted: nothing more is admitted.
         self._policy_drifted = False
+        # What drifted, once `_policy_drifted` latched: the drain's pause reason.
+        self._drift_reason = _POLICY_DRIFT_REASON
         # Set once `_resume_coordination` cleared any drain an earlier process
         # left: from then on `state.draining` is this process' own.
         self._coordination_resumed = False
@@ -717,7 +734,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         """Hold admission on a config-digest drift (`admission-held`,
         ``policy-drift``) and record the ``policy-drift`` drain."""
         self._note_hold("", HOLD_POLICY_DRIFT)
-        self._start_drain(Drain("policy-drift", "", pause_reason=_POLICY_DRIFT_REASON))
+        self._start_drain(Drain("policy-drift", "", pause_reason=self._drift_reason))
 
     def _drain(self) -> Drain | None:
         raw = self.state.draining
@@ -1175,20 +1192,36 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
 
     def _config_drifted(self) -> bool:
         """Probe the on-disk config digest against the run's trusted one (the
-        out-of-tree pin, else state's), latching a mismatch. A probe that raises
-        counts as drift: a worker launched now would refuse the same way. A
-        `RunStopped` (a stop signal landing mid-probe) is a stop, never drift."""
+        out-of-tree pin, else state's), then the plugin grant store against the
+        grant set this run stamped, latching the first mismatch and its reason. A
+        probe that raises counts as drift, and so does a grant stamp that cannot be
+        read: a worker launched now would refuse the same way. A `RunStopped` (a
+        stop signal landing mid-probe) is a stop, never drift."""
+        if self._policy_drifted:
+            return True
         pinned, _fault = runs.read_trusted_config_digest(self.paths.project, self.state.run_id)
         trusted = self.state.trusted_config_digest if pinned is None else pinned
+        if self._probe(self._digest_probe) != trusted:
+            self._latch_drift(_POLICY_DRIFT_REASON)
+        else:
+            stamp, _fault = runs.read_trusted_grants_digest(self.paths.project, self.state.run_id)
+            if stamp is None or self._probe(self._grants_probe) != stamp:
+                self._latch_drift(_GRANTS_DRIFT_REASON)
+        return self._policy_drifted
+
+    @staticmethod
+    def _probe(probe: Callable[[], str]) -> str | None:
+        """``probe()``, or None when it raises (drift, fail closed)."""
         try:
-            live = self._digest_probe()
+            return probe()
         except RunStopped:
             raise  # a hard stop landing mid-probe is a stop, never drift
         except Exception:  # noqa: BLE001 — an unreadable config is drift, fail closed
-            live = None
-        if live != trusted:
-            self._policy_drifted = True
-        return self._policy_drifted
+            return None
+
+    def _latch_drift(self, reason: str) -> None:
+        self._policy_drifted = True
+        self._drift_reason = reason
 
     def _note_hold(
         self, key: str, reason: str, *, cause: str | None = None, stage: str | None = None
@@ -1266,7 +1299,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             elif outcome is None:
                 detail = f"worker run {record.run_id} exited without an outcome"
                 if self._config_drifted():
-                    detail += f" ({_POLICY_DRIFT_REASON})"
+                    detail += f" ({self._drift_reason})"
             else:
                 detail = f"worker run {record.run_id} ended in phase {phase or 'none'}"
             self._put_worker(replace(record, state=state, detail=detail, pause_stage=pause_stage))

@@ -388,6 +388,10 @@ def make_coordinator(
         coordinator_sleep=clock,
         digest_probe=holder,
     )
+    # the grant set the run launched with, as `compose_run` stamps it
+    runs.write_trusted_grants_digest(
+        main, state.run_id, tickets_engine_mod._live_grants_digest(main)
+    )
     return engine, adapter, holder
 
 
@@ -2682,6 +2686,51 @@ def _assert_hard_stopped(engine: TicketsEngine, since: int = 0) -> None:
     kinds = [e.get("kind") for e in engine.journal.entries()[since:]]
     assert "run-stop" in kinds
     assert "drain-started" not in kinds and "worker-faulted" not in kinds, kinds
+
+
+@pytest.mark.parametrize("cause", ["store", "stamp"])
+def test_coordinator_holds_admission_on_grant_drift(project_v7, cause):
+    """The plugin grant store moves after the first dispatch (``store``), or the
+    run's grant stamp goes missing (``stamp``): a worker launched now would
+    refuse, so no second worker is admitted (`admission-held`, `policy-drift`),
+    the running one is still integrated, and the run pauses at `worker-drain`
+    naming the grant drift.
+
+    Ablation (performed): drop the grant-stamp comparison from `_config_drifted`
+    -> `1.2` is dispatched and both rows FAILED."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    grants = Digest("")
+
+    def drift(req: WorkerSpawnRequest) -> None:
+        del req
+        if cause == "store":
+            grants.value = "granted-since"
+        else:
+            runs.grants_digest_path_for(project_v7.project, "test-run").unlink()
+
+    spawner = FakeWorkerSpawner(on_spawn=drift)
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1")
+        for key in spawner.running():  # under the ablation: let it finish
+            if key != "1.1":
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    runs.write_trusted_grants_digest(project_v7.project, "test-run", "")
+    engine._grants_probe = grants
+
+    summary = engine.run()
+
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    assert _holds(engine, HOLD_POLICY_DRIFT) == [None]
+    assert summary.paused
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_WORKER_DRAIN
+    assert "grant digest mismatch" in (state.paused_reason or "")
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert "1.2" not in state.tasks
 
 
 def test_a_stop_signal_during_the_digest_probe_stops_the_run(project_v7):
