@@ -10946,23 +10946,26 @@ def test_lane_holds_a_built_unit_behind_an_unfinished_head(project):
 
 
 def test_lane_step_limit_retires_one_head_and_leaves_the_rest_queued(project):
-    """``limit=1`` integrates and retires only the head, leaving the BUILT unit
-    behind it unmerged and queued for the next step; the default still drains
-    the lane in one call.
+    """``limit=1`` integrates and retires only the head, leaving both BUILT units
+    behind it unmerged and queued for the next step; the default (no limit)
+    still drains the lane in one call, retiring both.
 
-    Ablation (performed): ignore ``limit`` in the loop condition — `b` is
-    integrated by the first call and this FAILS."""
-    a = StoryTask(story_key="a", epic=1, phase=Phase.BUILT, dispatch_seq=1, worktree_path="unused")
-    b = StoryTask(story_key="b", epic=1, phase=Phase.BUILT, dispatch_seq=2, worktree_path="unused")
-    engine, integrated = _lane_seam(project, [a, b], ["a", "b"])
+    Ablations (performed): ignore ``limit`` in the loop condition — `b` and `c`
+    are integrated by the first call and this FAILS; default ``limit`` to 1 —
+    the call without a limit retires only `b` and this FAILS."""
+    tasks = [
+        StoryTask(story_key=k, epic=1, phase=Phase.BUILT, dispatch_seq=n, worktree_path="unused")
+        for n, k in enumerate(("a", "b", "c"), start=1)
+    ]
+    engine, integrated = _lane_seam(project, tasks, ["a", "b", "c"])
 
     assert engine._integration_lane_step(limit=1) == ["a"]
     assert integrated == ["a"]
-    assert engine.state.integration_queue == ["b"]
+    assert engine.state.integration_queue == ["b", "c"]
     assert engine.state.integration_cursor == 1
-    assert b.phase == Phase.BUILT
-    assert engine._integration_lane_step() == ["b"]
-    assert integrated == ["a", "b"]
+    assert tasks[1].phase == tasks[2].phase == Phase.BUILT
+    assert engine._integration_lane_step() == ["b", "c"]
+    assert integrated == ["a", "b", "c"]
 
 
 def test_enqueue_orders_by_dispatch_seq(project):
