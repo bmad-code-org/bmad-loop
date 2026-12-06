@@ -4845,13 +4845,13 @@ def test_stop_already_finished(tmp_path, monkeypatch, capsys):
 def test_cmd_stop_fans_out_to_live_workers_of_a_dead_parent(tmp_path, monkeypatch, capsys):
     """A hard stop of a parallel coordinator that already died stops each worker
     run whose engine is not dead — a dead coordinator cannot stop them itself —
-    and skips a settled (integrated) record and a worker already dead. One stdout
-    line per worker stopped.
+    and skips a settled (integrated) record and a worker already dead (its
+    recorded pid gone). One stdout line per worker stopped.
 
     Ablation (performed): comment out the `_stop_live_workers(project, run_dir)`
     call in `cmd_stop` -> only the parent was stopped, no worker line printed, and
     this FAILED."""
-    from bmad_loop import runs
+    from bmad_loop import coordinator_io, runs
 
     parent = "20260101-000000-aaaa"
     w1, w2, w3 = "20260101-000001-bbbb", "20260101-000002-cccc", "20260101-000003-dddd"
@@ -4861,7 +4861,7 @@ def test_cmd_stop_fans_out_to_live_workers_of_a_dead_parent(tmp_path, monkeypatc
         return {
             "run_id": run_id,
             "slot": slot,
-            "pid": 0,
+            "pid": 4200 + slot,
             "dispatch_seq": slot,
             "dispatch_base": "",
             "state": state,
@@ -4888,6 +4888,7 @@ def test_cmd_stop_fans_out_to_live_workers_of_a_dead_parent(tmp_path, monkeypatc
     monkeypatch.setattr(
         runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
     )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
 
     rc = cli.cmd_stop(
         argparse.Namespace(
@@ -4999,6 +5000,96 @@ def test_cmd_stop_exits_1_when_a_worker_cannot_be_stopped(tmp_path, monkeypatch,
     assert f"worker run {w2} (1.2): stopped" in captured.out
     assert f"run {parent} stopped" in captured.out
     assert f"worker run {w1} (1.1): could not be stopped: worker pid 4242" in captured.err
+
+
+def test_cmd_stop_exits_1_when_the_parent_state_cannot_be_read_for_its_workers(
+    tmp_path, monkeypatch, capsys
+):
+    """The parent was stopped, but its state cannot be read back for its worker
+    records: whether a worker may still run is unknown, so `stop` says so on
+    stderr and exits 1, never 0.
+    Ablation (performed): return True from that branch of `_stop_live_workers`
+    (the old warning) — rc is 0 and this FAILS."""
+    from bmad_loop import runs
+
+    parent = "20260101-000000-aaaa"
+    _make_run_with_state(tmp_path, parent, source="tickets")
+    monkeypatch.setattr(runs, "stop_run", lambda _run_dir: True)
+
+    def unreadable(_run_dir):
+        raise ValueError("torn state.json")
+
+    monkeypatch.setattr(cli, "load_state", unreadable)
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert f"run {parent} stopped" in captured.out
+    assert "cannot read run state to stop its worker runs: torn state.json" in captured.err
+    assert "worker runs may still run" in captured.err
+
+
+def test_cmd_stop_of_a_finished_parent_still_stops_its_live_workers(tmp_path, monkeypatch, capsys):
+    """A coordinator that already finished (`stop_run` answers False) may still
+    leave a worker that runs: the fan-out runs before the already-finished
+    return, so that worker is stopped and its line printed, and `stop` exits 1
+    for the parent.
+    Ablation (performed): move `_stop_live_workers` after the
+    ``if not stopped`` return in `cmd_stop` — no worker is stopped and this FAILS."""
+    from bmad_loop import runs
+
+    parent = "20260101-000000-aaaa"
+    w1 = "20260101-000001-bbbb"
+    _make_run_with_state(
+        tmp_path,
+        parent,
+        source="tickets",
+        workers={"1.1": _worker_rec(w1, 1, "running", pid=4242)},
+    )
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return run_dir.name != parent
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
+    )
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert stopped == [parent, w1]
+    assert f"worker run {w1} (1.1): stopped" in captured.out
+    assert f"run {parent} already finished" in captured.err
+
+
+def test_cmd_stop_fences_a_worker_whose_launch_pid_was_never_recorded(
+    tmp_path, monkeypatch, capsys
+):
+    """A worker record with no pid and no composed run: its launch was
+    interrupted before the pid was saved, so nothing proves it gone. `stop`
+    fences its run id (that launch can never compose it) and reports it
+    ``already-finished``, rather than skipping it as dead.
+    Ablation (performed): drop the no-pid clause of `_stop_live_workers`'
+    filter — the worker is skipped, no fence is written, and this FAILS."""
+    from bmad_loop import coordinator_io, runs
+
+    parent = "20260101-000000-aaaa"
+    w1 = "20260101-000001-bbbb"
+    _make_run_with_state(
+        tmp_path, parent, source="tickets", workers={"1.1": _worker_rec(w1, 1, "running")}
+    )
+    monkeypatch.setattr(runs, "stop_run", lambda run_dir: run_dir.name == parent)
+
+    assert _stop_parent(tmp_path, parent) == 0
+
+    assert f"worker run {w1} (1.1): already-finished" in capsys.readouterr().out
+    fence = runs.run_dir_for(tmp_path, w1) / coordinator_io.WORKER_LAUNCH_FENCE
+    assert fence.is_file()
 
 
 # --- graceful stop: `stop --graceful` / `--cancel-graceful` + the status field ---

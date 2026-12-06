@@ -10937,23 +10937,31 @@ def _stop_live_workers(project: Path, run_dir: Path) -> bool:
     (`coordinator_io.worker_liveness`) is not ``dead``: ``unknown`` counts, and
     so does a worker whose run has not published its pid file yet while the
     process its record names is alive — a hard stop of a worker that may still
-    run is the safe answer. The parent's state is not written here (its engine
-    stays the single writer of it): its resume reads each stopped worker dead
-    and re-dispatches it. ``--graceful`` never comes here: the coordinator
-    drains instead.
+    run is the safe answer. So does a record with no pid and no composed run
+    (its launch was interrupted before the pid was saved): its stop fences the
+    run id against that launch (`coordinator_io.fence_worker_launch`). The
+    parent's state is not written here (its engine stays the single writer of
+    it): its resume reads each stopped worker dead and re-dispatches it.
+    ``--graceful`` never comes here: the coordinator drains instead.
 
     Returns False when any worker could not be stopped (each still attempted,
     the error on stderr), so ``stop`` exits 1 rather than report success over
-    a worker that may still run. A parent state that cannot be read is a
-    warning only: the parent itself was stopped."""
+    a worker that may still run. A parent state that cannot be read returns
+    False too, an error on stderr: the parent itself was stopped, but its
+    worker records, and so whether a worker may still run, are unknown."""
     from .coordinator import WorkerRecord
     from .coordinator_io import ProcessWorkerSpawner, stop_worker_runs, worker_liveness
 
     try:
         state = load_state(run_dir)
-    except Exception as e:  # noqa: BLE001 — observation degrades, visibly
-        print(f"warning: cannot read run state to stop its worker runs: {e}", file=sys.stderr)
-        return True
+    except Exception as e:  # noqa: BLE001 — reported, and fails the stop's exit
+        print(
+            f"error: cannot read run state to stop its worker runs: {e}; if it is a "
+            "parallel coordinator, its worker runs may still run: stop each with "
+            "`bmad-loop stop <worker-run>`",
+            file=sys.stderr,
+        )
+        return False
     if not state.workers:
         return True
     keys: list[str] = []
@@ -10968,7 +10976,7 @@ def _stop_live_workers(project: Path, run_dir: Path) -> bool:
             pid=record.pid,
             identity=record.pid_identity,
         )
-        if liveness != "dead":
+        if liveness != "dead" or (not record.pid and not runs.is_run(worker_dir)):
             keys.append(key)
     ok = True
     for key, run_id, outcome, error in stop_worker_runs(
