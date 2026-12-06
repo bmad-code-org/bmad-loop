@@ -52,6 +52,7 @@ from typing import IO, Final, Protocol
 
 from . import envvars, runs, statemachine, verify, workerrun
 from .coordinator import WorkerRecord
+from .engine import RunStopped
 from .journal import Journal, load_state, state_lock
 from .model import Phase, RunState, StoryTask
 from .platform_util import detach_kwargs, root_identity_record, safe_segment
@@ -454,14 +455,18 @@ def adopt_worker_unit(
     The worker's journal gets ``worker-handoff``. Any failure after the move moves the tree back — a
     repair write, so a failed move-back raises naming both paths. Raises
     :class:`WorkerAdoptionError`, an ``OSError``/``ValueError``/``GitError``
-    included (after the move-back); anything that is not an ``Exception``
-    propagates as is. A worktree whose build initialized a submodule cannot be
-    moved (git refuses it): that refusal names the cause."""
+    included (after the move-back); the engine's hard-stop ``RunStopped`` and
+    anything that is not an ``Exception`` propagate as is (after the move-back),
+    so a stop signal landing mid-adoption is a stop, never a refused unit. A
+    worktree whose build initialized a submodule cannot be moved (git refuses
+    it): that refusal names the cause."""
     moved: tuple[Path, Path, Path] | None = None  # (code root, src, dst)
     try:
         with state_lock(worker_run_dir):
             try:
                 worker = load_state(worker_run_dir)
+            except RunStopped:
+                raise  # a hard stop landing mid-read is a stop, never a refusal
             except (
                 Exception
             ) as e:  # noqa: BLE001 — a schema fault (KeyError, TypeError) refuses too

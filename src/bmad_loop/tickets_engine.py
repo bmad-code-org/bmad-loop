@@ -920,6 +920,8 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                     republished = republish_worker_outcome(
                         run_dir, parent_run_id=self.state.run_id, story_key=key
                     )
+                except RunStopped:
+                    raise  # a hard stop landing mid-republish is a stop, never this worker's fault
                 except Exception as e:  # noqa: BLE001 — a fault this worker drains on, visibly
                     self._fault_worker(
                         record, f"its finished state's outcome cannot be republished ({e})"

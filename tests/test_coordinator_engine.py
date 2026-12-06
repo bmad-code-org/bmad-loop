@@ -29,7 +29,7 @@ import pytest
 from conftest import FakeTicketTree, V7Layout, git, ticket_row
 from test_tickets_engine import _builds, _MountTree, _policy
 
-from bmad_loop import runs
+from bmad_loop import coordinator_io, runs
 from bmad_loop import tickets_engine as tickets_engine_mod
 from bmad_loop import verify, workerrun
 from bmad_loop.adapters.mock import MockAdapter
@@ -2553,6 +2553,102 @@ def test_a_stop_signal_while_reading_a_worker_state_on_resume_stops_the_run(
     _assert_hard_stopped(engine, since)
     assert not spawner.resumes
     assert load_state(engine.run_dir).workers["1.1"]["state"] != "faulted"
+
+
+def test_a_stop_signal_while_adopting_a_worker_unit_stops_every_worker(project_v7, monkeypatch):
+    """`1.1`'s worker exits BUILT while `1.2`'s still runs, and a stop signal
+    lands while `adopt_worker_unit` reads `1.1`'s worker run state: the run
+    hard-stops and the fan-out reaches `1.2`, never folding the stop into a
+    refused adoption (`worker-faulted`) that would drain on the running
+    sibling with every later signal ignored.
+    Ablation (performed): drop the `except RunStopped: raise` arm around
+    `load_state` in `adopt_worker_unit` — `1.1` is faulted, the run drains and
+    pauses, `1.2` is never stopped and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+    fire = _stop_once(lambda: holder["engine"])
+    real = coordinator_io.load_state
+
+    def reading(run_dir: Path, **kw: Any) -> RunState:
+        if run_dir == runs.run_dir_for(project_v7.project, spawner.request("1.1").run_id):
+            fire()
+        return real(run_dir, **kw)
+
+    monkeypatch.setattr(coordinator_io, "load_state", reading)
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1")
+        if n == 6:  # under the ablation: let the drain settle
+            for key in spawner.running():
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    holder["engine"] = engine
+
+    engine.run()
+
+    _assert_hard_stopped(engine)
+    assert runs.run_dir_for(project_v7.project, spawner.request("1.2").run_id) in spawner.stops
+    assert load_state(engine.run_dir).workers["1.2"]["state"] == "stopped"
+
+
+def test_a_stop_signal_while_republishing_a_worker_outcome_stops_every_worker(
+    project_v7, monkeypatch
+):
+    """A resumed coordinator re-adopts `1.1`'s live worker, then republishes the
+    outcome of `1.2`'s finished worker that never published one, and a stop
+    signal lands mid-republish: the run hard-stops and the fan-out reaches the
+    re-adopted `1.1`, never folding the stop into a fault of `1.2` that would
+    drain on `1.1` with every later signal ignored.
+    Ablation (performed): drop the `except RunStopped: raise` arm around
+    `republish_worker_outcome` in `_readopt_workers` — `1.2` is faulted, the
+    run drains and pauses, `1.1` is never stopped and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def first_tick(n: int) -> None:
+        if n == 2:
+            _lodge(holder["engine"], "hard")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(first_tick))
+    holder["engine"] = first
+    first.run()
+    spawner.complete("1.2")
+    b_req = spawner.request("1.2")
+    (runs.run_dir_for(b_req.project, b_req.run_id) / workerrun.WORKER_OUTCOME_FILE).unlink()
+    a_dir = runs.run_dir_for(project_v7.project, spawner.request("1.1").run_id)
+    spawner.forced[a_dir.name] = "alive"
+    stops_before = len(spawner.stops)
+
+    fire = _stop_once(lambda: holder["engine"])
+
+    def republishing(*_a: Any, **_kw: Any) -> str | None:
+        fire()
+        return None
+
+    monkeypatch.setattr(tickets_engine_mod, "republish_worker_outcome", republishing)
+
+    def resumed_tick(n: int) -> None:
+        if n == 2:  # under the ablation: let the drain settle
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(resumed_tick), state=_resumed(first)
+    )
+    holder["engine"] = engine
+    since = len(engine.journal.entries())
+
+    engine.run()
+
+    _assert_hard_stopped(engine, since)
+    assert [e["story_key"] for e in _kinds(engine, "worker-readopted")] == ["1.1"]
+    assert a_dir in spawner.stops[stops_before:]
+    state = load_state(engine.run_dir)
+    assert state.workers["1.1"]["state"] == "stopped"
+    assert state.workers["1.2"]["state"] != "faulted"
 
 
 def test_a_stop_signal_while_reading_a_paused_worker_spec_hint_stops_the_run(
