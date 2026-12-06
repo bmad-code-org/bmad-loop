@@ -8002,6 +8002,7 @@ def test_merge_stray_dirt_escalates_with_clear_message(project):
     assert "could commit under the story's name" in reason
     assert "would fold them" not in reason
     assert "Commit, stash or revert" in reason  # the two SAFE resolutions, named
+    assert_escalated_merge_remedy(reason)
     assert ".gitignore" in reason  # the inner GitError still names the exact path
     # The composed message says which half of the dirt actually blocks a merge. Note
     # the inner GitError carries "tracked" too, so this one does not by itself pin the
@@ -8525,8 +8526,18 @@ def test_merge_env_fault_during_target_clean_keeps_branch_and_escalates(
     # may be no stray files at all here, so that arm's remediation must not leak in.
     assert "could not reconcile" in reason
     assert "Commit, stash or revert" not in reason
+    assert_escalated_merge_remedy(reason)
     # branch kept for manual merge — the unit's work is not stranded
     assert branch_exists(project.project, "bmad-loop/test-run/1-1-a")
+
+
+def assert_escalated_merge_remedy(reason: str, run_id: str = "test-run") -> None:
+    """DW-683: an escalated merge-back reason names the two `resolve` forms that
+    finish the unit, never a plain `bmad-loop resume`, which skips an escalated
+    story and pauses again."""
+    assert f"`bmad-loop resolve {run_id} --adopt-branch`" in reason
+    assert f"`bmad-loop resolve {run_id}` to re-arm and re-drive it" in reason
+    assert "bmad-loop resume" not in reason
 
 
 # One phrase per escalation shape. The test asserts its own row's phrase present and
@@ -8901,6 +8912,7 @@ def test_merge_failure_escalation_tells_a_preflight_refusal_from_a_conflict(
         if phrase != present:
             assert phrase not in reason
     assert str(exc).splitlines()[0] in reason  # git's own text is passed through
+    assert_escalated_merge_remedy(reason)
     # branch kept for manual merge — the unit's work is not stranded either way
     assert branch_exists(project.project, "bmad-loop/test-run/1-1-a")
 
@@ -8936,6 +8948,7 @@ def test_main_checkout_merge_failure_escalation_keeps_its_phrase_contract(
             assert phrase not in reason
     assert "while composing the integration candidate" not in reason
     assert str(exc).splitlines()[0] in reason
+    assert_escalated_merge_remedy(reason)
     assert branch_exists(project.project, "bmad-loop/test-run/1-1-a")
 
 
@@ -15101,6 +15114,7 @@ def test_target_moving_twice_escalates_and_preserves_the_candidate(project):
     assert git(project.project, "log", "-1", "--format=%s") == "operator commits operator-2.txt"
     assert "change for 1-1-a" not in (project.project / "src.txt").read_text()
     assert "moved again" in (engine.state.paused_reason or "")
+    assert_escalated_merge_remedy(engine.state.paused_reason or "")
 
 
 def test_candidate_content_conflict_escalates_and_preserves_the_candidate(project, monkeypatch):
@@ -15262,7 +15276,9 @@ def test_stale_base_ff_escalates_and_keeps_the_branch(project, monkeypatch):
     commit, and the reason names the stale base and the way out.
 
     Ablation: drop the ff clause in `_escalate_candidate_failure` and the "cannot
-    land" assertion FAILS."""
+    land" assertion FAILS. The remedy is a strategy switch and the adopt: a hand
+    rebase cannot help, because the adopt commits the kept branch onto its original
+    base (DW-683)."""
     commit_sprint(project, {"1-1-a": "ready-for-dev"})
     engine, _ = make_engine(
         project,
@@ -15278,6 +15294,10 @@ def test_stale_base_ff_escalates_and_keeps_the_branch(project, monkeypatch):
     reason = engine.state.paused_reason or ""
     assert "cannot land a unit whose base the target has moved past" in reason
     assert "refused by git before it started" in reason
+    assert "switch [scm] merge_strategy to merge or squash" in reason
+    assert "rebase the kept branch onto the target" not in reason
+    assert_escalated_merge_remedy(reason)
+    assert reason.index("merge_strategy to merge") < reason.index("--adopt-branch")
     diverge = _target_commit(project, "operator commits diverge.txt")
     assert rev_parse_head(project.project) == diverge
     assert "change for 1-1-a" not in (project.project / "src.txt").read_text()

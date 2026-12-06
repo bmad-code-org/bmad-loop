@@ -32913,6 +32913,11 @@ def test_typed_refusal_restores_precleaned_collision_before_retiring_receipt(pro
 
     assert summary.paused and not summary.crashed
     assert "refused by git before it started" in summary.paused_reason
+    # DW-683: --adopt-branch refuses sweep runs, so only the re-arm is offered
+    run_id = engine.state.run_id
+    assert f"`bmad-loop resolve {run_id}` to re-arm and re-drive it" in summary.paused_reason
+    assert "--adopt-branch" not in summary.paused_reason
+    assert "bmad-loop resume" not in summary.paused_reason
     assert destination.read_bytes() == accepted
     assert git(project.project, "ls-files", "--", destination) == ""
     task = load_state(engine.run_dir).tasks["dw-fix"]

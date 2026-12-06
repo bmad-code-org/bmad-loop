@@ -3902,7 +3902,8 @@ class WorktreeFlow:
 
         The candidate worktree is left in place for inspection. Composition never
         touches the target checkout, so the reason never asks the operator to repair
-        it: the candidate is disposable and a resume recomposes it. The middle clause
+        it: the candidate is disposable and `resolve --adopt-branch` recomposes it
+        (`escalated_merge_remedy`). The middle clause
         names the failure class with the same phrases the main-checkout arms of
         `merge_local` use (#619), and git's own text is passed through.
         ``target_before`` is the compose base when it was read; ``strategy`` the
@@ -3926,8 +3927,9 @@ class WorktreeFlow:
                 middle += (
                     '; merge_strategy = "ff" cannot land a unit whose base the target '
                     f"has moved past (dispatch base {task.dispatch_base[:12]}, target "
-                    f"{target_before[:12]}); use merge or squash, or rebase the kept "
-                    "branch onto the target by hand"
+                    f"{target_before[:12]}): switch [scm] merge_strategy to merge or "
+                    "squash (a hand rebase of the kept branch does not help: the adopt "
+                    "commits it onto its original base)"
                 )
         elif isinstance(e, verify.MergeCommitRefusedError):
             if e.restored:
@@ -3965,7 +3967,7 @@ class WorktreeFlow:
             + (f" on {target_before[:12]}" if target_before else "")
             + (f" at {path}" if path else "")
             + " — the target checkout was not touched and the candidate is preserved "
-            f"for inspection: {middle}; then `bmad-loop resume {self.state.run_id}`. {e}"
+            f"for inspection: {middle}; then {self.escalated_merge_remedy(task)}. {e}"
         )
         self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
         raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
@@ -4020,7 +4022,7 @@ class WorktreeFlow:
             f"(candidate composed on {cand.target_before[:12]}, target now at "
             f"{head[:12]}): nothing was merged, the unit branch is kept and the last "
             f"candidate is preserved at {cand.path}; stop committing to {target} while "
-            f"a run integrates, then `bmad-loop resume {self.state.run_id}`",
+            f"a run integrates, then {self.escalated_merge_remedy(task)}",
         )  # always raises RunPaused
         raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
 
@@ -4334,7 +4336,7 @@ class WorktreeFlow:
                 reason = (
                     f"merge of {unit.branch} into {target} blocked: could not "
                     f"reconcile the target checkout ({e}) — fix the underlying "
-                    f"fault, then `bmad-loop resume {self.state.run_id}`"
+                    f"fault, then {self.escalated_merge_remedy(task)}"
                 )
             else:
                 # The outer sentence names the HAZARD, never the mechanism: since #618
@@ -4347,7 +4349,7 @@ class WorktreeFlow:
                     f"uncommitted changes to tracked files outside this branch that this run "
                     f"could commit under the story's name — the clause below names the paths, "
                     f"the mechanism, and what each one needs. Commit, stash or revert them, "
-                    f"then `bmad-loop resume {self.state.run_id}`. One cause is a "
+                    f"then {self.escalated_merge_remedy(task)}. One cause is a "
                     f"per_worktree engine Editor writing into the main checkout; another is "
                     f"ordinary local work. {e}"
                 )
@@ -4737,10 +4739,7 @@ class WorktreeFlow:
                 f"merge of {unit.branch} into {target} found a merge this run did not "
                 f"start in progress in {repo}: nothing was merged and that merge was "
                 "left untouched — finish (`git commit`) or abort (`git merge --abort`) "
-                f"it there, then `bmad-loop resolve {self.state.run_id} --adopt-branch` "
-                "to merge the kept branch as is (not for sweep runs), or "
-                f"`bmad-loop resolve {self.state.run_id}` to re-arm and re-drive it; a "
-                f"plain resume skips an escalated story. {e}"
+                f"it there, then {self.escalated_merge_remedy(task)}. {e}"
             )
             self._retire_unmoved_integration_attempt(task)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
@@ -4758,7 +4757,7 @@ class WorktreeFlow:
                 f"started: nothing was merged, the target checkout is unchanged, and "
                 f"there is no conflict to resolve. The target's state clashes with the "
                 f"incoming commit; git's own message below names the cause and the "
-                f"paths. Clear that clash, then `bmad-loop resume {self.state.run_id}`. "
+                f"paths. Clear that clash, then {self.escalated_merge_remedy(task)}. "
                 f"{e}"
             )
             if candidate is not None:
@@ -4854,11 +4853,11 @@ class WorktreeFlow:
                 f"clash between the target and the incoming commit. "
                 + " ".join(steps)
                 + f" Whatever residue is left refuses the NEXT attempt over those same "
-                f"paths rather than with the error below, which is why a resume before "
+                f"paths rather than with the error below, which is why a retry before "
                 f"clearing it fails on the tree instead of on the cause. Then fix what "
                 f"stopped the checkout — git's own message below names it, and a "
                 f"required clean/smudge filter that cannot run is the measured cause — "
-                f"and `bmad-loop resume {self.state.run_id}`. {e}"
+                f"and then {self.escalated_merge_remedy(task)}. {e}"
             )
             self._retire_unmoved_integration_attempt(task)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
@@ -4879,7 +4878,7 @@ class WorktreeFlow:
                 f"status` in {target}: clear any residue it names that is not yours "
                 f"(files from {unit.branch} left untracked or rewritten), fix what "
                 f"stopped the merge — git's message below names it — then "
-                f"`bmad-loop resume {self.state.run_id}`. {e}"
+                f"{self.escalated_merge_remedy(task)}. {e}"
             )
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
@@ -4901,7 +4900,7 @@ class WorktreeFlow:
                     f"nothing to clear from the tree: a `pre-merge-commit` or "
                     f"`commit-msg` hook, or commit signing, declined it — git's own "
                     f"message below names which. Fix that, then "
-                    f"`bmad-loop resume {self.state.run_id}`. {e}"
+                    f"{self.escalated_merge_remedy(task)}. {e}"
                 )
             elif e.staged:
                 # The squash leg's strand: no MERGE_HEAD exists, so "recover the
@@ -4917,7 +4916,7 @@ class WorktreeFlow:
                     f"is yours, then clear the staged result "
                     f"(`git reset --hard HEAD` in {target}). Only then fix whatever "
                     f"declined the commit: a `pre-merge-commit` or `commit-msg` hook, "
-                    f"or commit signing. Then `bmad-loop resume {self.state.run_id}`. "
+                    f"or commit signing. Then {self.escalated_merge_remedy(task)}. "
                     f"{e}"
                 )
             else:
@@ -4932,7 +4931,7 @@ class WorktreeFlow:
                     f"first (`git merge --abort`, or reset it to the pre-merge commit). "
                     f"Only then fix whatever declined the commit: a `pre-merge-commit` "
                     f"or `commit-msg` hook, or commit signing. git's own message below "
-                    f"names both failures. Then `bmad-loop resume {self.state.run_id}`. "
+                    f"names both failures. Then {self.escalated_merge_remedy(task)}. "
                     f"{e}"
                 )
             self._retire_unmoved_integration_attempt(task)
@@ -4946,7 +4945,7 @@ class WorktreeFlow:
             reason = (
                 f"merge of {unit.branch} into {target} failed "
                 f"(content conflict against the target): resolve it by hand, then "
-                f"`bmad-loop resume {self.state.run_id}`. {e}"
+                f"{self.escalated_merge_remedy(task)}. {e}"
             )
             self._retire_unmoved_integration_attempt(task)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
@@ -4966,7 +4965,7 @@ class WorktreeFlow:
                 f"not classified: the run cannot say what state {target}'s checkout "
                 f"is in. Run `git status` in {target} and put the checkout right — "
                 f"git's own message below names the cause — then "
-                f"`bmad-loop resume {self.state.run_id}`. {e}"
+                f"{self.escalated_merge_remedy(task)}. {e}"
             )
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
@@ -5739,6 +5738,24 @@ class WorktreeFlow:
             error=error,
         )
         self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
+
+    def escalated_merge_remedy(self, task: StoryTask) -> str:
+        """The closing remedy of a merge-back escalation reason (DW-683).
+
+        `keep_branch_and_escalate` leaves the unit ESCALATED, and a plain
+        `bmad-loop resume` skips an escalated story and pauses again, so the reason
+        names the two `resolve` forms that finish it: `--adopt-branch` lands the kept
+        branch as it now stands, the bare form re-arms and re-drives the story. A
+        sweep unit is offered only the re-arm, because `runs.adopt_refusal` refuses
+        `--adopt-branch` for sweep runs."""
+        run = self.state.run_id
+        rearm = f"`bmad-loop resolve {run}` to re-arm and re-drive it"
+        if self.state.run_type == "sweep" or task.dw_ids:
+            return f"{rearm}; a plain resume skips an escalated story"
+        return (
+            f"`bmad-loop resolve {run} --adopt-branch` to merge the kept branch as it "
+            f"stands, or {rearm}; a plain resume skips an escalated story"
+        )
 
     def keep_branch_and_escalate(self, task: StoryTask, unit: UnitWorkspace, reason: str) -> None:
         """Preserve a DONE unit's branch (no delete, kept for manual merge) and

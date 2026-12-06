@@ -6374,6 +6374,9 @@ def test_resolve_adopt_branch_moves_to_committing_and_resumes(tmp_path, monkeypa
     err = capsys.readouterr().err
     assert "bypasses automated checks" in err
     assert "review" in err and "[verify]" in err and "pre_commit_gate" in err
+    # DW-683: the adopt lands through the integration candidate, so only the
+    # story's own [verify] pass is skipped
+    assert "[verify] still runs on the integration candidate per [scm] verify_candidate" in err
 
 
 def test_resolve_adopt_branch_admits_cleared_escalation_pause(tmp_path, monkeypatch, capsys):

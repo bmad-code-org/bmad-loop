@@ -8851,8 +8851,9 @@ def _resolve_adopt(
     confirms, re-checks everything under the run lock and hands the state
     transaction to `runs.adopt_escalated_branch`; the resumed engine then commits
     and merges the branch through its COMMITTING recovery arm. No interactive
-    session runs, and review, the `[verify]` commands and `pre_commit_gate`
-    workflows are NOT re-run."""
+    session runs, and review, `pre_commit_gate` workflows and the story's own
+    `[verify]` pass are NOT re-run; `[verify]` still runs on the integration
+    candidate per `[scm] verify_candidate`."""
     from .model import Phase
 
     if (refusal := runs.adopt_refusal(state, task, story_key)) is not None:
@@ -8860,8 +8861,10 @@ def _resolve_adopt(
         return 1
     print(
         f"warning: adopting {task.branch} bypasses automated checks for {story_key} — "
-        "review, the [verify] commands and pre_commit_gate workflows are not re-run; the "
-        "kept branch is committed and merged as-is on your word that it is finished",
+        "review, pre_commit_gate workflows and the story's own [verify] pass are not "
+        "re-run ([verify] still runs on the integration candidate per [scm] "
+        "verify_candidate); the kept branch is committed and merged as-is on your word "
+        "that it is finished",
         file=sys.stderr,
     )
     if args.resume is None and not _confirm(
@@ -12099,8 +12102,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="finish the escalated story from its kept worktree branch instead of "
         "re-driving it: commit and merge the branch as-is, mark the story done, and "
-        "resume. Skips the resolve agent and does NOT re-run review, [verify] commands or "
-        "pre_commit_gate workflows for the story "
+        "resume. Skips the resolve agent and does NOT re-run review, pre_commit_gate "
+        "workflows or the story's own [verify] pass; [verify] still runs on the "
+        "integration candidate per [scm] verify_candidate "
         "(worktree isolation only; not for sweep runs)",
     )
     resolve_mode.add_argument(
