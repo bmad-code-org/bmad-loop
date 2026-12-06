@@ -747,13 +747,16 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         a drain this process recorded counts: one an earlier process left is
         stale until `_resume_coordination` clears it, and a unit the resume's
         replay pass or `_finish_inflight` lands before that keeps its
-        checkpoint."""
-        if super()._graceful_stop_pending():
-            return True
-        if not self._coordination_resumed:
-            return False
-        drain = self._drain()
-        return drain is not None and drain.reason == "stop"
+        checkpoint.
+
+        Under a standing drain of any other cause, no stop is pending, even with
+        a request lodged since the tick-head check: `_check_stop_while_coordinating`
+        only notes it (`drain-stop-noted`) and the run pauses as the drain
+        settles, so the unit keeps its done_checkpoint."""
+        drain = self._drain() if self._coordination_resumed else None
+        if drain is not None:
+            return drain.reason == "stop"
+        return super()._graceful_stop_pending()
 
     def _pending_work(self) -> bool:
         return bool(self.state.in_flight_keys() or self.state.integration_queue)

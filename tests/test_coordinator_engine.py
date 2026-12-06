@@ -1177,6 +1177,59 @@ def test_done_checkpoint_of_the_last_unit_to_land_is_skipped(project_v7, bound):
     assert _kinds(engine, "checkpoint-pause") == []
 
 
+def test_a_late_graceful_stop_under_a_pause_drain_keeps_the_done_checkpoint(project_v7):
+    """`1.2`'s worker pauses (a `pause` drain) while `1.1` (done_checkpoint)
+    builds; a graceful stop is lodged after the tick-head stop check, just
+    before the lane lands `1.1`. Under the standing pause drain that stop is
+    only noted and the run pauses, so it is no reason to skip `1.1`'s review:
+    the checkpoint pauses (re-raised as the drain settles, still naming `1.2`'s
+    worker run) and no `checkpoint-skip-last` is journaled.
+    Ablation (performed): read the lodged request file before the standing
+    drain in `_graceful_stop_pending` — `1.1`'s checkpoint is skipped (reason
+    `graceful-stop`), the run pauses at `worker-drain` and this FAILS."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(
+            ticket_row("1.1", done_checkpoint=True),
+            ticket_row("1.2"),
+            ticket_row("1.3"),
+        ),
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.pause("1.2", "CRITICAL: the spec contradicts itself")
+        if n == 5:
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    real_step = engine._integration_lane_step
+    lodged: list[str] = []
+
+    def step(built=None, *, limit=None):
+        queue = engine.state.integration_queue
+        head = engine.state.tasks.get(queue[0]) if queue else None
+        if not lodged and head is not None and head.phase is Phase.BUILT:
+            assert engine._drain() is not None
+            lodged.append(head.story_key)
+            _lodge(engine, "graceful")
+        return real_step(built, limit=limit)
+
+    engine._integration_lane_step = step  # type: ignore[method-assign]
+
+    summary = engine.run()
+
+    assert summary.paused and lodged == ["1.1"], summary.crash_error
+    state = load_state(engine.run_dir)
+    assert not state.stopped
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_STORY_CHECKPOINT, "1.1")
+    assert spawner.request("1.2").run_id in (state.paused_reason or "")
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+    assert [e["story_key"] for e in _kinds(engine, "checkpoint-pause")] == ["1.1"]
+    assert _kinds(engine, "checkpoint-skip-last") == []
+
+
 def test_graceful_stop_drains_and_integrates_running_workers(project_v7):
     """A graceful stop while two workers run stops no worker: both finish, are
     adopted and integrated, nothing more is admitted, and the run ends
