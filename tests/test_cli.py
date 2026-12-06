@@ -5002,6 +5002,60 @@ def test_cmd_stop_exits_1_when_a_worker_cannot_be_stopped(tmp_path, monkeypatch,
     assert f"worker run {w1} (1.1): could not be stopped: worker pid 4242" in captured.err
 
 
+def test_cmd_stop_exits_1_over_a_worker_whose_state_cannot_be_decoded(
+    tmp_path, monkeypatch, capsys
+):
+    """A live worker whose ``state.json`` lacks ``started_at`` cannot be stopped
+    (`runs.stop_run` raises KeyError decoding it): it is reported on stderr, the
+    next worker is still stopped, and `stop` exits 1.
+    Ablation (performed): drop the state-decoding arm of
+    `coordinator_io.stop_worker_runs` — the KeyError escapes `cmd_stop`, `w2` is
+    never stopped and this FAILS."""
+    import json
+
+    from bmad_loop import runs
+
+    parent = "20260101-000000-aaaa"
+    w1, w2 = "20260101-000001-bbbb", "20260101-000002-cccc"
+    _make_run_with_state(
+        tmp_path,
+        parent,
+        source="tickets",
+        workers={
+            "1.1": _worker_rec(w1, 1, "running", pid=4242),
+            "1.2": _worker_rec(w2, 2, "running", pid=4343),
+        },
+    )
+    w1_dir = _make_run_with_state(tmp_path, w1)
+    raw = json.loads((w1_dir / "state.json").read_text(encoding="utf-8"))
+    del raw["started_at"]
+    (w1_dir / "state.json").write_text(json.dumps(raw), encoding="utf-8")
+    real_stop_run = runs.stop_run
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        if run_dir.name == w1:
+            return real_stop_run(run_dir)
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "dead" if run_dir.name == parent else "alive"
+    )
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert stopped == [parent, w2]
+    assert f"worker run {w2} (1.2): stopped" in captured.out
+    assert (
+        f"worker run {w1} (1.1): could not be stopped: its run state cannot be read (KeyError"
+        in captured.err
+    )
+
+
 def test_cmd_stop_exits_1_when_the_parent_state_cannot_be_read_for_its_workers(
     tmp_path, monkeypatch, capsys
 ):

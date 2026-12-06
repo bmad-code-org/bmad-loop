@@ -396,7 +396,11 @@ def stop_worker_runs(
     is marked ``stopped`` in ``state`` (saving it is the caller's call); a failed stop leaves
     it as it was. Returns ``(story_key, run_id, outcome, error)`` per worker:
     ``outcome`` is the spawner's token (``stopped`` | ``already-finished``) or
-    ``error``, with the error text in ``error``."""
+    ``error``, with the error text in ``error``: a stop that raises
+    `runs.StopRunError`, a host or OS fault, or a worker ``state.json`` that
+    cannot be decoded (a ``KeyError``/``TypeError``/``ValueError``/
+    ``AttributeError`` out of its read) — the worker may still run. The engine's
+    hard-stop ``RunStopped`` propagates."""
     from .process_host import ProcessHostError
 
     out: list[tuple[str, str, str, str | None]] = []
@@ -415,6 +419,14 @@ def stop_worker_runs(
             )
         except (runs.StopRunError, ProcessHostError, OSError) as e:
             out.append((key, run_id, "error", str(e)))
+            continue
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            # `runs.stop_run` decodes the worker's state.json before it requests
+            # anything: a malformed one stops nothing, so it is this worker's
+            # error, never an abort of the rest of the fan-out.
+            out.append(
+                (key, run_id, "error", f"its run state cannot be read ({type(e).__name__}: {e})")
+            )
             continue
         state.workers[key] = {**record, "state": "stopped"}
         out.append((key, run_id, outcome, None))

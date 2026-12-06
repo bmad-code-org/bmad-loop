@@ -6,6 +6,7 @@ sleeping python child standing in for a worker run, killed on teardown."""
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import threading
@@ -922,6 +923,48 @@ def test_stop_worker_runs_hands_each_stop_its_handle_and_record(tmp_path):
 
     assert calls == [("r1", None, 11, 1.5), ("r2", handle, 22, None)]
     assert out == [("1.1", "r1", "error", "wedged"), ("1.2", "r2", "stopped", None)]
+    assert state.workers["1.1"]["state"] == "running"
+    assert state.workers["1.2"]["state"] == "stopped"
+
+
+def test_stop_worker_runs_reports_a_malformed_worker_state_and_stops_the_rest(
+    tmp_path, monkeypatch
+):
+    """Worker A's engine is live but its ``state.json`` lacks ``started_at``:
+    `runs.stop_run` raises KeyError decoding it, before it requests anything.
+    A is reported ``error`` (left ``running``) and B is still stopped.
+    Ablation (performed): drop the state-decoding arm of `stop_worker_runs` —
+    the KeyError aborts the fan-out before B and this FAILS."""
+    real_stop_run = runs.stop_run
+    a_dir, b_dir = runs.run_dir_for(tmp_path, "r1"), runs.run_dir_for(tmp_path, "r2")
+    for run_dir in (a_dir, b_dir):
+        save_state(run_dir, RunState(run_id=run_dir.name, project=str(tmp_path), started_at="x"))
+    raw = json.loads((a_dir / "state.json").read_text(encoding="utf-8"))
+    del raw["started_at"]
+    (a_dir / "state.json").write_text(json.dumps(raw), encoding="utf-8")
+    stopped: list[str] = []
+
+    def stop_run(run_dir: Path) -> bool:
+        if run_dir == a_dir:
+            return real_stop_run(run_dir)
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _run_dir: "alive")
+    monkeypatch.setattr(runs, "stop_run", stop_run)
+    state = RunState(run_id=_PARENT, project=str(tmp_path), started_at="now")
+    state.workers = {
+        "1.1": {"run_id": "r1", "slot": 1, "pid": 11, "state": "running"},
+        "1.2": {"run_id": "r2", "slot": 2, "pid": 22, "state": "running"},
+    }
+
+    out = coordinator_io.stop_worker_runs(
+        tmp_path, state, spawner=coordinator_io.ProcessWorkerSpawner()
+    )
+
+    assert [(k, r, o) for k, r, o, _ in out] == [("1.1", "r1", "error"), ("1.2", "r2", "stopped")]
+    assert "its run state cannot be read (KeyError" in (out[0][3] or "")
+    assert stopped == ["r2"]
     assert state.workers["1.1"]["state"] == "running"
     assert state.workers["1.2"]["state"] == "stopped"
 
