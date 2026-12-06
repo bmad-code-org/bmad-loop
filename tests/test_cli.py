@@ -18210,6 +18210,32 @@ def test_chain_driver_ignores_a_chained_childs_sweep(project, monkeypatch):
     assert cli._drive_initiative_chain(project.project, None, None, finished) == 0
 
 
+def test_chain_driver_ignores_a_finished_worker_run(project, monkeypatch):
+    """A worker run never integrates, so a finished one carrying a parent
+    initiative neither closes, picks nor launches a chained child.
+    Ablation (performed): drop the `worker_of` condition and the driver goes on
+    to its stop check — this FAILS."""
+    from bmad_loop.model import RunState
+
+    state = RunState(
+        run_id="20990101-000000-0002",
+        project=str(project.project),
+        started_at="2099-01-01T00:00:00",
+        finished=True,
+        initiative=CHAIN_AUTH,
+        parent_initiative=CHAIN_PARENT,
+        worker_of="20990101-000000-0001",
+    )
+
+    def refuse(*_a, **_k):
+        raise AssertionError("the chain went on after a worker run")
+
+    monkeypatch.setattr(cli, "_chain_stop_requested", refuse)
+    finished = types.SimpleNamespace(state=state)
+
+    assert cli._drive_initiative_chain(project.project, None, None, finished) == 0
+
+
 def test_initiative_chain_drained_reads_an_open_child_with_every_ticket_closed():
     """`drained` is the close's own condition: an open child (folder, not done or
     dropped) with at least one ticket and all of them done or dropped."""

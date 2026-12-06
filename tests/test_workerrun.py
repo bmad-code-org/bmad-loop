@@ -163,9 +163,19 @@ def test_build_outcome_with_a_pause():
         ({"worker_of": "20990101-000009-aaaa"}, "itself a worker"),
         ({"replay_of": "20990101-000009-aaaa"}, "kept-unit replay run"),
         ({"target_branch": ""}, "no pinned target branch"),
+        ({"parent_initiative": "initiative-parent"}, "chained child run"),
         ({}, None),
     ],
-    ids=["sweep", "not-tickets", "finished", "worker", "replay", "no-target", "accepted"],
+    ids=[
+        "sweep",
+        "not-tickets",
+        "finished",
+        "worker",
+        "replay",
+        "no-target",
+        "chained-child",
+        "accepted",
+    ],
 )
 def test_parent_refusal_cases(change, fragment):
     """Each disqualifying coordinator state refuses on its own, and a tickets
@@ -173,7 +183,9 @@ def test_parent_refusal_cases(change, fragment):
 
     Ablation (performed): drop the `if parent.worker_of:` refusal -> the
     `worker` row returned None and FAILED; drop the `if not parent.target_branch:`
-    refusal -> the `no-target` row returned None and FAILED."""
+    refusal -> the `no-target` row returned None and FAILED; drop the
+    `if parent.parent_initiative:` refusal -> the `chained-child` row returned
+    None and FAILED."""
     refusal = workerrun.parent_refusal(dataclasses.replace(_coord_state(), **change))
 
     if fragment is None:
@@ -432,6 +444,33 @@ def test_worker_refuses_config_digest_mismatch(project, capsys, monkeypatch):
 
     assert rc == ExitCode.FAILURE
     assert "config digest mismatch" in capsys.readouterr().err
+    assert _run_ids(root) == [_COORD]
+
+
+@pytest.mark.parametrize("stamp", ["missing", "undecodable"])
+def test_worker_refuses_an_unvouched_config_baseline(project, capsys, monkeypatch, stamp):
+    """A worker launches unattended, so it never falls back to the coordinator's
+    session-writable state.json digest: an absent or unreadable stamp refuses it
+    before its run dir is minted, even when the state.json copy matches.
+
+    Ablation (performed): restore the `_pinned_config_digest` fallback in
+    `_cmd_run_worker` -> both rows launched (exit 0, run dir minted) and FAILED."""
+    root, head = _worker_project(project, monkeypatch, capsys)
+    _set_slot(monkeypatch)
+    monkeypatch.setattr(cli, "TicketsEngine", _StubEngine)
+    monkeypatch.setattr(cli, "_make_adapters", lambda *a, **k: {r: None for r in cli.ROLES})
+    path = runs.config_digest_path_for(root, _COORD)
+    if stamp == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"\xff\xfe not utf-8")
+
+    rc = cli.main(_worker_argv(root, base=head))
+
+    assert rc == ExitCode.FAILURE
+    err = capsys.readouterr().err
+    assert "trusted host-exec config baseline could not be read" in err
+    assert "stop and resume the coordinator" in err
     assert _run_ids(root) == [_COORD]
 
 

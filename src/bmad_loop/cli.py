@@ -4835,12 +4835,20 @@ def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
         return gated
     profiles = _launch_profiles(pol, project)
     digest = _trusted_config_digest(pol, project, profiles=profiles)
-    pinned = _pinned_config_digest(
-        project,
-        w.worker_of,
-        parent.trusted_config_digest,
-        consequence="the worker's config-drift check is measured against that copy",
-    )
+    # No fallback to the coordinator's state.json copy here: a worker launches
+    # unattended, so no operator would read the warning a resume prints. A live
+    # coordinator always holds a stamp (launch and every resume write one), so an
+    # absent or unreadable one means its baseline cannot be vouched for.
+    pinned, digest_fault = runs.read_trusted_config_digest(project, w.worker_of)
+    if pinned is None:
+        why = digest_fault or "no stamp in the state root"
+        print(
+            f"error: coordinator run {w.worker_of}: the trusted host-exec config "
+            f"baseline could not be read ({why}); stop and resume the coordinator "
+            "to re-stamp it",
+            file=sys.stderr,
+        )
+        return ExitCode.FAILURE
     if pinned != digest:
         print(
             f"error: policy or profiles changed since coordinator run {w.worker_of} "
@@ -5463,7 +5471,13 @@ def _drive_initiative_chain(
     while True:
         state = finished.state
         parent = state.parent_initiative
-        if parent is None or state.run_type == "sweep" or state.replay_of or not state.finished:
+        if (
+            parent is None
+            or state.run_type == "sweep"
+            or state.replay_of
+            or state.worker_of
+            or not state.finished
+        ):
             if parent is not None and not state.finished:
                 print(
                     f"initiative chain {parent}: stops at {state.initiative} — run "

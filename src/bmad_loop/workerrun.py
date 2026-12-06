@@ -125,6 +125,8 @@ def parent_refusal(parent: RunState) -> str | None:
         return f"run {parent.run_id} is itself a worker; a worker run cannot coordinate workers"
     if parent.replay_of:
         return f"run {parent.run_id} is a kept-unit replay run; it cannot coordinate workers"
+    if parent.parent_initiative:
+        return f"run {parent.run_id} is a chained child run; it cannot coordinate workers"
     if not parent.target_branch:
         return f"run {parent.run_id} has no pinned target branch"
     return None
