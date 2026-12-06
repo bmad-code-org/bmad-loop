@@ -891,6 +891,8 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 continue
             try:
                 worker_state = load_state(run_dir)
+            except RunStopped:
+                raise  # a hard stop landing mid-read is a stop, never this worker's fault
             except Exception as e:  # noqa: BLE001 — a fault this worker drains on, visibly
                 self._fault_worker(record, f"its run state cannot be read ({e}); inspect it")
                 continue
@@ -994,6 +996,8 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         cannot be read says so in the hint (it only names a path to review)."""
         try:
             return _approval_spec_hint(load_state(run_dir), key)
+        except RunStopped:
+            raise  # a hard stop landing mid-read is a stop, never an unreadable spec
         except Exception as e:  # noqa: BLE001 — named in the pause reason, visibly
             return f" (its spec path cannot be read: {e})"
 
@@ -1058,11 +1062,14 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
     def _config_drifted(self) -> bool:
         """Probe the on-disk config digest against the run's trusted one (the
         out-of-tree pin, else state's), latching a mismatch. A probe that raises
-        counts as drift: a worker launched now would refuse the same way."""
+        counts as drift: a worker launched now would refuse the same way. A
+        `RunStopped` (a stop signal landing mid-probe) is a stop, never drift."""
         pinned, _fault = runs.read_trusted_config_digest(self.paths.project, self.state.run_id)
         trusted = self.state.trusted_config_digest if pinned is None else pinned
         try:
             live = self._digest_probe()
+        except RunStopped:
+            raise  # a hard stop landing mid-probe is a stop, never drift
         except Exception:  # noqa: BLE001 — an unreadable config is drift, fail closed
             live = None
         if live != trusted:

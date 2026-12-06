@@ -42,7 +42,7 @@ from bmad_loop.coordinator import (
     WorkerRecord,
 )
 from bmad_loop.coordinator_io import WorkerAdoptionError, WorkerHandle, WorkerSpawnRequest
-from bmad_loop.engine import RunPaused
+from bmad_loop.engine import RunPaused, RunStopped
 from bmad_loop.escalation import USAGE_LIMIT_REASON_PREFIX
 from bmad_loop.journal import Journal, load_state, save_state
 from bmad_loop.model import (
@@ -2086,3 +2086,145 @@ def test_a_stop_drain_left_by_an_earlier_process_never_skips_a_done_checkpoint(p
 
     assert caught.value.stage == PAUSE_STORY_CHECKPOINT
     assert _kinds(engine, "checkpoint-skip-last") == []
+
+
+# ------------------------------------------- a hard stop through an observation
+
+
+def _stop_once(engine_of: Callable[[], TicketsEngine]) -> Callable[[], None]:
+    """Raise `RunStopped` the way the POSIX signal handler does: latch
+    ``_stopping`` first, raise once."""
+
+    def fire() -> None:
+        engine = engine_of()
+        if not engine._stopping:
+            engine._stopping = True
+            raise RunStopped()
+
+    return fire
+
+
+def _assert_hard_stopped(engine: TicketsEngine, since: int = 0) -> None:
+    """The run hard-stopped (`run-stop`, no pause, no drain) with no drain or
+    worker fault journaled past entry ``since``."""
+    state = load_state(engine.run_dir)
+    assert state.stopped and not state.paused_stage, (state.paused_stage, state.paused_reason)
+    assert state.draining is None
+    kinds = [e.get("kind") for e in engine.journal.entries()[since:]]
+    assert "run-stop" in kinds
+    assert "drain-started" not in kinds and "worker-faulted" not in kinds, kinds
+
+
+def test_a_stop_signal_during_the_digest_probe_stops_the_run(project_v7):
+    """A stop signal lands while the coordinator probes the config digest with
+    `1.1`'s worker running: the run hard-stops and reaches the worker, never
+    reading the stop as config drift (a ``policy-drift`` drain that would wait
+    on the worker and then pause).
+    Ablation (performed): drop the `except RunStopped: raise` arm of
+    `_config_drifted` — the run pauses at worker-drain on policy drift and
+    this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+    fire = _stop_once(lambda: holder["engine"])
+    calls = [0]
+
+    def probe() -> str:
+        calls[0] += 1
+        if calls[0] == 2:  # the second tick: 1.1's worker runs
+            fire()
+        return ""
+
+    def on_tick(n: int) -> None:
+        if n == 4:  # under the ablation: let the drain settle
+            for key in spawner.running():
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    engine._digest_probe = probe
+    holder["engine"] = engine
+
+    engine.run()
+
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    assert not _holds(engine, HOLD_POLICY_DRIFT)
+    _assert_hard_stopped(engine)
+    assert spawner.stops == [runs.run_dir_for(project_v7.project, spawner.request("1.1").run_id)]
+
+
+def test_a_stop_signal_while_reading_a_worker_state_on_resume_stops_the_run(
+    project_v7, monkeypatch
+):
+    """A resumed coordinator reads a dead worker's own run state (it paused at a
+    story checkpoint) and a stop signal lands mid-read: the run hard-stops,
+    never recording the worker ``faulted`` or draining on it.
+    Ablation (performed): drop the `except RunStopped: raise` arm in
+    `_readopt_workers` — the worker is faulted, the run pauses and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+
+    def first_tick(n: int) -> None:
+        if n == 2:
+            spawner.pause("1.1", "story checkpoint", stage=PAUSE_STORY_CHECKPOINT)
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(first_tick))
+    assert first.run().paused
+    assert load_state(first.run_dir).workers["1.1"]["state"] == "paused"
+
+    holder: dict[str, TicketsEngine] = {}
+    fire = _stop_once(lambda: holder["engine"])
+    worker_dir = runs.run_dir_for(project_v7.project, spawner.request("1.1").run_id)
+    real = tickets_engine_mod.load_state
+
+    def reading(run_dir: Path) -> RunState:
+        if run_dir == worker_dir:
+            fire()
+        return real(run_dir)
+
+    monkeypatch.setattr(tickets_engine_mod, "load_state", reading)
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(first)
+    )
+    holder["engine"] = engine
+    since = len(engine.journal.entries())
+
+    engine.run()
+
+    _assert_hard_stopped(engine, since)
+    assert not spawner.resumes
+    assert load_state(engine.run_dir).workers["1.1"]["state"] != "faulted"
+
+
+def test_a_stop_signal_while_reading_a_paused_worker_spec_hint_stops_the_run(
+    project_v7, monkeypatch
+):
+    """`1.1`'s worker pauses at a plan checkpoint and a stop signal lands while
+    the poll reads its spec path from the worker run's state: the run
+    hard-stops, never folding the stop into the hint (`its spec path cannot be
+    read`) and draining into a pause.
+    Ablation (performed): drop the `except RunStopped: raise` arm of
+    `_worker_spec_hint` — the run pauses at worker-drain and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+    fire = _stop_once(lambda: holder["engine"])
+    real = tickets_engine_mod.load_state
+
+    def reading(run_dir: Path) -> RunState:
+        if run_dir != holder["engine"].run_dir:
+            fire()
+        return real(run_dir)
+
+    monkeypatch.setattr(tickets_engine_mod, "load_state", reading)
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            _plan_pause(spawner, "1.1")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    holder["engine"] = engine
+
+    engine.run()
+
+    _assert_hard_stopped(engine)
+    assert "spec path cannot be read" not in str(load_state(engine.run_dir).workers["1.1"])
