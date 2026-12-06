@@ -493,7 +493,7 @@ def adopt_worker_unit(
     anything that is not an ``Exception`` propagate as is (after the move-back),
     so a stop signal landing mid-adoption is a stop, never a refused unit. A
     worktree whose build initialized a submodule cannot be moved (git refuses
-    it): that refusal names the cause."""
+    it): that refusal names the cause and the remedy (`_submodule_move_hint`)."""
     moved: tuple[Path, Path, Path] | None = None  # (code root, src, dst)
     try:
         with state_lock(worker_run_dir):
@@ -564,7 +564,11 @@ def adopt_worker_unit(
                         raise WorkerAdoptionError(
                             f"cannot move worker run {worker.run_id}'s worktree of "
                             f"{story_key} into the coordinator run ({e})"
-                            + (_SUBMODULE_MOVE_HINT if _SUBMODULE_MOVE_REFUSAL in str(e) else "")
+                            + (
+                                _submodule_move_hint(src)
+                                if _SUBMODULE_MOVE_REFUSAL in str(e)
+                                else ""
+                            )
                         ) from e
                 elif not dst.is_dir():
                     raise WorkerAdoptionError(
@@ -615,14 +619,22 @@ def adopt_worker_unit(
 
 
 # git's refusal to move (or remove) a linked worktree whose submodules were ever
-# initialized: it keys on the worktree's admin `modules/` dir, so even a
-# `submodule deinit` does not lift it. `_run_git` pins LC_ALL=C.
+# initialized: it keys on the worktree's admin `modules/` dir (else a populated
+# gitlink), so a `submodule deinit` alone does not lift it; deinit plus removing
+# that dir does. The failed adoption faults the worker record and a resume
+# retries it, so that is the remedy the hint names: neither landing the branch
+# by hand nor lowering max_parallel clears the record. `_run_git` pins LC_ALL=C.
 _SUBMODULE_MOVE_REFUSAL: Final = "containing submodules cannot be moved"
-_SUBMODULE_MOVE_HINT: Final = (
-    ": its build initialized a submodule, and git cannot move such a worktree, so "
-    "parallel fan-out cannot adopt it. Land the unit from its branch by hand, or "
-    "run with [scm] max_parallel = 1 when builds initialize submodules"
-)
+
+
+def _submodule_move_hint(src: Path) -> str:
+    return (
+        ": its build initialized a submodule, and git cannot move such a worktree. "
+        f"Deinitialize it (`git -C {src} submodule deinit --all --force`), remove the "
+        f"`modules` directory under `git -C {src} rev-parse --git-dir` (the submodule "
+        "clones: push any commit made in one first), then resume this run; set "
+        "[scm] max_parallel = 1 for later runs whose builds initialize submodules"
+    )
 
 
 def _check_moved_mount(worker: RunState, task: StoryTask, story_key: str, dst: Path) -> None:

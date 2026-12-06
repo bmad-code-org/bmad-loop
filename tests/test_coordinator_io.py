@@ -7,6 +7,7 @@ sleeping python child standing in for a worker run, killed on teardown."""
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import threading
@@ -475,12 +476,8 @@ def test_adopt_retry_refuses_a_moved_tree_git_does_not_register(project):
     assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
 
 
-def test_adopt_names_a_submodule_checkout_git_cannot_move(project, tmp_path):
-    """A build that initialized a submodule leaves a worktree git refuses to
-    move; the refusal names the cause and the way out, nothing moved.
-    Ablation (performed): drop the submodule hint — the raw git refusal alone
-    does not match and this FAILS."""
-    worker_dir, parent_dir, src, base = _worker_unit(project)
+def _add_submodule(src: Path, tmp_path: Path) -> None:
+    """Initialize a submodule in the worktree ``src``, as a build can."""
     sub = tmp_path / "sub"
     for argv in (
         ["init", "-q", str(sub)],
@@ -503,13 +500,54 @@ def test_adopt_names_a_submodule_checkout_git_cannot_move(project, tmp_path):
         check=True,
         capture_output=True,
     )
+
+
+def test_adopt_names_a_submodule_checkout_git_cannot_move(project, tmp_path):
+    """A build that initialized a submodule leaves a worktree git refuses to
+    move; the refusal names the cause and the way out, nothing moved.
+    Ablation (performed): drop the submodule hint — the raw git refusal alone
+    does not match and this FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    _add_submodule(src, tmp_path)
     state_before = (worker_dir / "state.json").read_bytes()
 
     with pytest.raises(coordinator_io.WorkerAdoptionError, match="initialized a submodule") as exc:
         _adopt(project, worker_dir, parent_dir, base=base)
 
-    assert "max_parallel = 1" in str(exc.value)
+    assert f"git -C {src} submodule deinit --all --force" in str(exc.value)
+    assert "then resume this run" in str(exc.value)
     _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
+
+
+def test_adopt_takes_a_submodule_checkout_after_the_hinted_remedy(project, tmp_path):
+    """The refusal's remedy works: once the submodule is deinitialized and its
+    clones under the worktree's git dir removed, the retried adoption (what a
+    resume does with the faulted record) moves the tree.
+    Ablation (performed): skip removing ``modules`` — git still refuses the move
+    and this FAILS, so deinit alone is not a remedy."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    _add_submodule(src, tmp_path)
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="initialized a submodule"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    subprocess.run(
+        ["git", "-C", str(src), "submodule", "deinit", "--all", "--force"],
+        check=True,
+        capture_output=True,
+    )
+    git_dir = subprocess.run(
+        ["git", "-C", str(src), "rev-parse", "--git-dir"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    shutil.rmtree((src / git_dir) / "modules")
+
+    task = _adopt(project, worker_dir, parent_dir, base=base)
+
+    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
+    assert Path(task.worktree_path or "") == dst and not src.exists()
+    assert dst.resolve() in _registered(project)
 
 
 def test_republish_publishes_a_finished_workers_missing_outcome(project):
