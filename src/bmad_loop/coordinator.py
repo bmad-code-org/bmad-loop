@@ -386,12 +386,13 @@ def _dispatch_order(records: Mapping[str, WorkerRecord]) -> list[WorkerRecord]:
 def _remedy(r: WorkerRecord, parent_run_id: str) -> str:
     """What answers one blocking worker record in a ``worker-drain`` pause.
 
-    A paused worker's remedy follows its own pause stage: an escalation stays in
+    A paused worker's remedy follows its own pause stage: an escalation (a
+    usage limit included: a session's usage-limit pause escalates) stays in
     its own run (``bmad-loop resolve <run>``); an approval stage
     (:data:`APPROVAL_STAGES`) is approved only by the operator resuming that
     worker run (``bmad-loop resume <run>``) after reviewing the plan, before the
-    parent resume adopts it; any other pause (a usage limit, an environment
-    fault, a story gate) is resumed by ``bmad-loop resume <parent>``. A faulted
+    parent resume adopts it; any other pause (an environment fault, a story
+    gate) is resumed by ``bmad-loop resume <parent>``. A faulted
     one is retried by the parent resume (its detail says what to repair first);
     a dead or stopped one is re-dispatched by it."""
     if r.state == "paused":

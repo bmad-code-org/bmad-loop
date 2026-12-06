@@ -937,11 +937,13 @@ def _escalate_in_lane(engine: TicketsEngine, key: str) -> list[str]:
 
 
 def _usage_pause(spawner: FakeWorkerSpawner, key: str) -> None:
+    """Pause ``key``'s worker on a usage limit as a real one does: the session's
+    usage-limit reason through `_escalate_session`, so the worker run is paused
+    at ``escalation`` with its task ESCALATED and the reset facts recorded."""
     spawner.pause(
         key,
         f"{USAGE_LIMIT_REASON_PREFIX}dev session parked (5-hour limit)",
         usage=("2026-12-04T05:00:00+00:00", "five-hour"),
-        stage="usage-limit",
     )
 
 
@@ -1027,7 +1029,9 @@ def test_lane_pause_after_the_last_worker_settles_the_standing_drain(project_v7)
     assert f"worker run {b_run} for 1.2 paused: {USAGE_LIMIT_REASON_PREFIX}" in (
         state.paused_reason or ""
     )
-    assert f"bmad-loop resume {engine.state.run_id} resumes it" in (state.paused_reason or "")
+    # a usage-limited worker pauses as an escalation (`_escalate_session`): its
+    # own run is resolved, a parent resume would leave it paused
+    assert f"bmad-loop resolve {b_run}" in (state.paused_reason or "")
     assert state.paused_reset_at is None
     assert state.draining is not None
     drain = Drain.from_dict(state.draining)

@@ -378,13 +378,14 @@ def test_drain_pause_sends_an_approval_stage_to_the_worker_own_resume(stage):
 
 @pytest.mark.parametrize(
     "stage",
-    [model.PAUSE_ENVIRONMENT, model.PAUSE_STORY_GATE, "usage-limit", ""],
-    ids=["environment", "story-gate", "usage-limit", "unknown"],
+    [model.PAUSE_ENVIRONMENT, model.PAUSE_STORY_GATE, ""],
+    ids=["environment", "story-gate", "unknown"],
 )
 def test_drain_pause_leaves_any_other_worker_pause_to_the_parent_resume(stage):
     """A worker paused short of an escalation or an approval (an environment
-    fault, a story gate, a usage limit, an unrecorded stage) is resumed by the
-    parent resume, so the remedy names no per-worker command.
+    fault, a story gate, an unrecorded stage) is resumed by the parent resume,
+    so the remedy names no per-worker command. A usage limit is not among them:
+    it pauses the worker at ``escalation``.
     Ablation (performed): render every paused record with `resolve` again — this
     FAILS."""
     workers = {"A": _w("A", 1, "paused", "env probe failed", stage)}
@@ -415,7 +416,7 @@ def test_drain_pause_leads_with_the_lane_pause_and_keeps_blockers_visible():
     Ablation (performed): return the lane pause verbatim whatever blocks — W1's
     run drops out of the reason and this FAILS."""
     workers = {
-        "W1": _w("W1", 1, "paused", "usage limit hit", "usage-limit"),
+        "W1": _w("W1", 1, "paused", "usage limit hit", model.PAUSE_ESCALATION),
         "A": _w("A", 2, "built"),
     }
     w1_run = workers["W1"].run_id
@@ -423,7 +424,9 @@ def test_drain_pause_leads_with_the_lane_pause_and_keeps_blockers_visible():
     reason, stage, key = drain_pause(drain, workers, parent_run_id="P")
     assert (stage, key) == ("escalation", "A")
     assert reason.startswith("merge-back escalated; also: " + USAGE_LIMIT_REASON_PREFIX)
-    assert f"worker run {w1_run} for W1 paused: usage limit hit" in reason
+    assert f"worker run {w1_run} for W1 paused: usage limit hit — bmad-loop resolve {w1_run}" in (
+        reason
+    )
     assert reason.endswith("then bmad-loop resume P")
 
 
