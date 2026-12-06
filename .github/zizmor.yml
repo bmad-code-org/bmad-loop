@@ -33,3 +33,11 @@ rules:
       # release.yml's publish job pushes the release tag, so the credentials are
       # the point.
       - release.yml:31
+
+  dangerous-triggers:
+    ignore:
+      # discord.yaml uses pull_request_target so fork PR metadata reaches Discord
+      # webhooks. Its sole job calls the org reusable bridge under contents: read,
+      # which checks out only bmad-code-org/.github@main and never checks out or
+      # runs fork PR code.
+      - discord.yaml:6
