@@ -394,6 +394,7 @@ bmad-loop delete [--project PROJECT] [--force] run_id
 - Without `--force`, refuses (exit 1) when the engine is provably alive or an agent session that may belong to the project is live. Unverifiable liveness only warns.
 - Refuses (exit 1), even with `--force` and before `--force` stops anything, an unfinished worktree-isolated sweep run that still holds ledger closes in a shared ticket store for code that never landed. The message names the entries and `bmad-loop resume <run>`, which lands or reopens them. See [the sweep guide](../sweep-guide.md#sweeps-on-bmad-v7).
 - Also refuses (exit 1), even with `--force`, any run of any type whose state cannot be read, and such a sweep run whose config, store topology or ledger cannot be read, or whose pinned initiative is no longer active while its store is shared, since it cannot be told whether it holds such closes. Repair what could not be read and retry; a run you have confirmed holds no closes can be removed by hand.
+- Refuses (exit 1), even with `--force` and before `--force` stops anything, a parallel worker run whose parent run has not finished: the parent lands the worker's ticket from its worktree. Let the parent finish, or delete the parent first.
 - Also prunes git worktree entries for worktrees the run held.
 
 ### `archive`
@@ -404,7 +405,7 @@ Compresses a run into `.bmad-loop/archive/<run-id>.tar.gz`, then removes the run
 bmad-loop archive [--project PROJECT] [--force] run_id
 ```
 
-- `--force` and the live-engine and live-session refusals are the same as `delete`, and so is the refusal (exit 1, even with `--force` and before `--force` stops anything) of a sweep run that holds unlanded sweep ledger closes or cannot be checked for them: nothing restores an archive, so `resume` could never land or reopen them. The tarball holds the in-tree run directory only.
+- `--force` and the live-engine and live-session refusals are the same as `delete`, and so is the refusal (exit 1, even with `--force` and before `--force` stops anything) of a sweep run that holds unlanded sweep ledger closes or cannot be checked for them: nothing restores an archive, so `resume` could never land or reopen them. A worker run whose parent run has not finished is refused the same way. The tarball holds the in-tree run directory only.
 
 ### `cleanup`
 
