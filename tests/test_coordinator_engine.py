@@ -62,6 +62,7 @@ from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.tickets_engine import TicketsEngine
 from bmad_loop.tickettree import TicketsCrashed
 from bmad_loop.workspace import unit_branch_name, unit_worktrees_dir
+from bmad_loop.worktree_flow import WorktreeFlow
 
 # ------------------------------------------------------------------ fakes
 
@@ -2263,3 +2264,116 @@ def test_resume_never_gates_a_worker_owned_placeholder_on_its_binding(project_v7
     assert readopted == [("1.1", "alive")]
     final = load_state(engine.run_dir)
     assert final.finished and final.tasks["1.1"].phase == Phase.DONE
+
+
+# ---------------------------------------- a landing cut short after its teardown
+
+
+def test_resume_finishes_a_landing_whose_worktree_was_already_torn_down(project_v7, monkeypatch):
+    """The lane merges `1.1` and tears its worktree down, then the host is lost
+    before its landing phase is saved: `1.1` is still BUILT at the lane head
+    with its `unit-merged` row journaled, its code on the target and its
+    worktree gone, `1.2` BUILT behind it. The resume's replay pass validates the
+    recorded landing against the target and finishes `1.1` without reopening the
+    removed worktree; `1.2` still lands through the lane, behind it. `1.1`'s
+    done_checkpoint pauses exactly once, from the lane's retirement.
+    Ablation (performed): make `TicketsEngine._replay_defers_to_lane` defer every
+    queued unit again — the lane reopens `1.1`'s removed worktree and escalates,
+    and this FAILS; make `TicketsEngine._lane_runs_after_story` return False —
+    the checkpoint pauses twice (replay pass, then lane) and this FAILS."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(
+            ticket_row("1.1", done_checkpoint=True),
+            ticket_row("1.2"),
+            ticket_row("1.3"),
+        ),
+    )
+    spawner = FakeWorkerSpawner()
+    real = WorktreeFlow.finish_publication
+    lost: list[str] = []
+
+    def host_lost(self: WorktreeFlow, task: StoryTask, unit: Any) -> None:
+        real(self, task, unit)
+        if task.story_key == "1.1" and not lost:
+            lost.append(task.story_key)
+            raise RuntimeError("host lost after the teardown")
+
+    monkeypatch.setattr(WorktreeFlow, "finish_publication", host_lost)
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.2")
+            spawner.complete("1.1")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    assert first.run().crashed
+    crashed = load_state(first.run_dir)
+    a = crashed.tasks["1.1"]
+    assert a.phase is Phase.BUILT and not Path(a.worktree_path).exists()
+    assert _on_target(project_v7, first, spawner.commits["1.1"])
+    assert crashed.integration_queue == ["1.1", "1.2"]
+    assert crashed.tasks["1.2"].phase is Phase.BUILT
+
+    def resumed(engine: TicketsEngine) -> RunState:
+        state = _resumed(engine)
+        state.crashed, state.crash_error = False, None
+        return state
+
+    second, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=resumed(first)
+    )
+    summary = second.run()
+
+    assert summary.paused and not summary.crashed, summary
+    state = load_state(second.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_STORY_CHECKPOINT, "1.1")
+    assert state.tasks["1.1"].phase is Phase.DONE
+    assert state.tasks["1.2"].phase is Phase.BUILT
+    assert not _on_target(project_v7, second, spawner.commits["1.2"])
+    assert [e["story_key"] for e in _kinds(second, "resume-integrate")] == ["1.1"]
+
+    def drive(n: int) -> None:
+        del n
+        for key in spawner.running():
+            spawner.complete(key)
+
+    third, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(drive), state=_resumed(second)
+    )
+    summary = third.run()
+
+    assert not summary.paused and not summary.crashed, summary
+    final = load_state(third.run_dir)
+    assert final.finished
+    assert {final.tasks[k].phase for k in ("1.1", "1.2", "1.3")} == {Phase.DONE}
+    assert _landed_order(project_v7, third, spawner) == ["1.1", "1.2", "1.3"]
+    assert [e["story_key"] for e in _kinds(third, "checkpoint-pause")] == ["1.1"]
+
+
+def test_replay_finishes_only_the_lane_head_whose_landing_is_recorded(project_v7):
+    """The replay pass takes a queued BUILT unit over from the lane only when it
+    is the lane's head (stale terminal entries ahead of it aside) AND its
+    landing is recorded: an unlanded head integrates through the lane, and a
+    unit behind an unfinished head never lands ahead of it whatever its journal
+    claims.
+    Ablation (performed): drop the `_lane_head()` comparison — the unit behind
+    the unfinished head is handed to the replay pass and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=FakeWorkerSpawner(), clock=TickClock()
+    )
+    done = StoryTask(story_key="1.0", epic=0, phase=Phase.DONE)
+    head = StoryTask(story_key="1.1", epic=0, phase=Phase.BUILT)
+    behind = StoryTask(story_key="1.2", epic=0, phase=Phase.BUILT)
+    engine.state.tasks.update({"1.0": done, "1.1": head, "1.2": behind})
+    engine.state.integration_queue = ["1.0", "1.1", "1.2"]
+    assert engine._coordinating
+
+    assert engine._replay_defers_to_lane(head, landing_recorded=False)
+    assert not engine._replay_defers_to_lane(head, landing_recorded=True)
+    assert engine._replay_defers_to_lane(behind, landing_recorded=True)
+    assert engine._lane_runs_after_story(done) and engine._lane_runs_after_story(head)
+
+    head.phase = Phase.PENDING  # an unfinished head: nothing behind it lands
+    assert engine._replay_defers_to_lane(behind, landing_recorded=True)

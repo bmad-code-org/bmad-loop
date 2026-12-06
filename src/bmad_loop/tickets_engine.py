@@ -73,7 +73,10 @@ one spawned afresh, an escalated one left for ``bmad-loop resolve <worker>``,
 one paused at an approval stage (a plan checkpoint, a spec approval) left for
 the operator's own ``bmad-loop resume <worker>`` (resuming it is the approval),
 a faulted one retried, any other resumed. The resume's replay pass leaves queued
-BUILT units to the lane, so none lands ahead of its dispatch order. A resume
+BUILT units to the lane, so none lands ahead of its dispatch order, except the
+lane's head whose landing is recorded (a merge cut short before its landing
+phase was saved): the replay validates it against the target and finishes it
+without its torn-down worktree, and the lane retires it. A resume
 under a lowered ``max_parallel = 1`` still coordinates while the run holds
 parallel units not yet landed (``TicketsEngine._settling``): it admits nothing
 new, lands those units in dispatch order, then hands over to the sequential
@@ -1040,10 +1043,32 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             if error is not None:
                 self.journal.append("worker-stop-error", story_key=key, error=error)
 
-    def _replay_defers_to_lane(self, task: StoryTask) -> bool:
+    def _replay_defers_to_lane(self, task: StoryTask, *, landing_recorded: bool) -> bool:
         """A coordinator's queued BUILT unit integrates through the lane, in
-        dispatch order, never ahead of it in the resume's replay pass."""
+        dispatch order, never ahead of it in the resume's replay pass. The
+        exception is the lane's head whose landing is recorded: an integration
+        cut short between its merge (and its worktree's teardown) and the save
+        of its landing phase. The replay pass validates that record against the
+        target and finishes the carry and post-landing writes without reopening
+        the removed worktree (or pauses when the target does not hold it), where
+        the lane would reopen it and escalate. The lane then retires it and runs
+        its `_after_story` (`_lane_runs_after_story`)."""
+        queued = self._coordinating and task.story_key in self.state.integration_queue
+        return queued and not (landing_recorded and self._lane_head() == task.story_key)
+
+    def _lane_runs_after_story(self, task: StoryTask) -> bool:
+        """A coordinator's queued unit meets `_after_story` when the lane retires
+        it (`_drain_lane`), not in the resume's replay pass."""
         return self._coordinating and task.story_key in self.state.integration_queue
+
+    def _lane_head(self) -> str | None:
+        """The integration lane's effective head: the first queued unit the lane
+        would not retire as it stands (a task that is not terminal)."""
+        for key in self.state.integration_queue:
+            task = self.state.tasks.get(key)
+            if task is not None and not task.terminal:
+                return key
+        return None
 
     def _worker_slots(self) -> int:
         """The slot count a worker run is told (``BMAD_LOOP_SLOTS``):

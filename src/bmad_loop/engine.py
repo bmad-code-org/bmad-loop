@@ -1388,11 +1388,22 @@ class Engine:
                     file=sys.stderr,
                 )
 
-    def _replay_defers_to_lane(self, task: StoryTask) -> bool:
+    def _replay_defers_to_lane(self, task: StoryTask, *, landing_recorded: bool) -> bool:
         """Whether the resume's replay pass leaves BUILT ``task`` to the
-        integration lane. False here; a parallel coordinator (`TicketsEngine`)
-        answers True for a queued unit, so it never lands ahead of an unfinished
-        unit dispatched before it."""
+        integration lane. ``landing_recorded``: the journal holds a
+        ``unit-merged`` row for it on the run's target (a claim the replay
+        still validates against the target). False here; a parallel coordinator
+        (`TicketsEngine`) answers True for a queued unit, so it never lands
+        ahead of an unfinished unit dispatched before it."""
+        del task, landing_recorded
+        return False
+
+    def _lane_runs_after_story(self, task: StoryTask) -> bool:
+        """Whether the integration lane, not the resume's replay pass, runs
+        `_after_story` for ``task`` once it retires it. False here; a parallel
+        coordinator (`TicketsEngine`) answers True for a queued unit, whose lane
+        retirement runs it (`TicketsEngine._drain_lane`), so a unit the replay
+        pass finished never meets its done_checkpoint twice."""
         del task
         return False
 
@@ -2634,7 +2645,11 @@ class Engine:
             if self.state.worker_of and task.phase is Phase.BUILT:
                 # A worker never integrates: its BUILT unit is the coordinator's.
                 continue
-            if task.phase is Phase.BUILT and self._replay_defers_to_lane(task):
+            if task.phase is Phase.BUILT and self._replay_defers_to_lane(
+                task,
+                landing_recorded=(task.story_key, task.branch, self.state.target_branch)
+                in merged_units,
+            ):
                 continue
             publication_pending = (
                 bool(task.dw_ids)
@@ -2844,7 +2859,8 @@ class Engine:
                 self._land_post_landing_writes(task)
             # The failed integration unwound before _run_story returned, so the
             # loop never reached its normal post-integration continuation.
-            self._after_story(task)
+            if not self._lane_runs_after_story(task):
+                self._after_story(task)
 
     def _integration_receipt_required(self, task: StoryTask) -> bool:
         """Whether ``task`` integrates under a target receipt (modern authority).
