@@ -27,6 +27,7 @@ from bmad_loop.plugins.grants import (
     exec_surface,
     fatal_message,
     grant_status,
+    grants_digest,
     missing_message,
     needs_grant,
     unclaimed,
@@ -297,3 +298,24 @@ def test_fatal_messages_name_the_operator_verb(tmp_path):
         assert "re-accept after moving" in fatal_message("rogue", verdict)
     with pytest.raises(ValueError):
         fatal_message("rogue", Verdict(TrustState.REFUSED, "never granted"))
+
+
+def test_grants_digest_covers_the_trust_and_nothing_else():
+    """The worker's grant pin moves when the trust a set confers moves (a record
+    added, a plugin dir's content digest or file map changed) and not otherwise:
+    record order, `granted_at`, the snapshot root and a read fault leave it.
+
+    Ablation (performed): digest `encode_grants(records)` instead -> the
+    `granted_at` row moved and this FAILED."""
+    a = GrantRecord("a", "p", SHA, (("f", SHA),), "t1")
+    b = GrantRecord("b", "q", SHA, (), "t1")
+    base = grants_digest(GrantSet(records=(a, b)))
+
+    assert grants_digest(GrantSet(records=(b, a))) == base
+    assert grants_digest(GrantSet(records=(replace(a, granted_at="t2"), b))) == base
+    assert grants_digest(GrantSet(records=(a, b), snapshot_root=Path("/x"))) == base
+    assert grants_digest(GrantSet(fault="unreadable")) == grants_digest(GrantSet.empty())
+    assert grants_digest(GrantSet(records=(a,))) != base
+    assert grants_digest(GrantSet(records=(replace(a, digest="b" * 64), b))) != base
+    assert grants_digest(GrantSet(records=(replace(a, files=()), b))) != base
+    assert grants_digest(GrantSet(records=(replace(a, path="z"), b))) != base

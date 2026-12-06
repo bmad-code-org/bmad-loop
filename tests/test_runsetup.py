@@ -1616,6 +1616,20 @@ def test_compose_run_journal_is_pinned_to_the_claimed_identity(tmp_path):
     assert "journal-unpinned" not in kinds
 
 
+def test_compose_run_stamps_the_launch_grant_set(tmp_path):
+    """A launch stamps the digest of the grant set it was handed beside its config
+    baseline, so a parallel worker it spawns can refuse a store that moved since.
+
+    Ablation (performed): drop the `write_trusted_grants_digest` call in
+    `compose_run` -> the stamp read back (None, None) and this FAILED."""
+    from bmad_loop.plugins.grants import GrantSet, grants_digest
+
+    composed = _compose_run_for_source(tmp_path, source="sprint-status", spec_folder="")
+
+    stamp = runs.read_trusted_grants_digest(tmp_path, composed.run_id)
+    assert stamp == (grants_digest(GrantSet.empty()), None)
+
+
 def test_compose_run_tickets_builds_tickets_engine(project_v7):
     """A tickets launch with no injected class builds the real `TicketsEngine`
     on the v7 sandbox, pinned to the active initiative — and a resume of that

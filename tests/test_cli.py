@@ -11557,6 +11557,28 @@ def test_resume_warns_when_the_pinned_host_exec_config_changed(project, monkeypa
     assert runs.read_trusted_config_digest(project.project, run_dir.name)[0] != pinned
 
 
+def test_resume_restamps_the_grant_set(project, monkeypatch):
+    """A resume re-blesses the plugin grant set it read, beside the config
+    baseline: the parallel workers it goes on to spawn compare the store against
+    this stamp, so a stale one would refuse every worker after a legitimate grant
+    change.
+
+    Ablation (performed): drop the `write_trusted_grants_digest` call in
+    `_prepare_resume_locked` -> the stale stamp survived and this FAILED."""
+    from bmad_loop import runs
+    from bmad_loop.plugins.grants import grants_digest
+    from bmad_loop.plugins.store import load_grants
+
+    run_dir = _paused_run_for_resume(project, monkeypatch)
+    monkeypatch.setattr(cli, "Engine", _StubEngine)
+    runs.write_trusted_grants_digest(project.project, run_dir.name, "stale")
+
+    assert cli._resume_paused_run(project.project, run_dir) == 0
+
+    stamp = runs.read_trusted_grants_digest(project.project, run_dir.name)
+    assert stamp == (grants_digest(load_grants(project.project)), None)
+
+
 def test_resume_still_warns_when_a_session_rewrote_the_digest_in_state_json(
     project, monkeypatch, capsys
 ):

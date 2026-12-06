@@ -14,6 +14,7 @@ import pytest
 from conftest import (
     DEFAULT_TREE,
     V7_DEFAULT_INITIATIVE,
+    grant_plugin,
     install_bmad_v7,
     install_build_auto_v7_skill,
     write_ticket_tree,
@@ -26,6 +27,8 @@ from bmad_loop import runs, verify, workerrun
 from bmad_loop.cli import ExitCode
 from bmad_loop.journal import load_state, save_state
 from bmad_loop.model import Phase, RunState, StoryTask
+from bmad_loop.plugins.grants import grants_digest
+from bmad_loop.plugins.store import load_grants
 
 _COORD = "20990101-000000-c0de"
 _WORKER = "20990101-000001-beef"
@@ -269,6 +272,7 @@ def _worker_project(project, monkeypatch, capsys, *, coord=None):
     fields.update(coord or {})
     _save_coord(root, **fields)
     runs.write_trusted_config_digest(root, _COORD, digest)
+    runs.write_trusted_grants_digest(root, _COORD, grants_digest(load_grants(root)))
     return root, verify.rev_parse_head(root)
 
 
@@ -470,6 +474,63 @@ def test_worker_refuses_an_unvouched_config_baseline(project, capsys, monkeypatc
     assert rc == ExitCode.FAILURE
     err = capsys.readouterr().err
     assert "trusted host-exec config baseline could not be read" in err
+    assert "stop and resume the coordinator" in err
+    assert _run_ids(root) == [_COORD]
+
+
+def test_worker_refuses_a_grant_added_since_the_coordinator_launched(project, capsys, monkeypatch):
+    """Siblings run the plugin grants their coordinator launched with: a project
+    plugin granted in the store after the coordinator stamped its set refuses the
+    worker before its run dir is minted, though the grant matches the plugin's
+    bytes and the trust gate alone would pass it.
+
+    Ablation (performed): delete the `_worker_grants_refusal` check in
+    `_cmd_run_worker` -> the worker launched under the new grant (exit 0, run dir
+    minted) and FAILED."""
+    root, head = _worker_project(project, monkeypatch, capsys)
+    _set_slot(monkeypatch)
+    monkeypatch.setattr(cli, "TicketsEngine", _StubEngine)
+    monkeypatch.setattr(cli, "_make_adapters", lambda *a, **k: {r: None for r in cli.ROLES})
+    pdir = root / ".bmad-loop" / "plugins" / "late"
+    pdir.mkdir(parents=True)
+    (pdir / "plugin.toml").write_text(
+        '[plugin]\nname = "late"\napi_version = 1\n[hooks.pre_run]\ncmd = "true"\n',
+        encoding="utf-8",
+    )
+    grant_plugin(root, "late", store_project=root)
+    assert load_grants(root).get("late") is not None, "premise: the store holds the new grant"
+
+    rc = cli.main(_worker_argv(root, base=head))
+
+    assert rc == ExitCode.FAILURE
+    err = capsys.readouterr().err
+    assert "grant digest mismatch" in err
+    assert _run_ids(root) == [_COORD]
+
+
+@pytest.mark.parametrize("stamp", ["missing", "undecodable"])
+def test_worker_refuses_an_unvouched_grant_baseline(project, capsys, monkeypatch, stamp):
+    """No grant stamp the worker can read, no worker: there is no in-tree copy to
+    fall back to, so an absent or unreadable stamp refuses before the run dir is
+    minted, even when the store is unchanged.
+
+    Ablation (performed): make `_worker_grants_refusal` return None on a `None`
+    stamp -> both rows launched (exit 0, run dir minted) and FAILED."""
+    root, head = _worker_project(project, monkeypatch, capsys)
+    _set_slot(monkeypatch)
+    monkeypatch.setattr(cli, "TicketsEngine", _StubEngine)
+    monkeypatch.setattr(cli, "_make_adapters", lambda *a, **k: {r: None for r in cli.ROLES})
+    path = runs.grants_digest_path_for(root, _COORD)
+    if stamp == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"\xff\xfe not utf-8")
+
+    rc = cli.main(_worker_argv(root, base=head))
+
+    assert rc == ExitCode.FAILURE
+    err = capsys.readouterr().err
+    assert "launch plugin grants could not be read" in err
     assert "stop and resume the coordinator" in err
     assert _run_ids(root) == [_COORD]
 

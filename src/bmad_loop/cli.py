@@ -521,7 +521,9 @@ def _launch_plugin_grants(project: Path) -> GrantSet:
     auto-sweep child is judged against the grants this launch read and never
     re-reads the store (a session could write it between launch and trigger as
     easily as it writes the plugin dir). Nothing below a launch site reads the
-    store.
+    store. A parallel worker launch reads it too, but unattended, so it runs only
+    when the set it read matches the one its coordinator stamped
+    (`_worker_grants_refusal`).
 
     Observation, so it never raises: an unreadable or malformed store is warned
     about and treated as no grants — which refuses every project plugin that
@@ -4857,6 +4859,9 @@ def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
             file=sys.stderr,
         )
         return ExitCode.FAILURE
+    if (refusal := _worker_grants_refusal(project, w.worker_of, gated)) is not None:
+        print(f"error: coordinator run {w.worker_of}: {refusal}", file=sys.stderr)
+        return ExitCode.FAILURE
     composed = runsetup.compose_run(
         project=project,
         paths=paths,
@@ -4883,6 +4888,33 @@ def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
     summary = composed.engine.run()
     print(summary.render())
     return ExitCode.FAILURE if summary.crashed else ExitCode.OK
+
+
+def _worker_grants_refusal(project: Path, coordinator: str, grants: GrantSet) -> str | None:
+    """Why a worker of ``coordinator`` may not run under ``grants`` (the store as
+    this launch read it), or None.
+
+    The worker launches unattended, so it never trusts the store on its own: a
+    session can write it between the coordinator's launch and this one, and the
+    worker would then load a project plugin no human approved. It runs only the
+    grant set the coordinator stamped when it was launched or resumed
+    (``runs.write_trusted_grants_digest``), so siblings all run one set. A
+    missing or unreadable stamp refuses, as the config baseline does: there is no
+    in-tree copy to fall back to."""
+    from .plugins.grants import grants_digest
+
+    pinned, fault = runs.read_trusted_grants_digest(project, coordinator)
+    if pinned is None:
+        return (
+            f"its launch plugin grants could not be read ({fault or 'no stamp in the state root'})"
+            "; stop and resume the coordinator to re-stamp them"
+        )
+    if pinned != grants_digest(grants):
+        return (
+            "plugin grants changed since it started (grant digest mismatch); restore "
+            "them or stop and resume the coordinator"
+        )
+    return None
 
 
 def _launch_run(
@@ -7147,6 +7179,11 @@ def _prepare_resume_locked(project: Path, run_dir: Path, *, accept_baseline: boo
     # baseline out of state.json above, and from here on it has a file in the state
     # root, so the in-tree copy stops deciding anything for it.
     runs.write_trusted_config_digest(project, run_dir.name, new_digest)
+    # The grant set is re-blessed in the same breath: the parallel workers this
+    # resume spawns compare the store against it (`_launch_worker_run`).
+    from .plugins.grants import grants_digest
+
+    runs.write_trusted_grants_digest(project, run_dir.name, grants_digest(plugin_grants))
     # ...and the in-tree secondary is re-stamped in the same breath, for the same
     # reason it is written at launch: the state root is keyed by the project's
     # RESOLVED PATH (`runs.project_tag`), so moving or renaming the project — a

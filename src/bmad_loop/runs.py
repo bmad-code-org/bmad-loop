@@ -132,6 +132,9 @@ CONFIG_DIGEST_FILE = "config-digest"
 # is merely wrong rather than hostile. The cap's real job is the hostile case —
 # see `read_trusted_config_digest` on why a bound, not a bigger buffer.
 _MAX_DIGEST_BYTES = 256
+# A parallel coordinator's launch grant set, as `plugins.grants.grants_digest`
+# (see `grants_digest_path_for`): same shape and same read cap as the file above.
+GRANTS_DIGEST_FILE = "grants-digest"
 # The operator's project-plugin grants (#496/#497), one JSON file per project
 # beside the run entries (see `plugin_grants_path`). A file, so the orphan-state
 # sweep — which only ever reaps directories — passes it by without an arm.
@@ -1127,8 +1130,17 @@ def read_trusted_config_digest(project: Path, run_id: str) -> tuple[str | None, 
     None of this makes the baseline tamper-*proof* — a session can still delete
     the file, and #571 carries that. It stops a tampered path from hanging or
     exhausting the orchestrator, which is a different and fixable harm."""
+    return _read_state_stamp(config_digest_path_for, project, run_id)
+
+
+def _read_state_stamp(
+    path_for: Callable[[Path, str], Path], project: Path, run_id: str
+) -> tuple[str | None, str | None]:
+    """The hardened one-token read behind :func:`read_trusted_config_digest` and
+    :func:`read_trusted_grants_digest`: ``(text, fault)``, with absence alone
+    silent. See the first for why the read is shaped this way."""
     try:
-        path = config_digest_path_for(project, run_id)
+        path = path_for(project, run_id)
     except (StateRootError, OSError, RuntimeError) as exc:
         return None, f"cannot name its path in the state root: {type(exc).__name__}: {exc}"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1183,6 +1195,36 @@ def write_trusted_config_digest(project: Path, run_id: str, digest: str) -> None
     # anchored walk starts from rather than checks, and it is a host fact this
     # process derives — not a path any session names. The trailing newline is for
     # the operator who cats the file.
+    atomic_write_text_confined(path, digest + "\n", confine_root=state_root())
+
+
+def grants_digest_path_for(project: Path, run_id: str) -> Path:
+    """The plugin grant set this run last launched or resumed with, as
+    ``plugins.grants.grants_digest``: ``<state dir>/`` :data:`GRANTS_DIGEST_FILE`.
+
+    A parallel fan-out worker launches unattended, so it must not trust whatever
+    the grant store holds when it starts: a session can write the store between
+    the coordinator's launch and a worker's (see :func:`plugin_grants_path`). The
+    worker reads the store, digests it, and refuses unless it matches this stamp,
+    so every sibling runs the grant set the coordinator was started with. Stamped
+    beside :func:`config_digest_path_for`, with the same privilege limit (#571)."""
+    return state_dir_for(project, run_id) / GRANTS_DIGEST_FILE
+
+
+def read_trusted_grants_digest(project: Path, run_id: str) -> tuple[str | None, str | None]:
+    """``(digest, fault)``: the grant-set stamp :func:`write_trusted_grants_digest`
+    left for this run, read as :func:`read_trusted_config_digest` reads its stamp.
+    ``(None, None)`` is genuine absence; there is no in-tree copy to fall back to,
+    so a caller treats any ``None`` as "no baseline it can vouch for"."""
+    return _read_state_stamp(grants_digest_path_for, project, run_id)
+
+
+def write_trusted_grants_digest(project: Path, run_id: str, digest: str) -> None:
+    """Stamp ``digest`` as this run's launch grant set. Raises, and is called only
+    after the run dir exists, for the reasons :func:`write_trusted_config_digest`
+    gives."""
+    path = grants_digest_path_for(project, run_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text_confined(path, digest + "\n", confine_root=state_root())
 
 

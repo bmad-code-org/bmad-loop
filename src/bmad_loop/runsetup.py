@@ -48,7 +48,7 @@ from .checks import Finding
 from .journal import Journal, save_state, state_lock
 from .model import RunState
 from .platform_util import atomic_replace, is_link_like, is_wsl_unc_path
-from .plugins.grants import GrantSet
+from .plugins.grants import GrantSet, grants_digest
 from .runs import RUNS_DIR
 from .workerrun import WorkerSeed
 
@@ -1579,6 +1579,9 @@ def compose_run(
             # stamp that cannot be written fails the launch before an observer can
             # see a live run.
             runs.write_trusted_config_digest(project, run_id, trusted_config_digest)
+            # The grant set this launch read, for the parallel workers it may
+            # spawn: each refuses unless the store still digests to this.
+            runs.write_trusted_grants_digest(project, run_id, grants_digest(plugin_grants))
             runs.write_pid(run_dir)
         adapters = make_adapters(project, run_dir, policy, profiles=profiles)
         journal.append(

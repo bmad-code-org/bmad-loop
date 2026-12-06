@@ -34,6 +34,7 @@ manifest to classify and is not fatal.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -133,6 +134,24 @@ def encode_grants(records: Iterable[GrantRecord]) -> str:
         }
     doc = {"version": GRANTS_VERSION, "plugins": plugins}
     return json.dumps(doc, indent=2, sort_keys=True) + "\n"
+
+
+def grants_digest(grants: GrantSet) -> str:
+    """A sha256 hex digest of the trust ``grants`` confers: each record's name,
+    plugin dir, content digest and file map, canonically ordered.
+
+    ``granted_at`` is left out, so re-accepting the same bytes confers the same
+    trust and keeps the digest. ``fault`` is left out too: a store that could not
+    be read is an empty set, which refuses every plugin that needs a grant,
+    exactly as a store with no grants does. A parallel fan-out worker compares
+    this against the digest its coordinator stamped at launch
+    (``runs.write_trusted_grants_digest``), so siblings run the grant set the
+    coordinator launched with."""
+    doc = {
+        r.name: {"path": r.path, "digest": r.digest, "files": dict(r.files)} for r in grants.records
+    }
+    text = json.dumps(doc, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _require_str(value: object, what: str) -> str:
