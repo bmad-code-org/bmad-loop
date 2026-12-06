@@ -721,6 +721,52 @@ def test_coordinator_holds_admission_on_policy_drift(project_v7):
     assert "1.2" not in state.tasks
 
 
+def test_coordinator_rechecks_policy_drift_between_dispatches_of_one_round(project_v7):
+    """At `max_parallel = 3` with `1.1` running, one admission round readies
+    `1.2` and `1.3`; spawning `1.2` drifts the config digest. `1.3` is neither
+    spawned nor recorded as a worker (nor registered as a task): the digest is
+    probed again before each dispatch of the round. `1.1` and `1.2` still land
+    and the run pauses at `worker-drain` on the drift.
+    Ablation (performed): drop the per-dispatch probe in `_admit` and `1.3` is
+    spawned in the same round — this FAILS."""
+    tree = _tree(
+        project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3"))
+    )
+    digest = Digest("")
+
+    def drift(req: WorkerSpawnRequest) -> None:
+        if req.unit == "1.2":
+            digest.value = "drifted"
+
+    spawner = FakeWorkerSpawner(on_spawn=drift)
+
+    def on_tick(n: int) -> None:
+        if n >= 3:
+            for key in spawner.running():
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        digest=digest,
+        max_parallel=3,
+    )
+
+    summary = engine.run()
+
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
+    assert summary.paused
+    state = load_state(engine.run_dir)
+    assert "1.3" not in state.workers
+    assert "1.3" not in state.tasks
+    assert _holds(engine, HOLD_POLICY_DRIFT) == [None]
+    assert state.paused_stage == PAUSE_WORKER_DRAIN
+    assert "config digest mismatch" in (state.paused_reason or "")
+    assert state.tasks["1.1"].phase == state.tasks["1.2"].phase == Phase.DONE
+
+
 # ------------------------------------------------------- drain / stop / resume
 
 

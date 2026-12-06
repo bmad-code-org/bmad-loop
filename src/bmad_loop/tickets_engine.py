@@ -1309,7 +1309,12 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             self._note_hold(stop.key, HOLD_PICK_HALT, cause=stop.cause)
         elif isinstance(stop, Skip) and stop.reason != SKIP_EMPTY:
             self._note_hold("", HOLD_PICK_HALT, cause=stop.reason)
-        for decision in ready.dispatches:
+        for n, decision in enumerate(ready.dispatches):
+            # The run loop probed the digest before this round; a spawn in it
+            # can drift the config, so every later dispatch probes again (the
+            # next tick starts the `policy-drift` drain).
+            if n and self._config_drifted():
+                break
             try:
                 self._dispatch_ref(decision)
                 self._refuse_gated_story(decision.ref)
