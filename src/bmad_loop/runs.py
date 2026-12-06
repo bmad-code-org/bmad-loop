@@ -3820,6 +3820,27 @@ def prior_sweep_closes(project: Path, *, exclude: str) -> list[PriorSweepCloses]
     return rows
 
 
+class WorkerHeldError(Exception):
+    """:func:`delete_run` or :func:`archive_run` refused a worker run its
+    unfinished coordinator still integrates from (:func:`worker_held`)."""
+
+
+def refuse_worker_held(run_dir: Path, action: str = "delete") -> None:
+    """Raise :class:`WorkerHeldError` when ``run_dir`` is a worker run its
+    coordinator still needs (:func:`worker_held`). The :func:`delete_run` and
+    :func:`archive_run` gate: removing the run dir would take the worktree the
+    coordinator lands the unit from. ``force`` never waives it."""
+    if not worker_held(run_dir):
+        return
+    state = _state_or_none(run_dir)
+    coordinator = state.worker_of if state is not None else None
+    raise WorkerHeldError(
+        f"run {run_dir.name} is a worker run of coordinator run {coordinator}, which "
+        f"has not finished and integrates from its worktree — refusing to {action} it; "
+        f"let the coordinator finish, or {action} the coordinator first"
+    )
+
+
 def refuse_held_sweep_closes(project: Path, run_dir: Path, action: str = "delete") -> None:
     """Raise :class:`HeldSweepClosesError` when ``run_dir`` holds unlanded sweep
     closes or could not be checked (:func:`held_sweep_closes`). This is the
@@ -3880,9 +3901,10 @@ def delete_run(
     After the liveness and session guards, still under the lock and before any
     removal, a sweep run that holds unlanded ledger closes raises
     :class:`HeldSweepClosesError` (:func:`refuse_held_sweep_closes`). So does a
-    run that could not be checked. ``force`` does not waive this; the failed-launch
-    unwind (``_expected_composer_claim``) skips it, because a run it just composed
-    holds nothing.
+    run that could not be checked. So does a worker run its unfinished coordinator
+    still integrates from (:func:`refuse_worker_held`, :class:`WorkerHeldError`).
+    ``force`` waives neither; the failed-launch unwind (``_expected_composer_claim``)
+    skips both, because a run it just composed holds nothing.
 
     A run dir holding ``worktrees/`` (a paused isolated run's kept unit), or whose
     state records a unit mount (``worktrees/`` already removed by hand), is pruned
@@ -3928,6 +3950,7 @@ def delete_run(
             # overrides the session guard only. The failed-launch unwind skips it,
             # because a run it just composed holds nothing.
             refuse_held_sweep_closes(project, run_dir)
+            refuse_worker_held(run_dir)
         # Read before the rmtree takes them: a kept unit worktree under the run dir
         # is registered with the run's code root, which the rmtree does not tell. A
         # recorded mount counts even with `worktrees/` already gone by hand — its
@@ -4032,7 +4055,9 @@ def archive_run(
     raises :class:`HeldSweepClosesError` as on :func:`delete_run`, under the lock
     and before any archive path is created. ``force`` does not waive it: nothing
     restores an archive, and ``resume`` resolves runs only under the runs dir, so
-    an archived holder could never land or reopen its closes (DW-572)."""
+    an archived holder could never land or reopen its closes (DW-572). A worker
+    run its unfinished coordinator still needs raises :class:`WorkerHeldError`
+    the same way."""
     _refuse_uncontained_run_dir(project, run_dir, "archive")
     with state_lock(run_dir, blocking=wait_for_lock):
         if engine_liveness(run_dir) == "alive":
@@ -4042,6 +4067,7 @@ def archive_run(
         if not force:
             _refuse_live_session(project, run_dir.name, "archive", warn=warn)
         refuse_held_sweep_closes(project, run_dir, "archive")
+        refuse_worker_held(run_dir, "archive")
         return _archive_run_locked(project, run_dir)
 
 

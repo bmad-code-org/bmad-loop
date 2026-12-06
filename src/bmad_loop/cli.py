@@ -11003,7 +11003,8 @@ def cmd_delete(args: argparse.Namespace) -> int:
             # deleted. Without `--force` a live run gets the live-engine refusal
             # first. `delete_run` re-checks under the lock.
             runs.refuse_held_sweep_closes(project, run_dir)
-        except runs.HeldSweepClosesError as e:
+            runs.refuse_worker_held(run_dir)
+        except (runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
             print(str(e), file=sys.stderr)
             return 1
     rc = _stop_or_block_live_engine(run_dir, args.run_id, args.force)
@@ -11011,8 +11012,8 @@ def cmd_delete(args: argparse.Namespace) -> int:
         return rc
     try:
         runs.delete_run(project, run_dir, force=args.force)
-    except (runs.LiveEngineError, runs.HeldSweepClosesError) as e:
-        # `--force` waives neither: the held-closes refusal names its own remedy.
+    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+        # `--force` waives none: the held refusals name their own remedies.
         print(str(e), file=sys.stderr)
         return 1
     except runs.LiveSessionError as e:
@@ -11034,7 +11035,8 @@ def cmd_archive(args: argparse.Namespace) -> int:
         try:
             # As on `delete`: refuse a held run before `--force` can stop it.
             runs.refuse_held_sweep_closes(project, run_dir, "archive")
-        except runs.HeldSweepClosesError as e:
+            runs.refuse_worker_held(run_dir, "archive")
+        except (runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
             print(str(e), file=sys.stderr)
             return 1
     rc = _stop_or_block_live_engine(run_dir, args.run_id, args.force)
@@ -11042,8 +11044,8 @@ def cmd_archive(args: argparse.Namespace) -> int:
         return rc
     try:
         dest = runs.archive_run(project, run_dir, force=args.force)
-    except (runs.LiveEngineError, runs.HeldSweepClosesError) as e:
-        # `--force` waives neither, as on `delete`.
+    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+        # `--force` waives none, as on `delete`.
         print(str(e), file=sys.stderr)
         return 1
     except runs.LiveSessionError as e:
@@ -11572,6 +11574,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 runs.LiveEngineError,
                 runs.LiveSessionError,
                 runs.HeldSweepClosesError,
+                runs.WorkerHeldError,
                 LockUnavailableError,
             ) as e:
                 # A session or engine appeared between the loop-top sample and the
@@ -11601,6 +11604,8 @@ def cmd_clean(args: argparse.Namespace) -> int:
                         reason = "agent session appeared mid-clean"
                     elif isinstance(e, runs.HeldSweepClosesError):
                         reason = _held_closes_reason(e)
+                    elif isinstance(e, runs.WorkerHeldError):
+                        reason = "worker run held by its unfinished coordinator"
                     elif isinstance(e, LockUnavailableError):
                         reason = "run state locked by another process"
                     else:

@@ -102,6 +102,34 @@ def test_reclaimable_spares_a_held_worker(tmp_path):
     assert runs.reclaimable(orphan)
 
 
+@pytest.mark.parametrize("action", ["delete", "archive"])
+def test_delete_and_archive_refuse_a_held_worker(tmp_path, capsys, action):
+    """`delete` and `archive` spare a worker run its unfinished coordinator still
+    integrates from, `--force` included, and leave it whole; once the coordinator
+    finishes, the same command removes it.
+
+    Ablation (performed): drop the `refuse_worker_held` call from `delete_run`
+    (and from the `--force` pre-check) -> the `delete` row removed the worker and
+    FAILED; drop it from `archive_run` (and its pre-check) -> the `archive` row
+    archived it and FAILED."""
+    _state_run(tmp_path, _COORD, source="tickets")
+    worker = _state_run(tmp_path, _WORKER, finished=True, worker_of=_COORD)
+    argv = [action, _WORKER, "--project", str(tmp_path)]
+
+    for extra in ([], ["--force"]):
+        assert cli.main(argv + extra) == 1
+        err = capsys.readouterr().err
+        assert f"worker run of coordinator run {_COORD}" in err and f"refusing to {action}" in err
+        assert (worker / STATE_FILE).is_file()
+    with pytest.raises(runs.WorkerHeldError):
+        getattr(runs, f"{action}_run")(tmp_path, worker, force=True)
+    assert (worker / STATE_FILE).is_file()
+
+    _state_run(tmp_path, _COORD, source="tickets", finished=True)
+    assert cli.main(argv) == 0
+    assert not worker.exists()
+
+
 def test_reclaimable_excludes_live(tmp_path):
     run_dir = _state_run(tmp_path, "20260101-000000-aaaa", stopped=True)
     runs.write_pid(run_dir)  # our own (alive) pid
