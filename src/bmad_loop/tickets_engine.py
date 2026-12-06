@@ -1130,12 +1130,21 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             self._policy_drifted = True
         return self._policy_drifted
 
-    def _note_hold(self, key: str, reason: str, **fields: Any) -> None:
-        """Journal `admission-held` once per (ticket, reason) per process."""
+    def _note_hold(
+        self, key: str, reason: str, *, cause: str | None = None, stage: str | None = None
+    ) -> None:
+        """Journal `admission-held` once per (ticket, reason) per process: ``cause``
+        (a pick halt's) and ``stage`` (a pick-time pause's) only when given. Each
+        optional field is a literal key of ``extra`` so the journal guard reads it."""
         if (key, reason) in self._admission_noted:
             return
         self._admission_noted.add((key, reason))
-        self.journal.append("admission-held", story_key=key or None, reason=reason, **fields)
+        extra: dict[str, str] = {}
+        if cause is not None:
+            extra["cause"] = cause
+        if stage is not None:
+            extra["stage"] = stage
+        self.journal.append("admission-held", story_key=key or None, reason=reason, **extra)
 
     def _poll_workers(self) -> None:
         """Observe every running worker run once. An exited worker is classified

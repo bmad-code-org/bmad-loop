@@ -682,6 +682,10 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # tickets_engine.py: the pick's closed halt token (`tickets_source.HALT_*`);
     # `ref` and `stage` ride the by-name benign row, `detail` is dropped by name.
     "ticket-pick-halt": frozenset({"cause"}),
+    # tickets_engine.py `_note_hold`: a held admission's pick-halt cause (the same
+    # closed `tickets_source.HALT_*` token, or a `Skip`'s closed `SKIP_*` reason);
+    # `stage` rides the by-name benign row, `reason` is dropped by name.
+    "admission-held": frozenset({"cause"}),
     # tickets_engine.py `_spec_status_write`: the plan status a refused engine write
     # targeted and the closed refusal token (`no-plan-reason` / `unbound` /
     # `not-bound-plan`); `site` is the closed `SpecWriteReason` (by-name benign).
@@ -1346,9 +1350,6 @@ JOURNAL_SPLAT_ALLOW = {
     # One unresolved `**fields` relay: `_ChainStartLog.replay` re-appends the rows a
     # chain's start close kept in memory into the first child's run journal.
     ("cli.py", "replay"): 1,
-    # One unresolved `**fields` argument: `TicketsEngine._note_hold`'s once-per-
-    # (ticket, reason) `admission-held` write, whose optional keywords its callers pass.
-    ("tickets_engine.py", "_note_hold"): 1,
 }
 
 # The FIELD names that actually flow through each declared hole above, keyed by the
@@ -1462,13 +1463,6 @@ JOURNAL_SPLAT_FIELDS = {
     # `TicketTree.mark_initiative_done`), each a literal write the scan reads at its
     # own site; the relay adds no name of its own.
     ("cli.py", "replay"): frozenset(),
-    # `_note_hold`'s callers in `TicketsEngine._admit` pass
-    # `cause` (a pick halt's closed `tickets_source.HALT_*` token, or a `Skip`'s
-    # closed `SKIP_*` reason) and `stage` (a pause's escalation stage, benign by
-    # name). Both are closed tokens; `_scrub_entry` hands `cause` to `scrub_json`,
-    # which keeps an identifier-shaped token. ⚠️ A new keyword passed by a new
-    # caller is invisible to the guard — that is what the hole IS.
-    ("tickets_engine.py", "_note_hold"): frozenset({"cause", "stage"}),
 }
 
 # ``(file, function name)`` of every helper that FORWARDS to ``journal.append`` with a
@@ -1876,7 +1870,7 @@ JOURNAL_KINDS = frozenset(
         # (`dispatch_base` kind-aliased as a commit), a worker observed finished
         # (`commit_sha` kind-aliased, `outcome` kind-benign), and a ticket the
         # admission pass held back (`story_key` routed, `reason` dropped by name,
-        # `cause`/`stage` through the declared `_note_hold` splat).
+        # `cause`/`stage` resolved through `_note_hold`'s literal `extra` keys).
         "worker-dispatched",
         "worker-finished",
         "admission-held",

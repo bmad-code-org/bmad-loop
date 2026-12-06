@@ -36,6 +36,8 @@ from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.bmadconfig import load_paths
 from bmad_loop.coordinator import (
     HOLD_EPIC_BARRIER,
+    HOLD_PICK_HALT,
+    HOLD_PICK_PAUSE,
     HOLD_POLICY_DRIFT,
     HOLD_PREREQUISITE_PENDING,
     Drain,
@@ -719,6 +721,32 @@ def test_coordinator_holds_admission_on_policy_drift(project_v7):
     assert state.tasks["1.1"].phase == Phase.DONE
     assert _on_target(project_v7, engine, spawner.commits["1.1"])
     assert "1.2" not in state.tasks
+
+
+def test_admission_held_carries_cause_and_stage_only_when_given(project_v7):
+    """`_note_hold` journals `admission-held` once per (ticket, reason), with
+    `cause` and `stage` present only on the holds that supply them.
+    Ablation (performed): write both fields unconditionally (None when not
+    given) — the plain hold carries them and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=FakeWorkerSpawner(), clock=TickClock()
+    )
+
+    engine._note_hold("", HOLD_POLICY_DRIFT)
+    engine._note_hold("1.1", HOLD_PICK_HALT, cause="hitl")
+    engine._note_hold("1.2", HOLD_PICK_PAUSE, stage=PAUSE_SPEC_APPROVAL)
+    engine._note_hold("1.1", HOLD_PICK_HALT, cause="hitl")
+
+    rows = [
+        {k: v for k, v in e.items() if k in ("story_key", "reason", "cause", "stage")}
+        for e in _kinds(engine, "admission-held")
+    ]
+    assert rows == [
+        {"story_key": None, "reason": HOLD_POLICY_DRIFT},
+        {"story_key": "1.1", "reason": HOLD_PICK_HALT, "cause": "hitl"},
+        {"story_key": "1.2", "reason": HOLD_PICK_PAUSE, "stage": PAUSE_SPEC_APPROVAL},
+    ]
 
 
 def test_coordinator_rechecks_policy_drift_between_dispatches_of_one_round(project_v7):
