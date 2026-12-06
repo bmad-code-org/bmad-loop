@@ -374,7 +374,7 @@ bmad-loop stop [--project PROJECT] [--graceful | --cancel-graceful] run_id
 
 - Hard stop: exits 0 once the engine is stopped, or marks a non-finished run with a dead engine `stopped`. A finished run prints `already finished` and exits 1. Exits 1 if the engine's process identity cannot be verified.
 - `--graceful` exits 0 when the request is lodged or one is already pending; exits 1 when the run is finished or its engine is provably dead (use `resume`).
-- On a parallel tickets run, a graceful stop admits nothing new and lets the running worker runs finish and land before stopping. A hard stop also stops every worker run that is still building, printing `worker run <id> (<ticket>): stopped` (or `already-finished`) for each, even when the parent's engine is already dead. A worker that cannot be stopped prints `could not be stopped: <why>` and the stop exits 1; the others are still stopped.
+- On a parallel tickets run, a graceful stop admits nothing new and lets the running worker runs finish and land before stopping. A hard stop also stops every worker run that is still building, printing `worker run <id> (<ticket>): stopped` (or `already-finished`) for each, even when the parent's engine is already dead. A worker that cannot be stopped prints `could not be stopped: <why>` and the stop exits 1; the others are still stopped. The stop also exits 1 when the parent's state cannot be read back to find its worker runs; stop each with `bmad-loop stop <worker-run-id>`.
 - `--cancel-graceful` exits 1 when nothing was pending.
 
 ### `delete`
