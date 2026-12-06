@@ -7,7 +7,6 @@ sleeping python child standing in for a worker run, killed on teardown."""
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import sys
 import threading
@@ -16,6 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from conftest import remove_tree
 
 from bmad_loop import (
     coordinator_io,
@@ -542,7 +542,8 @@ def test_adopt_takes_a_submodule_checkout_after_the_hinted_remedy(project, tmp_p
         capture_output=True,
         text=True,
     ).stdout.strip()
-    shutil.rmtree((src / git_dir) / "modules")
+    # Git writes loose objects read-only; Windows refuses to delete those (WinError 5).
+    remove_tree((src / git_dir) / "modules")
 
     task = _adopt(project, worker_dir, parent_dir, base=base)
 
@@ -910,8 +911,15 @@ def test_composed_worker_engine_reads_dead_with_no_live_engine(tmp_path, child):
     runs.write_named_pid(tmp_path / runs.PID_FILE, child.pid)
     child.kill()
     child.wait(timeout=30)
-    liveness, pid, _ = coordinator_io.composed_worker_engine(tmp_path)
-    assert (liveness, pid) == ("dead", child.pid)
+    # `wait()` returns once the process object is signaled; Windows can still
+    # enumerate the pid for a moment after, so poll the probe out of that window
+    # (bounded) rather than reading it once.
+    deadline = time.monotonic() + 10.0
+    while (liveness := coordinator_io.composed_worker_engine(tmp_path))[0] == "alive":
+        if time.monotonic() > deadline:
+            break
+        time.sleep(0.01)
+    assert liveness[:2] == ("dead", child.pid)
     (tmp_path / runs.PID_FILE).unlink()
     (tmp_path / runs.PID_FILE).mkdir()  # a read fault, not an absence
     assert coordinator_io.composed_worker_engine(tmp_path) == ("unknown", None, None)
