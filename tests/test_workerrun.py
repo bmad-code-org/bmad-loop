@@ -666,4 +666,5 @@ def test_worker_resume_approves_its_plan_while_its_coordinator_is_paused(
     resumed = built[1]["state"]
     assert resumed.run_id == _WORKER and resumed.worker_of == _COORD
     assert resumed.paused_stage is None
+    assert not resumed.paused
     assert load_state(coord_dir).paused_stage == "worker-drain"
