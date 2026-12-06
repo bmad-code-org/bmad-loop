@@ -635,19 +635,28 @@ def republish_worker_outcome(
     worker_run_dir: Path, *, parent_run_id: str, story_key: str
 ) -> str | None:
     """Publish ``worker-outcome.json`` for a worker run that saved its finished
-    BUILT or DEFERRED state but never published the file (it died between the
-    save and the write, or the write faulted: ``worker-outcome-unwritten``), and
-    return the phase published. A finished run refuses ``resume``, so without
-    this its coordinator would relaunch it on every resume and never adopt it.
+    BUILT or DEFERRED state but never published it (it died between the save and
+    the write, or the write faulted: ``worker-outcome-unwritten``), and return
+    the phase published. The file is either absent or a stale one an earlier
+    session of the same run left: nothing clears it on ``resume``, so a worker
+    the operator resumed past a pause (an approval) that then built and died
+    before its rewrite still shows its old pause. A finished run refuses
+    ``resume``, so without this its coordinator would relaunch it on every
+    resume and never adopt it.
 
     Under the worker's state lock, from its validated state: it must name
     ``parent_run_id`` as its coordinator, be scoped to ``story_key``, be
     ``finished`` and hold that task BUILT or DEFERRED; the payload is the one the
     worker itself builds (`workerrun.build_worker_outcome`). Returns None, writing
-    nothing, when the run does not qualify or an outcome is already there. A read
-    or write fault raises."""
+    nothing, when the run does not qualify or the outcome there already reads
+    BUILT or DEFERRED (a current one is never rewritten). A read or write fault
+    raises, an unreadable outcome included (`workerrun.WorkerOutcomeError`)."""
     with state_lock(worker_run_dir):
-        if workerrun.read_worker_outcome(worker_run_dir) is not None:
+        current = workerrun.read_worker_outcome(worker_run_dir)
+        if current is not None and current.get("phase") in (
+            Phase.BUILT.value,
+            Phase.DEFERRED.value,
+        ):
             return None
         worker = load_state(worker_run_dir)
         task = worker.tasks.get(story_key)

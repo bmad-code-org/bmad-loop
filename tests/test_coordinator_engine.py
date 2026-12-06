@@ -2098,6 +2098,70 @@ def test_a_worker_paused_for_approval_is_never_resumed_by_the_parent(project_v7,
     assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.2"]
 
 
+def test_resume_adopts_an_approved_worker_that_died_before_rewriting_its_outcome(
+    project_v7,
+):
+    """`1.1`'s worker pauses at a plan checkpoint and the run pauses on it. A
+    parent resume before the approval keeps it paused and republishes nothing.
+    Then the operator's `bmad-loop resume <worker>` approves it: it saves its
+    finished BUILT state but dies before rewriting `worker-outcome.json`, so the
+    stale plan-checkpoint outcome stays. The next parent resume replaces it from
+    the finished state (`worker-outcome-republished`), never relaunches the
+    worker (a finished run refuses `resume`, modeled by a relaunch that exits at
+    once), and lands `1.1` ahead of `1.2`.
+    Ablation (performed): restrict the republish arm of `_readopt_workers` to an
+    absent outcome again — the worker is relaunched, its stale pause is read
+    again, the resume pauses and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            _plan_pause(spawner, "1.1")
+        if n == 6:
+            spawner.complete("1.2")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    assert first.run().paused
+    req = spawner.request("1.1")
+    outcome_file = runs.run_dir_for(req.project, req.run_id) / workerrun.WORKER_OUTCOME_FILE
+    stale = outcome_file.read_bytes()
+
+    again, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(first)
+    )
+    assert again.run().paused
+    assert spawner.resumes == []
+    assert _kinds(again, "worker-outcome-republished") == []
+    assert outcome_file.read_bytes() == stale
+    assert load_state(again.run_dir).workers["1.1"]["state"] == "paused"
+
+    # approved by the operator: built and finished, but the old outcome stands
+    spawner.complete("1.1")
+    outcome_file.write_bytes(stale)
+    real_resume = spawner.resume
+
+    def finished_refuses(project: Path, run_id: str, log_path: Path, *, slot: int, slots: int):
+        handle = real_resume(project, run_id, log_path, slot=slot, slots=slots)
+        spawner.forced[run_id] = "dead"
+        return handle
+
+    spawner.resume = finished_refuses  # type: ignore[method-assign]
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(again)
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert spawner.resumes == []
+    [republished] = _kinds(engine, "worker-outcome-republished")
+    assert republished["story_key"] == "1.1" and republished["phase"] == "built"
+    final = load_state(engine.run_dir)
+    assert final.tasks["1.1"].phase == final.tasks["1.2"].phase == Phase.DONE
+    assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.2"]
+
+
 def test_a_hard_stop_never_lets_the_parent_resume_approve_a_plan(project_v7):
     """`1.1`'s worker pauses at a plan checkpoint, then a hard stop lands while
     `1.2` still runs: the run stops with `1.1`'s record `paused` and its drain

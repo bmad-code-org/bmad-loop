@@ -25,7 +25,7 @@ from bmad_loop import (
     workerrun,
 )
 from bmad_loop.journal import Journal, load_state, save_state
-from bmad_loop.model import Phase, RunState, StoryTask
+from bmad_loop.model import PAUSE_PLAN_CHECKPOINT, Phase, RunState, StoryTask
 from bmad_loop.platform_util import root_identity_record, safe_segment
 from bmad_loop.process_host import get_process_host
 from bmad_loop.workspace import unit_worktrees_dir
@@ -468,6 +468,66 @@ def test_republish_publishes_a_finished_workers_missing_outcome(project):
     )
     assert again is None
     assert (worker_dir / workerrun.WORKER_OUTCOME_FILE).read_bytes() == written
+
+
+def _plan_paused_outcome(worker_dir: Path) -> bytes:
+    """Publish the outcome of the worker paused at a plan checkpoint, its task
+    short of BUILT and the run unfinished; returns the outcome's bytes."""
+
+    def edit(state: RunState) -> None:
+        state.finished = False
+        state.tasks[_KEY].phase = Phase.DEV_VERIFY
+        state.record_pause("plan checkpoint: review the spec", PAUSE_PLAN_CHECKPOINT, _KEY)
+
+    _rewrite_worker(worker_dir, edit)
+    paused = load_state(worker_dir)
+    workerrun.write_worker_outcome(worker_dir, workerrun.build_worker_outcome(paused))
+    return (worker_dir / workerrun.WORKER_OUTCOME_FILE).read_bytes()
+
+
+def test_republish_replaces_a_stale_paused_outcome_of_a_finished_worker(project):
+    """The worker paused at a plan checkpoint and published that outcome; the
+    operator's `resume <worker>` approved it, and it saved its finished BUILT
+    state but died before rewriting the outcome. The stale paused outcome is
+    replaced by the one its finished state builds.
+    Ablation (performed): restore the early return on any existing outcome — the
+    stale pause stays, None is returned and this FAILS."""
+    worker_dir, _parent_dir, _src, _base = _worker_unit(project)
+    _plan_paused_outcome(worker_dir)
+
+    def finished(state: RunState) -> None:
+        state.clear_pause()
+        state.finished = True
+        state.tasks[_KEY].phase = Phase.BUILT
+
+    _rewrite_worker(worker_dir, finished)
+
+    phase = coordinator_io.republish_worker_outcome(
+        worker_dir, parent_run_id=_PARENT, story_key=_KEY
+    )
+
+    assert phase == "built"
+    outcome = workerrun.read_worker_outcome(worker_dir)
+    assert outcome == workerrun.build_worker_outcome(load_state(worker_dir))
+    assert outcome is not None and outcome["pause"] is None and outcome["finished"] is True
+
+
+def test_republish_keeps_the_paused_outcome_of_a_worker_still_paused(project):
+    """A worker still paused at its plan checkpoint (unfinished, its task short
+    of BUILT) keeps its paused outcome byte for byte: the approval stays the
+    operator's.
+    Ablation (performed): drop both the `finished` and the BUILT/DEFERRED
+    clauses of the qualification — the paused outcome is overwritten and this
+    FAILS."""
+    worker_dir, _parent_dir, _src, _base = _worker_unit(project)
+    paused = _plan_paused_outcome(worker_dir)
+
+    phase = coordinator_io.republish_worker_outcome(
+        worker_dir, parent_run_id=_PARENT, story_key=_KEY
+    )
+
+    assert phase is None
+    assert (worker_dir / workerrun.WORKER_OUTCOME_FILE).read_bytes() == paused
 
 
 @pytest.mark.parametrize("case", ["unfinished", "foreign", "other-unit", "escalated"])

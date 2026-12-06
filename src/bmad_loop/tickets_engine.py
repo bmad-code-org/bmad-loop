@@ -852,11 +852,14 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
           twice;
         * dead with a BUILT/DEFERRED outcome → ``running``, so the first poll
           adopts it as for any exited worker;
-        * dead with no outcome but a finished BUILT/DEFERRED run state (it died
-          before publishing, or the write faulted) → its outcome republished
-          from that state (`republish_worker_outcome`,
-          ``worker-outcome-republished``), then ``running`` as above: a finished
-          run refuses ``resume``;
+        * dead with no outcome, or a stale one (not BUILT/DEFERRED: a pause the
+          operator's ``bmad-loop resume <worker>`` answered), but a finished
+          BUILT/DEFERRED run state (it died before publishing, or the write
+          faulted) → its outcome republished from that state
+          (`republish_worker_outcome`, ``worker-outcome-republished``), then
+          ``running`` as above: a finished run refuses ``resume``. An
+          unfinished run's outcome is never replaced, so an approval pause it
+          still holds reads paused below;
         * dead and never composed as a run (no ``state.json``) → a fresh spawn
           under a new run id in the same slot, dispatch order and base
           (`worker-redispatched`, ``fresh``). A record with no pid (its launch
@@ -915,7 +918,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             except Exception as e:  # noqa: BLE001 — a fault this worker drains on, visibly
                 self._fault_worker(record, f"its run state cannot be read ({e}); inspect it")
                 continue
-            if outcome is None and worker_state.finished:
+            if worker_state.finished:
                 try:
                     republished = republish_worker_outcome(
                         run_dir, parent_run_id=self.state.run_id, story_key=key
@@ -1189,7 +1192,10 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         worker paused on a usage limit, carrying its reset facts; else
         ``pause``). An unreadable outcome or a refused adoption marks the record
         ``faulted`` and starts a pause drain (`_fault_worker`); the rest are
-        still polled."""
+        still polled. The poll reads the outcome alone: a worker that finished
+        without publishing (no outcome, or a stale pause an operator's resume
+        answered) drains here, and the parent's resume republishes it from the
+        worker's finished state (`_readopt_workers`)."""
         for key in self.state.in_flight_keys():
             record = WorkerRecord.from_dict(key, self.state.workers[key])
             run_dir = runs.run_dir_for(self.paths.project, record.run_id)
