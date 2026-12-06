@@ -1,0 +1,22 @@
+name: Discord Bridge
+
+on:
+  issues:
+    types: [opened, labeled]
+  pull_request_target:
+    types: [opened, closed]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  bridge:
+    uses: bmad-code-org/.github/.github/workflows/discord-bridge.yml@main
+    with:
+      release_alerts_role_id: ${{ vars.DISCORD_RELEASE_ALERTS_ROLE_ID }}
+    secrets:
+      DISCORD_GITHUB_FEED_WEBHOOK: ${{ secrets.DISCORD_GITHUB_FEED_WEBHOOK }}
+      DISCORD_RELEASES_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+      DISCORD_SHOWCASE_WEBHOOK: ${{ secrets.DISCORD_SHOWCASE_WEBHOOK }}
