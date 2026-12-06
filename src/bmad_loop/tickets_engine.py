@@ -446,7 +446,15 @@ def _live_grants_digest(project: Path) -> str:
 
 
 def _unreadable_outcome_detail(error: Exception) -> str:
-    return f"unreadable worker-outcome.json ({error}); inspect it"
+    """A faulted worker's detail for an outcome file it cannot read. Every resume
+    re-reads the same file, so the detail names the repair: once the file is gone
+    the parent's resume treats the worker as one that never published, republishing
+    the outcome from a finished BUILT/DEFERRED state (`republish_worker_outcome`)
+    or resuming it (`_readopt_workers`)."""
+    return (
+        f"unreadable worker-outcome.json ({error}); delete that file and the parent's "
+        "resume republishes it from the worker's finished state or resumes the worker"
+    )
 
 
 def _approval_spec_hint(worker_state: RunState, key: str) -> str:

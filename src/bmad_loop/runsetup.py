@@ -1029,7 +1029,10 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
     write: ``resume`` (``cli._prepare_resume_locked``), each ``resolve`` path
     (``cli._resolve_pre_session_gates``, ahead of ``--reverify``,
     ``--adopt-branch`` and the re-arm, and ``cli._resolve_config_refusal``),
-    and the TUI re-arm (``TuiApp._do_rearm``).
+    a finished run's ``--reverify`` before it mints the replay run
+    (``cli._resolve_reverify_finished``), the TUI re-arm (``TuiApp._do_rearm``,
+    re-judged under the state lock) and the TUI replan (``TuiApp._do_replan``,
+    ``TuiApp._ticket_replan_worker``).
 
     Under ``max_parallel > 1`` a story run whose recorded work source is not
     tickets (a sprint or stories run, including one ``run --spec`` started), or

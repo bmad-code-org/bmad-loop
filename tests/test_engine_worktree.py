@@ -13349,6 +13349,43 @@ def test_resolve_finished_run_replays_the_kept_unit_in_a_new_run(
     assert _state_bytes(engine.run_dir) == finished_before
 
 
+def test_resolve_finished_run_refuses_a_replay_under_parallel_tickets_before_minting(
+    project, tmp_path, monkeypatch, capsys
+):
+    """A replay run is a sprint-status story run, which the resume refuses under
+    `[scm] max_parallel > 1`. The finished-run replay judges that refusal with its
+    other resume preflights, BEFORE the mint: nothing is minted, the kept
+    worktree stays where it was and the finished run is byte-identical, so
+    lowering max_parallel and replaying again still works.
+
+    Ablation (performed): drop the `_reject_parallel_source` preflight from
+    `cli._resolve_reverify_finished` — a replay run is minted with the moved
+    worktree, its resume then refuses, and this FAILS."""
+    engine, marker = _finished_kept_unit(project, tmp_path)
+    policy_file = project.project / ".bmad-loop" / "policy.toml"
+    policy_file.write_text(
+        policy_file.read_text(encoding="utf-8").replace(
+            '[scm]\nisolation = "worktree"\n',
+            '[scm]\nisolation = "worktree"\nbranch_per = "story"\n'
+            'merge_strategy = "merge"\nmax_parallel = 2\n',
+        )
+        + '[stories]\nsource = "tickets"\n',
+        encoding="utf-8",
+    )
+    finished_before = _state_bytes(engine.run_dir)
+    unit = Path(engine.state.tasks["1-1-a"].worktree_path)
+    marker.write_text("up\n")
+    _mock_adapters(monkeypatch)
+
+    assert _resolve_finished(project, engine, "--story", "1-1-a", "--resume") == 1
+
+    err = capsys.readouterr().err
+    assert "[scm] max_parallel = 2 runs tickets only" in err
+    assert _replay_dirs(engine) == []
+    assert unit.is_dir()
+    assert _state_bytes(engine.run_dir) == finished_before
+
+
 def test_a_launched_replay_refused_after_the_mint_journals_into_the_replay_run(
     project, tmp_path, monkeypatch, capsys
 ):

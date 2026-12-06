@@ -9756,8 +9756,9 @@ def _resolve_reverify_finished(
 
     `_resolve_reverify`'s shape: liveness gate → `runs.standalone_replay_refusal` →
     the resume preflights the replay run will face (git floor, isolation conflict,
-    base skills) plus a clean main checkout on the run's target branch, which the
-    unit merges into → HEAD read → printed claim → `_confirm` (skipped when
+    parallel fan-out source, store topology, base skills, plugin trust) plus a
+    clean main checkout on the run's target branch, which the unit merges into →
+    HEAD read → printed claim → `_confirm` (skipped when
     `--resume`/`--no-resume` is given) → `unitreplay.mint_replay_run`, whose locked
     re-check repeats the refusal → `--no-resume` hint or `_resume_paused_run` on the
     replay run. The finished run stays finished; its state.json is never written."""
@@ -9810,6 +9811,11 @@ def _resolve_reverify_finished(
     if (rc := _reject_under_floor_git(paths.project)) is not None:
         return rc
     if (rc := _reject_isolation_conflict(paths, pol)) is not None:
+        return rc
+    # The replay run is a sprint-status story run (`unitreplay._replay_state`), as
+    # the finished run is (`runs.standalone_replay_refusal` admits no other source),
+    # so the resume's parallel fan-out refusal judges the same on either state.
+    if (rc := _reject_parallel_source(pol, state)) is not None:
         return rc
     if (
         rc := _reject_store_topology(

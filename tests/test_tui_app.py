@@ -6472,6 +6472,47 @@ async def test_replan_of_a_chained_run_marks_the_child_through_the_parent(
     assert [(m.target, m.reason) for m in tree.marks] == [("draft", "replan")]
 
 
+async def test_replan_of_a_chained_run_refuses_under_max_parallel(project_tree, monkeypatch):
+    """A chained child run cannot be resumed under `max_parallel > 1`, so its
+    ticket replan refuses before the plan is re-opened: no mark, no resume.
+    Ablation (performed): drop the `parallel_source_conflict` check from
+    `_ticket_replan_worker` — the plan is marked to draft and this FAILS."""
+    from bmad_loop import bmadconfig
+    from bmad_loop.tui import app as app_mod
+
+    calls: list[str] = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: calls.append(rid))
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    root = project_tree.project
+    _write_policy(root, _PARALLEL_TICKETS_POLICY)
+    run_dir, plan = _tickets_paused_run(
+        root, stage="plan-checkpoint", plan_status="ready-for-dev", initiative="init-child"
+    )
+    state = load_state(run_dir)
+    state.parent_initiative = "init-a"
+    save_state(run_dir, state)
+    parent = root / "_bmad-output" / "init-a"
+    loaded = bmadconfig.ProjectPaths(
+        project=root,
+        implementation_artifacts=parent,
+        planning_artifacts=parent,
+        era="v7",
+        active_initiative="init-a",
+        initiative_folder=parent,
+    )
+    monkeypatch.setattr(bmadconfig, "load_paths", lambda _p, *, want_tickets=False: loaded)
+    tree = _replan_tree(plan)
+    monkeypatch.setattr(app_mod, "_replan_ticket_tree", lambda *_a, **_k: tree)
+    _no_store_conflict(monkeypatch)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await _open_review(app, pilot, SpecReviewModal)
+        await click(pilot, await ready(pilot, "#act-replan"))
+        await until(pilot, lambda: any("initiative chain init-a" in m for m in notifications(app)))
+    assert tree.marks == [] and calls == []
+
+
 async def test_replan_in_tickets_mode_refused_mark_does_not_resume(project_tree, monkeypatch):
     """A transition the chokepoint refuses (here: the plan is already `draft`, a
     no-op) or a `tickets.py` fault leaves the run paused with a visible error.
@@ -7791,6 +7832,109 @@ async def test_tui_rearm_refuses_a_non_tickets_run_under_max_parallel(
             "run's work source is 'sprint-status'; set max_parallel = 1 to resume it"
         )
         assert {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()} == before
+
+
+async def test_tui_rearm_rejudges_the_parallel_refusal_on_the_locked_read(
+    project_tree, monkeypatch
+):
+    """A transient fault on `_do_rearm`'s lock-free state read skips the early
+    parallel fan-out refusal; the state re-read under the lock is judged again
+    before the code-root re-stamp and the re-arm, so the escalation is not spent
+    on a re-drive the detached resume would refuse.
+
+    Ablation (performed): drop the locked `parallel_source_conflict` re-check —
+    the run is re-armed and resumed and this FAILS."""
+    from bmad_loop import runs
+    from bmad_loop.model import PAUSE_ESCALATION
+    from bmad_loop.tui import app as app_mod
+
+    install_bmad_config(project_tree)
+    _write_policy(project_tree.project, _PARALLEL_TICKETS_POLICY)
+    rearms: list = []
+    resumes: list = []
+    restamps: list = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: resumes.append(rid))
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    monkeypatch.setattr(
+        runs,
+        "rearm_escalation",
+        lambda rd, sk, **_k: rearms.append(sk) or _rearm_outcome(sk),
+    )
+    monkeypatch.setattr(runs, "restamp_code_root", lambda *a: restamps.append(a))
+    real_load = app_mod.load_state
+    reads: list[int] = []
+
+    def flaky_first_read(run_dir, **kw):
+        reads.append(1)
+        if len(reads) == 1:
+            raise OSError("transient")
+        return real_load(run_dir, **kw)
+
+    monkeypatch.setattr(app_mod, "load_state", flaky_first_read)
+    run_id = "20260611-100000-aaaa"
+    run_dir = make_run(
+        project_tree.project,
+        run_id,
+        tasks={"1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.ESCALATED)},
+        paused_stage=PAUSE_ESCALATION,
+        paused_reason="CRITICAL escalation",
+        paused_story_key="1-1-a",
+    )
+    before = {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()}
+    app = BmadLoopApp(project_tree.project)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        reads.clear()
+        app._do_rearm(run_id, run_dir, "1-1-a")
+        await pilot.pause()
+        assert len(reads) >= 2  # the lock-free read faulted, the locked one ran
+        assert rearms == [] and resumes == [] and restamps == []
+        toast, severity = next(
+            (m, s) for m, s in notifications_with_severity(app) if "max_parallel" in m
+        )
+        assert severity == "error"
+        assert "run's work source is 'sprint-status'" in toast
+        assert {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()} == before
+
+
+@pytest.mark.parametrize("parallel", [True, False], ids=["parallel", "serial"])
+async def test_tui_replan_refuses_a_non_tickets_run_under_max_parallel(
+    project_tree, monkeypatch, parallel
+):
+    """The resume's parallel fan-out refusal, made before the replan resets the
+    spec: a stories-mode plan checkpoint replanned under a policy asking for
+    parallel tickets is refused on screen, the spec untouched and no detached
+    resume. The serial row resets and resumes as before.
+
+    Ablation (performed): drop the `parallel_source_conflict` check from
+    `_do_replan` — the parallel row resets the spec and FAILS."""
+    from bmad_loop import devcontract
+
+    _write_policy(project_tree.project, _PARALLEL_TICKETS_POLICY if parallel else "")
+    calls: list[str] = []
+    resets: list = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: calls.append(rid))
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    monkeypatch.setattr(
+        devcontract, "reset_spec_for_replan", lambda p, **kw: resets.append(p) or True
+    )
+    run_dir, spec = _stories_paused_run(project_tree.project, stage="plan-checkpoint")
+    app = BmadLoopApp(project_tree.project)
+    async with app.run_test() as pilot:
+        app._do_replan(run_dir.name, spec, project_tree.project)
+        await pilot.pause()
+        if not parallel:
+            await until(pilot, lambda: calls == [run_dir.name])
+            assert resets == [spec]
+            return
+        assert resets == [] and calls == []
+        toast, severity = next(
+            (m, s) for m, s in notifications_with_severity(app) if "max_parallel" in m
+        )
+        assert severity == "error"
+        assert toast.endswith("set max_parallel = 1 to resume it — not replanning")
 
 
 async def test_tui_rearm_proceeds_on_a_readable_ledger(project_tree, monkeypatch):

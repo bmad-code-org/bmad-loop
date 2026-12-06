@@ -1435,6 +1435,20 @@ class BmadLoopApp(App[None]):
                 run_id, run_dir, spec_path, confine_root, key, binding, root_identity
             )
             return
+        # The resume's parallel fan-out refusal (`runsetup.parallel_source_conflict`),
+        # judged before the reset: the detached resume this gesture ends in refuses
+        # a sprint run under `max_parallel > 1` only after the plan was re-opened.
+        # An unreadable policy or state skips this early exit only; the resume's own
+        # reads refuse it.
+        try:
+            live_scm = self._load_policy().scm
+            recorded = load_state(run_dir)
+        except (policy.PolicyError, OSError, KeyError, ValueError):
+            pass
+        else:
+            if refusal := runsetup.parallel_source_conflict(recorded, live_scm):
+                self.notify(f"{refusal} — not replanning", severity="error")
+                return
         try:
             reset = devcontract.reset_spec_for_replan(
                 spec_path, confine_root=confine_root, root_identity=root_identity
@@ -1570,6 +1584,14 @@ class BmadLoopApp(App[None]):
                         f"run {run_id} is no longer paused at ticket {ref}'s plan checkpoint "
                         "— not replanning",
                         severity="warning",
+                    )
+                    return
+                # The resume's parallel fan-out refusal (a chained child, or
+                # unlanded parallel units under a config that cannot coordinate them),
+                # judged before the plan is re-opened, on the state the mark writes.
+                if refusal := runsetup.parallel_source_conflict(fresh, pol.scm):
+                    self.call_from_thread(
+                        self.notify, f"{refusal} — not replanning", severity="error"
                     )
                     return
                 require_root_pinned(tree_root, root_identity)
@@ -1824,6 +1846,13 @@ class BmadLoopApp(App[None]):
                         "— not re-arming",
                         severity="warning",
                     )
+                    return
+                # The parallel fan-out refusal, re-judged on the state the re-arm
+                # writes: the lock-free judgment above skips a state it could not
+                # read, and nothing else stops this re-arm before the detached
+                # resume refuses it.
+                if refusal := runsetup.parallel_source_conflict(fresh_state, live_policy.scm):
+                    self.notify(refusal, severity="error")
                     return
                 if paths is not None:
                     # the initiative pin, re-judged on the state the re-arm writes:

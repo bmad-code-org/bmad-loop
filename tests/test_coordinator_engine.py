@@ -2143,6 +2143,71 @@ def test_resume_republishes_a_finished_workers_missing_outcome(project_v7):
     assert _landed_order(project_v7, engine, spawner)[:2] == ["1.1", "1.2"]
 
 
+@_UNREADABLE_OUTCOMES
+def test_removing_an_unreadable_outcome_lets_the_resume_republish_it(project_v7, outcome):
+    """`1.1`'s worker finishes BUILT but leaves a torn `worker-outcome.json` (or a
+    directory at its path). The run pauses with `1.1` `faulted`, its reason naming
+    the repair. A plain resume re-reads the same file and faults it again, never
+    relaunching the worker; once the operator removes that path, the next resume
+    republishes the outcome from the worker's finished state and lands `1.1`
+    ahead of `1.2`.
+    Ablation (performed): drop the remedy from `_unreadable_outcome_detail` — the
+    reason no longer names it and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def outcome_path() -> Path:
+        req = spawner.request("1.1")
+        return runs.run_dir_for(req.project, req.run_id) / workerrun.WORKER_OUTCOME_FILE
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1")
+            outcome_path().unlink()
+            _write_garbage_outcome(spawner, "1.1", outcome)
+        if n == 5:
+            spawner.complete("1.2")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    assert first.run().paused
+    state = load_state(first.run_dir)
+    assert state.workers["1.1"]["state"] == "faulted"
+    assert "delete that file and the parent's resume republishes it" in (state.paused_reason or "")
+
+    real_resume = spawner.resume
+
+    def finished_refuses(project: Path, run_id: str, log_path: Path, *, slot: int, slots: int):
+        handle = real_resume(project, run_id, log_path, slot=slot, slots=slots)
+        spawner.forced[run_id] = "dead"
+        return handle
+
+    spawner.resume = finished_refuses  # type: ignore[method-assign]
+    again, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(first)
+    )
+
+    assert again.run().paused  # the same file, the same fault
+    assert load_state(again.run_dir).workers["1.1"]["state"] == "faulted"
+    assert spawner.resumes == []
+
+    path = outcome_path()
+    path.rmdir() if path.is_dir() else path.unlink()
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(again)
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert spawner.resumes == []
+    [republished] = _kinds(engine, "worker-outcome-republished")
+    assert republished["story_key"] == "1.1" and republished["phase"] == "built"
+    final = load_state(engine.run_dir)
+    assert final.tasks["1.1"].phase == final.tasks["1.2"].phase == Phase.DONE
+    assert _landed_order(project_v7, engine, spawner)[:2] == ["1.1", "1.2"]
+
+
 def test_a_deferred_unit_its_worker_tore_down_retires_without_pausing(project_v7):
     """Under ``keep_failed = false`` a worker removes its DEFERRED unit's tree
     itself. The coordinator adopts it unmounted and the lane retires it; `1.2`
