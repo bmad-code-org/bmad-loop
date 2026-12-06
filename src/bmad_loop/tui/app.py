@@ -721,6 +721,21 @@ class BmadLoopApp(App[None]):
         ok, agent_live = self._mux_guarded(lambda: launch.agent_session_exists(session))
         if not ok:
             return
+        # A parallel coordinator (#229) whose own engine has no session open while
+        # the Log pane follows one of its workers: attach to that worker run's own
+        # session. A dead worker session leaves everything keyed to the parent.
+        agent_run = run_id
+        if (
+            not agent_live
+            and self._dashboard.decision_pending is None
+            and (worker := self._dashboard.followed_worker_run_id) is not None
+        ):
+            worker_session = runs.session_name(worker)
+            ok, worker_live = self._mux_guarded(lambda: launch.agent_session_exists(worker_session))
+            if not ok:
+                return
+            if worker_live:
+                agent_run, session, agent_live = worker, worker_session, True
         # A sweep blocked on a decision prompt has no agent session — the
         # human answers in the orchestrator's ctl window. Otherwise prefer the
         # live agent session, falling back to the ctl window between sessions.
@@ -748,14 +763,14 @@ class BmadLoopApp(App[None]):
             # window is the shell; select the agent's before attaching. A
             # failed select is toasted and the attach goes ahead regardless.
             try:
-                launch.select_agent_window(self.project, run_id)
+                launch.select_agent_window(self.project, agent_run)
             except MultiplexerError as e:
                 self.notify(
                     f"could not select the run's task window, attaching anyway: {e}",
                     severity="warning",
                     timeout=15,
                 )
-            target = runs.session_target(run_id)
+            target = runs.session_target(agent_run)
         else:
             # Textual captures stderr, so agent_session_exists' warning about a
             # same-named session of another project's never reaches the screen.
@@ -1420,6 +1435,20 @@ class BmadLoopApp(App[None]):
                 run_id, run_dir, spec_path, confine_root, key, binding, root_identity
             )
             return
+        # The resume's parallel fan-out refusal (`runsetup.parallel_source_conflict`),
+        # judged before the reset: the detached resume this gesture ends in refuses
+        # a sprint run under `max_parallel > 1` only after the plan was re-opened.
+        # An unreadable policy or state skips this early exit only; the resume's own
+        # reads refuse it.
+        try:
+            live_scm = self._load_policy().scm
+            recorded = load_state(run_dir)
+        except (policy.PolicyError, OSError, KeyError, ValueError):
+            pass
+        else:
+            if refusal := runsetup.parallel_source_conflict(recorded, live_scm):
+                self.notify(f"{refusal} — not replanning", severity="error")
+                return
         try:
             reset = devcontract.reset_spec_for_replan(
                 spec_path, confine_root=confine_root, root_identity=root_identity
@@ -1557,6 +1586,14 @@ class BmadLoopApp(App[None]):
                         severity="warning",
                     )
                     return
+                # The resume's parallel fan-out refusal (a chained child, or
+                # unlanded parallel units under a config that cannot coordinate them),
+                # judged before the plan is re-opened, on the state the mark writes.
+                if refusal := runsetup.parallel_source_conflict(fresh, pol.scm):
+                    self.call_from_thread(
+                        self.notify, f"{refusal} — not replanning", severity="error"
+                    )
+                    return
                 require_root_pinned(tree_root, root_identity)
                 pin, folder = runs.recorded_tree_pin(fresh, self.project, tree_root)
                 mark = _replan_ticket_tree(tree_root, pin, folder=folder).mark(
@@ -1687,15 +1724,29 @@ class BmadLoopApp(App[None]):
             )
             return
         isolation = live_policy.scm.isolation
+        # The lock-free read the locked re-read below is pinned to; None (unread,
+        # or unreadable) leaves that re-read the first, by path.
+        recorded: RunState | None
+        try:
+            recorded = load_state(run_dir)
+        except (OSError, KeyError, ValueError):
+            recorded = None  # the locked re-read below names an unreadable state
+        # The resume's parallel fan-out refusal (`cli._reject_parallel_source`,
+        # the same predicate and text), taken before any write: the detached
+        # `bmad-loop resume` this gesture ends in refuses it only AFTER
+        # `rearm_escalation` has spent the escalation. Judged on the live
+        # `[scm]` read above, so the refusal is about the policy the resume reads.
+        if recorded is not None and (
+            refusal := runsetup.parallel_source_conflict(recorded, live_policy.scm)
+        ):
+            self.notify(refusal, severity="error")
+            return
         # Same seam as `cli.cmd_resolve`, for the same reason and at the same moment:
         # `runs.rearm_escalation` reads the persisted code root back out of the run
         # state, and only a process that has just read config.yaml can tell whether a
         # `repo_root:` edit made while the run was paused has moved it. Resume re-stamps
         # it, but this gesture re-arms BEFORE it resumes, so the mirror has to be aimed
         # here or the re-arm advances the baseline in the tree the run has left.
-        # The lock-free read the locked re-read below is pinned to; None (unread,
-        # or unreadable) leaves that re-read the first, by path.
-        recorded: RunState | None = None
         try:
             paths = bmadconfig.load_paths(self.project)
         except (bmadconfig.BmadConfigError, OSError) as e:
@@ -1720,11 +1771,7 @@ class BmadLoopApp(App[None]):
             if conflict is None:
                 # the sweep's initiative pin and the ticket-store refusal
                 # `_prepare_resume_locked` makes next, with the topology the run
-                # recorded (tickets mode only)
-                try:
-                    recorded = load_state(run_dir)
-                except (OSError, KeyError, ValueError):
-                    recorded = None  # the locked re-read below names an unreadable state
+                # recorded (tickets mode only), on the lock-free read above
                 if recorded is not None:
                     try:
                         paths = runs.paths_for_state(paths, recorded)
@@ -1799,6 +1846,13 @@ class BmadLoopApp(App[None]):
                         "— not re-arming",
                         severity="warning",
                     )
+                    return
+                # The parallel fan-out refusal, re-judged on the state the re-arm
+                # writes: the lock-free judgment above skips a state it could not
+                # read, and nothing else stops this re-arm before the detached
+                # resume refuses it.
+                if refusal := runsetup.parallel_source_conflict(fresh_state, live_policy.scm):
+                    self.notify(refusal, severity="error")
                     return
                 if paths is not None:
                     # the initiative pin, re-judged on the state the re-arm writes:
@@ -2347,6 +2401,7 @@ class BmadLoopApp(App[None]):
             runs.LiveEngineError,
             runs.LiveSessionError,
             runs.HeldSweepClosesError,
+            runs.WorkerHeldError,
         ) as e:
             # The modal's liveness sample is advisory. Surface authoritative
             # lifecycle refusals and lock/removal failures here rather than letting
@@ -2395,6 +2450,7 @@ class BmadLoopApp(App[None]):
             runs.LiveEngineError,
             runs.LiveSessionError,
             runs.HeldSweepClosesError,
+            runs.WorkerHeldError,
         ) as e:
             # Same worker boundary as delete: report the authoritative transaction,
             # not the earlier modal sample.

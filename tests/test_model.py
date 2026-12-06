@@ -65,6 +65,48 @@ def test_run_state_sweep_options_version_round_trips_and_defaults_legacy():
     assert RunState.from_dict(legacy).sweep_options_digest == ""
 
 
+def test_dispatch_seq_round_trips_and_is_omitted_when_unset():
+    """`dispatch_seq` is present-only, so legacy-shaped state round-trips
+    byte-stable, and only a positive non-bool int reads back as a sequence."""
+    task = StoryTask(story_key="1-1-a", epic=1)
+    assert "dispatch_seq" not in task.to_dict()
+    assert StoryTask.from_dict(task.to_dict()).dispatch_seq is None
+    task.dispatch_seq = 3
+    assert task.to_dict()["dispatch_seq"] == 3
+    assert StoryTask.from_dict(task.to_dict()).dispatch_seq == 3
+    for bad in (True, -1, 0, "3", 2.0):
+        d = task.to_dict()
+        d["dispatch_seq"] = bad
+        assert StoryTask.from_dict(d).dispatch_seq is None, bad
+
+
+def test_integration_queue_and_cursor_round_trip_and_default_for_legacy():
+    state = _state()
+    state.integration_queue = ["1-1-a", "1-2-b"]
+    state.integration_cursor = 4
+    round_tripped = RunState.from_dict(state.to_dict())
+    assert round_tripped.integration_queue == ["1-1-a", "1-2-b"]
+    assert round_tripped.integration_cursor == 4
+    legacy = state.to_dict()
+    del legacy["integration_queue"]
+    del legacy["integration_cursor"]
+    assert RunState.from_dict(legacy).integration_queue == []
+    assert RunState.from_dict(legacy).integration_cursor == 0
+    for bad in (True, -2, "4"):
+        d = state.to_dict()
+        d["integration_cursor"] = bad
+        assert RunState.from_dict(d).integration_cursor == 0, bad
+
+
+def test_landing_phase_follows_operator_actions():
+    task = StoryTask(story_key="1-1-a", epic=1)
+    assert task.landing_phase is Phase.DONE
+    task.operator_actions = ["publish the DNS record"]
+    assert task.landing_phase is Phase.AWAITING_OPERATOR
+    # read off persisted state, so a resumed task reaches the same verdict
+    assert StoryTask.from_dict(task.to_dict()).landing_phase is Phase.AWAITING_OPERATOR
+
+
 def test_run_state_code_root_restamp_pending_round_trips_and_defaults_false():
     """The intent marker `runs.restamp_code_root` sets between the moved root and its
     journal record survives the state round trip, and a state.json from before the
@@ -79,6 +121,56 @@ def test_run_state_code_root_restamp_pending_round_trips_and_defaults_false():
     assert RunState.from_dict(d).code_root_restamp_pending is False
 
 
+def test_run_state_workers_round_trip_and_default_empty():
+    """A coordinator's worker records survive the state round trip; a state.json
+    from before the field existed, or a malformed value, reads back empty, and a
+    non-mapping record is dropped."""
+    state = _state()
+    assert state.workers == {}
+    record = {
+        "run_id": "20261204-000000-beef",
+        "slot": 1,
+        "pid": 4242,
+        "dispatch_seq": 3,
+        "dispatch_base": "deadbeef",
+        "state": "running",
+        "detail": "",
+    }
+    state.workers = {"1.1": record}
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert back.workers == {"1.1": record}
+    assert back.workers["1.1"] is not record
+    legacy = state.to_dict()
+    del legacy["workers"]
+    assert RunState.from_dict(legacy).workers == {}
+    for bad in ([], "x", None, 3):
+        d = state.to_dict()
+        d["workers"] = bad
+        assert RunState.from_dict(d).workers == {}, bad
+    d = state.to_dict()
+    d["workers"] = {"1.1": record, "1.2": "junk", "1.3": None}
+    assert RunState.from_dict(d).workers == {"1.1": record}
+
+
+def test_in_flight_keys_lists_running_workers_in_dispatch_order():
+    """Only ``running`` records are in flight, by ``dispatch_seq``; a missing,
+    non-int or bool seq sorts last, ties broken by key."""
+    state = _state()
+    state.workers = {
+        "1.5": {"state": "running", "dispatch_seq": 2},
+        "1.4": {"state": "running", "dispatch_seq": 1},
+        "1.9": {"state": "running"},
+        "1.8": {"state": "running", "dispatch_seq": True},
+        "1.7": {"state": "running", "dispatch_seq": "0"},
+        "1.6": {"state": "running", "dispatch_seq": 2},
+        "1.1": {"state": "built", "dispatch_seq": 0},
+        "1.2": {"state": "paused", "dispatch_seq": 0},
+        "1.3": {"dispatch_seq": 0},
+    }
+    assert state.in_flight_keys() == ["1.4", "1.5", "1.6", "1.7", "1.8", "1.9"]
+    assert _state().in_flight_keys() == []
+
+
 def test_run_state_replay_of_round_trips_and_defaults_empty():
     """DW-525: the finished run a replay run replays survives the state round trip,
     and a state.json from before the field existed reads back "" — an ordinary run."""
@@ -89,6 +181,50 @@ def test_run_state_replay_of_round_trips_and_defaults_empty():
     d = state.to_dict()
     del d["replay_of"]
     assert RunState.from_dict(d).replay_of == ""
+
+
+def test_run_state_worker_fields_round_trip_and_default_none():
+    """A worker run's four pins survive the state round trip, an ordinary run (and
+    a state.json from before the fields existed) reads back all None, and a
+    persisted slot that is not an int fails loud rather than reading as unset.
+
+    Ablation (performed): drop `"worker_slot": self.worker_slot` from `to_dict`
+    -> the slot read back None and this FAILED; drop the `not isinstance(raw,
+    int)` check in `_optional_int` -> the string slot read back "2" with no
+    ValueError and this FAILED."""
+    state = _state(repo_root="/code")
+    assert (state.worker_of, state.worker_slot, state.worker_slots, state.worker_base) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    state.worker_of = "20260101-000000-beef"
+    state.worker_slot, state.worker_slots = 2, 3
+    state.worker_base = "a" * 40
+
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert (back.worker_of, back.worker_slot, back.worker_slots, back.worker_base) == (
+        "20260101-000000-beef",
+        2,
+        3,
+        "a" * 40,
+    )
+    d = _state(repo_root="/code").to_dict()
+    for key in ("worker_of", "worker_slot", "worker_slots", "worker_base"):
+        del d[key]
+    old = RunState.from_dict(d)
+    assert (old.worker_of, old.worker_slot, old.worker_slots, old.worker_base) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    for bad in ("2", True, 2.0):
+        d = state.to_dict()
+        d["worker_slot"] = bad
+        with pytest.raises(ValueError, match="worker slot"):
+            RunState.from_dict(d)
 
 
 def test_mint_time_root_identities_round_trip_as_two_int_lists():
@@ -1984,6 +2120,31 @@ def test_artifact_publication_state_round_trips_and_releases_with_mount():
     assert loaded.artifact_acceptance_identity is None
     assert loaded.artifact_destination is None and not loaded.artifact_publication_complete
     assert loaded.integration_attempt is None
+
+
+def test_candidate_integration_state_round_trips_and_only_the_candidate_releases():
+    """`dispatch_base` and `integration_candidate` survive `to_dict`/`from_dict`
+    (through JSON); a legacy record without the keys loads both as None; releasing
+    the mount drops the candidate (it was composed for that mount's commit) but
+    keeps `dispatch_base`, the dispatch fact a later worker pin relies on."""
+    legacy = StoryTask.from_dict({"story_key": "s", "epic": 0, "phase": "pending"})
+    assert legacy.dispatch_base is None and legacy.integration_candidate is None
+    task = StoryTask(story_key="s", epic=0)
+    task.dispatch_base = "a" * 40
+    task.integration_candidate = {
+        "target_before": "b" * 40,
+        "candidate_sha": "c" * 40,
+        "composed_at": 1_700_000_000.5,
+        "verify": "skipped",
+        "verify_ok": None,
+    }
+    loaded = StoryTask.from_dict(json.loads(json.dumps(task.to_dict())))
+    assert loaded.dispatch_base == "a" * 40
+    assert loaded.integration_candidate == task.integration_candidate
+    assert loaded.integration_candidate is not task.integration_candidate
+    loaded.release_mount_owned_state()
+    assert loaded.integration_candidate is None
+    assert loaded.dispatch_base == "a" * 40
 
 
 # ------------------------------------ the artifact-only receipt's snapshot (DW-273)

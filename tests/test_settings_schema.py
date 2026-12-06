@@ -32,6 +32,7 @@ from bmad_loop.policy import (
     SWEEP_AUTO_MODES,
     TICKETS_MARK_DONE_MODES,
     TICKETS_THOROUGH_REVIEW_MODES,
+    VERIFY_CANDIDATE_MODES,
     AdapterPolicy,
     CleanupPolicy,
     DevPolicy,
@@ -101,6 +102,7 @@ OPTIONS_ENUM = {
     ("scm", "isolation"): ISOLATION_MODES,
     ("scm", "branch_per"): BRANCH_PER_MODES,
     ("scm", "merge_strategy"): MERGE_STRATEGIES,
+    ("scm", "verify_candidate"): VERIFY_CANDIDATE_MODES,
     ("adapter", "permission_mode"): PERMISSION_MODES,
     **{(f"adapter.{stage}", "permission_mode"): PERMISSION_MODES for stage in STAGES},
 }
@@ -111,7 +113,6 @@ HIDDEN = {
     ("gates", "on_escalation"),  # CRITICAL escalations always pause; field reserved
     ("review", "on_status_contradiction"),  # a revoked sign-off always escalates; one value
     ("sweep", "max_migration_attempts"),  # rare legacy-ledger path; no UI knob
-    ("scm", "max_parallel"),  # inert until the parallel scheduler lands
     ("adapter", "dev"),  # rendered as the adapter.dev section
     ("adapter", "review"),  # rendered as the adapter.review section
     ("adapter", "triage"),  # rendered as the adapter.triage section

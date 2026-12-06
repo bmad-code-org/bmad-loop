@@ -450,7 +450,27 @@ key = "merge_strategy"
 kind = "select"
 options_ref = "MERGE_STRATEGIES"
 default_ref = "ScmPolicy.merge_strategy"
-description = "worktree mode: how a unit branch lands on the target — ff, merge, or squash"
+description = "worktree mode: how a unit is composed onto the latest target in its integration candidate before the target fast-forwards — ff, merge, or squash (sweep bundles merge directly)"
+[[section.field]]
+key = "max_parallel"
+kind = "int"
+minimum = 1
+default_ref = "ScmPolicy.max_parallel"
+label = "parallel tickets"
+description = "tickets mode: tickets built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash"
+[[section.field]]
+key = "verify_candidate"
+kind = "select"
+options_ref = "VERIFY_CANDIDATE_MODES"
+default_ref = "ScmPolicy.verify_candidate"
+description = "worktree mode: re-run [verify] on the candidate a unit is composed into on the latest target — if-moved (unless the target is still the unit's base and the composed tree equals the unit's commit), always, or never"
+[[section.field]]
+key = "integration_lock_timeout_min"
+kind = "int"
+minimum = 1
+default_ref = "ScmPolicy.integration_lock_timeout_min"
+label = "integration lock wait (min)"
+description = "worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries)"
 [[section.field]]
 key = "delete_branch"
 kind = "switch"
@@ -527,7 +547,7 @@ key = "trim_artifacts"
 kind = "switch"
 default_ref = "CleanupPolicy.trim_artifacts"
 label = "trim heavy artifacts"
-description = "drop the heavy worktrees/ tree from concluded runs · the run still lists in the dashboard with full status/journal/logs"
+description = "drop the heavy worktrees/, candidates/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs"
 [[section.field]]
 key = "archive_old"
 kind = "switch"

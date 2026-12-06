@@ -306,6 +306,22 @@ def _tickets_projection(state: RunState) -> dict[str, object] | None:
     }
 
 
+def _worker_projection(state: RunState, key: str) -> dict[str, object] | None:
+    """A task's ``worker`` object in the status document: the coordinator's
+    ``workers`` record for the unit, copied verbatim, or None when no worker run
+    was dispatched for it (every serial run's tasks)."""
+    record = state.workers.get(key)
+    if record is None:
+        return None
+    return {
+        "slot": record.get("slot"),
+        "run_id": record.get("run_id"),
+        "dispatch_seq": record.get("dispatch_seq"),
+        "dispatch_base": record.get("dispatch_base"),
+        "state": record.get("state"),
+    }
+
+
 def status_document(state: RunState, *, graceful_stop_pending: bool = False) -> dict[str, object]:
     """The `status --json` document: the stable machine-readable contract.
 
@@ -354,6 +370,20 @@ def status_document(state: RunState, *, graceful_stop_pending: bool = False) -> 
     Per task ``dev_usage_relaunches`` / ``review_usage_relaunches`` (additive, no
     schema bump) count the uncharged usage-limit relaunches inside ``attempt`` /
     ``review_cycle``, so an attempt past ``max_dev_attempts`` is explained.
+
+    Parallel fan-out adds run-level ``max_parallel``
+    (:meth:`~bmad_loop.model.RunState.max_parallel_snapshot`, 1 for a serial run),
+    ``in_flight`` (:meth:`~bmad_loop.model.RunState.in_flight_keys`, the story
+    keys whose worker run is still building, in dispatch order), ``draining``
+    (the persisted drain record, or null when the coordinator is admitting),
+    ``worker_of`` and ``worker_slot`` (the coordinator run id and 1-based slot
+    when this run is itself a worker run, else null), and per task ``worker``
+    (the coordinator's record of the worker run building that unit, copied
+    verbatim from this state.json, or null). Additive, no schema bump; all are
+    always present. ``paused_story_key`` keeps meaning the story the pause names
+    — on a coordinator that is the drain's trigger, not every in-flight unit.
+    The worker run's own state.json is never read here: a consumer follows
+    ``worker.run_id`` to the worker's own ``status --json``.
     """
     raw_total, weighted_total, weight = run_token_totals(state)
     adapter_policy = policy.adapter_policy_from_snapshot(state.policy_snapshot)
@@ -425,6 +455,7 @@ def status_document(state: RunState, *, graceful_stop_pending: bool = False) -> 
             "followup_review_recommended": task.followup_review_recommended,
             "adapters_used": adapters_used,
             "ticket": _ticket_projection(task),
+            "worker": _worker_projection(state, key),
         }
         # per observed model (DW-618): present only when a session was split
         if by_model:
@@ -458,6 +489,12 @@ def status_document(state: RunState, *, graceful_stop_pending: bool = False) -> 
         # STATUS_SCHEMA_VERSION does not move.
         "sweeps_refused": dict(state.sweeps_refused),
         "tickets": _tickets_projection(state),
+        # parallel fan-out (additive, no schema bump): see the docstring
+        "max_parallel": state.max_parallel_snapshot(),
+        "in_flight": state.in_flight_keys(),
+        "draining": dict(state.draining) if state.draining else None,
+        "worker_of": state.worker_of,
+        "worker_slot": state.worker_slot,
         "tasks": tasks,
     }
 
@@ -483,6 +520,11 @@ def list_document(infos: list[RunInfo], listing_fault: str | None = None) -> dic
     not list", not "no runs" — or run dirs left out because their state could
     not be stat'd. Additive, no schema bump; exit stays 0 (the text mode warns
     on stderr).
+
+    ``worker_of`` / ``worker_slot`` name the coordinator run and 1-based slot of
+    a parallel fan-out worker run, null for every other run. The list stays
+    flat and oldest first (the text mode nests worker runs under their parent).
+    Additive, no schema bump.
     """
     return {
         "schema_version": LIST_SCHEMA_VERSION,
@@ -494,6 +536,8 @@ def list_document(infos: list[RunInfo], listing_fault: str | None = None) -> dic
                 "started_at": ri.started_at,
                 "status": ri.status,
                 "paused_stage": ri.paused_stage,
+                "worker_of": ri.worker_of or None,
+                "worker_slot": ri.worker_slot,
             }
             for ri in infos
         ],

@@ -3,6 +3,7 @@ import pytest
 from bmad_loop.model import TERMINAL_PHASES, Phase, StoryTask
 from bmad_loop.sprintstatus import STATUS_ORDER
 from bmad_loop.statemachine import (
+    ADOPTABLE_WORKER_PHASES,
     BOARD_REGRESSIONS,
     PLAN_AWAITING_OPERATOR,
     PLAN_STATUS_ORDER,
@@ -16,6 +17,7 @@ from bmad_loop.statemachine import (
     check_board_regression,
     check_initiative_close,
     check_plan_transition,
+    check_worker_adoption,
 )
 from bmad_loop.ticketmodel import PLAN_STATUSES
 
@@ -63,7 +65,8 @@ def test_happy_path_sequence():
 
 def test_park_path_sequence():
     """A story owing human-only external actions rides the NORMAL commit path and
-    parks at the end of it: COMMITTING is the only phase it is reachable from, so
+    parks at the end of it: COMMITTING (in place) and BUILT (isolated, itself
+    reachable only from COMMITTING) are the only phases it is reachable from, so
     a park can never skip the gates and the commit a DONE story clears."""
     task = StoryTask(story_key="1-1-x", epic=1)
     for phase in (
@@ -80,9 +83,9 @@ def test_park_path_sequence():
 
 @pytest.mark.parametrize(
     "source",
-    [p for p in Phase if p is not Phase.COMMITTING],
+    [p for p in Phase if p not in (Phase.COMMITTING, Phase.BUILT)],
 )
-def test_awaiting_operator_is_reachable_only_from_committing(source):
+def test_awaiting_operator_is_reachable_only_from_committing_or_built(source):
     """The explicit inverse of the happy path above. `test_exhaustive_transitions`
     covers this pairwise too, but only as one cell of an N-squared grid whose
     expectation is read out of the table under test — this states the rule
@@ -91,6 +94,59 @@ def test_awaiting_operator_is_reachable_only_from_committing(source):
     with pytest.raises(IllegalTransition):
         advance(task, Phase.AWAITING_OPERATOR)
     assert task.phase == source
+
+
+@pytest.mark.parametrize(
+    ("landing", "actions"),
+    [(Phase.DONE, []), (Phase.AWAITING_OPERATOR, ["publish the DNS record"])],
+)
+def test_built_path_sequence(landing, actions):
+    """An isolated unit commits in its worktree, waits BUILT for integration,
+    then lands in its landing phase: DONE, or AWAITING_OPERATOR for a park."""
+    task = StoryTask(story_key="1-1-x", epic=1, operator_actions=list(actions))
+    for phase in (
+        Phase.DEV_RUNNING,
+        Phase.DEV_VERIFY,
+        Phase.REVIEW_RUNNING,
+        Phase.REVIEW_VERIFY,
+        Phase.COMMITTING,
+        Phase.BUILT,
+    ):
+        advance(task, phase)
+    assert not task.terminal
+    assert task.landing_phase is landing
+    advance(task, task.landing_phase)
+    assert task.terminal and task.phase is landing
+
+
+@pytest.mark.parametrize(
+    "source",
+    [p for p in Phase if p is not Phase.COMMITTING],
+)
+def test_built_is_reachable_only_from_committing(source):
+    """BUILT means "committed in the worktree": no phase but COMMITTING may reach
+    it, so an unintegrated unit can never skip the gates or the commit. Stated
+    independently of the table, like the AWAITING_OPERATOR row above."""
+    task = StoryTask(story_key="1-1-x", epic=1, phase=source)
+    with pytest.raises(IllegalTransition):
+        advance(task, Phase.BUILT)
+    assert task.phase == source
+
+
+def test_built_is_not_terminal_but_settled():
+    """BUILT is still driven by the orchestrator (through integration), so it is
+    not terminal; but no session runs for it again, so it is settled."""
+    assert Phase.BUILT not in TERMINAL_PHASES
+    task = StoryTask(story_key="1-1-x", epic=1, phase=Phase.BUILT)
+    assert not task.terminal and task.settled
+    assert TRANSITIONS[Phase.BUILT] == frozenset(
+        {Phase.DONE, Phase.AWAITING_OPERATOR, Phase.ESCALATED}
+    )
+    for phase in Phase:
+        if phase is Phase.BUILT:
+            continue
+        other = StoryTask(story_key="1-1-x", epic=1, phase=phase)
+        assert other.settled == other.terminal
 
 
 def test_triage_path_sequence():
@@ -458,3 +514,21 @@ def test_initiative_close_refused_is_an_illegal_transition():
         "billing: initiative in-progress -> done is not a legal close: "
         "not drained: 2 of 3 tickets done or dropped"
     )
+
+
+def test_adoptable_worker_phases_are_exactly_built_and_deferred():
+    assert ADOPTABLE_WORKER_PHASES == {Phase.BUILT, Phase.DEFERRED}
+
+
+@pytest.mark.parametrize("phase", [Phase.BUILT, Phase.DEFERRED])
+def test_worker_adoption_accepts_a_built_or_deferred_unit(phase):
+    check_worker_adoption("1.1", phase)
+
+
+@pytest.mark.parametrize("phase", sorted(set(Phase) - {Phase.BUILT, Phase.DEFERRED}, key=str))
+def test_worker_adoption_refuses_every_other_phase(phase):
+    """An escalated or paused worker unit stays owned by its own run; a PENDING
+    or DONE one is not a unit the lane can land. Ablation (performed): make
+    `check_worker_adoption` a no-op and this FAILS."""
+    with pytest.raises(IllegalTransition, match="1.1"):
+        check_worker_adoption("1.1", phase)

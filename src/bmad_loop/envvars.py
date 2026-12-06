@@ -15,7 +15,9 @@ own contract (documented in the game-engine guide) and stays with it. Nor do the
 session-protocol vars the engine *injects* into a child session
 (`BMAD_LOOP_RUN_DIR`, `BMAD_LOOP_TASK_ID`, …): those have a producing side inside
 the orchestrator, and the stdlib-only relays that read them back cannot import
-this module at all.
+this module at all. The worker slot pair (`SLOT` / `SLOTS`) is the exception that
+proves the rule: the engine also injects it into sessions, but core reads it back
+(the worker CLI ingests it from its process env), so it is registered here.
 
 Note what the carve-out is and is not: "has a producing side" does not qualify a
 name, "is read only by a stdlib-only relay that cannot import this module" does.
@@ -39,6 +41,11 @@ PROCESS_HOST = "BMAD_LOOP_PROCESS_HOST"
 #: Overrides the user-scoped state root that per-run control-plane state lives
 #: under (see :func:`runs.state_root`), replacing the whole platform cascade.
 STATE_DIR = "BMAD_LOOP_STATE_DIR"
+#: A parallel fan-out worker run's 1-based slot, set by its coordinator on the
+#: worker process env and exported to every session the worker starts.
+SLOT = "BMAD_LOOP_SLOT"
+#: The coordinator's slot count, paired with :data:`SLOT`.
+SLOTS = "BMAD_LOOP_SLOTS"
 
 
 def session_timeout_s() -> float | None:
@@ -112,3 +119,47 @@ def state_dir(env: Mapping[str, str] | None = None) -> str | None:
     whatever cwd the loop happened to be launched from.
     """
     return (os.environ if env is None else env).get(STATE_DIR) or None
+
+
+def worker_slot_env(env: Mapping[str, str] | None = None) -> tuple[int, int] | None:
+    """The worker slot pair ``(slot, slots)`` from :data:`SLOT` / :data:`SLOTS`,
+    or ``None`` when both are unset or empty (an ordinary, non-worker process).
+
+    Read from ``env`` when given, else from this process's environment. Unlike
+    the override knobs above, a malformed pair is not ignored: a worker run that
+    cannot say which slot it holds must not start, so this raises ``ValueError``
+    with an operator-facing message when only one is set, either is not a
+    base-10 integer, either is below 1, or the slot exceeds the slot count.
+    """
+    source = os.environ if env is None else env
+    raw_slot = source.get(SLOT) or ""
+    raw_slots = source.get(SLOTS) or ""
+    if not raw_slot and not raw_slots:
+        return None
+    if not raw_slot or not raw_slots:
+        missing = SLOT if not raw_slot else SLOTS
+        raise ValueError(f"{SLOT} and {SLOTS} go together; {missing} is unset")
+    values: list[int] = []
+    for name, raw in ((SLOT, raw_slot), (SLOTS, raw_slots)):
+        text = raw.strip()
+        if not text.isascii() or not text.isdigit():
+            raise ValueError(f"{name}={raw!r} is not a base-10 integer")
+        values.append(int(text, 10))
+    slot, slots = values
+    if slot < 1 or slots < 1:
+        raise ValueError(f"{SLOT}={slot} and {SLOTS}={slots} must both be at least 1")
+    if slot > slots:
+        raise ValueError(f"{SLOT}={slot} exceeds {SLOTS}={slots}")
+    return slot, slots
+
+
+def slot_env(slot: int, slots: int) -> dict[str, str]:
+    """The producer side of :func:`worker_slot_env`: the env entries that carry
+    a worker's slot pair to a child process or session."""
+    return {SLOT: str(slot), SLOTS: str(slots)}
+
+
+def child_env_with_slot(slot: int, slots: int) -> dict[str, str]:
+    """A child process's whole environment: this process's, with the worker
+    slot pair (:func:`slot_env`) set — what a coordinator hands a worker run."""
+    return {**os.environ, **slot_env(slot, slots)}

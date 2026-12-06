@@ -42,17 +42,34 @@ def unit_worktrees_dir(run_dir: Path) -> Path:
     return run_dir / WORKTREE_DIRNAME
 
 
-def _rmtree_confined(wt: Path, run_dir: Path) -> bool:
-    """rmtree `wt` only when it resolves to a strict descendant of this run's
-    worktrees dir; returns whether deletion was attempted. The teardown fallbacks
-    reach for rmtree with paths that can arrive from persisted task state
-    (`task.worktree_path` via discard_worktree and `_reopen_unit`), and rmtree —
-    unlike `git worktree remove` — performs no validation of its own, so a
+# Integration candidates — throwaway DETACHED worktrees a unit's commit is composed
+# onto the latest target in before the target fast-forwards to the result — live
+# beside the unit mounts, under the run dir for the same reasons.
+CANDIDATE_DIRNAME = "candidates"
+
+
+def candidate_worktrees_dir(run_dir: Path) -> Path:
+    """The parent dir holding this run's integration-candidate worktrees."""
+    return run_dir / CANDIDATE_DIRNAME
+
+
+def candidate_worktree_path(run_dir: Path, unit_key: str) -> Path:
+    """Where `unit_key`'s integration candidate is composed. Derived, never stored:
+    the same segment function `open_unit_workspace` uses for the unit's mount."""
+    return candidate_worktrees_dir(run_dir) / safe_segment(unit_key)
+
+
+def _rmtree_confined(wt: Path, run_dir: Path, *, root: Path | None = None) -> bool:
+    """rmtree `wt` only when it resolves to a strict descendant of ``root`` (by
+    default this run's worktrees dir); returns whether deletion was attempted. The
+    teardown fallbacks reach for rmtree with paths that can arrive from persisted
+    task state (`task.worktree_path` via discard_worktree and `_reopen_unit`), and
+    rmtree — unlike `git worktree remove` — performs no validation of its own, so a
     corrupt or hand-edited state entry must not be able to point it at the repo
     root or anywhere else outside the run's scaffolding (same doctrine as
     runs.reconcile_orphan_worktrees / resolve_run_dir)."""
     try:
-        root = unit_worktrees_dir(run_dir).resolve()
+        root = (unit_worktrees_dir(run_dir) if root is None else root).resolve()
         target = wt.resolve()
         target.relative_to(root)
     except (ValueError, OSError):
@@ -87,6 +104,9 @@ class UnitWorkspace:
     branch: str  # the unit branch checked out in the worktree
     path: Path  # the worktree dir
     baseline: str  # commit the worktree was cut from (for failed-diff capture)
+    # the target revision this mount was cut from (`pinned_base`); for
+    # branch_per="run" `baseline` is the caught-up run tip instead, so it cannot serve
+    dispatch_base: str = ""
 
 
 def unit_branch_name(
@@ -607,6 +627,7 @@ def open_unit_workspace(
         branch=branch,
         path=wt,
         baseline=baseline,
+        dispatch_base=pinned_base,
     )
 
 
@@ -752,6 +773,49 @@ def close_unit_workspace(
         if on_teardown_degraded is not None:
             on_teardown_degraded(f"branch delete failed for {unit.branch}: {e}")
     return patch
+
+
+def open_candidate_worktree(repo_root: Path, run_dir: Path, unit_key: str, revision: str) -> Path:
+    """Mount a fresh DETACHED worktree at ``revision`` for `unit_key`'s integration
+    candidate and return its path.
+
+    Detached so it never contends for the target branch the main checkout holds. A
+    stale candidate at the same path (a crash, an earlier escalation's preserved
+    one, the first round of a recompose) is reclaimed first: candidates are
+    disposable, a compose always starts over. Faults raise `verify.GitError`."""
+    unresolved = candidate_worktree_path(run_dir, unit_key)
+    try:
+        path = unresolved.resolve()
+    except (OSError, RuntimeError, ValueError) as e:
+        raise verify.GitError(
+            f"cannot resolve integration candidate path for {unit_key} ({unresolved}): {e}"
+        ) from e
+    if path.exists() or verify.worktree_is_registered(repo_root, path):
+        discard_candidate_worktree(repo_root, path, run_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise verify.GitError(
+            f"cannot create the integration candidate dir {path.parent}: {e}"
+        ) from e
+    verify.worktree_add_detached(repo_root, path, revision)
+    return path
+
+
+def discard_candidate_worktree(repo_root: Path, path: Path, run_dir: Path) -> None:
+    """Best-effort teardown of an integration candidate; never raises.
+
+    The rmtree fallback is confined to this run's ``candidates/`` dir, and the
+    parent is removed once empty so a clean run leaves no scaffolding."""
+    try:
+        verify.worktree_remove(repo_root, path, force=True)
+    except verify.GitError:
+        _rmtree_confined(path, run_dir, root=candidate_worktrees_dir(run_dir))
+    verify.worktree_prune(repo_root)  # never raises
+    try:
+        candidate_worktrees_dir(run_dir).rmdir()
+    except OSError:
+        pass  # not empty (another preserved candidate) or already gone
 
 
 def discard_worktree(repo_root: Path, worktree_path: str, branch: str, *, run_dir: Path) -> None:

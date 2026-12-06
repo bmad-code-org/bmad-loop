@@ -125,6 +125,9 @@ _EVENTS_CATEGORY = "events"
 _JOURNAL_ALIAS_FIELDS = {
     "story_key": "story",
     "paused_story_key": "story",
+    # The unit another run was integrating when this one waited on the
+    # integration lock (`integration-lock-wait`/`-timeout`).
+    "holder_story_key": "story",
     "log_task": "story",
     "task_id": "story",
     "bundle": "bundle",
@@ -293,9 +296,44 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
         "source": "commit",
     },
     "resume-unit-merge": {"target": "branch", "operation_id": "operation", "source": "commit"},
+    # A BUILT unit's resumed integration (`_replay_unlatched_ledger_carries`).
+    "resume-integrate": {"target": "branch", "source": "commit"},
+    # The integration-lane head built units wait behind (`_journal_lane_hold`): a
+    # story key, in the `story` namespace its `waiting` list uses. Named `head_key`
+    # because the by-name `head` route is the `commit` namespace.
+    "integration-held": {"head_key": "story"},
+    # Candidate integration (`WorktreeFlow._prepare_candidate` / `merge_local`): the
+    # target branch, the head the candidate was composed on, the candidate commit,
+    # the unit's dispatch base, and a moved target's expected head (`head` is
+    # routed by name), all in the `commit` namespace so one revision gets one alias.
+    "candidate-composed": {
+        "target": "branch",
+        "target_before": "commit",
+        "candidate": "commit",
+        "dispatch_base": "commit",
+    },
+    "candidate-advanced": {
+        "target": "branch",
+        "target_before": "commit",
+        "candidate": "commit",
+    },
+    "target-moved": {"target": "branch", "expected": "commit"},
+    "candidate-verify": {
+        "target_before": "commit",
+        "dispatch_base": "commit",
+        "candidate": "commit",
+    },
     # The replay's refusal of an ordinary unit's bare `unit-merged` row: the unit's
     # commit and the target `head` it was checked against (`head` is routed by name).
     "unit-merged-unverified": {"target": "branch", "commit_sha": "commit"},
+    # A parallel fan-out worker run (`workerrun`): the dispatch base its
+    # coordinator pinned, and the BUILT unit's commit.
+    "worker-start": {"dispatch_base": "commit"},
+    "worker-built": {"commit_sha": "commit"},
+    # The coordinator's side of the same fan-out (`TicketsEngine`): the dispatch
+    # base it pinned for a worker, and the unit commit a finished worker reported.
+    "worker-dispatched": {"dispatch_base": "commit"},
+    "worker-finished": {"commit_sha": "commit"},
     "sentinel-cleared": {"sentinel": "spec"},
     # A BMAD v7 ticket key (`story-acme-vault-rotation`, `1.3`): the plan's title
     # slug, identifier-shaped, so `scrub_json` would ship it verbatim. Kind-scoped
@@ -484,6 +522,14 @@ _JOURNAL_DROP_FIELDS = frozenset(
         # separate `fs_type` field, routed as a value in `_scrub_entry`.
         "root",
         "filesystem",
+        # The integration lock's path in the repository's git common dir
+        # (`integration-lock-*`): an absolute host path for `repo`'s reason, and one
+        # repository has one lock, so it correlates nothing — presence-only.
+        "lock",
+        # Why the integration lock's holder record could not be read
+        # (`integration-lock-wait`/`-timeout`): OSError/JSON error text that may
+        # quote a path. Free text, presence-only.
+        "holder_unread",
     }
 )
 # Journal fields whose value is a LIST of identifiers, aliased element-wise rather
@@ -515,6 +561,8 @@ _JOURNAL_KIND_KEYLIST_FIELDS: dict[str, dict[str, str]] = {
     # waiting on a prerequisite (`waiting`, and per prerequisite `waiting_child`),
     # or waited on (`waiting_on`), aliased in the `initiative` namespace the
     # kind-scoped `parent`/`*_child` rows use.
+    # `integration-held`: the built story keys waiting behind the lane head.
+    "integration-held": {"waiting": "story"},
     "initiative-chain-next": {"passed_over": "initiative"},
     "initiative-chain-end": {
         "passed_over": "initiative",
@@ -1242,7 +1290,10 @@ def _scrub_entry(
         elif k in kind_keylists:
             if isinstance(v, list):
                 ns = kind_keylists[k]
-                out[k] = [pseudo.alias(x, ns=ns) for x in v]
+                out[k] = [
+                    pseudo.alias(x, ns=ns, epic=epic_by_key.get(str(x)) if ns == "story" else None)
+                    for x in v
+                ]
             else:
                 out[f"{k}_present"] = v is not None and v != ""
         elif k in kind_countlists:

@@ -26,8 +26,10 @@ import difflib
 import json
 import posixpath
 import secrets
+import time
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, NoReturn
@@ -37,6 +39,7 @@ from . import (
     codex_trust,
     deferredwork,
     gates,
+    integrationlock,
     skill_locate,
     sprintstatus,
     ticketstore,
@@ -87,11 +90,16 @@ from .install import (
 from .model import Phase
 from .mountpaths import rebased_project
 from .platform_util import atomic_write_text, filesystem_type, root_identity_record
+from .statemachine import advance
+from .workerrun import WorkerIntegrationRefused
 from .workspace import (
     UnitWorkspace,
     Workspace,
+    candidate_worktree_path,
     close_unit_workspace,
+    discard_candidate_worktree,
     discard_worktree,
+    open_candidate_worktree,
     unit_worktrees_dir,
 )
 
@@ -102,7 +110,7 @@ if TYPE_CHECKING:
     from .adapters.profile import CLIProfile, WorkspaceTrustSpec
     from .bmadconfig import ProjectPaths
     from .journal import Journal
-    from .model import RunState, StoryTask
+    from .model import RunState, StoryTask, VerifyOutcome
     from .plugins import PluginRegistry
     from .policy import Policy
 
@@ -1846,6 +1854,17 @@ class _AcceptedSpecEnds:
     faulted: bool = False
 
 
+@dataclass(frozen=True)
+class _Candidate:
+    """A composed integration candidate: the detached worktree at ``path`` whose
+    HEAD ``sha`` is the unit's commit composed onto ``target_before``, the target
+    head it was composed on. The target advances to ``sha`` by fast-forward only."""
+
+    path: Path
+    sha: str
+    target_before: str
+
+
 class WorktreeFlow:
     """Provision, drive, integrate and reclaim per-unit git worktrees.
 
@@ -1859,9 +1878,10 @@ class WorktreeFlow:
     the writes the engine latched for after landing, ``reopen_unlanded_close`` undoes
     the writes that assumed a landing before an escalation's terminal save,
     ``workspace_get``/``workspace_set``
-    read and swap the engine's active workspace, and ``escalation_pause`` raises the
-    engine's ``RunPaused`` (injected so this module need not import ``engine`` — that
-    would reintroduce a runtime<->engine import cycle)."""
+    read and swap the engine's active workspace, ``escalation_pause`` raises the
+    engine's ``RunPaused`` and ``hard_stop`` its hard-stop ``RunStopped`` (injected so
+    this module need not import ``engine`` — that would reintroduce a runtime<->engine
+    import cycle)."""
 
     def __init__(
         self,
@@ -1885,6 +1905,8 @@ class WorktreeFlow:
         workspace_set: Callable[[Workspace], None],
         unit_branch_epic: Callable[[StoryTask], str | None] = lambda task: None,
         sprint_board: Callable[[], bool] | None = None,
+        hard_stop: Callable[[], NoReturn] | None = None,
+        verify_candidate: Callable[[StoryTask, Path], VerifyOutcome] | None = None,
     ) -> None:
         self.paths = paths
         self.policy = policy
@@ -1905,11 +1927,18 @@ class WorktreeFlow:
         self._land_post_landing_writes = land_post_landing_writes
         self._reopen_unlanded_close = reopen_unlanded_close
         self._pause = escalation_pause
+        # Raises the engine's hard-stop `RunStopped` when a stop request arrives
+        # during an integration-lock wait (injected for the reason
+        # `escalation_pause` is). None — a bare collaborator in tests — pauses.
+        self._hard_stop = hard_stop
         self._workspace_get = workspace_get
         self._workspace_set = workspace_set
         # The unit branch's epic segment (`workspace.unit_branch_name`); None —
         # every mode but tickets — keeps the two-segment name.
         self._unit_branch_epic = unit_branch_epic
+        # Runs `[verify] commands` on a composed integration candidate
+        # (`Engine._verify_integration_candidate`); None skips the candidate verify.
+        self._verify_candidate = verify_candidate
         # Whether this run keeps a v6 sprint board (`Engine._has_sprint_board`).
         # None reads the persisted source's `SourceTraits.sprint_board`.
         self._sprint_board = sprint_board or (
@@ -1923,6 +1952,69 @@ class WorktreeFlow:
     def isolated(self) -> bool:
         return self.policy.scm.isolation == "worktree"
 
+    def _integration_lock_timeout_s(self) -> float:
+        """How long `integration_guard` waits for another run's integration. A
+        method so engine tests can patch in a sub-second wait."""
+        return self.policy.scm.integration_lock_timeout_min * 60.0
+
+    @contextmanager
+    def integration_guard(self, task: StoryTask | None) -> Iterator[None]:
+        """Hold the repository's cross-run integration lock
+        (`integrationlock.integration_lock`) for the body.
+
+        Wraps every main-checkout write of the merge-back so two runs over one
+        repository never interleave them. Re-entrant on one thread, so an outer
+        wrap (the engine's replay pass) may contain an inner one
+        (`integrate_unit`). The body must never dispatch a coding-CLI session or
+        wait on the operator: the lock spans git subprocesses and the merge's
+        plugin hooks (`pre_merge`/`post_merge`, and `pre_integrate` on a
+        first-integration replay), each bounded by its own `timeout_sec`.
+
+        Only the ACQUISITION's failures are converted — a timeout pauses naming
+        the other run; a hard stop request during the wait stops the run (through
+        the injected `hard_stop`); a git or OS fault naming the lock pauses saying
+        nothing was merged. Exceptions from the body pass through untouched, so a
+        body `GitError` still reaches its own caller's ladder."""
+        key = task.story_key if task else ""
+        repo = self.paths.repo_root
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(
+                    integrationlock.integration_lock(
+                        repo,
+                        journal=self.journal,
+                        timeout_s=self._integration_lock_timeout_s(),
+                        run_id=self.state.run_id,
+                        story_key=key,
+                    )
+                )
+            except integrationlock.IntegrationLockTimeout as e:
+                self._pause(
+                    f"another run is integrating into "
+                    f"{self.state.target_branch or 'the target branch'}: {e}; nothing was "
+                    f"merged — `bmad-loop resume {self.state.run_id}` once it finishes "
+                    "(raise [scm] integration_lock_timeout_min to wait longer)",
+                    key,
+                    cause=e,
+                )
+            except integrationlock.IntegrationLockInterrupted as e:
+                if self._hard_stop is not None:
+                    self._hard_stop()
+                self._pause(
+                    f"stop requested while waiting for the integration lock: {e}; "
+                    f"nothing was merged — `bmad-loop resume {self.state.run_id}`",
+                    key,
+                    cause=e,
+                )
+            except (verify.GitError, OSError) as e:
+                self._pause(
+                    f"cannot take the integration lock for {repo}: {e}; nothing was "
+                    f"merged — fix the cause, then `bmad-loop resume {self.state.run_id}`",
+                    key,
+                    cause=e,
+                )
+            yield
+
     def ensure_target_branch(self) -> None:
         """Resolve (once, at run start) the branch every unit merges back into.
 
@@ -1931,6 +2023,11 @@ class WorktreeFlow:
         main repo (merges land on whatever the main repo has checked out, and a
         unit worktree must never check out the target itself). Pinned in state so
         resume keeps targeting the same branch."""
+        if self.state.worker_of:
+            # A worker run (`workerrun`) never checks out in the main repo: its
+            # target is the coordinator's pin, and its unit opens on the pinned
+            # dispatch base.
+            return
         if not self.isolated or self.state.target_branch:
             return
         if self.policy.scm.failed_diff_unlimited:
@@ -1944,16 +2041,19 @@ class WorktreeFlow:
         repo = self.paths.repo_root
         configured = self.policy.scm.target_branch.strip()
         if configured:
-            if not verify.branch_exists(repo, configured):
-                try:
-                    verify.create_branch(repo, configured, "HEAD")
-                except verify.GitError as e:
-                    # e.g. an unborn repo (no commit to base a branch on).
-                    self._pause(f"cannot create target branch {configured!r}: {e}", cause=e)
-                self.journal.append("target-branch-created", branch=configured)
-            if verify.current_branch(repo) != configured:
-                verify.checkout_branch(repo, configured)
-                self.journal.append("target-branch-checkout", branch=configured)
+            # Creating/checking out the target writes the main checkout another
+            # run may be integrating into: serialize it with their merge-back.
+            with self.integration_guard(None):
+                if not verify.branch_exists(repo, configured):
+                    try:
+                        verify.create_branch(repo, configured, "HEAD")
+                    except verify.GitError as e:
+                        # e.g. an unborn repo (no commit to base a branch on).
+                        self._pause(f"cannot create target branch {configured!r}: {e}", cause=e)
+                    self.journal.append("target-branch-created", branch=configured)
+                if verify.current_branch(repo) != configured:
+                    verify.checkout_branch(repo, configured)
+                    self.journal.append("target-branch-checkout", branch=configured)
             self.state.target_branch = configured
         else:
             current = verify.current_branch(repo)
@@ -2568,11 +2668,18 @@ class WorktreeFlow:
             located=ends.relative is not None,
         )
 
-    def run_isolated(self, task: StoryTask, drive: Callable[[StoryTask], None]) -> None:
-        """Run one unit's `drive` body in a fresh per-unit worktree, then merge
-        it back into the target branch. `drive` either returns (DONE/DEFERRED →
-        integrate) or raises RunPaused (spec-approval gate / escalation → leave
-        the worktree mounted for resume/inspection, integration skipped)."""
+    def run_isolated(
+        self, task: StoryTask, drive: Callable[[StoryTask], None]
+    ) -> UnitWorkspace | None:
+        """The drive half of an isolated unit: run its `drive` body in a fresh
+        per-unit worktree and return the still-mounted workspace. `drive` either
+        returns, leaving the unit BUILT (committed in its worktree, awaiting
+        integration) or DEFERRED, or raises RunPaused (spec-approval gate /
+        escalation → the worktree stays mounted for resume/inspection). Nothing
+        is merged or torn down here: `Engine._land_driven_unit` integrates the
+        returned unit (merge-back for BUILT, teardown for DEFERRED). Returns None
+        when the worktree could not be opened: the unit is already DEFERRED and
+        persisted, with nothing mounted to integrate."""
         # A sprint run can accept an absolute spec in the main checkout before
         # isolation is enabled. Convert only that canonical project-local accepted
         # artifact to the portable spelling the new mount can own. This must happen
@@ -2589,7 +2696,11 @@ class WorktreeFlow:
                 self.paths,
                 self.state.run_id,
                 task.story_key,
-                self.state.target_branch,
+                # A worker opens at its coordinator-pinned dispatch base, so it
+                # never reads the target. Any other unit opens at the target: a
+                # restart re-cut builds on what the target holds now (an operator's
+                # fix while paused included), not on its first dispatch's base.
+                (task.dispatch_base if self.state.worker_of else None) or self.state.target_branch,
                 self.policy.scm.branch_per,
                 self.run_dir,
                 # The accepted spec the reclaim must not destroy. `_accepted_spec_seed`
@@ -2633,8 +2744,11 @@ class WorktreeFlow:
             gates.notify(
                 self.policy, self.run_dir, f"worktree open failed: {task.story_key}", str(e)
             )
-            return
+            return None
         task.worktree_path = str(unit.path)
+        # Stamped once: a restart re-cut keeps the first dispatch's base.
+        if task.dispatch_base is None and unit.dispatch_base:
+            task.dispatch_base = unit.dispatch_base
         # The mount's mint-time identity (DW-446), taken before any session runs
         # and persisted with `worktree_path`: every mount writer's pin compares the
         # mount it opens against this record, never a per-write `lstat`.
@@ -2992,9 +3106,9 @@ class WorktreeFlow:
             self._emit("pre_worktree_teardown", task)
             self._emit("post_worktree_teardown", task)
             self._workspace_set(prev)
-        # reached only on a normal return (DONE or DEFERRED); a RunPaused from the
+        # reached only on a normal return (BUILT or DEFERRED); a RunPaused from the
         # spec gate or an escalation propagates past here, leaving the worktree up.
-        self.integrate_unit(task, unit)
+        return unit
 
     def _exclude_degraded(self, story_key: str, msg: str) -> None:
         """The git-add shield was owed for this unit's worktree and did not happen.
@@ -3029,25 +3143,58 @@ class WorktreeFlow:
         # commit on a torn-down unit branch would lose finished work over an
         # obligation that lives outside the repo entirely. The human's remaining
         # actions are recorded in the registry, not in this worktree.
-        if task.phase in (Phase.DONE, Phase.AWAITING_OPERATOR):
+        # BUILT is the live arm: the unit committed in its worktree and lands here.
+        # DONE / AWAITING_OPERATOR stay for state persisted before BUILT existed,
+        # when the landing phase was saved ahead of the merge.
+        if task.phase in (Phase.BUILT, Phase.DONE, Phase.AWAITING_OPERATOR):
             # Merge the unit branch into the target branch locally. We open PRs
             # ourselves by hand once the branch has landed; the orchestrator only
-            # commits the worktree onto the selected target.
-            self.merge_local(task, unit)
-            # Engine-authored ledger writes normally ride the unit commit, but a
-            # gitignored ledger is omitted by finalize_commit's `git add -A` and
-            # would otherwise disappear with successful teardown. Carry only after
-            # merge: a tracked ledger reaches the target through the merge first,
-            # where Engine's all-status provenance scan can deduplicate it.
-            self._carry_isolated_ledger_writes(task)
-            # Phase is already terminal and persisted before integration, so make
-            # the carry completion durable here. Engine replays an unlatched carry
-            # after a crash in the merge-to-carry window.
-            task.isolated_ledger_carried = True
-            self._save()
-            # The unit's code is on the target now: make the writes the engine
-            # latched for after landing (a shared ticket store's mark).
-            self._land_post_landing_writes(task)
+            # commits the worktree onto the selected target. The whole landing —
+            # merge, carry, post-landing writes — holds the cross-run integration
+            # lock: each step writes the main checkout another run may be merging
+            # into.
+            with self.integration_guard(task):
+                # A recorded candidate already on the target is a landing cut short
+                # between the target's advance and `unit-merged`: a coordinator's
+                # resume leaves that unit to its integration lane (its landing is
+                # not recorded), which reaches here only for the lane's head. Finish
+                # it as the resume's replay does (`merge_local`'s `_candidate_landed`
+                # arm) instead of recomposing over the landed result — a squash
+                # would refuse the empty commit and a moved target re-verify, and
+                # either escalates work already on the target. A fresh unit has no
+                # candidate record, and an unlanded one (a refused or interrupted
+                # advance) is no ancestor of the target: both compose as usual.
+                replay = not task.dw_ids and self._candidate_landed(task)
+                if replay:
+                    self.journal.append(
+                        "resume-unit-merge",
+                        story_key=task.story_key,
+                        branch=task.branch,
+                        target=self.state.target_branch,
+                        strategy=scm.merge_strategy,
+                        source=task.commit_sha or "",
+                    )
+                self.merge_local(task, unit, replay=replay)
+                # The code is on the target: the unit reaches its landing phase,
+                # persisted by the post-carry save below.
+                if task.phase is Phase.BUILT:
+                    advance(task, task.landing_phase)
+                # Engine-authored ledger writes normally ride the unit commit, but a
+                # gitignored ledger is omitted by finalize_commit's `git add -A` and
+                # would otherwise disappear with successful teardown. Carry only after
+                # merge: a tracked ledger reaches the target through the merge first,
+                # where Engine's all-status provenance scan can deduplicate it.
+                self._carry_isolated_ledger_writes(task)
+                # The phase was persisted BUILT before integration and became the
+                # landing phase just above, so make it and the carry completion
+                # durable here. A host loss between the merge and this save leaves
+                # BUILT with a `unit-merged` row, and a crash after it an unlatched
+                # carry: Engine's resume replay completes either.
+                task.isolated_ledger_carried = True
+                self._save()
+                # The unit's code is on the target now: make the writes the engine
+                # latched for after landing (a shared ticket store's mark).
+                self._land_post_landing_writes(task)
         else:  # DEFERRED — capture the diff, keep or drop per keep_failed
             patch = close_unit_workspace(
                 unit,
@@ -3595,6 +3742,354 @@ class WorktreeFlow:
             cause=exc,
         )
 
+    def _candidate_landed(self, task: StoryTask) -> bool:
+        """Whether the recorded integration candidate is already on the target.
+
+        The candidate record is saved before the target moves, so on a replay a
+        ``candidate_sha`` that is an ancestor of the target head proves the advance
+        happened: nothing is left to merge. Asked by `merge_local` on a replay and by
+        `integrate_unit` before the integration lane's head merges (a coordinator's
+        resume leaves an unrecorded landing to the lane). An unreadable target head
+        reads False — the replay recomposes, which is safe over a landed result."""
+        record = task.integration_candidate
+        sha = str(record.get("candidate_sha") or "") if isinstance(record, dict) else ""
+        if not sha:
+            return False
+        repo = self.paths.repo_root
+        try:
+            head = verify.ref_revision(repo, f"refs/heads/{self.state.target_branch}")
+        except verify.GitError:
+            return False
+        return verify.is_ancestor(repo, sha, head)
+
+    def _prepare_candidate(
+        self,
+        task: StoryTask,
+        unit: UnitWorkspace,
+        *,
+        source: str,
+        strategy: str,
+        replay: bool,
+    ) -> _Candidate:
+        """Compose ``source`` onto the target's current head in a fresh detached
+        candidate worktree with the configured ``strategy``, and record the result
+        on the task (write-ahead: saved before the target moves).
+
+        Refused in a worker run (`WorkerIntegrationRefused`).
+
+        The main checkout is never touched here; a failure keeps the unit branch,
+        preserves the candidate and escalates (`_escalate_candidate_failure`)."""
+        self._refuse_worker_integration(task)
+        repo = self.paths.repo_root
+        target = self.state.target_branch
+        path: Path | None = None
+        target_before: str | None = None
+        try:
+            target_before = verify.ref_revision(repo, f"refs/heads/{target}")
+            if task.dispatch_base and task.dispatch_base != target_before:
+                self.journal.append(
+                    "target-moved",
+                    story_key=task.story_key,
+                    branch=unit.branch,
+                    target=target,
+                    expected=task.dispatch_base,
+                    head=target_before,
+                    at="compose",
+                )
+            path = open_candidate_worktree(repo, self.run_dir, task.story_key, target_before)
+            verify.merge_branch(
+                path,
+                source,
+                strategy=strategy,
+                message=self.merge_message(task),
+                allow_empty_squash=replay,
+            )
+            sha = verify.rev_parse_head(path)
+            task.integration_candidate = {
+                "target_before": target_before,
+                "candidate_sha": sha,
+                "composed_at": time.time(),
+                "verify": "skipped",
+                "verify_ok": None,
+            }
+            self._save()
+            self.journal.append(
+                "candidate-composed",
+                story_key=task.story_key,
+                branch=unit.branch,
+                target=target,
+                strategy=strategy,
+                target_before=target_before,
+                candidate=sha,
+                dispatch_base=task.dispatch_base,
+                path=str(path),
+            )
+            self._verify_candidate_or_escalate(
+                task, unit, path=path, sha=sha, source=source, target_before=target_before
+            )
+            return _Candidate(path=path, sha=sha, target_before=target_before)
+        except (verify.GitError, OSError) as e:
+            self._escalate_candidate_failure(task, unit, e, path, target_before, strategy=strategy)
+
+    def _verify_candidate_or_escalate(
+        self,
+        task: StoryTask,
+        unit: UnitWorkspace,
+        *,
+        path: Path,
+        sha: str,
+        source: str,
+        target_before: str,
+    ) -> None:
+        """Decide whether the composed candidate runs ``[verify]`` before the target
+        advances to it (``[scm] verify_candidate``), record the decision on the task
+        and journal it (``candidate-verify``).
+
+        ``if-moved`` reuses the unit's own post-session verify when the target is
+        still the unit's dispatch base AND the candidate's tree equals the unit
+        commit's: the candidate then carries exactly the bytes that gate passed. A
+        moved target, a differing tree (a hook-rewritten squash) or a tree-read
+        fault runs the commands on the seeded candidate instead. A failing pass
+        keeps the unit branch, preserves the candidate and escalates; nothing has
+        touched the target. A hard stop raises out of the verifier with the
+        candidate still recorded, and the resume recomposes it. A provisioning
+        fault (``verify.GitError``) propagates to the compose-failure escalation."""
+        repo = self.paths.repo_root
+        target = self.state.target_branch
+        configured = self.policy.scm.verify_candidate
+        outcome: VerifyOutcome | None = None
+        mode: str
+        ok: bool | None
+        if configured == "never":
+            mode, ok, cause = "skipped", None, "never"
+        elif not self.policy.verify.commands:
+            mode, ok, cause = "skipped", None, "no-commands"
+        elif self._verify_candidate is None:
+            mode, ok, cause = "skipped", None, "no-verifier"
+        else:
+            reused = False
+            if (
+                configured == "if-moved"
+                and task.dispatch_base
+                and target_before == task.dispatch_base
+            ):
+                try:
+                    reused = verify.revision_tree_oid(repo, sha) == verify.revision_tree_oid(
+                        repo, source
+                    )
+                except verify.GitError:
+                    reused = False  # unreadable trees prove nothing: run verify
+            if reused:
+                mode, ok, cause = "reused", True, "unmoved"
+            else:
+                if configured == "always":
+                    cause = "always"
+                elif not task.dispatch_base:
+                    cause = "no-dispatch-base"
+                elif target_before != task.dispatch_base:
+                    cause = "moved"
+                else:
+                    cause = "tree-differs"
+                # The same gitignored inputs a unit's own verify sees.
+                provision_worktree(
+                    path,
+                    (),
+                    self.paths.repo_root,
+                    seed_files=list(
+                        dict.fromkeys(
+                            [*self.policy.scm.worktree_seed, *self._registry.seed_files()]
+                        )
+                    ),
+                    seed_globs=self._registry.seed_globs(),
+                    on_degraded=lambda msg: self._exclude_degraded(task.story_key, msg),
+                    project=self.paths.project,
+                    user_roots=self.policy.skills.user_roots,
+                )
+                outcome = self._verify_candidate(task, path)
+                mode, ok = "ran", outcome.ok
+        record = task.integration_candidate
+        if isinstance(record, dict):
+            record["verify"] = mode
+            record["verify_ok"] = ok
+        self._save()
+        self.journal.append(
+            "candidate-verify",
+            story_key=task.story_key,
+            target_before=target_before,
+            dispatch_base=task.dispatch_base,
+            candidate=sha,
+            verify=mode,
+            verify_ok=ok,
+            cause=cause,
+        )
+        if outcome is None or outcome.ok:
+            return
+        run_id = self.state.run_id
+        reason = (
+            f"the integration candidate for {unit.branch} on {target} failed [verify] "
+            f"({cause}: dispatch base {(task.dispatch_base or '?')[:12]}, target "
+            f"{target_before[:12]}): {outcome.reason}. Nothing was merged: the target is "
+            "unchanged, the unit branch is kept, and the failing candidate is preserved "
+            f"at {path}. Fix the incompatibility on the kept branch, then `bmad-loop "
+            f"resolve {run_id} --adopt-branch` re-composes and re-verifies it, or "
+            f"`bmad-loop resolve {run_id}` re-drives the story"
+        )
+        if outcome.env_fault:
+            reason = (
+                "an environment fault stopped [verify] on the integration candidate — " + reason
+            )
+        self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
+
+    def _escalate_candidate_failure(
+        self,
+        task: StoryTask,
+        unit: UnitWorkspace,
+        exc: BaseException,
+        path: Path | None,
+        target_before: str | None,
+        *,
+        strategy: str | None = None,
+    ) -> NoReturn:
+        """Keep the unit branch and escalate a failure composing its candidate.
+
+        The candidate worktree is left in place for inspection. Composition never
+        touches the target checkout, so the reason never asks the operator to repair
+        it: the candidate is disposable and `resolve --adopt-branch` recomposes it
+        (`escalated_merge_remedy`). The middle clause
+        names the failure class with the same phrases the main-checkout arms of
+        `merge_local` use (#619), and git's own text is passed through.
+        ``target_before`` is the compose base when it was read; ``strategy`` the
+        configured or replayed merge strategy the compose used."""
+        target = self.state.target_branch
+        e = exc
+        if isinstance(e, verify.MergeForeignStateError):
+            # Subclass of MergePreflightError, so it must precede that arm.
+            middle = (
+                "a merge this run did not start was found in progress in the "
+                "candidate and was left untouched"
+            )
+        elif isinstance(e, verify.MergePreflightError):
+            middle = "the merge was refused by git before it started"
+            if (
+                strategy == "ff"
+                and target_before
+                and task.dispatch_base
+                and target_before != task.dispatch_base
+            ):
+                middle += (
+                    '; merge_strategy = "ff" cannot land a unit whose base the target '
+                    f"has moved past (dispatch base {task.dispatch_base[:12]}, target "
+                    f"{target_before[:12]}): switch [scm] merge_strategy to merge or "
+                    "squash (a hand rebase of the kept branch does not help: the adopt "
+                    "commits it onto its original base)"
+                )
+        elif isinstance(e, verify.MergeCommitRefusedError):
+            if e.restored:
+                middle = (
+                    "the merge resolved cleanly, but git refused to COMMIT it (a "
+                    "`pre-merge-commit` or `commit-msg` hook, or commit signing) and it "
+                    "was rolled back, so the target checkout is back as it was"
+                )
+            elif e.staged:
+                middle = (
+                    "the merge resolved cleanly, but git refused to COMMIT it and the "
+                    "squash result is left STAGED in the candidate"
+                )
+            else:
+                middle = (
+                    "the merge resolved cleanly, but git refused to COMMIT it and the "
+                    "candidate is left MID-MERGE"
+                )
+        elif isinstance(e, verify.MergeConflictError):
+            middle = "content conflict against the target: resolve it by hand"
+        elif isinstance(e, verify.MergeHalfAppliedError):
+            middle = (
+                "the merge failed PART-WAY THROUGH the candidate checkout (usually a "
+                "clean/smudge filter that cannot run)"
+            )
+        elif isinstance(e, verify.MergeResidueUnreadError):
+            middle = "the merge failed and the candidate's checkout state is UNVERIFIED"
+        elif isinstance(e, (verify.GitSpawnError, OSError)):
+            middle = "git or the filesystem failed (fix the underlying fault)"
+        else:
+            middle = "the merge failed, and the failure was not classified"
+        reason = (
+            f"merge of {unit.branch} into {target} failed while composing the "
+            "integration candidate"
+            + (f" on {target_before[:12]}" if target_before else "")
+            + (f" at {path}" if path else "")
+            + " — the target checkout was not touched and the candidate is preserved "
+            f"for inspection: {middle}; then {self.escalated_merge_remedy(task)}. {e}"
+        )
+        self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
+        raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
+
+    def _integration_candidate(
+        self,
+        task: StoryTask,
+        unit: UnitWorkspace,
+        *,
+        source: str,
+        strategy: str,
+        replay: bool,
+    ) -> _Candidate:
+        """Compose the candidate and check the target did not move meanwhile.
+
+        A compare-and-swap pre-check: after each compose the target head is re-read,
+        and a head other than the compose base recomposes once on the new head
+        (`target-moved`, at=advance). A second move keeps the unit branch, preserves
+        the last candidate and escalates — the run never races an operator committing
+        to the target. A move after this check makes the `--ff-only` advance refuse
+        (the `MergePreflightError` arm of `merge_local`). Refused in a worker run
+        (`WorkerIntegrationRefused`)."""
+        self._refuse_worker_integration(task)
+        repo = self.paths.repo_root
+        target = self.state.target_branch
+        cand: _Candidate | None = None
+        head = ""
+        for _round in range(2):
+            cand = self._prepare_candidate(
+                task, unit, source=source, strategy=strategy, replay=replay
+            )
+            try:
+                head = verify.ref_revision(repo, f"refs/heads/{target}")
+            except verify.GitError as e:
+                self._escalate_candidate_failure(
+                    task, unit, e, cand.path, cand.target_before, strategy=strategy
+                )
+            if head == cand.target_before:
+                return cand
+            self.journal.append(
+                "target-moved",
+                story_key=task.story_key,
+                branch=unit.branch,
+                target=target,
+                expected=cand.target_before,
+                head=head,
+                at="advance",
+            )
+        assert cand is not None
+        self.keep_branch_and_escalate(
+            task,
+            unit,
+            f"the target {target} moved again while {unit.branch} was being integrated "
+            f"(candidate composed on {cand.target_before[:12]}, target now at "
+            f"{head[:12]}): nothing was merged, the unit branch is kept and the last "
+            f"candidate is preserved at {cand.path}; stop committing to {target} while "
+            f"a run integrates, then {self.escalated_merge_remedy(task)}",
+        )  # always raises RunPaused
+        raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
+
+    def _refuse_worker_integration(self, task: StoryTask) -> None:
+        """Raise `WorkerIntegrationRefused` when this is a worker run
+        (`workerrun`): every compose, advance and merge belongs to its
+        coordinator, so reaching an integration entry point is an invariant
+        violation, never a degrade."""
+        if self.state.worker_of:
+            raise WorkerIntegrationRefused(
+                f"worker run {self.state.run_id} must not integrate {task.story_key}"
+            )
+
     def merge_local(
         self,
         task: StoryTask,
@@ -3604,8 +4099,22 @@ class WorktreeFlow:
         replay_strategy: str | None = None,
         first_integration: bool = False,
     ) -> None:
-        """Merge a DONE unit's branch into the target branch from the main repo."""
+        """Merge a DONE unit's branch into the target branch from the main repo.
+
+        An ordinary unit (no ``dw_ids``, a known target) integrates through a
+        candidate: its commit is composed onto the target's latest head in a
+        detached worktree under the run dir with the configured strategy
+        (`_integration_candidate`), then the main checkout fast-forwards to it
+        (`--ff-only`). The target therefore never advances to anything but a
+        composed candidate, and a compose failure never touches the main checkout.
+        A ``dw_ids`` (sweep bundle) unit merges its commit directly with the
+        configured strategy, as its integration receipt binds that strategy and
+        source to the target's reflog transition. Runs inside the caller's
+        `integration_guard`. A worker run never reaches it
+        (`WorkerIntegrationRefused`)."""
+        self._refuse_worker_integration(task)
         self.require_target_checked_out(task)
+        self.require_target_not_mid_merge(task)
         if first_integration:
             self._emit("pre_integrate", task)
         if not replay or first_integration:
@@ -3829,6 +4338,24 @@ class WorktreeFlow:
                 "replays the integration receipt and parks them again"
             )
 
+        # An ordinary unit is composed onto the latest target in a detached candidate
+        # worktree first, and the target then fast-forwards to the candidate: the main
+        # checkout only ever takes an `--ff-only` advance, and a conflict or refused
+        # commit stays in the disposable candidate. Receipt-carrying (`dw_ids`) units
+        # keep the direct merge — their receipt binds the configured strategy and the
+        # unit's own commit to the target's reflog transition. On a replay, a recorded
+        # candidate already on the target proves the advance landed.
+        candidate: _Candidate | None = None
+        advance_strategy = merge_strategy
+        if not task.dw_ids and target:
+            if replay and self._candidate_landed(task):
+                landed = True
+            else:
+                candidate = self._integration_candidate(
+                    task, unit, source=source, strategy=merge_strategy, replay=replay
+                )
+                merge_ref = candidate.sha
+                advance_strategy = "ff"
         try:
             if landed:
                 collision_plan = verify.IncomingCollisionPlan((), (), ())
@@ -3875,7 +4402,7 @@ class WorktreeFlow:
                 reason = (
                     f"merge of {unit.branch} into {target} blocked: could not "
                     f"reconcile the target checkout ({e}) — fix the underlying "
-                    f"fault, then `bmad-loop resume {self.state.run_id}`"
+                    f"fault, then {self.escalated_merge_remedy(task)}"
                 )
             else:
                 # The outer sentence names the HAZARD, never the mechanism: since #618
@@ -3888,7 +4415,7 @@ class WorktreeFlow:
                     f"uncommitted changes to tracked files outside this branch that this run "
                     f"could commit under the story's name — the clause below names the paths, "
                     f"the mechanism, and what each one needs. Commit, stash or revert them, "
-                    f"then `bmad-loop resume {self.state.run_id}`. One cause is a "
+                    f"then {self.escalated_merge_remedy(task)}. One cause is a "
                     f"per_worktree engine Editor writing into the main checkout; another is "
                     f"ordinary local work. {e}"
                 )
@@ -4258,7 +4785,7 @@ class WorktreeFlow:
                 squash_staged_tree = verify.merge_branch(
                     repo,
                     merge_ref,
-                    strategy=merge_strategy,
+                    strategy=advance_strategy,
                     message=self.merge_message(task),
                     allow_empty_squash=(
                         replay or (bool(task.dw_ids) and source == task.baseline_commit)
@@ -4269,6 +4796,20 @@ class WorktreeFlow:
                         else None
                     ),
                 )
+        except verify.MergeForeignStateError as e:
+            # Subclass of MergePreflightError, so it must precede that arm. A merge
+            # this run did not start appeared after `require_target_not_mid_merge`
+            # read the checkout clean (a race): `merge_branch` touched nothing and
+            # left it intact, so keep the unit branch and name the operator's merge.
+            reason = (
+                f"merge of {unit.branch} into {target} found a merge this run did not "
+                f"start in progress in {repo}: nothing was merged and that merge was "
+                "left untouched — finish (`git commit`) or abort (`git merge --abort`) "
+                f"it there, then {self.escalated_merge_remedy(task)}. {e}"
+            )
+            self._retire_unmoved_integration_attempt(task)
+            self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
+            return  # defensive: never fall through to the success teardown below
         except verify.MergePreflightError as e:
             # Subclass arm, so it must precede the GitError one below. git declined
             # before the merge began: nothing was merged and the target checkout is
@@ -4282,9 +4823,22 @@ class WorktreeFlow:
                 f"started: nothing was merged, the target checkout is unchanged, and "
                 f"there is no conflict to resolve. The target's state clashes with the "
                 f"incoming commit; git's own message below names the cause and the "
-                f"paths. Clear that clash, then `bmad-loop resume {self.state.run_id}`. "
+                f"paths. Clear that clash, then {self.escalated_merge_remedy(task)}. "
                 f"{e}"
             )
+            if candidate is not None:
+                # The `--ff-only` advance refuses when the target moved after the
+                # compare-and-swap pre-check (during the collision reconcile).
+                try:
+                    head = verify.ref_revision(repo, f"refs/heads/{target}")
+                except verify.GitError:
+                    head = candidate.target_before  # unreadable: skip the clause
+                if head != candidate.target_before:
+                    reason = (
+                        f"the target {target} moved during integration (candidate "
+                        f"composed on {candidate.target_before[:12]}, target now at "
+                        f"{head[:12]}); the candidate is preserved at {candidate.path}. " + reason
+                    )
             if tolerated:
                 # Corrective, not duplicative: only this arm knows the merge died at
                 # git's pre-flight, and only the callback above knows which paths the
@@ -4365,11 +4919,11 @@ class WorktreeFlow:
                 f"clash between the target and the incoming commit. "
                 + " ".join(steps)
                 + f" Whatever residue is left refuses the NEXT attempt over those same "
-                f"paths rather than with the error below, which is why a resume before "
+                f"paths rather than with the error below, which is why a retry before "
                 f"clearing it fails on the tree instead of on the cause. Then fix what "
                 f"stopped the checkout — git's own message below names it, and a "
                 f"required clean/smudge filter that cannot run is the measured cause — "
-                f"and `bmad-loop resume {self.state.run_id}`. {e}"
+                f"and then {self.escalated_merge_remedy(task)}. {e}"
             )
             self._retire_unmoved_integration_attempt(task)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
@@ -4390,7 +4944,7 @@ class WorktreeFlow:
                 f"status` in {target}: clear any residue it names that is not yours "
                 f"(files from {unit.branch} left untracked or rewritten), fix what "
                 f"stopped the merge — git's message below names it — then "
-                f"`bmad-loop resume {self.state.run_id}`. {e}"
+                f"{self.escalated_merge_remedy(task)}. {e}"
             )
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
@@ -4412,7 +4966,7 @@ class WorktreeFlow:
                     f"nothing to clear from the tree: a `pre-merge-commit` or "
                     f"`commit-msg` hook, or commit signing, declined it — git's own "
                     f"message below names which. Fix that, then "
-                    f"`bmad-loop resume {self.state.run_id}`. {e}"
+                    f"{self.escalated_merge_remedy(task)}. {e}"
                 )
             elif e.staged:
                 # The squash leg's strand: no MERGE_HEAD exists, so "recover the
@@ -4428,7 +4982,7 @@ class WorktreeFlow:
                     f"is yours, then clear the staged result "
                     f"(`git reset --hard HEAD` in {target}). Only then fix whatever "
                     f"declined the commit: a `pre-merge-commit` or `commit-msg` hook, "
-                    f"or commit signing. Then `bmad-loop resume {self.state.run_id}`. "
+                    f"or commit signing. Then {self.escalated_merge_remedy(task)}. "
                     f"{e}"
                 )
             else:
@@ -4443,7 +4997,7 @@ class WorktreeFlow:
                     f"first (`git merge --abort`, or reset it to the pre-merge commit). "
                     f"Only then fix whatever declined the commit: a `pre-merge-commit` "
                     f"or `commit-msg` hook, or commit signing. git's own message below "
-                    f"names both failures. Then `bmad-loop resume {self.state.run_id}`. "
+                    f"names both failures. Then {self.escalated_merge_remedy(task)}. "
                     f"{e}"
                 )
             self._retire_unmoved_integration_attempt(task)
@@ -4457,7 +5011,7 @@ class WorktreeFlow:
             reason = (
                 f"merge of {unit.branch} into {target} failed "
                 f"(content conflict against the target): resolve it by hand, then "
-                f"`bmad-loop resume {self.state.run_id}`. {e}"
+                f"{self.escalated_merge_remedy(task)}. {e}"
             )
             self._retire_unmoved_integration_attempt(task)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
@@ -4477,7 +5031,7 @@ class WorktreeFlow:
                 f"not classified: the run cannot say what state {target}'s checkout "
                 f"is in. Run `git status` in {target} and put the checkout right — "
                 f"git's own message below names the cause — then "
-                f"`bmad-loop resume {self.state.run_id}`. {e}"
+                f"{self.escalated_merge_remedy(task)}. {e}"
             )
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
@@ -4722,6 +5276,16 @@ class WorktreeFlow:
             self._save()
             verify.discard_integration_state(self.run_dir, completed_attempt)
         else:
+            if candidate is not None:
+                self.journal.append(
+                    "candidate-advanced",
+                    story_key=task.story_key,
+                    branch=unit.branch,
+                    target=self.state.target_branch,
+                    target_before=candidate.target_before,
+                    candidate=candidate.sha,
+                )
+                discard_candidate_worktree(self.paths.repo_root, candidate.path, self.run_dir)
             self.journal.append(
                 "unit-merged",
                 story_key=task.story_key,
@@ -5138,6 +5702,58 @@ class WorktreeFlow:
             task.story_key,
         )
 
+    def require_integration_target(self, task: StoryTask) -> None:
+        """Pause unless the main checkout is on the run's pinned target with no
+        foreign merge in progress — the two checks `merge_local` opens with.
+
+        For the integration-guarded writes that reach the main checkout WITHOUT
+        `merge_local`: the harvested-deferral carry of a defer and of its replay,
+        and a replay whose merge already landed (publication, ledger carry,
+        post-landing writes). Those commit onto whatever HEAD is and stage into
+        whatever index is there, and while this run waited for the lock another
+        run's `ensure_target_branch` may have checked out its own target. Called
+        under the lock, before any write, so the pause leaves every latch armed
+        for a plain `bmad-loop resume`."""
+        self.require_target_checked_out(task)
+        self.require_target_not_mid_merge(task)
+
+    def require_target_not_mid_merge(self, task: StoryTask) -> None:
+        """Pause when the main checkout has a merge in progress this run did not start.
+
+        `verify.merge_branch` refuses a merge already in flight (MERGE_HEAD set by the
+        operator or another tool) and leaves it intact, but by then this run has
+        already run its pre-merge hook, write-ahead record and collision cleanup. Asked
+        before any of those, beside `require_target_checked_out`, so the pause leaves
+        nothing to undo: the operator finishes (`git commit`) or abandons
+        (`git merge --abort`) their merge, and a plain `bmad-loop resume` replays this
+        one. A probe that cannot read MERGE_HEAD pauses too — unmeasured is never "no
+        merge"."""
+        repo = self.paths.repo_root
+        try:
+            in_progress = verify.merge_in_progress(repo)
+        except verify.GitError as e:
+            self._pause(
+                f"cannot read whether the main checkout {repo} has a merge in progress "
+                f"before merging {task.branch}: {e}",
+                task.story_key,
+                cause=e,
+            )
+        if not in_progress:
+            return
+        self.journal.append(
+            "merge-target-mid-merge",
+            story_key=task.story_key,
+            branch=task.branch,
+            target_branch=self.state.target_branch,
+        )
+        self._pause(
+            f"the main checkout {repo} has a merge in progress that this run did not "
+            "start (MERGE_HEAD exists); it was left untouched — finish it (`git commit`) "
+            "or abandon it (`git merge --abort`) there, then "
+            f"`bmad-loop resume {self.state.run_id}`",
+            task.story_key,
+        )
+
     def refuse_superseded_replay(self, task: StoryTask, unit: UnitWorkspace) -> None:
         """Keep a replay run's unit unmerged when its story is already done (DW-534).
 
@@ -5189,12 +5805,34 @@ class WorktreeFlow:
         )
         self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
 
+    def escalated_merge_remedy(self, task: StoryTask) -> str:
+        """The closing remedy of a merge-back escalation reason (DW-683).
+
+        `keep_branch_and_escalate` leaves the unit ESCALATED, and a plain
+        `bmad-loop resume` skips an escalated story and pauses again, so the reason
+        names the two `resolve` forms that finish it: `--adopt-branch` lands the kept
+        branch as it now stands, the bare form re-arms and re-drives the story. A
+        sweep unit is offered only the re-arm, because `runs.adopt_refusal` refuses
+        `--adopt-branch` for sweep runs."""
+        run = self.state.run_id
+        rearm = f"`bmad-loop resolve {run}` to re-arm and re-drive it"
+        if self.state.run_type == "sweep" or task.dw_ids:
+            return f"{rearm}; a plain resume skips an escalated story"
+        return (
+            f"`bmad-loop resolve {run} --adopt-branch` to merge the kept branch as it "
+            f"stands, or {rearm}; a plain resume skips an escalated story"
+        )
+
     def keep_branch_and_escalate(self, task: StoryTask, unit: UnitWorkspace, reason: str) -> None:
         """Preserve a DONE unit's branch (no delete, kept for manual merge) and
         escalate. Shared by every merge-back failure path: a target dirtied with
         stray work, a merge git refused at pre-flight, a merge that died part-way
         through its checkout, a merge whose COMMIT git refused, a genuine content
-        conflict, and a failure nothing classified. Its ``changes.patch`` records
+        conflict, and a failure nothing classified — in the main checkout, or (for an
+        ordinary unit, whose ``dw_ids`` is empty) while composing its integration
+        candidate, which is then left in place for inspection
+        (`_escalate_candidate_failure`), as is the candidate of a target that moved
+        twice during integration. Its ``changes.patch`` records
         pinned-config edits as the DEFERRED arm's does (DW-501); the worktree is kept,
         so the pinned-config record stays."""
         close_unit_workspace(
@@ -5282,13 +5920,14 @@ class WorktreeFlow:
 
         An in-flight unit's code has not landed, so ``reopen_unlanded_close`` undoes
         the writes that assumed it would (a sweep bundle's close in a shared-store
-        ledger, DW-569) before the phase is set. A task already terminal is left
-        alone: the resume replay reaches :meth:`reopen_unit` for a DONE unit whose
-        merge may already have landed, so its landing is unknown here.
+        ledger, DW-569) before the phase is set. A task already settled (terminal,
+        or BUILT) is left alone: the resume replay reaches :meth:`reopen_unit` for
+        a BUILT or DONE unit whose merge may already have landed, so its landing is
+        unknown here.
         :meth:`keep_branch_and_escalate`, which knows its DONE unit did not land,
         makes that call itself.
         """
-        if not task.terminal:
+        if not task.settled:
             self._reopen_unlanded_close(task)
         task.phase = Phase.ESCALATED
         task.adopt_pending = False  # an escalation spends any adoption (DW-386)
@@ -5334,11 +5973,25 @@ class WorktreeFlow:
                     discard_worktree(repo, task.worktree_path, task.branch, run_dir=self.run_dir)
                 # also once the operator removed a refused worktree by hand
                 self._drop_pinned_config_record(task)
+            # A BUILT unit (neither landed nor terminal) is left alone and
+            # unjournaled: it awaits integration — in a worker run, by its
+            # coordinator, from this very worktree.
             elif task.terminal and task.worktree_path and Path(task.worktree_path).is_dir():
                 # kept on purpose (keep_failed): leave it, but surface where.
                 self.journal.append(
                     "worktree-kept", story_key=task.story_key, path=task.worktree_path
                 )
+        # Integration candidates: a landed unit's is leaked scaffolding (a crash
+        # between the advance and its discard); an escalated unit's was preserved
+        # for inspection, so leave it and say where.
+        for task in self.state.tasks.values():
+            cand_path = candidate_worktree_path(self.run_dir, task.story_key)
+            if not cand_path.is_dir():
+                continue
+            if task.phase in (Phase.DONE, Phase.AWAITING_OPERATOR):
+                discard_candidate_worktree(repo, cand_path, self.run_dir)
+            elif task.terminal:
+                self.journal.append("worktree-kept", story_key=task.story_key, path=str(cand_path))
         verify.worktree_prune(repo)
         worktrees_parent = unit_worktrees_dir(self.run_dir)
         if worktrees_parent.is_dir() and not any(worktrees_parent.iterdir()):
@@ -5393,4 +6046,5 @@ class WorktreeFlow:
             branch=task.branch,
             path=wt,
             baseline=task.baseline_commit or "",
+            dispatch_base=task.dispatch_base or "",
         )

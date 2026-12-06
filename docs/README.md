@@ -7,9 +7,9 @@ guides below go deeper, roughly in the order you'll need them.
 
 - **[Setup guide](setup-guide.md)** — install the tools, pick a CLI, initialize a project, pass preflight, and uninstall.
 - **[TUI guide](tui-guide.md)** — the dashboard: layout, key bindings, the settings editor, and troubleshooting.
-- **[Ticket-tree mode](tickets-guide.md)** — driving a BMAD v7 initiative ticket tree: prerequisites, store layouts, pick order, every pause and how to clear it, marking done, checkpoints, the epic retrospective and closure, parking and resolve, and the v7 ledger and sweep.
+- **[Ticket-tree mode](tickets-guide.md)** — driving a BMAD v7 initiative ticket tree: prerequisites, store layouts, pick order, running tickets in parallel, every pause and how to clear it, marking done, checkpoints, the epic retrospective and closure, parking and resolve, and the v7 ledger and sweep.
 - **[Deferred-work sweeps](sweep-guide.md)** — running a sweep, answering decisions, closing entries from stories, hard gates, and recovering from stale answers, publication refusals and an unreadable ledger.
-- **[Recovering paused runs](escalations-guide.md)** — escalations and `resolve` (re-arm, `--adopt-branch`, `--reverify`, `--abandon`), preserved attempts, plateau-defer, `confirm` for human-only actions, environment faults, and worktree merge-back failures.
+- **[Recovering paused runs](escalations-guide.md)** — escalations and `resolve` (re-arm, `--adopt-branch`, `--reverify`, `--abandon`), preserved attempts, plateau-defer, `confirm` for human-only actions, environment faults, worktree merge-back failures, and parallel integration failures.
 - **[Features](FEATURES.md)** — what the tool does: the feature catalog, with each feature's stability, guarantees, tests and docs.
 - **[Terminal multiplexer backends](multiplexer-backends.md)** — which backend drives your agent sessions (tmux bundled; externals like the [herdr adapter](https://github.com/pbean/bmad-loop-adapter-herdr) install as packages), how selection works, and how external backends arrive.
 
@@ -17,7 +17,7 @@ guides below go deeper, roughly in the order you'll need them.
 
 - **[Configuration](reference/configuration.md)** — `.bmad-loop/policy.toml` location and precedence, the `BMAD_LOOP_*` environment variables, and every policy setting with its type, default and allowed values (generated from the settings schema).
 - **[CLI](reference/cli.md)** — every `bmad-loop` subcommand and its options, the `--json` document shapes, exit codes, and the `validate` check ids.
-- **[Run state](reference/run-state.md)** — where run state lives, the run and task directory layout, session naming and teardown, stopping a run, and what `cleanup`, `clean`, `delete` and `archive` remove.
+- **[Run state](reference/run-state.md)** — where run state lives, the run and task directory layout, worker runs, session naming and teardown, stopping a run, and what `cleanup`, `clean`, `delete` and `archive` remove.
 
 ## Extending bmad-loop
 

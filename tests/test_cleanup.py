@@ -64,6 +64,72 @@ def test_reclaimable_finished_or_stopped(tmp_path):
     assert not runs.reclaimable(plain)
 
 
+_COORD, _WORKER = "20260101-000000-c0de", "20260101-000001-beef"
+
+
+def test_reclaimable_spares_a_held_worker(tmp_path):
+    """A finished worker run is never reclaimable while its coordinator is
+    unfinished: the coordinator integrates from the worker's BUILT worktree. An
+    orphan worker (its coordinator dir is gone) is reclaimable; a coordinator
+    whose state cannot be read holds (fail closed); a finished coordinator
+    releases.
+
+    Ablation (performed): drop `and not worker_held(run_dir)` from `reclaimable`
+    -> the held worker read reclaimable and this FAILED; in `worker_held`, read an
+    unreadable coordinator as released (`pstate is None or ...`) -> the corrupt
+    row read reclaimable and FAILED; drop the absent-dir release
+    (`FileNotFoundError: return False`) -> the orphan read held and FAILED;
+    release on `not is_run(parent)` instead of an absent dir -> the coordinator
+    dir without a state.json read released and FAILED."""
+    coord = _state_run(tmp_path, _COORD, source="tickets")
+    worker = _state_run(tmp_path, _WORKER, finished=True, worker_of=_COORD)
+    assert not runs.reclaimable(worker)
+
+    _state_run(tmp_path, _COORD, source="tickets", finished=True)
+    assert runs.reclaimable(worker)  # the coordinator finished: released
+
+    (coord / STATE_FILE).write_text("{ not json", encoding="utf-8")
+    assert runs.is_run(coord), "premise: the coordinator is a run, unreadable"
+    assert not runs.reclaimable(worker)  # unreadable coordinator: held
+
+    (coord / STATE_FILE).unlink()
+    assert coord.is_dir() and not runs.is_run(coord), "premise: dir without state"
+    assert not runs.reclaimable(worker)  # a run to recover, not a gone one: held
+
+    orphan = _state_run(
+        tmp_path, "20260101-000002-dddd", finished=True, worker_of="20260101-000009-ffff"
+    )
+    assert runs.reclaimable(orphan)
+
+
+@pytest.mark.parametrize("action", ["delete", "archive"])
+def test_delete_and_archive_refuse_a_held_worker(tmp_path, capsys, action):
+    """`delete` and `archive` spare a worker run its unfinished coordinator still
+    integrates from, `--force` included, and leave it whole; once the coordinator
+    finishes, the same command removes it.
+
+    Ablation (performed): drop the `refuse_worker_held` call from `delete_run`
+    (and from the `--force` pre-check) -> the `delete` row removed the worker and
+    FAILED; drop it from `archive_run` (and its pre-check) -> the `archive` row
+    archived it and FAILED."""
+    _state_run(tmp_path, _COORD, source="tickets")
+    worker = _state_run(tmp_path, _WORKER, finished=True, worker_of=_COORD)
+    argv = [action, _WORKER, "--project", str(tmp_path)]
+
+    for extra in ([], ["--force"]):
+        assert cli.main(argv + extra) == 1
+        err = capsys.readouterr().err
+        assert f"worker run of coordinator run {_COORD}" in err and f"refusing to {action}" in err
+        assert (worker / STATE_FILE).is_file()
+    with pytest.raises(runs.WorkerHeldError):
+        getattr(runs, f"{action}_run")(tmp_path, worker, force=True)
+    assert (worker / STATE_FILE).is_file()
+
+    _state_run(tmp_path, _COORD, source="tickets", finished=True)
+    assert cli.main(argv) == 0
+    assert not worker.exists()
+
+
 def test_reclaimable_excludes_live(tmp_path):
     run_dir = _state_run(tmp_path, "20260101-000000-aaaa", stopped=True)
     runs.write_pid(run_dir)  # our own (alive) pid
@@ -211,6 +277,52 @@ def test_reconcile_stale_worktrees_finished_only(project):
     assert fault is None
 
 
+def test_reconcile_stale_worktrees_spares_a_held_worker(project):
+    """A FINISHED worker run's worktree survives the stale reconcile while its
+    coordinator run is unfinished — it is the BUILT unit the coordinator still
+    integrates — and is reclaimed once the coordinator is finished.
+
+    Ablation (performed): drop `or worker_held(run_dir)` from
+    `reconcile_stale_worktrees` -> the held worker's worktree was reclaimed on the
+    first pass and this FAILED."""
+    repo = project.project
+    _state_run(repo, _COORD, source="tickets")
+    worker = _state_run(repo, _WORKER, finished=True, worker_of=_COORD)
+    wt = worker / "worktrees" / "u"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "wb", "main")
+
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert handled == [] and fault is None
+
+    _state_run(repo, _COORD, source="tickets", finished=True)
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+
+    assert not wt.exists()
+    assert [p.name for p in handled] == ["u"] and fault is None
+
+
+def test_finished_parents_candidate_worktree_is_reclaimed(project):
+    """A finished coordinator's integration candidate (`<run>/candidates/<key>`,
+    a git worktree like a unit mount) is torn down by the stale-worktree
+    reconcile, and "candidates" is heavy scaffolding the trim reclaims."""
+    repo = project.project
+    coord = _state_run(repo, _COORD, source="tickets", finished=True)
+    cand = coord / "candidates" / "1.1"
+    cand.parent.mkdir(parents=True)
+    verify.worktree_add(repo, cand, "cb", "main")
+    assert verify.worktree_is_registered(repo, cand), "premise: a registered candidate"
+
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+
+    assert not cand.exists()
+    assert not verify.worktree_is_registered(repo, cand)
+    assert [p.name for p in handled] == ["1.1"] and fault is None
+    assert "candidates" in runs._HEAVY_RUN_ENTRIES
+
+
 # ------------------------------------------------------------- retention
 
 
@@ -259,6 +371,24 @@ def test_trim_run_dir_keeps_run_viewable(tmp_path):
     # the run still discovers + lists in the dashboard
     infos, _ = runs.discover_runs(tmp_path)
     assert [i.run_id for i in infos] == ["20260101-000000-aaaa"]
+
+
+def test_trim_run_dir_reclaims_integration_candidates(tmp_path):
+    """A preserved integration candidate (`candidates/<unit>`, a detached worktree
+    an escalated unit kept for inspection) is heavy scaffolding like a unit mount,
+    and the literal mirrors `workspace.CANDIDATE_DIRNAME`. Ablation: drop
+    "candidates" from `_HEAVY_RUN_ENTRIES` and it stays on disk."""
+    from bmad_loop.workspace import CANDIDATE_DIRNAME
+
+    run_dir = _state_run(tmp_path, "20260101-000000-aaaa", finished=True)
+    (run_dir / "worktrees" / "u").mkdir(parents=True)
+    (run_dir / CANDIDATE_DIRNAME / "u").mkdir(parents=True)
+
+    removed = runs.trim_run_dir(run_dir)
+
+    assert [p.name for p in removed] == ["worktrees", CANDIDATE_DIRNAME]
+    assert not (run_dir / CANDIDATE_DIRNAME).exists()
+    assert run_dir / CANDIDATE_DIRNAME in runs.heavy_run_entries(run_dir)
 
 
 def test_trim_run_dir_reclaims_the_verifier_stream_store(tmp_path):
@@ -1432,3 +1562,27 @@ def test_cmd_clean_text_reports_a_held_run_inside_retention_as_untouched(
     line = next(ln for ln in err.splitlines() if ln.startswith(f"run {engine.run_dir.name}:"))
     assert "DW-1" in line and line.endswith("— left untouched")
     assert wt.is_dir() and heavy.is_dir()
+
+
+def test_clean_reports_and_keeps_a_held_worker_run(project, capsys):
+    """`clean` leaves a finished worker run whose coordinator is unfinished
+    whole — its BUILT worktree is what the coordinator integrates from — and
+    says why on stderr rather than keeping it silently.
+
+    Ablation (performed): drop the `elif runs.worker_held(run_dir):` arm in
+    `cmd_clean` -> the run still fell to `protected` via `reclaimable`, but the
+    "held by coordinator run" line was never printed and this FAILED."""
+    install_bmad_config(project)
+    repo = project.project
+    _state_run(repo, _COORD, source="tickets")
+    worker = _state_run(repo, _WORKER, finished=True, worker_of=_COORD)
+    wt = worker / "worktrees" / "u"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "wb", "main")
+
+    rc = cli.cmd_clean(_clean_args(repo))
+
+    assert rc == 0
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert worker.is_dir()
+    assert f"held by coordinator run {_COORD}" in capsys.readouterr().err

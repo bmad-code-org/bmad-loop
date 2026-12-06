@@ -164,18 +164,20 @@ VERIFY_COMMANDS_SANCTIONED_CALLER = "_verify_review_commands"
 # already spells exactly that composition inline, so it is the shape a new gate
 # would be copied from.
 #
-# Two sanctioned positions, keyed file -> the ONE enclosing function, because the
-# two are different functions in different modules: `verify_commands_outcome` is
-# the review/CLI composition point, `_verify_commands_with_results` the dev side's
+# Sanctioned positions, keyed file -> its enclosing functions: `verify_commands_outcome`
+# is the review/CLI composition point, `_verify_commands_with_results` the dev side's
 # (which must keep its own spelling — it retains the results for the hook payload
-# between the two calls, which is the whole reason it does not use the wrapper).
+# between the two calls, which is the whole reason it does not use the wrapper), and
+# `_verify_integration_candidate` the integration candidate's, whose root is the
+# composed candidate worktree by construction (never `paths.project` or the review
+# root), and which must neither void nor mint the dev side's verify-reuse token.
 #
 # Deliberately NOT extended to `run_verify_commands`: the spec forbids it, and its
 # three callers legitimately run on two different roots, so a guard there would be
 # an allowlist that grows with every caller until it means nothing.
-VERIFY_CLASSIFY_CHOKEPOINT = {
-    "verify.py": "verify_commands_outcome",
-    "engine.py": "_verify_commands_with_results",
+VERIFY_CLASSIFY_CHOKEPOINT: dict[str, frozenset[str]] = {
+    "verify.py": frozenset({"verify_commands_outcome"}),
+    "engine.py": frozenset({"_verify_commands_with_results", "_verify_integration_candidate"}),
 }
 
 # Files where resolving a raw `task.spec_file` / `task.dispatched_spec_file` with a
@@ -317,6 +319,16 @@ RUN_STATE_TRANSACTIONS = {
     ("unitreplay.py", "mint_replay_run"),
     # DW-535: the re-check, snapshot, teardown and `finished` write of an abandon
     ("unitreplay.py", "abandon_replay_run"),
+    # a coordinator's adoption of a finished worker's unit: the locked re-check of
+    # the worker's state, the worktree move and the `worker-handoff` row, under
+    # the WORKER run's lock
+    ("coordinator_io.py", "adopt_worker_unit"),
+    # a resumed coordinator republishing a finished worker's missing
+    # `worker-outcome.json` from its locked, re-validated state
+    ("coordinator_io.py", "republish_worker_outcome"),
+    # a no-pid worker record's composed run re-read under the WORKER run's lock,
+    # so a composer between its `state.json` and its `engine.pid` finishes first
+    ("coordinator_io.py", "composed_worker_engine"),
 }
 
 # The two refusal surfaces review iteration 6 kept re-finding by hand, enumerated so
@@ -344,6 +356,11 @@ REFUSAL_HELPER_DEFS = {
     # test_run_refuses_an_enabled_ungranted_project_plugin and
     # test_resume_refuses_a_mismatched_plugin_before_any_side_effect
     ("cli.py", "_reject_plugin_trust"),
+    # #229: resume/resolve of a non-tickets or chained run under max_parallel > 1;
+    # test_cli.py test_resume_refuses_a_non_tickets_run_under_max_parallel,
+    # test_resolve_config_refusal_refuses_a_non_tickets_run_under_max_parallel and
+    # test_reject_parallel_source_refuses_a_chained_child_run_only
+    ("cli.py", "_reject_parallel_source"),
     ("cli.py", "_reject_under_floor_git"),
     ("engine.py", "_refuse_gated_story"),
     # #770: a prompt skill that a pre_session hook's env hid from the CLI or swapped
@@ -370,6 +387,10 @@ REFUSAL_HELPER_DEFS = {
     # DW-554: the v6_key claims read fault pause around the base gate check;
     # test_tickets_engine.py test_tickets_gate_unreadable_ticket_file_pauses
     ("tickets_engine.py", "_refuse_gated_story"),
+    # a resumed coordinator's parallel units under an [scm] config that cannot
+    # coordinate; test_coordinator_engine.py
+    # test_resume_refuses_to_run_leftover_workers_sequentially_without_a_coordinator
+    ("tickets_engine.py", "_refuse_stranded_units"),
     # DW-535: abandon over a kept unit moved under the run dir; test_engine_worktree.py
     ("unitreplay.py", "_refuse_worktrees_left_under_run"),
     ("win32_at.py", "_refuse_link"),  # ELOOP for a symlink/junction under O_NOFOLLOW
@@ -378,6 +399,9 @@ REFUSAL_HELPER_DEFS = {
     # DW-368: a story's edit to a pinned tracked hook config; test_worktree_flow.py
     ("worktree_flow.py", "_refuse_pinned_config_edits"),
     ("worktree_flow.py", "_refuse_refused_residue"),
+    # a worker run reaching an integration entry point; test_tickets_engine.py
+    # test_worker_never_touches_the_target (ablation of the merge_local refusal)
+    ("worktree_flow.py", "_refuse_worker_integration"),
 }
 
 # Every #414-family call site — `bmadconfig.worktree_isolation_conflict`, sole
@@ -402,6 +426,9 @@ ISOLATION_CONFLICT_CALLERS = {
     ("cli.py", "cmd_validate"): 1,  # reports a Finding rather than aborting
     ("cli.py", "_prepare_resume_locked"): 1,  # behind both `resume` and the re-arm
     ("cli.py", "_warn_preflight_would_abort"): 1,  # the dry-run honesty banner
+    # a parallel fan-out worker launch, before its run dir is minted;
+    # test_workerrun.py test_worker_refuses_an_isolation_conflict
+    ("cli.py", "_cmd_run_worker"): 1,
     ("cli.py", "factory"): 1,  # `_sweep_factory`'s closure: raises — no rc channel
     ("tui/app.py", "_guarded"): 1,  # the pre-launch toast guard
     ("tui/app.py", "_do_rearm"): 1,
@@ -663,6 +690,10 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # tickets_engine.py: the pick's closed halt token (`tickets_source.HALT_*`);
     # `ref` and `stage` ride the by-name benign row, `detail` is dropped by name.
     "ticket-pick-halt": frozenset({"cause"}),
+    # tickets_engine.py `_note_hold`: a held admission's pick-halt cause (the same
+    # closed `tickets_source.HALT_*` token, or a `Skip`'s closed `SKIP_*` reason);
+    # `stage` rides the by-name benign row, `reason` is dropped by name.
+    "admission-held": frozenset({"cause"}),
     # tickets_engine.py `_spec_status_write`: the plan status a refused engine write
     # targeted and the closed refusal token (`no-plan-reason` / `unbound` /
     # `not-bound-plan`); `site` is the closed `SpecWriteReason` (by-name benign).
@@ -674,6 +705,28 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     "run-end-ticket-mark": frozenset({"target"}),
     # tickets_engine.py: the unversioned store's closed layout token (`T2`/`T6`).
     "store-unversioned": frozenset({"layout"}),
+    # integrationlock.py: the wait's timeout seconds (a float), the holder's pid
+    # (an int) and its run id (the `run_id` shape, benign by name). `lock` and
+    # `holder_unread` are dropped by name, `holder_story_key` aliased; `waited_s`
+    # rides the by-name benign row.
+    "integration-lock-wait": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
+    "integration-lock-timeout": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
+    # worktree_flow.py candidate integration: where the move was seen (`compose`
+    # or `advance`), a fixed enum. Kind-scoped because `at` is generic.
+    "target-moved": frozenset({"at"}),
+    # The candidate verify decision: its mode (skipped | reused | ran), the
+    # pass result (a bool or None) and the decision's cause, all fixed enums.
+    "candidate-verify": frozenset({"verify", "verify_ok", "cause"}),
+    # tickets_engine.py `_poll_workers`: the worker's closed `coordinator.WorkerState`
+    # token (`built` / `deferred` / `paused` / `dead` / ...). `commit_sha` is
+    # kind-aliased; `run_id` and `phase` ride the by-name benign row.
+    "worker-finished": frozenset({"outcome"}),
+    # tickets_engine.py `_fan_out_hard_stop`: the spawner's closed stop token
+    # (`stopped` / `already-finished` / `error`); `run_id` rides the by-name row.
+    "worker-stop": frozenset({"outcome"}),
+    # tickets_engine.py `_readopt_workers`: the worker's tri-state liveness token
+    # (`alive` / `unknown`) as the resumed coordinator read it.
+    "worker-readopted": frozenset({"liveness"}),
 }
 
 # Every OTHER field name journalled today: a declared inventory, not a per-name
@@ -996,6 +1049,8 @@ JOURNAL_BENIGN_FIELDS = frozenset(
         "parked",
         "parked_evidence",
         "phase",
+        # `integration-held`: the lane head's phase value, a closed `Phase` string.
+        "head_phase",
         "pid",
         "platform",
         "plugin",
@@ -1070,6 +1125,16 @@ JOURNAL_BENIGN_FIELDS = frozenset(
         # kept unit to (`unit-replay-handoff`).
         "replay_of",
         "replay_run",
+        # A parallel fan-out worker run's coordinator (`worker-start`, a run id)
+        # and its slot pair (small ints).
+        "worker_of",
+        "slot",
+        "slots",
+        # The coordinator side (`worker-dispatched`, `worker-handoff`): the unit's
+        # dispatch ordinal (an int) and the coordinator run id a worker handed its
+        # unit to (a run id, as `worker_of`).
+        "dispatch_seq",
+        "parent_run",
         # `at-reset-wait-start` (DW-591): the pause's recorded reset — always an
         # ISO-8601 instant (`usagereset.resolved_reset` admitted it).
         "reset_at",
@@ -1706,6 +1771,26 @@ JOURNAL_KINDS = frozenset(
         # run's pinned target (`WorktreeFlow.require_target_checked_out`). `story_key`,
         # `branch`, `target_branch` and `checked_out_branch` alias by name.
         "merge-target-not-checked-out",
+        # A merge the run did not start is in progress in the main checkout
+        # (`WorktreeFlow.require_target_not_mid_merge`). `story_key`, `branch` and
+        # `target_branch` alias by name.
+        "merge-target-mid-merge",
+        # integrationlock.py: the cross-run integration lock was contended
+        # (`integration-lock-wait`), then taken (`-acquired`) or given up on
+        # (`-timeout`), or left on a hard stop request (`-interrupted`);
+        # `-holder-unwritten` is the holder record's write fault.
+        # `lock`/`holder_unread`/`error` drop by name, `story_key` and
+        # `holder_story_key` alias; the numbers and `holder_run_id` are
+        # kind-scoped benign.
+        "integration-lock-wait",
+        "integration-lock-acquired",
+        "integration-lock-timeout",
+        "integration-lock-interrupted",
+        "integration-lock-holder-unwritten",
+        # engine.py `_journal_lane_hold`: built units wait behind an unfinished
+        # integration-lane head. `waiting` and `head_key` alias as story keys
+        # (kind-scoped).
+        "integration-held",
         # DW-523. A dispatch-site `environment` pause whose resume re-probe passed
         # (`env-fault-cleared`, from `Engine._take_env_dispatch_pause`), and the
         # no-rollback dev re-dispatch that follows (`resume-env-dispatch`, from
@@ -1785,6 +1870,48 @@ JOURNAL_KINDS = frozenset(
         # finishing an adopted kept branch. `story_key` and `branch` are routed.
         "resume-adopt",
         "resume-defer",
+        "resume-integrate",
+        "worker-start",
+        "worker-built",
+        "worker-outcome-unwritten",
+        # tickets_engine.py, the parallel coordinator: a worker launched
+        # (`dispatch_base` kind-aliased as a commit), a worker observed finished
+        # (`commit_sha` kind-aliased, `outcome` kind-benign), and a ticket the
+        # admission pass held back (`story_key` routed, `reason` dropped by name,
+        # `cause`/`stage` resolved through `_note_hold`'s literal `extra` keys).
+        "worker-dispatched",
+        "worker-finished",
+        "admission-held",
+        # coordinator_io.py `_journal_handoff`: a worker's unit handed to its
+        # coordinator — `from_worktree`/`worktree` routed by name, `parent_run` benign.
+        "worker-handoff",
+        # tickets_engine.py, the coordinator's drain/stop/resume: a drain started
+        # or cleared (`reason` dropped by name, `story_key` routed — the trigger
+        # unit), a pause the lane raised recorded on the drain (`stage` benign,
+        # `story_key` routed), a graceful stop noted under a pause drain, a worker
+        # run stopped by the hard-stop fan-out (`outcome` kind-benign) or failing
+        # to stop (`error` routed by name; engine.py's guard too), and a resumed
+        # coordinator's worker re-adopted (`liveness` a closed token) or
+        # re-dispatched (`mode` fresh | resume).
+        "drain-started",
+        "drain-lane-paused",
+        "drain-cleared",
+        "drain-stop-noted",
+        "worker-stop",
+        "worker-stop-error",
+        "worker-readopted",
+        "worker-redispatched",
+        # tickets_engine.py `_fault_worker`: an exited worker whose outcome the
+        # coordinator could not take (unreadable outcome or run state, a refused
+        # adoption) — `story_key` and `error` routed by name, `run_id` benign.
+        "worker-faulted",
+        # tickets_engine.py `_readopt_workers`: a finished worker's missing
+        # outcome republished from its run state — `story_key` routed by name,
+        # `run_id` benign, `phase` a closed token (built | deferred).
+        "worker-outcome-republished",
+        # a resume that lowered max_parallel to 1 over parallel units not yet
+        # landed: the coordinator settles them first (`count` benign).
+        "coordinator-settling",
         "resume-ledger-carry",
         "resume-review",
         "resume-unit-merge",
@@ -2482,6 +2609,12 @@ JOURNAL_KINDS = frozenset(
         # worktree_flow.py
         "accepted-spec-delivery-unreachable",
         "accepted-spec-write-unreachable",
+        # candidate integration: the composed candidate, the target's advance to
+        # it, and a target head that moved under a unit being integrated.
+        "candidate-advanced",
+        "candidate-composed",
+        "candidate-verify",
+        "target-moved",
         "isolated-ledger-writes-uncarried",
         "isolation-flip-orphan-preserved",
         "merge-preflight-refused",
@@ -4079,15 +4212,15 @@ def _scan_source(src: str, rel: str):
         and _names_verify_commands_outcome(call.func, verify_command_aliases)
     }
 
-    # The same collection for the classifier half. `.get(rel)` is None in every
-    # file that has no sanctioned position, and no function is named None, so the
-    # set comes out empty there — which is what makes the file half of the filter
-    # bite without a second membership test here.
+    # The same collection for the classifier half. `.get(rel, ())` is empty in
+    # every file that has no sanctioned position, so the set comes out empty
+    # there — which is what makes the file half of the filter bite without a
+    # second membership test here.
     sanctioned_classify_calls = {
         id(call)
         for fn in ast.walk(tree)
         if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and fn.name == VERIFY_CLASSIFY_CHOKEPOINT.get(rel)
+        and fn.name in VERIFY_CLASSIFY_CHOKEPOINT.get(rel, ())
         for call in _function_body_nodes(fn)
         if isinstance(call, ast.Call)
         and _names_verify_classifier(call.func, verify_classifier_aliases)
@@ -5257,7 +5390,7 @@ def test_verify_commands_outcome_called_only_from_the_review_chokepoint():
 def _verify_classify_offenders(findings) -> list[tuple[str, int, str]]:
     """The classifier half's invariant as a filter: a
     ``verify_command_results_outcome`` call is sanctioned only in a
-    ``VERIFY_CLASSIFY_CHOKEPOINT`` file AND only inside that file's one listed
+    ``VERIFY_CLASSIFY_CHOKEPOINT`` file AND only inside one of that file's listed
     enclosing function."""
     return [
         (rel, ln, txt)
@@ -5268,7 +5401,8 @@ def _verify_classify_offenders(findings) -> list[tuple[str, int, str]]:
 
 def test_verify_command_results_outcome_called_only_from_its_two_compositions():
     """``verify_command_results_outcome`` is callable only from
-    ``verify.verify_commands_outcome`` and ``Engine._verify_commands_with_results``.
+    ``verify.verify_commands_outcome``, ``Engine._verify_commands_with_results`` and
+    ``Engine._verify_integration_candidate``.
 
     The sibling guard above fences the WRAPPER, which on its own leaves #695 fully
     reachable: a fourth review gate that skips `verify_commands_outcome` and writes
@@ -5278,8 +5412,9 @@ def test_verify_command_results_outcome_called_only_from_its_two_compositions():
     that composition inline for its own (good) reason — it keeps the results
     between the two calls to build the hook payload.
 
-    Two sanctioned positions rather than one because the two compositions are
-    genuinely different functions in different modules; the pair is listed in
+    Several sanctioned positions rather than one because the compositions are
+    genuinely different functions (the integration candidate's runs in the
+    candidate worktree it is handed, not a root it picks); they are listed in
     ``VERIFY_CLASSIFY_CHOKEPOINT`` and both halves — file and enclosing function —
     are required.
 
@@ -5287,9 +5422,10 @@ def test_verify_command_results_outcome_called_only_from_its_two_compositions():
     three callers legitimately run on two roots."""
     offenders = _verify_classify_offenders(_of("verifyclassify"))
     assert not offenders, (
-        "verify_command_results_outcome called outside its two sanctioned "
+        "verify_command_results_outcome called outside its sanctioned "
         "compositions (verify.verify_commands_outcome, "
-        "Engine._verify_commands_with_results) — a review gate must reach the "
+        "Engine._verify_commands_with_results, "
+        "Engine._verify_integration_candidate) — a review gate must reach the "
         "commands through verify._verify_review_commands so its cwd stays "
         "repo_root (#695):\n"
         + "\n".join(f"  {rel}:{ln}: {txt.strip()}" for rel, ln, txt in offenders)
@@ -7932,12 +8068,12 @@ VERIFY_CLASSIFY_SCOPE_CASES = [
     # ... which is the half a NAME-ONLY collection would lose: each sanctioned
     # function name, in the OTHER file, is an offender. Note where that half is
     # actually enforced — `sanctioned_classify_calls` keys the enclosing name off
-    # `VERIFY_CLASSIFY_CHOKEPOINT.get(rel)`, so a call in the wrong file never
+    # `VERIFY_CLASSIFY_CHOKEPOINT.get(rel, ())`, so a call in the wrong file never
     # enters the set at all. The `rel in VERIFY_CLASSIFY_CHOKEPOINT` test in
     # `_verify_classify_offenders` is therefore belt-and-braces, kept for symmetry
     # with the wrapper filter (where it IS load-bearing, since that sanctioned
     # caller is a bare name). ABLATION for these two rows: relax the collection to
-    # `fn.name in set(VERIFY_CLASSIFY_CHOKEPOINT.values())` — dropping the filter's
+    # `fn.name in set().union(*VERIFY_CLASSIFY_CHOKEPOINT.values())` — dropping the filter's
     # redundant file test does NOT redden them, and mistaking one for the other
     # would leave the real keying untested.
     (

@@ -28,7 +28,7 @@ Operator overrides read by the orchestrator:
 
 Other `BMAD_LOOP_*` names are not operator settings:
 
-- Session protocol (`BMAD_LOOP_RUN_DIR`, `BMAD_LOOP_TASK_ID`, `BMAD_LOOP_EVENTS_DIR`, …) — the orchestrator sets these in each session it launches and overwrites any value you export.
+- Session protocol (`BMAD_LOOP_RUN_DIR`, `BMAD_LOOP_TASK_ID`, `BMAD_LOOP_EVENTS_DIR`, …) — the orchestrator sets these in each session it launches and overwrites any value you export. `BMAD_LOOP_SLOT` and `BMAD_LOOP_SLOTS` (a worker's 1-based slot and the slot count) are set in each session, `[verify]` command, `[environment]` probe and declarative plugin hook of a parallel tickets run's worker runs.
 - Plugin hook environment (`BMAD_LOOP_STAGE`, `BMAD_LOOP_SETTING_<KEY>`, …) — see [declarative hooks](../plugin-authoring-guide.md#declarative-hooks).
 - Unity plugin (`BMAD_LOOP_UNITY_*`, `BMAD_LOOP_ENGINE_*`) — see the [Unity plugin env-var reference](../game-engine-mcp-guide.md#full-env-var-reference-unity-plugin).
 
@@ -229,7 +229,10 @@ Git isolation, branching & merge-back.
 | `isolation` | string | `"none"` | `none` / `worktree` | none: work in place on the checked-out branch (default) · worktree: run each story in its own git worktree, merge back to the target branch |
 | `branch_per` | string | `"story"` | `run` / `story` | worktree mode: one branch per story, or one shared branch per run (run forces delete-branch off so the shared branch survives) |
 | `target_branch` | string | unset — default: the branch checked out at run start |  | worktree mode: branch all units merge back into (created if missing) |
-| `merge_strategy` | string | `"merge"` | `ff` / `merge` / `squash` | worktree mode: how a unit branch lands on the target — ff, merge, or squash |
+| `merge_strategy` | string | `"merge"` | `ff` / `merge` / `squash` | worktree mode: how a unit is composed onto the latest target in its integration candidate before the target fast-forwards — ff, merge, or squash (sweep bundles merge directly) |
+| `max_parallel` | integer | `1` | ≥ 1 | tickets mode: tickets built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash |
+| `verify_candidate` | string | `"if-moved"` | `always` / `if-moved` / `never` | worktree mode: re-run [verify] on the candidate a unit is composed into on the latest target — if-moved (unless the target is still the unit's base and the composed tree equals the unit's commit), always, or never |
+| `integration_lock_timeout_min` | integer | `30` | ≥ 1 | worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries) |
 | `delete_branch` | boolean | `true` |  | worktree mode: delete the unit branch after a successful merge |
 | `keep_failed` | boolean | `true` |  | worktree mode: keep a failed unit's worktree + branch mounted for inspection |
 | `rollback_on_failure` | boolean | `false` |  | ⚠ in-place mode (isolation=none): when ON, a failed attempt's tracked changes are auto-reverted and the untracked files this run created are deleted (its uncommitted work is lost). When OFF (default), the orchestrator never touches your tree — it pauses with manual recovery steps. Governs unattended/stopped attempts only: a resolved escalation's re-drive always auto-recovers regardless (reverts the failed source, keeps the corrected spec). Prefer isolation=worktree to keep failures off your main checkout. |
@@ -248,7 +251,7 @@ Disk reclamation for .bmad-loop/runs, plus each run's out-of-tree control-plane 
 | --- | --- | --- | --- | --- |
 | `run_retention` | integer | `10` | ≥ 0 | newest concluded runs kept whole · older ones are trimmed or archived by `bmad-loop clean` (0 = keep none by count) |
 | `retention_days` | integer | `0` | ≥ 0 | 0 = disabled · else also keep runs newer than N days regardless of the count above |
-| `trim_artifacts` | boolean | `true` |  | drop the heavy worktrees/ tree from concluded runs · the run still lists in the dashboard with full status/journal/logs |
+| `trim_artifacts` | boolean | `true` |  | drop the heavy worktrees/, candidates/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs |
 | `archive_old` | boolean | `true` |  | archive (.bmad-loop/archive/&lt;id&gt;.tar.gz) rather than permanently delete runs beyond the retention window |
 | `auto_clean_on_finish` | boolean | `true` |  | reconcile worktrees leaked by a mid-flight stop + apply retention each time a run finishes cleanly |
 | `clean_tmp` | boolean | `true` |  | let engine plugins clean their /tmp scratch on finish (e.g. the Unity MCP server's downloaded zips) |

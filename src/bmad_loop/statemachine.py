@@ -9,7 +9,8 @@ when its caller opts in explicitly (:func:`check_board_regression`).
 ``tickettree.TicketTree.mark`` makes names a :data:`PlanWriteReason`, and
 :func:`check_plan_transition` decides it. :func:`check_initiative_close` decides
 the one write bmad-loop makes to a child initiative's own file
-(``tickettree.TicketTree.mark_initiative_done``).
+(``tickettree.TicketTree.mark_initiative_done``). :func:`check_worker_adoption`
+decides which worker-run units a parallel coordinator may adopt.
 """
 
 from __future__ import annotations
@@ -50,9 +51,18 @@ TRANSITIONS: dict[Phase, frozenset[Phase]] = {
     ),
     # AWAITING_OPERATOR: a story owing human-only external actions parks on the
     # NORMAL commit path — the work commits, then the final phase is chosen by
-    # whether the task carries operator_actions. Reachable only from COMMITTING
-    # precisely so a park can never skip the gates/commit a DONE story clears.
-    Phase.COMMITTING: frozenset({Phase.DONE, Phase.ESCALATED, Phase.AWAITING_OPERATOR}),
+    # whether the task carries operator_actions (`StoryTask.landing_phase`).
+    # Reachable from COMMITTING (in place) or BUILT (isolated, after
+    # integration), and BUILT is reachable only from COMMITTING, so a park can
+    # never skip the gates/commit a DONE story clears.
+    Phase.COMMITTING: frozenset(
+        {Phase.DONE, Phase.ESCALATED, Phase.AWAITING_OPERATOR, Phase.BUILT}
+    ),
+    # BUILT: an isolated unit committed in its worktree; the integration lane
+    # merges it onto the target and moves it to its landing phase. ESCALATED is
+    # listed for completeness: a failed merge-back escalates it directly
+    # (`WorktreeFlow.keep_branch_and_escalate`).
+    Phase.BUILT: frozenset({Phase.DONE, Phase.AWAITING_OPERATOR, Phase.ESCALATED}),
     Phase.TRIAGE_RUNNING: frozenset({Phase.TRIAGE_VERIFY}),
     # TRIAGE_RUNNING: invalid triage output retries with feedback, like DEV_VERIFY
     Phase.TRIAGE_VERIFY: frozenset(
@@ -74,6 +84,23 @@ def advance(task: StoryTask, to: Phase) -> None:
             f"{task.story_key}: {task.phase} -> {to} (allowed: {sorted(allowed)})"
         )
     task.phase = to
+
+
+ADOPTABLE_WORKER_PHASES: Final = frozenset({Phase.BUILT, Phase.DEFERRED})
+"""The phases in which a parallel coordinator adopts a worker run's unit."""
+
+
+def check_worker_adoption(story_key: str, phase: Phase) -> None:
+    """Allow a coordinator to replace its PENDING placeholder for ``story_key``
+    with a worker run's task only in :data:`ADOPTABLE_WORKER_PHASES`: a BUILT
+    unit the coordinator's integration lane lands, or a DEFERRED one it retires.
+    An escalated or paused worker unit stays owned by its own run (it is
+    resolved and resumed there), so any other phase raises
+    :class:`IllegalTransition`."""
+    if phase not in ADOPTABLE_WORKER_PHASES:
+        raise IllegalTransition(
+            f"{story_key}: a worker unit is adopted only when built or deferred, not {phase}"
+        )
 
 
 # The sprint-board regressions `sprintstatus.advance` may perform on explicit

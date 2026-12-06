@@ -132,6 +132,9 @@ CONFIG_DIGEST_FILE = "config-digest"
 # is merely wrong rather than hostile. The cap's real job is the hostile case —
 # see `read_trusted_config_digest` on why a bound, not a bigger buffer.
 _MAX_DIGEST_BYTES = 256
+# A parallel coordinator's launch grant set, as `plugins.grants.grants_digest`
+# (see `grants_digest_path_for`): same shape and same read cap as the file above.
+GRANTS_DIGEST_FILE = "grants-digest"
 # The operator's project-plugin grants (#496/#497), one JSON file per project
 # beside the run entries (see `plugin_grants_path`). A file, so the orphan-state
 # sweep — which only ever reaps directories — passes it by without an arm.
@@ -408,9 +411,19 @@ def all_run_dirs(project: Path) -> list[Path] | None:
 def latest_run_dir(project: Path) -> tuple[Path | None, str | None]:
     """``(newest run dir or None, fault)`` — :func:`list_run_dirs`' fault passed
     through, since "newest" over an incomplete listing is only the newest
-    readable one, and ``None`` with a fault is "could not list", not "no runs"."""
+    readable one, and ``None`` with a fault is "could not list", not "no runs".
+
+    A parallel fan-out worker run (its state names ``worker_of``) is never the
+    default pick, so ``status``, ``attach`` and ``diagnose`` without a run ref
+    land on the coordinator. A run whose header does not parse stays a
+    candidate: the caller's ``load_state`` then reports the fault rather than
+    this pick hiding it behind an older run."""
     candidates, fault = list_run_dirs(project)
-    return (candidates[-1] if candidates else None), fault
+    for run_dir in reversed(candidates):
+        header = _read_header(run_dir / STATE_FILE)
+        if header is None or not header[7]:
+            return run_dir, fault
+    return None, fault
 
 
 def write_named_pid(pidfile: Path, pid: int) -> None:
@@ -1127,8 +1140,17 @@ def read_trusted_config_digest(project: Path, run_id: str) -> tuple[str | None, 
     None of this makes the baseline tamper-*proof* — a session can still delete
     the file, and #571 carries that. It stops a tampered path from hanging or
     exhausting the orchestrator, which is a different and fixable harm."""
+    return _read_state_stamp(config_digest_path_for, project, run_id)
+
+
+def _read_state_stamp(
+    path_for: Callable[[Path, str], Path], project: Path, run_id: str
+) -> tuple[str | None, str | None]:
+    """The hardened one-token read behind :func:`read_trusted_config_digest` and
+    :func:`read_trusted_grants_digest`: ``(text, fault)``, with absence alone
+    silent. See the first for why the read is shaped this way."""
     try:
-        path = config_digest_path_for(project, run_id)
+        path = path_for(project, run_id)
     except (StateRootError, OSError, RuntimeError) as exc:
         return None, f"cannot name its path in the state root: {type(exc).__name__}: {exc}"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1183,6 +1205,36 @@ def write_trusted_config_digest(project: Path, run_id: str, digest: str) -> None
     # anchored walk starts from rather than checks, and it is a host fact this
     # process derives — not a path any session names. The trailing newline is for
     # the operator who cats the file.
+    atomic_write_text_confined(path, digest + "\n", confine_root=state_root())
+
+
+def grants_digest_path_for(project: Path, run_id: str) -> Path:
+    """The plugin grant set this run last launched or resumed with, as
+    ``plugins.grants.grants_digest``: ``<state dir>/`` :data:`GRANTS_DIGEST_FILE`.
+
+    A parallel fan-out worker launches unattended, so it must not trust whatever
+    the grant store holds when it starts: a session can write the store between
+    the coordinator's launch and a worker's (see :func:`plugin_grants_path`). The
+    worker reads the store, digests it, and refuses unless it matches this stamp,
+    so every sibling runs the grant set the coordinator was started with. Stamped
+    beside :func:`config_digest_path_for`, with the same privilege limit (#571)."""
+    return state_dir_for(project, run_id) / GRANTS_DIGEST_FILE
+
+
+def read_trusted_grants_digest(project: Path, run_id: str) -> tuple[str | None, str | None]:
+    """``(digest, fault)``: the grant-set stamp :func:`write_trusted_grants_digest`
+    left for this run, read as :func:`read_trusted_config_digest` reads its stamp.
+    ``(None, None)`` is genuine absence; there is no in-tree copy to fall back to,
+    so a caller treats any ``None`` as "no baseline it can vouch for"."""
+    return _read_state_stamp(grants_digest_path_for, project, run_id)
+
+
+def write_trusted_grants_digest(project: Path, run_id: str, digest: str) -> None:
+    """Stamp ``digest`` as this run's launch grant set. Raises, and is called only
+    after the run dir exists, for the reasons :func:`write_trusted_config_digest`
+    gives."""
+    path = grants_digest_path_for(project, run_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text_confined(path, digest + "\n", confine_root=state_root())
 
 
@@ -1674,11 +1726,85 @@ class RunInfo:
     status: str
     paused_stage: str = ""  # RunState.paused_stage when PAUSED, else ""; drives the badge
     stopping: bool = False  # a graceful stop is pending (control file present) while RUNNING
+    # parallel fan-out: the coordinator run id of a worker run ("" otherwise),
+    # and its 1-based slot (None otherwise)
+    worker_of: str = ""
+    worker_slot: int | None = None
 
 
-# state.json path -> (stat sig, header fields tuple)
-_HeaderFields = tuple[str, str, bool, bool, bool, bool, str]
+# state.json path -> (stat sig, header fields tuple): run_type, started_at,
+# finished, paused, stopped, crashed, paused_stage, worker_of, worker_slot
+_HeaderFields = tuple[str, str, bool, bool, bool, bool, str, str, int | None]
 _header_cache: dict[Path, tuple[_StatSig, _HeaderFields]] = {}
+
+
+def _read_header(state_path: Path) -> _HeaderFields | None:
+    """The state.json header fields :func:`discover_runs` and
+    :func:`latest_run_dir` read, cached on stat; None when the file does not
+    read or parse (transient: the engine writes atomically)."""
+    sig = _stat_sig(state_path)
+    cached = _header_cache.get(state_path)
+    if sig is not None and cached is not None and cached[0] == sig:
+        return cached[1]
+    try:
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+        slot = doc.get("worker_slot")
+        header: _HeaderFields = (
+            str(doc.get("run_type", "story")),
+            str(doc.get("started_at", "")),
+            bool(doc.get("finished", False)),
+            doc.get("paused_reason") is not None,
+            bool(doc.get("stopped", False)),
+            bool(doc.get("crashed", False)),
+            str(doc.get("paused_stage") or ""),
+            str(doc.get("worker_of") or ""),
+            slot if isinstance(slot, int) and not isinstance(slot, bool) else None,
+        )
+    # ValueError covers JSONDecodeError and non-UTF-8 bytes; AttributeError a
+    # document that is not an object. latest_run_dir reads this header too, so
+    # a damaged file must read as "unparsed", never raise.
+    except (OSError, ValueError, AttributeError):
+        return None
+    if sig is not None:
+        _header_cache[state_path] = (sig, header)
+    return header
+
+
+def nest_worker_runs(infos: list[RunInfo]) -> list[tuple[RunInfo, list[RunInfo]]]:
+    """Group a run listing for display: the top-level runs in input order, each
+    with the worker runs whose ``worker_of`` names it, in input order. A worker
+    whose coordinator is not listed (archived, cleaned) is an orphan and stays a
+    top-level entry with no children, so nothing listed is ever dropped."""
+    listed = {ri.run_id for ri in infos}
+    children: dict[str, list[RunInfo]] = {}
+    for ri in infos:
+        if ri.worker_of and ri.worker_of in listed and ri.worker_of != ri.run_id:
+            children.setdefault(ri.worker_of, []).append(ri)
+    out: list[tuple[RunInfo, list[RunInfo]]] = []
+    for ri in infos:
+        if ri.worker_of and ri.worker_of in listed and ri.worker_of != ri.run_id:
+            continue
+        out.append((ri, children.get(ri.run_id, [])))
+    return out
+
+
+def worker_run_for_story(project: Path, state: RunState, story_key: str) -> Path:
+    """The run dir of the worker run ``state``'s coordinator dispatched for
+    ``story_key``, from its ``workers`` record. Raises :class:`RunRefError` when
+    there is no record, the record names no parsable run id, or that run's dir
+    holds no state.json any more."""
+    record = state.workers.get(story_key)
+    if record is None:
+        raise RunRefError(f"run {state.run_id} has no worker run for story '{story_key}'")
+    rid = record.get("run_id")
+    if not isinstance(rid, str) or not is_parsable_run_id(rid):
+        raise RunRefError(
+            f"run {state.run_id}: the worker record of story '{story_key}' names no valid run id"
+        )
+    run_dir = run_dir_for(project, rid)
+    if not is_run(run_dir):
+        raise RunRefError(f"worker run {rid} of story '{story_key}' is gone (no state.json)")
+    return run_dir
 
 
 def discover_runs(project: Path) -> tuple[list[RunInfo], str | None]:
@@ -1694,29 +1820,21 @@ def discover_runs(project: Path) -> tuple[list[RunInfo], str | None]:
     out: list[RunInfo] = []
     run_dirs, fault = list_run_dirs(project)
     for run_dir in run_dirs:
-        state_path = run_dir / STATE_FILE
-        sig = _stat_sig(state_path)
-        cached = _header_cache.get(state_path)
-        if sig is not None and cached is not None and cached[0] == sig:
-            run_type, started_at, finished, paused, stopped, crashed, paused_stage = cached[1]
-        else:
-            try:
-                doc = json.loads(state_path.read_text(encoding="utf-8"))
-                run_type = str(doc.get("run_type", "story"))
-                started_at = str(doc.get("started_at", ""))
-                finished = bool(doc.get("finished", False))
-                paused = doc.get("paused_reason") is not None
-                stopped = bool(doc.get("stopped", False))
-                crashed = bool(doc.get("crashed", False))
-                paused_stage = str(doc.get("paused_stage") or "")
-            except (OSError, json.JSONDecodeError):
-                out.append(RunInfo(run_dir.name, run_dir, "?", "", UNKNOWN))
-                continue
-            if sig is not None:
-                _header_cache[state_path] = (
-                    sig,
-                    (run_type, started_at, finished, paused, stopped, crashed, paused_stage),
-                )
+        header = _read_header(run_dir / STATE_FILE)
+        if header is None:
+            out.append(RunInfo(run_dir.name, run_dir, "?", "", UNKNOWN))
+            continue
+        (
+            run_type,
+            started_at,
+            finished,
+            paused,
+            stopped,
+            crashed,
+            paused_stage,
+            worker_of,
+            worker_slot,
+        ) = header
         status = _classify(finished, paused, stopped, crashed, run_dir)
         # paused_stage is advisory: only meaningful while the run is actually PAUSED
         # (a resumed run keeps the last stage in state until it re-pauses/finishes).
@@ -1727,7 +1845,19 @@ def discover_runs(project: Path) -> tuple[list[RunInfo], str | None]:
         # boundary, so a lingering file on an already-concluded run is not "stopping":
         # STOPPED/FINISHED/CRASHED classify before liveness, so they never read UNKNOWN.
         stopping = status in (RUNNING, UNKNOWN) and (run_dir / STOP_REQUEST_FILE).is_file()
-        out.append(RunInfo(run_dir.name, run_dir, run_type, started_at, status, stage, stopping))
+        out.append(
+            RunInfo(
+                run_dir.name,
+                run_dir,
+                run_type,
+                started_at,
+                status,
+                stage,
+                stopping,
+                worker_of,
+                worker_slot,
+            )
+        )
     return out, fault
 
 
@@ -3820,6 +3950,27 @@ def prior_sweep_closes(project: Path, *, exclude: str) -> list[PriorSweepCloses]
     return rows
 
 
+class WorkerHeldError(Exception):
+    """:func:`delete_run` or :func:`archive_run` refused a worker run its
+    unfinished coordinator still integrates from (:func:`worker_held`)."""
+
+
+def refuse_worker_held(run_dir: Path, action: str = "delete") -> None:
+    """Raise :class:`WorkerHeldError` when ``run_dir`` is a worker run its
+    coordinator still needs (:func:`worker_held`). The :func:`delete_run` and
+    :func:`archive_run` gate: removing the run dir would take the worktree the
+    coordinator lands the unit from. ``force`` never waives it."""
+    if not worker_held(run_dir):
+        return
+    state = _state_or_none(run_dir)
+    coordinator = state.worker_of if state is not None else None
+    raise WorkerHeldError(
+        f"run {run_dir.name} is a worker run of coordinator run {coordinator}, which "
+        f"has not finished and integrates from its worktree — refusing to {action} it; "
+        f"let the coordinator finish, or {action} the coordinator first"
+    )
+
+
 def refuse_held_sweep_closes(project: Path, run_dir: Path, action: str = "delete") -> None:
     """Raise :class:`HeldSweepClosesError` when ``run_dir`` holds unlanded sweep
     closes or could not be checked (:func:`held_sweep_closes`). This is the
@@ -3880,9 +4031,10 @@ def delete_run(
     After the liveness and session guards, still under the lock and before any
     removal, a sweep run that holds unlanded ledger closes raises
     :class:`HeldSweepClosesError` (:func:`refuse_held_sweep_closes`). So does a
-    run that could not be checked. ``force`` does not waive this; the failed-launch
-    unwind (``_expected_composer_claim``) skips it, because a run it just composed
-    holds nothing.
+    run that could not be checked. So does a worker run its unfinished coordinator
+    still integrates from (:func:`refuse_worker_held`, :class:`WorkerHeldError`).
+    ``force`` waives neither; the failed-launch unwind (``_expected_composer_claim``)
+    skips both, because a run it just composed holds nothing.
 
     A run dir holding ``worktrees/`` (a paused isolated run's kept unit), or whose
     state records a unit mount (``worktrees/`` already removed by hand), is pruned
@@ -3928,6 +4080,7 @@ def delete_run(
             # overrides the session guard only. The failed-launch unwind skips it,
             # because a run it just composed holds nothing.
             refuse_held_sweep_closes(project, run_dir)
+            refuse_worker_held(run_dir)
         # Read before the rmtree takes them: a kept unit worktree under the run dir
         # is registered with the run's code root, which the rmtree does not tell. A
         # recorded mount counts even with `worktrees/` already gone by hand — its
@@ -4032,7 +4185,9 @@ def archive_run(
     raises :class:`HeldSweepClosesError` as on :func:`delete_run`, under the lock
     and before any archive path is created. ``force`` does not waive it: nothing
     restores an archive, and ``resume`` resolves runs only under the runs dir, so
-    an archived holder could never land or reopen its closes (DW-572)."""
+    an archived holder could never land or reopen its closes (DW-572). A worker
+    run its unfinished coordinator still needs raises :class:`WorkerHeldError`
+    the same way."""
     _refuse_uncontained_run_dir(project, run_dir, "archive")
     with state_lock(run_dir, blocking=wait_for_lock):
         if engine_liveness(run_dir) == "alive":
@@ -4042,6 +4197,7 @@ def archive_run(
         if not force:
             _refuse_live_session(project, run_dir.name, "archive", warn=warn)
         refuse_held_sweep_closes(project, run_dir, "archive")
+        refuse_worker_held(run_dir, "archive")
         return _archive_run_locked(project, run_dir)
 
 
@@ -4096,7 +4252,8 @@ def _archive_run_locked(project: Path, run_dir: Path) -> Path:
 # Heavy per-run scaffolding trimmed from a concluded run dir while the
 # TUI-visible core (state.json, journal.jsonl, logs/, ATTENTION) is preserved,
 # so the run still lists and renders in the dashboard. "worktrees" mirrors
-# workspace.WORKTREE_DIRNAME; kept literal here to avoid an import cycle
+# workspace.WORKTREE_DIRNAME and "candidates" workspace.CANDIDATE_DIRNAME (the
+# integration-candidate worktrees); kept literal here to avoid an import cycle
 # (workspace imports nothing from runs, but runs stays leaf-light on purpose).
 #
 # VERIFY_DIR is the retained verifier stdout/stderr store. It qualifies as heavy
@@ -4108,7 +4265,7 @@ def _archive_run_locked(project: Path, run_dir: Path) -> Path:
 # still see and resume, not one you can still re-read every artifact of. Imported
 # from the writer rather than re-spelled, so the reclaim cannot drift from the
 # directory `Journal.write_verify_stream` actually creates.
-_HEAVY_RUN_ENTRIES = ("worktrees", VERIFY_DIR)
+_HEAVY_RUN_ENTRIES = ("worktrees", "candidates", VERIFY_DIR)
 
 
 def heavy_run_entries(run_dir: Path) -> list[Path]:
@@ -4140,6 +4297,39 @@ def is_finished(run_dir: Path) -> bool:
     return bool(state and state.finished)
 
 
+def worker_held(run_dir: Path) -> bool:
+    """A parallel fan-out WORKER run (`workerrun`) whose BUILT worktree its
+    coordinator still needs: True while the coordinator run is unfinished.
+
+    A worker records ``finished`` once its unit is BUILT — true from its own view
+    — but the coordinator integrates from that worktree, so every automatic or
+    explicit reclaim must spare it until the coordinator itself is finished. An
+    unreadable coordinator state holds (fail closed), as does a ``worker_of``
+    that is not a run id (it cannot name a coordinator this could rule out). A
+    coordinator dir that is gone releases: that worker is an orphan, which the
+    coordinator's own cleanup reclaims. False for every non-worker run and for a
+    worker whose own state cannot be read (the callers' state gates refuse it).
+
+    Only an absent coordinator dir releases. A dir that exists without a
+    readable ``state.json`` is a run to recover, not proof the run is gone
+    (as :func:`_run_dir_names` reads it), and a dir whose existence cannot be
+    probed holds too."""
+    state = _state_or_none(run_dir)
+    if state is None or not state.worker_of:
+        return False
+    if not is_valid_run_id(state.worker_of):
+        return True
+    parent = run_dir.parent / state.worker_of
+    try:
+        parent.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    pstate = _state_or_none(parent)
+    return not (pstate is not None and pstate.finished)
+
+
 def reclaimable(run_dir: Path) -> bool:
     """A terminal run (finished or stopped) with no live engine — eligible for
     the *explicit* `clean` command. A stopped run is technically resumable, so
@@ -4147,11 +4337,12 @@ def reclaimable(run_dir: Path) -> bool:
     --keep / --dry-run). Paused, interrupted (crashed) and running/unknown-host
     runs are never reclaimed: paused/interrupted are actively resumable, and a
     missing pid could mean a foreign-host run, so we require positive local
-    termination evidence (finished or stopped)."""
+    termination evidence (finished or stopped). A worker run its unfinished
+    coordinator still needs (:func:`worker_held`) is never reclaimable."""
     if engine_alive(run_dir):
         return False
     state = _state_or_none(run_dir)
-    return bool(state and (state.finished or state.stopped))
+    return bool(state and (state.finished or state.stopped)) and not worker_held(run_dir)
 
 
 def reconcile_orphan_worktrees(
@@ -4206,7 +4397,9 @@ def reconcile_stale_worktrees(
     left behind by a *finished* run whose clean-finish GC didn't complete (e.g. a
     crash between merge and teardown). Deliberately finished-ONLY — a stopped run
     is still resumable, so its worktree is left for `resume`/`clean` to handle and
-    never stranded out from under the operator.
+    never stranded out from under the operator. A finished worker run is spared
+    while its coordinator is unfinished (:func:`worker_held`): its BUILT worktree
+    is what the coordinator integrates from.
 
     ``(handled, fault)``: ``fault`` joins :func:`list_run_dirs`' (DW-468) — a run
     the listing could not read was not reconciled — with each distinct
@@ -4216,7 +4409,7 @@ def reconcile_stale_worktrees(
     run_dirs, fault = list_run_dirs(project)
     faults = [fault] if fault is not None else []
     for run_dir in run_dirs:
-        if not is_finished(run_dir):
+        if not is_finished(run_dir) or worker_held(run_dir):
             continue
         run_handled, run_fault = reconcile_orphan_worktrees(repo, run_dir, dry_run=dry_run)
         handled += run_handled

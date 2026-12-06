@@ -158,6 +158,9 @@ def make_run(
     policy_snapshot: dict | None = None,
     source: str = "sprint-status",
     spec_folder: str = "",
+    workers: dict[str, dict] | None = None,
+    worker_of: str | None = None,
+    worker_slot: int | None = None,
 ) -> Path:
     run_dir = root / RUNS_DIR / run_id
     state = RunState(
@@ -175,6 +178,9 @@ def make_run(
         policy_snapshot=policy_snapshot or {},
         source=source,
         spec_folder=spec_folder,
+        workers=workers or {},
+        worker_of=worker_of,
+        worker_slot=worker_slot,
     )
     save_state(run_dir, state)
     # the run dir's mint-time identity, as the composers record it: the TUI's pinned
@@ -6466,6 +6472,47 @@ async def test_replan_of_a_chained_run_marks_the_child_through_the_parent(
     assert [(m.target, m.reason) for m in tree.marks] == [("draft", "replan")]
 
 
+async def test_replan_of_a_chained_run_refuses_under_max_parallel(project_tree, monkeypatch):
+    """A chained child run cannot be resumed under `max_parallel > 1`, so its
+    ticket replan refuses before the plan is re-opened: no mark, no resume.
+    Ablation (performed): drop the `parallel_source_conflict` check from
+    `_ticket_replan_worker` — the plan is marked to draft and this FAILS."""
+    from bmad_loop import bmadconfig
+    from bmad_loop.tui import app as app_mod
+
+    calls: list[str] = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: calls.append(rid))
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    root = project_tree.project
+    _write_policy(root, _PARALLEL_TICKETS_POLICY)
+    run_dir, plan = _tickets_paused_run(
+        root, stage="plan-checkpoint", plan_status="ready-for-dev", initiative="init-child"
+    )
+    state = load_state(run_dir)
+    state.parent_initiative = "init-a"
+    save_state(run_dir, state)
+    parent = root / "_bmad-output" / "init-a"
+    loaded = bmadconfig.ProjectPaths(
+        project=root,
+        implementation_artifacts=parent,
+        planning_artifacts=parent,
+        era="v7",
+        active_initiative="init-a",
+        initiative_folder=parent,
+    )
+    monkeypatch.setattr(bmadconfig, "load_paths", lambda _p, *, want_tickets=False: loaded)
+    tree = _replan_tree(plan)
+    monkeypatch.setattr(app_mod, "_replan_ticket_tree", lambda *_a, **_k: tree)
+    _no_store_conflict(monkeypatch)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await _open_review(app, pilot, SpecReviewModal)
+        await click(pilot, await ready(pilot, "#act-replan"))
+        await until(pilot, lambda: any("initiative chain init-a" in m for m in notifications(app)))
+    assert tree.marks == [] and calls == []
+
+
 async def test_replan_in_tickets_mode_refused_mark_does_not_resume(project_tree, monkeypatch):
     """A transition the chokepoint refuses (here: the plan is already `draft`, a
     no-op) or a `tickets.py` fault leaves the run paused with a visible error.
@@ -7717,6 +7764,177 @@ async def test_tui_rearm_refuses_a_sweep_run_whose_ledger_does_not_decode(
         assert severity == "error"
         assert str(project_tree.deferred_work) in toast
         assert "stays resumable" in toast
+
+
+_PARALLEL_TICKETS_POLICY = """\
+[scm]
+isolation = "worktree"
+max_parallel = 2
+
+[stories]
+source = "tickets"
+"""
+
+
+@pytest.mark.parametrize("parallel", [True, False], ids=["parallel", "serial"])
+async def test_tui_rearm_refuses_a_non_tickets_run_under_max_parallel(
+    project_tree, monkeypatch, parallel
+):
+    """The resume's parallel fan-out refusal (`cli._reject_parallel_source`), made
+    HERE before any write: a sprint run re-armed under a policy asking for
+    parallel tickets is refused on screen with the CLI's text, the escalation not
+    spent, no detached resume and the run dir byte-identical. The serial row
+    re-arms and resumes as before, so the refusal is not a blanket one.
+
+    Ablation (performed): delete the `runsetup.parallel_source_conflict` block
+    from `_do_rearm` — the parallel row re-arms and resumes and FAILS."""
+    from bmad_loop import runs
+    from bmad_loop.model import PAUSE_ESCALATION
+
+    install_bmad_config(project_tree)
+    _write_policy(project_tree.project, _PARALLEL_TICKETS_POLICY if parallel else "")
+    rearms: list = []
+    resumes: list = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: resumes.append(rid))
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    monkeypatch.setattr(
+        runs,
+        "rearm_escalation",
+        lambda rd, sk, **_k: rearms.append(sk) or _rearm_outcome(sk),
+    )
+    run_id = "20260611-100000-aaaa"
+    run_dir = make_run(
+        project_tree.project,
+        run_id,
+        tasks={"1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.ESCALATED)},
+        paused_stage=PAUSE_ESCALATION,
+        paused_reason="CRITICAL escalation",
+        paused_story_key="1-1-a",
+    )
+    assert load_state(run_dir).source == "sprint-status"
+    before = {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()}
+    app = BmadLoopApp(project_tree.project)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        app._do_rearm(run_id, run_dir, "1-1-a")
+        await pilot.pause()
+        if not parallel:
+            await until(pilot, lambda: rearms == ["1-1-a"] and resumes == [run_id])
+            return
+        assert rearms == [] and resumes == []
+        toast, severity = next(
+            (m, s) for m, s in notifications_with_severity(app) if "max_parallel" in m
+        )
+        assert severity == "error"
+        assert toast == (
+            f"run {run_id}: [scm] max_parallel = 2 runs tickets only, and this "
+            "run's work source is 'sprint-status'; set max_parallel = 1 to resume it"
+        )
+        assert {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()} == before
+
+
+async def test_tui_rearm_rejudges_the_parallel_refusal_on_the_locked_read(
+    project_tree, monkeypatch
+):
+    """A transient fault on `_do_rearm`'s lock-free state read skips the early
+    parallel fan-out refusal; the state re-read under the lock is judged again
+    before the code-root re-stamp and the re-arm, so the escalation is not spent
+    on a re-drive the detached resume would refuse.
+
+    Ablation (performed): drop the locked `parallel_source_conflict` re-check —
+    the run is re-armed and resumed and this FAILS."""
+    from bmad_loop import runs
+    from bmad_loop.model import PAUSE_ESCALATION
+    from bmad_loop.tui import app as app_mod
+
+    install_bmad_config(project_tree)
+    _write_policy(project_tree.project, _PARALLEL_TICKETS_POLICY)
+    rearms: list = []
+    resumes: list = []
+    restamps: list = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: resumes.append(rid))
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    monkeypatch.setattr(
+        runs,
+        "rearm_escalation",
+        lambda rd, sk, **_k: rearms.append(sk) or _rearm_outcome(sk),
+    )
+    monkeypatch.setattr(runs, "restamp_code_root", lambda *a: restamps.append(a))
+    real_load = app_mod.load_state
+    reads: list[int] = []
+
+    def flaky_first_read(run_dir, **kw):
+        reads.append(1)
+        if len(reads) == 1:
+            raise OSError("transient")
+        return real_load(run_dir, **kw)
+
+    monkeypatch.setattr(app_mod, "load_state", flaky_first_read)
+    run_id = "20260611-100000-aaaa"
+    run_dir = make_run(
+        project_tree.project,
+        run_id,
+        tasks={"1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.ESCALATED)},
+        paused_stage=PAUSE_ESCALATION,
+        paused_reason="CRITICAL escalation",
+        paused_story_key="1-1-a",
+    )
+    before = {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()}
+    app = BmadLoopApp(project_tree.project)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        reads.clear()
+        app._do_rearm(run_id, run_dir, "1-1-a")
+        await pilot.pause()
+        assert len(reads) >= 2  # the lock-free read faulted, the locked one ran
+        assert rearms == [] and resumes == [] and restamps == []
+        toast, severity = next(
+            (m, s) for m, s in notifications_with_severity(app) if "max_parallel" in m
+        )
+        assert severity == "error"
+        assert "run's work source is 'sprint-status'" in toast
+        assert {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()} == before
+
+
+@pytest.mark.parametrize("parallel", [True, False], ids=["parallel", "serial"])
+async def test_tui_replan_refuses_a_non_tickets_run_under_max_parallel(
+    project_tree, monkeypatch, parallel
+):
+    """The resume's parallel fan-out refusal, made before the replan resets the
+    spec: a stories-mode plan checkpoint replanned under a policy asking for
+    parallel tickets is refused on screen, the spec untouched and no detached
+    resume. The serial row resets and resumes as before.
+
+    Ablation (performed): drop the `parallel_source_conflict` check from
+    `_do_replan` — the parallel row resets the spec and FAILS."""
+    from bmad_loop import devcontract
+
+    _write_policy(project_tree.project, _PARALLEL_TICKETS_POLICY if parallel else "")
+    calls: list[str] = []
+    resets: list = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: calls.append(rid))
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    monkeypatch.setattr(
+        devcontract, "reset_spec_for_replan", lambda p, **kw: resets.append(p) or True
+    )
+    run_dir, spec = _stories_paused_run(project_tree.project, stage="plan-checkpoint")
+    app = BmadLoopApp(project_tree.project)
+    async with app.run_test() as pilot:
+        app._do_replan(run_dir.name, spec, project_tree.project)
+        await pilot.pause()
+        if not parallel:
+            await until(pilot, lambda: calls == [run_dir.name])
+            assert resets == [spec]
+            return
+        assert resets == [] and calls == []
+        toast, severity = next(
+            (m, s) for m, s in notifications_with_severity(app) if "max_parallel" in m
+        )
+        assert severity == "error"
+        assert toast.endswith("set max_parallel = 1 to resume it — not replanning")
 
 
 async def test_tui_rearm_proceeds_on_a_readable_ledger(project_tree, monkeypatch):
@@ -13108,3 +13326,209 @@ async def test_dashboard_poll_flags_a_runs_dir_swapped_after_the_first_parse(
             ),
             what="the journal pane's swap fault in a poll snapshot",
         )
+
+
+# ------------------------------------------------- parallel fan-out workers (#229)
+
+_PARALLEL_PARENT = "20260611-100000-aaaa"
+_PARALLEL_A = "20260611-100001-c1c1"
+_PARALLEL_B = "20260611-100002-c2c2"
+
+
+def _make_parallel_runs(
+    root: Path, *, workers: tuple[tuple[str, str, str], ...]
+) -> dict[str, Path]:
+    """A live coordinator whose snapshot pins `max_parallel = 2`, with one
+    fabricated running `workers` record per `(story_key, worker_run_id, adapter)`
+    (slots and dispatch_seq 1, 2, … in order), and each worker run live, holding
+    one adapter-stamped open `session-start` for its story. No real run has
+    workers until L7, so the records are written directly."""
+    records = {
+        key: {
+            "run_id": rid,
+            "slot": n,
+            "pid": 40000 + n,
+            "dispatch_seq": n,
+            "dispatch_base": f"{n:040x}",
+            "state": "running",
+            "detail": None,
+        }
+        for n, (key, rid, _) in enumerate(workers, start=1)
+    }
+    tasks = {
+        key: StoryTask(story_key=key, epic=1, phase=Phase.DEV_RUNNING) for key, _, _ in workers
+    }
+    dirs = {
+        _PARALLEL_PARENT: make_run(
+            root,
+            _PARALLEL_PARENT,
+            alive=True,
+            tasks=tasks,
+            workers=records,
+            policy_snapshot={
+                "scm": {"max_parallel": 2},
+                "adapter": {"name": "claude", "model": "opus"},
+            },
+        )
+    }
+    for n, (key, rid, adapter) in enumerate(workers, start=1):
+        dirs[rid] = make_run(
+            root,
+            rid,
+            alive=True,
+            tasks={key: StoryTask(story_key=key, epic=1, phase=Phase.DEV_RUNNING)},
+            worker_of=_PARALLEL_PARENT,
+            worker_slot=n,
+        )
+        Journal(dirs[rid]).append(
+            "session-start",
+            task_id=f"{key}-dev-1",
+            role="dev",
+            adapter=adapter,
+            model="",
+            story_key=key,
+        )
+    return dirs
+
+
+async def test_dashboard_shows_two_worker_agents(project_tree, monkeypatch):
+    """#229: a coordinator with two in-flight workers lists both live agents in
+    the header, each task row's agent cell names its own worker's agent, and the
+    worker runs nest under the coordinator's row instead of listing beside it.
+
+    ABLATION: list `infos` unfiltered in `_poll` (drop `nest_worker_runs`) and
+    the Runs table holds 3 rows."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    _make_parallel_runs(
+        root,
+        workers=(("1-1-alpha", _PARALLEL_A, "codex"), ("1-2-beta", _PARALLEL_B, "gemini")),
+    )
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        header = screen.query_one("#runheader", RunHeader)
+        await until(pilot, lambda: "agents 2 live" in str(header.content))
+        content = str(header.content)
+        assert "\n  1-1-alpha: codex · dev" in content
+        assert "\n  1-2-beta: gemini · dev" in content
+        tasks_table = screen.query_one("#tasks", DataTable)
+        await until(
+            pilot,
+            lambda: (
+                tasks_table.row_count == 2
+                and tasks_table.get_cell("1-1-alpha", "agent") == "codex"
+                and tasks_table.get_cell("1-2-beta", "agent") == "gemini"
+            ),
+        )
+        assert screen.query_one("#runs", DataTable).row_count == 1
+
+
+async def test_dashboard_log_follows_a_worker_agent(project_tree, monkeypatch):
+    """#229: the coordinator's own engine has no session open, so the Log pane
+    follows the worker agent's log out of the worker run's own logs/.
+
+    ABLATION: drop the worker branch of the log task choice and the pane shows
+    the (absent) coordinator log instead."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=(("1-1-alpha", _PARALLEL_A, "codex"),))
+    (dirs[_PARALLEL_A] / "logs").mkdir()
+    (dirs[_PARALLEL_A] / "logs" / "1-1-alpha-dev-1.log").write_bytes(b"WORKER-LOG-LINE\r\n")
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        screen.query_one("#tabs", TabbedContent).active = "tab-log"
+        log = screen.query_one("#log", RichLog)
+
+        def text() -> str:
+            return "\n".join(strip.text for strip in log.lines)
+
+        await until(pilot, lambda: "WORKER-LOG-LINE" in text())
+        assert screen.followed_worker_run_id == _PARALLEL_A
+
+
+async def test_parked_answer_targets_the_worker_run(project_tree, monkeypatch):
+    """#229: a worker agent parked on a permission prompt is answered in the
+    worker run, not the coordinator the dashboard has selected.
+
+    ABLATION: answer `run_id` alone in `_answer_parked` and the captured id is
+    the coordinator's."""
+    from bmad_loop import parked_answer
+
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=(("1-1-alpha", _PARALLEL_A, "claude"),))
+    calls: list[str] = []
+
+    def fake_answer(project, rid, choice, *, mux):
+        calls.append(rid)
+        return parked_answer.AnswerOutcome(True, "sent approve (Enter)")
+
+    monkeypatch.setattr(parked_answer, "answer", fake_answer)
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        Journal(dirs[_PARALLEL_A]).append(
+            "session-parked", task_id="1-1-alpha-dev-1", pane="%7", subtype="permission_prompt"
+        )
+        screen._tick(force_rescan=False)
+        await until(pilot, lambda: _parked_keys(screen) == {"Y", "N"})
+        await pilot.press("Y")
+        await until(pilot, lambda: any("sent approve" in e.message for e in emitted(app)))
+    assert calls == [_PARALLEL_A]
+
+
+@pytest.mark.usefixtures("force_tmux_backend")  # pin tmux against win32-matching externals
+async def test_attach_retargets_to_the_followed_worker(project_tree, monkeypatch):
+    """#229: the coordinator has no live agent session and no ctl window, but
+    the worker the Log pane follows does: `a` selects that worker run's agent
+    window and attaches to its session.
+
+    ABLATION: drop the worker retarget in `action_attach` and the attach falls
+    through to the "nothing to attach" toast."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    _make_parallel_runs(root, workers=(("1-1-alpha", _PARALLEL_A, "codex"),))
+    worker_session = runs_mod.session_name(_PARALLEL_A)
+    selected: list[str] = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "session_exists", lambda session: session == worker_session)
+    monkeypatch.setattr(launch, "ctl_window_lookup", lambda proj, run_id: (None, 0))
+    monkeypatch.setattr(launch, "select_agent_window", lambda p, r: selected.append(r))
+    calls, stamps = _patch_attach_exec(monkeypatch)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.followed_worker_run_id == _PARALLEL_A)
+        await pilot.press("a")
+        await until(pilot, lambda: bool(calls))
+    assert selected == [_PARALLEL_A]
+    assert calls == [["tmux", "switch-client", "-t", f"={worker_session}"]]
+    assert stamps == []
+
+
+async def test_dashboard_header_names_an_unreadable_worker(project_tree, monkeypatch):
+    """#229: a running worker record the dashboard cannot follow is a read fault
+    in the header, never a silently absent agent.
+
+    ABLATION: drop `+ snap.worker_faults` from `read_faults` in `_poll` and the
+    header says nothing."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=(("1-1-alpha", _PARALLEL_A, "codex"),))
+    state = load_state(dirs[_PARALLEL_PARENT])
+    state.workers["1-1-alpha"]["run_id"] = "../escape"
+    save_state(dirs[_PARALLEL_PARENT], state)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        header = screen.query_one("#runheader", RunHeader)
+        await until(pilot, lambda: "names no valid run id" in str(header.content))

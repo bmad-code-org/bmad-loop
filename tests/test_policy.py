@@ -1046,6 +1046,7 @@ def test_boolean_policy_fields_accept_a_real_toml_false(section, key):
         ("scm", "branch_per"),
         ("scm", "target_branch"),
         ("scm", "merge_strategy"),
+        ("scm", "verify_candidate"),
         ("scm", "commit_message_template"),
         ("operator", "on_review_demotion"),
         ("mux", "backend"),
@@ -1481,14 +1482,47 @@ def test_scm_branch_per_run_forces_delete_branch_off(tmp_path):
     assert policy.load(p).scm.delete_branch is False
 
 
-def test_scm_max_parallel_clamped_to_one(tmp_path):
-    # Parallel fan-out (Phase 5) is unbuilt: the knob is accepted and validated
-    # but any value > 1 is clamped to 1 so it stays inert.
+_PARALLEL_SCM = 'isolation = "worktree"\nmax_parallel = 4\n'
+_PARALLEL_STORIES = 'source = "tickets"\n'
+
+
+def test_scm_max_parallel_accepted_for_parallel_safe_tickets_config(tmp_path):
+    # Above 1 it is accepted as written for a tickets run under worktree
+    # isolation, one branch per story and a merge or squash landing.
     p = tmp_path / "policy.toml"
-    p.write_text("[scm]\nmax_parallel = 4\n")
-    assert policy.load(p).scm.max_parallel == 1
+    p.write_text(f"[scm]\n{_PARALLEL_SCM}[stories]\n{_PARALLEL_STORIES}")
+    assert policy.load(p).scm.max_parallel == 4
+    p.write_text(f'[scm]\n{_PARALLEL_SCM}merge_strategy = "squash"\n[stories]\n{_PARALLEL_STORIES}')
+    assert policy.load(p).scm.max_parallel == 4
     p.write_text("[scm]\nmax_parallel = 0\n")
     with pytest.raises(policy.PolicyError, match="scm.max_parallel"):
+        policy.load(p)
+
+
+@pytest.mark.parametrize(
+    ("scm_extra", "stories", "match"),
+    [
+        ('isolation = "none"\n', _PARALLEL_STORIES, r"scm\.isolation"),
+        ('branch_per = "run"\n', _PARALLEL_STORIES, r"scm\.branch_per"),
+        ('merge_strategy = "ff"\n', _PARALLEL_STORIES, r"scm\.merge_strategy"),
+        ("", 'source = "sprint-status"\n', r"stories\.source"),
+        ("", 'source = "stories"\nspec_folder = "specs"\n', r"stories\.source"),
+    ],
+    ids=["isolation-none", "branch-per-run", "merge-ff", "sprint-source", "stories-source"],
+)
+def test_scm_max_parallel_above_one_refuses_unsafe_config(tmp_path, scm_extra, stories, match):
+    # max_parallel > 1 lands each ticket from its own worker run and worktree on a
+    # target that moves under it, so loads() refuses every config that cannot:
+    # a shared checkout, one branch per run, a fast-forward landing, a non-tickets
+    # source. Each row breaks exactly one rule (the isolation row drops the base
+    # line, since TOML refuses a duplicate key). Ablation: delete each arm of the
+    # guard alone and only its row fails.
+    scm = _PARALLEL_SCM
+    if scm_extra.startswith("isolation"):
+        scm = scm.replace('isolation = "worktree"\n', "")
+    p = tmp_path / "policy.toml"
+    p.write_text(f"[scm]\n{scm}{scm_extra}[stories]\n{stories}")
+    with pytest.raises(policy.PolicyError, match=rf"max_parallel > 1 needs {match}"):
         policy.load(p)
 
 
@@ -1506,6 +1540,21 @@ def test_scm_preserve_keep_settings(tmp_path):
     for bad in ("true", "1.9", '"5"'):
         p.write_text(f"[scm]\npreserve_keep = {bad}\n")
         with pytest.raises(policy.PolicyError, match="scm.preserve_keep must be an integer"):
+            policy.load(p)
+
+
+def test_scm_integration_lock_timeout_settings(tmp_path):
+    p = tmp_path / "policy.toml"
+    p.write_text("[scm]\n")
+    assert policy.load(p).scm.integration_lock_timeout_min == 30
+    p.write_text("[scm]\nintegration_lock_timeout_min = 5\n")
+    assert policy.load(p).scm.integration_lock_timeout_min == 5
+    p.write_text("[scm]\nintegration_lock_timeout_min = 0\n")
+    with pytest.raises(policy.PolicyError, match="scm.integration_lock_timeout_min"):
+        policy.load(p)
+    for bad in ("true", "1.5", '"5"'):
+        p.write_text(f"[scm]\nintegration_lock_timeout_min = {bad}\n")
+        with pytest.raises(policy.PolicyError, match="must be an integer"):
             policy.load(p)
 
 
@@ -1646,6 +1695,23 @@ def test_scm_invalid_values(tmp_path):
         policy.load(p)
     p.write_text('[scm]\nmerge_strategy = "rebase"\n')
     with pytest.raises(policy.PolicyError, match="scm.merge_strategy"):
+        policy.load(p)
+
+
+def test_verify_candidate_defaults_to_if_moved_and_loads_each_mode(tmp_path):
+    assert policy.ScmPolicy().verify_candidate == "if-moved"
+    p = tmp_path / "policy.toml"
+    p.write_text("[scm]\n")
+    assert policy.load(p).scm.verify_candidate == "if-moved"
+    for mode in sorted(policy.VERIFY_CANDIDATE_MODES):
+        p.write_text(f'[scm]\nverify_candidate = "{mode}"\n')
+        assert policy.load(p).scm.verify_candidate == mode
+
+
+def test_verify_candidate_rejects_an_unknown_mode(tmp_path):
+    p = tmp_path / "policy.toml"
+    p.write_text('[scm]\nverify_candidate = "sometimes"\n')
+    with pytest.raises(policy.PolicyError, match="scm.verify_candidate must be one of"):
         policy.load(p)
 
 

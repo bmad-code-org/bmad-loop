@@ -507,6 +507,23 @@ async def test_settings_screen_blocks_invalid_plugin_coupling(project):
         assert "isolation" in str(screen.query_one("#errors", Static).content)
 
 
+async def test_settings_screen_blocks_max_parallel_without_worktree(project):
+    """max_parallel above 1 needs worktree isolation (and a tickets source); on a
+    default policy policy.loads refuses it on the TUI save path, so the save is
+    blocked and the screen stays open. Ablation (performed): delete the
+    max_parallel guard in policy.loads and the save lands — this FAILS."""
+    from textual.widgets import Static
+
+    app = BmadLoopApp(project.project)
+    async with app.run_test(size=(100, 40)) as pilot:
+        screen = await open_settings(app, pilot)
+        screen.query_one("#scm-max_parallel", Input).value = "2"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert isinstance(app.screen, SettingsScreen)  # save blocked
+        assert "max_parallel" in str(screen.query_one("#errors", Static).content)
+
+
 async def test_settings_screen_unity_editor_mode_roundtrip(project):
     write_policy_enabling_unity(project)
     app = BmadLoopApp(project.project)

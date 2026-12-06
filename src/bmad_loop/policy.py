@@ -60,6 +60,7 @@ TICKETS_THOROUGH_REVIEW_MODES = {"never", "high-risk", "always"}
 ISOLATION_MODES = {"none", "worktree"}
 BRANCH_PER_MODES = {"story", "run"}
 MERGE_STRATEGIES = {"ff", "merge", "squash"}
+VERIFY_CANDIDATE_MODES = {"always", "if-moved", "never"}
 DEV_SKILLS = {"bmad-dev-auto"}
 
 # Backend names are registry keys (adapters/multiplexer.py), never paths or
@@ -709,6 +710,12 @@ class ScmPolicy:
     branch_per: str = "story"  # story | run (worktree mode only)
     target_branch: str = ""  # "" = the branch checked out at run start
     merge_strategy: str = "merge"  # ff | merge | squash
+    # verify_candidate (worktree mode): whether integration re-runs [verify]
+    # commands on the candidate composed on the latest target. if-moved runs them
+    # only when the target moved since the unit's dispatch base, or when the
+    # composed tree differs from the unit's commit; always runs them; never skips
+    # them.
+    verify_candidate: str = "if-moved"  # if-moved | always | never
     delete_branch: bool = True  # delete the unit branch after a successful merge
     keep_failed: bool = True  # keep a failed unit's worktree+branch for inspection
     # rollback_on_failure governs in-place (isolation = "none") recovery after a
@@ -748,10 +755,13 @@ class ScmPolicy:
     # "Story <id>:" label, falling back to the key — are substituted). Empty = the
     # built-in default message.
     commit_message_template: str = ""
-    # max_parallel: units in flight at once. Parallel fan-out (Phase 5) is not
-    # built yet, so any value > 1 is clamped to 1 in loads() — the knob exists
-    # but is inert until the parallel scheduler lands.
+    # max_parallel: tickets in flight at once. Values above 1 apply to tickets
+    # mode under worktree isolation only (each ticket built in its own worker run
+    # and worktree); loads() refuses any other combination.
     max_parallel: int = 1
+    # integration_lock_timeout_min: minutes a run waits for another run's
+    # integration of the same repository before pausing (resume retries).
+    integration_lock_timeout_min: int = 30
     # A `git worktree add` checks out tracked files only, so gitignored MCP/CLI
     # configs are missing from every fresh worktree and isolated sessions can't
     # reach their MCP server. seed_adapter_defaults copies each loaded adapter's
@@ -1389,6 +1399,13 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
     preserve_keep = _typed_int(scm_d, "scm", "preserve_keep", ScmPolicy.preserve_keep)
     if preserve_keep < 0:
         raise PolicyError(f"scm.preserve_keep must be >= 0: got {preserve_keep}")
+    integration_lock_timeout_min = _typed_int(
+        scm_d, "scm", "integration_lock_timeout_min", ScmPolicy.integration_lock_timeout_min
+    )
+    if integration_lock_timeout_min < 1:
+        raise PolicyError(
+            f"scm.integration_lock_timeout_min must be >= 1: got {integration_lock_timeout_min}"
+        )
     # Shape before entries, because `tuple(str(s) for s in raw)` silently accepts
     # things that are not a list of paths. Measured: `worktree_seed = ""` yields an
     # empty tuple (the config reads as applied and seeds nothing), `= "foo"` yields
@@ -1405,6 +1422,7 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         branch_per=_typed_str(scm_d, "scm", "branch_per", ScmPolicy.branch_per),
         target_branch=_typed_str(scm_d, "scm", "target_branch", ScmPolicy.target_branch),
         merge_strategy=_typed_str(scm_d, "scm", "merge_strategy", ScmPolicy.merge_strategy),
+        verify_candidate=_typed_str(scm_d, "scm", "verify_candidate", ScmPolicy.verify_candidate),
         delete_branch=_typed_bool(scm_d, "scm", "delete_branch", ScmPolicy.delete_branch),
         keep_failed=_typed_bool(scm_d, "scm", "keep_failed", ScmPolicy.keep_failed),
         rollback_on_failure=_typed_bool(
@@ -1420,8 +1438,8 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         commit_message_template=_typed_str(
             scm_d, "scm", "commit_message_template", ScmPolicy.commit_message_template
         ),
-        # Phase 5 parallel fan-out is unbuilt: clamp to 1 so the knob is inert.
-        max_parallel=min(requested_parallel, 1),
+        max_parallel=requested_parallel,
+        integration_lock_timeout_min=integration_lock_timeout_min,
         seed_adapter_defaults=_typed_bool(
             scm_d, "scm", "seed_adapter_defaults", ScmPolicy.seed_adapter_defaults
         ),
@@ -1440,6 +1458,34 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
             f"scm.merge_strategy must be one of {sorted(MERGE_STRATEGIES)}: "
             f"got {scm.merge_strategy!r}"
         )
+    if scm.verify_candidate not in VERIFY_CANDIDATE_MODES:
+        raise PolicyError(
+            f"scm.verify_candidate must be one of {sorted(VERIFY_CANDIDATE_MODES)}: "
+            f"got {scm.verify_candidate!r}"
+        )
+    # Parallel fan-out is guarded here, not at run time, so validate, the TUI save
+    # and resume all see it; a run whose work source is not the policy's (run
+    # --spec, a resumed sprint/stories run) is refused in cli.py instead.
+    if scm.max_parallel > 1:
+        if scm.isolation != "worktree":
+            raise PolicyError(
+                f'scm.max_parallel > 1 needs scm.isolation = "worktree": got {scm.isolation!r}'
+            )
+        if scm.branch_per != "story":
+            raise PolicyError(
+                f'scm.max_parallel > 1 needs scm.branch_per = "story": got {scm.branch_per!r}'
+            )
+        if scm.merge_strategy == "ff":
+            raise PolicyError(
+                'scm.max_parallel > 1 needs scm.merge_strategy = "merge" or "squash"'
+                " (a fast-forward cannot land a unit cut from an older target): got 'ff'"
+            )
+        if stories.source != "tickets":
+            raise PolicyError(
+                'scm.max_parallel > 1 needs stories.source = "tickets"'
+                " (sprint and stories runs build one story at a time):"
+                f" got {stories.source!r}"
+            )
     if scm.failed_diff_max_mb < 1:
         raise PolicyError(f"scm.failed_diff_max_mb must be >= 1: got {scm.failed_diff_max_mb}")
     # The same rule the other two seed sources already apply to their own entries
@@ -1784,6 +1830,7 @@ isolation = "none"           # none | worktree
 branch_per = "story"         # story | run (worktree mode only; "run" forces delete_branch = false)
 target_branch = ""           # "" = the branch checked out at run start
 merge_strategy = "merge"     # ff | merge | squash (worktree mode merges the unit branch into target locally)
+verify_candidate = "if-moved"  # if-moved | always | never (worktree mode: run [verify] on the composed integration candidate; if-moved = only when the target moved since the unit was cut)
 delete_branch = true         # delete the unit branch after a successful merge
 keep_failed = true           # keep a failed unit's worktree+branch for inspection
 rollback_on_failure = false  # in-place (isolation="none") recovery after a failed attempt. false = never touch the tree; pause with manual recovery steps. true = auto-revert the attempt's tracked changes + remove only the untracked files this run created (WARNING: discards the attempt's uncommitted work; never a blanket git clean). Governs unattended/stopped attempts only: a resolved escalation's re-drive always auto-recovers regardless (reverts the failed source, keeps the corrected spec). Prefer isolation="worktree" to avoid touching your main checkout.
@@ -1796,7 +1843,8 @@ failed_diff_unlimited = false # true = capture the failed-unit diff with no size
 # key) are substituted.
 # Empty = built-in default.
 commit_message_template = ""
-max_parallel = 1             # units in flight at once (parallel fan-out unbuilt; values > 1 clamp to 1)
+max_parallel = 1             # tickets in flight at once (tickets mode; > 1 needs isolation = "worktree", branch_per = "story", merge_strategy merge|squash)
+integration_lock_timeout_min = 30 # worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries)
 # A git worktree checks out tracked files only, so gitignored MCP/CLI configs are
 # absent from every fresh worktree and isolated sessions can't reach their MCP
 # server. seed_adapter_defaults copies each loaded adapter's own config files

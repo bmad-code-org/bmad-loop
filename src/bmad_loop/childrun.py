@@ -31,6 +31,10 @@ dir. Outside an engine run no probe is installed (``cli._reverify``, tests,
 probes) and the runner never interrupts. The runner only READS the channel;
 consuming a hard request stays with the engine's hard-stop arm.
 
+An ambient env overlay rides the same way (:func:`install_env_overlay`): a
+worker run's persisted slot pair, merged on top of every :func:`run_child`
+child's env, so a resumed worker's commands see the slot it was launched with.
+
 A caller may also bound what it HOLDS of each stream while the child runs
 (``max_stream_bytes``, DW-549): the streams then feed rolling tail buffers as
 they are read instead of being collected whole by ``communicate``, so what a
@@ -58,7 +62,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -110,6 +114,13 @@ _stop_probe: contextvars.ContextVar[StopProbe | None] = contextvars.ContextVar(
     "bmad_loop_child_stop_probe", default=None
 )
 
+# Env entries every `run_child` child gets on top of its own env: a worker run's
+# slot pair (`Engine._worker_slot_env`), installed by the outermost
+# ``Engine.run()`` beside the stop probe. Empty everywhere else.
+_env_overlay: contextvars.ContextVar[Mapping[str, str]] = contextvars.ContextVar(
+    "bmad_loop_child_env_overlay", default={}
+)
+
 
 class ChildInterrupted(Exception):
     """A child was interrupted (or never spawned) because a hard stop request is
@@ -147,6 +158,35 @@ def install_stop_probe(probe: StopProbe) -> contextvars.Token[StopProbe | None]:
 def reset_stop_probe(token: contextvars.Token[StopProbe | None]) -> None:
     """Release the probe installed by :func:`install_stop_probe`."""
     _stop_probe.reset(token)
+
+
+def install_env_overlay(
+    overlay: Mapping[str, str],
+) -> contextvars.Token[Mapping[str, str]]:
+    """Install ``overlay`` as the env entries every :func:`run_child` child of
+    this call stack gets on top of its own env (the inherited one, or the
+    caller's explicit ``env``). Returns the token the caller must hand to
+    :func:`reset_env_overlay` from a ``finally``.
+
+    The engine installs a worker run's persisted slot pair here, so the
+    operator commands it runs (verify commands, ``[environment]`` probes,
+    declarative plugin hooks) see the pair the run was launched with even when
+    the process resuming it carries none, or a different one."""
+    return _env_overlay.set(dict(overlay))
+
+
+def reset_env_overlay(token: contextvars.Token[Mapping[str, str]]) -> None:
+    """Release the overlay installed by :func:`install_env_overlay`."""
+    _env_overlay.reset(token)
+
+
+def _child_env(env: dict[str, str] | None) -> dict[str, str] | None:
+    """``env`` with the ambient overlay on top; ``env`` itself when none is
+    installed, so a child outside a worker run inherits exactly as before."""
+    overlay = _env_overlay.get()
+    if not overlay:
+        return env
+    return {**(env if env is not None else os.environ), **overlay}
 
 
 def hard_stop_pending() -> bool:
@@ -544,7 +584,7 @@ def run_child(
             command,
             shell=True,  # portability: operator-authored verify/hook command — sanctioned shell-out (see plan out-of-scope)
             cwd=cwd,
-            env=env,
+            env=_child_env(env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

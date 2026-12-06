@@ -37,6 +37,8 @@ def test_constants_are_the_literal_env_var_names():
     assert envvars.MUX_BACKEND == "BMAD_LOOP_MUX_BACKEND"
     assert envvars.PROCESS_HOST == "BMAD_LOOP_PROCESS_HOST"
     assert envvars.STATE_DIR == "BMAD_LOOP_STATE_DIR"
+    assert envvars.SLOT == "BMAD_LOOP_SLOT"
+    assert envvars.SLOTS == "BMAD_LOOP_SLOTS"
 
 
 def test_session_timeout_s_is_none_when_unset(monkeypatch):
@@ -188,3 +190,77 @@ def test_state_dir_is_a_verbatim_passthrough_except_for_the_empty_string(monkeyp
 
     monkeypatch.setenv(envvars.STATE_DIR, "relative/state")
     assert envvars.state_dir() == "relative/state"
+
+
+_SLOT, _SLOTS = envvars.SLOT, envvars.SLOTS
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ({}, None),
+        ({_SLOT: "", _SLOTS: ""}, None),
+        ({_SLOT: "1", _SLOTS: "1"}, (1, 1)),
+        ({_SLOT: " 2 ", _SLOTS: "3"}, (2, 3)),
+        ({_SLOT: "1"}, "go together"),
+        ({_SLOTS: "2"}, "go together"),
+        ({_SLOT: "0", _SLOTS: "2"}, "at least 1"),
+        ({_SLOT: "1", _SLOTS: "0"}, "at least 1"),
+        ({_SLOT: "3", _SLOTS: "2"}, "exceeds"),
+        ({_SLOT: "x", _SLOTS: "2"}, "not a base-10 integer"),
+        ({_SLOT: "-1", _SLOTS: "2"}, "not a base-10 integer"),
+        ({_SLOT: "1.5", _SLOTS: "2"}, "not a base-10 integer"),
+        ({_SLOT: "\uff12", _SLOTS: "3"}, "not a base-10 integer"),
+    ],
+    ids=[
+        "unset",
+        "both-empty",
+        "one-of-one",
+        "padded",
+        "slot-only",
+        "slots-only",
+        "zero-slot",
+        "zero-slots",
+        "slot-over-slots",
+        "non-int",
+        "negative",
+        "float",
+        "fullwidth-digit",
+    ],
+)
+def test_worker_slot_env_parses_and_rejects(env, expected):
+    """The worker slot pair: unset (or empty) is an ordinary process, a well-formed
+    pair parses, and every malformed pair RAISES rather than reading as unset —
+    unlike the override knobs above, a worker that cannot say which slot it holds
+    must not start. The fullwidth digit passes `str.isdigit` and `int()` alike, so
+    only the `isascii` half of the integer check holds it.
+
+    Ablation (performed): drop `not text.isascii() or` -> the fullwidth-digit row
+    parsed as (2, 3) and FAILED; drop the `if slot > slots:` raise -> the
+    slot-over-slots row returned (3, 2) and FAILED; drop the go-together raise ->
+    the slot-only row raised "not a base-10 integer" for the empty half, not the
+    go-together message, and FAILED (slots-only alike); drop the
+    `if slot < 1 or slots < 1:` raise -> the zero-slot and zero-slots rows
+    returned a pair and FAILED."""
+    if expected is None or isinstance(expected, tuple):
+        assert envvars.worker_slot_env(env=env) == expected
+        return
+    with pytest.raises(ValueError, match=expected):
+        envvars.worker_slot_env(env=env)
+
+
+def test_worker_slot_env_reads_the_process_env_by_default(monkeypatch):
+    """No ``env=`` reads this process's environment, which is where the
+    coordinator puts the pair on a worker's launch."""
+    monkeypatch.setenv(envvars.SLOT, "2")
+    monkeypatch.setenv(envvars.SLOTS, "4")
+    assert envvars.worker_slot_env() == (2, 4)
+
+
+def test_slot_env_producer():
+    """The producer side round-trips through the reader: what the coordinator
+    exports is exactly what a worker ingests."""
+    produced = envvars.slot_env(2, 3)
+
+    assert produced == {envvars.SLOT: "2", envvars.SLOTS: "3"}
+    assert envvars.worker_slot_env(env=produced) == (2, 3)

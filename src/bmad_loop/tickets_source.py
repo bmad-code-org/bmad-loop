@@ -65,6 +65,17 @@ at least one, owes its retrospective and closure pause; a recorded ``rejected``
 closure re-pauses while that epic stays open and finished; any other recorded
 closure pauses once and is acknowledged on the next pick.
 
+**The ready set** (:func:`decide_ready`, :meth:`TicketsWorkSource.ready`) is
+what a parallel coordinator admits while units are pending integration: the
+same pick, repeated up to a limit over the candidates left once two filters
+hold some back. A candidate whose ``after`` prerequisite is pending (dispatched
+but not integrated) is held, a stricter met rule than upstream's, which lets a
+prerequisite in ``review`` meet an ``after``: a coordinator holds the dependent
+until its prerequisite is integrated on the target. While any unit is pending, a
+candidate of another epic is held too (the epic barrier), so an epic is entered
+only at zero pending, where the sequential pick runs the epic-boundary gate. The
+ready set never runs that gate.
+
 The unit key is the ticket ref (``E.M``), which is a legal path segment and
 branch component as it stands. A flat key space has no epic numbers:
 :attr:`TicketsWorkSource.has_epics` is false and every unit's epic is 0; the
@@ -74,10 +85,11 @@ epic lifecycle is keyed by slug inside the engine.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from .coordinator import HOLD_EPIC_BARRIER, HOLD_PREREQUISITE_PENDING
 from .model import (
     PAUSE_EPIC_BOUNDARY,
     PAUSE_ESCALATION,
@@ -783,6 +795,81 @@ def decide_pick(
     return Skip(SKIP_EMPTY, notes=held_notes)
 
 
+@dataclass(frozen=True)
+class ReadySet:
+    """What a coordinator may admit now (:func:`decide_ready`): ``dispatches``
+    in pick order; ``held`` the ``(ticket, HOLD_*)`` pairs the filters kept back;
+    ``stop`` the halt or skip that ended the pick before ``limit`` (None when the
+    limit ended it); ``notes`` the rows the picks passed over."""
+
+    dispatches: tuple[Dispatch, ...]
+    held: tuple[tuple[str, str], ...]
+    stop: Halt | Skip | None
+    notes: tuple[PickNote, ...]
+
+
+def decide_ready(
+    next_view: NextView,
+    status_view: StatusView,
+    task_phases: Mapping[str, Phase],
+    epic_closures: Mapping[str, str],
+    approvals: Sequence[str] | frozenset[str],
+    scope: PickScope = EVERYTHING,
+    *,
+    acked: Sequence[str] | frozenset[str] = (),
+    pending: frozenset[str],
+    barrier_epics: frozenset[str],
+    limit: int,
+) -> ReadySet:
+    """Up to ``limit`` dispatches while the refs in ``pending`` await
+    integration, per the module docstring's ready set. A candidate is held when
+    an ``after`` prerequisite (a bare id resolved within its epic, else a ref) is
+    in ``pending`` (:data:`HOLD_PREREQUISITE_PENDING`), else when
+    ``barrier_epics`` is non-empty and its epic is not one of them
+    (:data:`HOLD_EPIC_BARRIER`). A row this run already touched is left to the
+    pick, which notes it. The rest are picked with :func:`decide_pick` until
+    ``limit`` or its first non-dispatch, kept as ``stop``."""
+    touched = {key for key, phase in task_phases.items() if phase != Phase.ESCALATED}
+    by_id = {(r.epic, r.id): row_label(r) for r in status_view.tickets if r.id is not None}
+    held: list[tuple[str, str]] = []
+
+    def admissible(row: TicketRow) -> bool:
+        label = row_label(row)
+        if label in touched:
+            return True
+        if any(by_id.get((row.epic, wait), wait) in pending for wait in row.after):
+            held.append((label, HOLD_PREREQUISITE_PENDING))
+            return False
+        if barrier_epics and row.epic not in barrier_epics:
+            held.append((label, HOLD_EPIC_BARRIER))
+            return False
+        return True
+
+    view = replace(
+        next_view,
+        ready_to_refine=tuple(r for r in next_view.ready_to_refine if admissible(r)),
+        ready_to_start=tuple(r for r in next_view.ready_to_start if admissible(r)),
+    )
+    phases = dict(task_phases)
+    dispatches: list[Dispatch] = []
+    notes: list[PickNote] = []
+    stop: Halt | Skip | None = None
+    while len(dispatches) < limit:
+        decision = decide_pick(
+            view, status_view, phases, epic_closures, approvals, scope, acked=acked
+        )
+        # A row this ready set just dispatched reads as touched to the next pick:
+        # never note it as skipped.
+        dispatched = {d.ref for d in dispatches}
+        notes.extend(n for n in decision.notes if n not in notes and n.ref not in dispatched)
+        if not isinstance(decision, Dispatch):
+            stop = decision
+            break
+        dispatches.append(decision)
+        phases[decision.ref] = Phase.PENDING
+    return ReadySet(tuple(dispatches), tuple(held), stop, tuple(notes))
+
+
 # ----------------------------------------------------------------- the source
 
 
@@ -844,6 +931,36 @@ class TicketsWorkSource:
             frozenset(self._approvals_get()),
             self._scope_get(),
             acked=frozenset(self._acked_get()),
+        )
+
+    def ready(
+        self,
+        phases: Mapping[str, Phase],
+        *,
+        pending: frozenset[str],
+        barrier_epics: frozenset[str],
+        limit: int,
+    ) -> ReadySet:
+        """:func:`decide_ready` over one fresh read. A tree that cannot be read
+        stops it at the ``pin-mismatch`` or ``tree-fault`` halt :meth:`decide`
+        answers. Never runs the epic-boundary gate: a coordinator reaches it only
+        through the sequential pick, at zero pending."""
+        try:
+            next_view, status_view = self.read()
+        except TicketsError as e:
+            cause = HALT_PIN_MISMATCH if e.kind == "pin-mismatch" else HALT_TREE_FAULT
+            return ReadySet((), (), Halt(cause, "", None, f"tickets.py {e.kind}: {e}"), ())
+        return decide_ready(
+            next_view,
+            status_view,
+            phases,
+            self._closures_get(),
+            frozenset(self._approvals_get()),
+            self._scope_get(),
+            acked=frozenset(self._acked_get()),
+            pending=pending,
+            barrier_epics=barrier_epics,
+            limit=limit,
         )
 
     def pick(self, phases: Mapping[str, Phase], current_epic: int | None) -> Pick:

@@ -32,6 +32,10 @@ class Phase(StrEnum):
     REVIEW_RUNNING = "review-running"
     REVIEW_VERIFY = "review-verify"
     COMMITTING = "committing"
+    # an isolated unit committed in its worktree, awaiting integration onto the
+    # target; not terminal: the integration lane drives it on to its landing phase
+    # (`StoryTask.landing_phase`) once its merge-back lands
+    BUILT = "built"
     # sweep-only: the triage session classifying open deferred-work entries
     TRIAGE_RUNNING = "triage-running"
     TRIAGE_VERIFY = "triage-verify"
@@ -82,6 +86,10 @@ PAUSE_ENVIRONMENT = "environment"
 PAUSE_TICKET_HITL = "ticket-hitl"
 PAUSE_TICKET_REFINE = "ticket-refine"
 PAUSE_TICKET_TREE = "ticket-tree"
+# Parallel fan-out only: a coordinator pause caused by one of its worker runs (a
+# worker that paused, died without an outcome, or whose outcome or unit could not
+# be adopted); its reason names that worker run and its remedy.
+PAUSE_WORKER_DRAIN = "worker-drain"
 
 # Where an environment fault was detected (DW-523), as recorded in
 # `StoryTask.env_fault_site`. A CLOSED vocabulary: `verify:<role>` — a verify
@@ -752,6 +760,18 @@ class StoryTask:
     # Git's reflog action; ``old_revision``/``new_revision`` are filled from that
     # ref update after it is observed.  None is legacy/no active integration.
     integration_attempt: dict[str, Any] | None = None
+    # The target SHA the unit's worktree was cut from. Stamped once, only while
+    # None, by `WorktreeFlow.run_isolated` and never re-stamped per attempt
+    # (contrast ``baseline_commit``, which every dev attempt re-stamps). NOT cleared
+    # by `release_mount_owned_state`: it is the dispatch fact a later worker pin
+    # relies on, and a re-cut at a newer target keeping the older base is only
+    # conservative.
+    dispatch_base: str | None = None
+    # The last composed integration candidate
+    # ``{target_before, candidate_sha, composed_at, verify, verify_ok}``. Saved
+    # before the target moves (write-ahead), so a replay can tell a landed
+    # candidate from an unlanded one. Its worktree path is derived, never stored.
+    integration_candidate: dict[str, Any] | None = None
     spec_file: str | None = None
     # The spec owned by the current/last dispatched dev attempt. Unlike
     # ``spec_file`` (the accepted/result artifact), this is bound before launch
@@ -999,10 +1019,29 @@ class StoryTask:
     worked_s: float | None = None
     restart_worked_s: float | None = None
     worked_since: float | None = None
+    # Dispatch order: 1 + the highest `dispatch_seq` among the run's tasks,
+    # stamped once when the engine first dispatches this task and never changed.
+    # Isolated units integrate in this order (`RunState.integration_queue`). None
+    # = never dispatched, or a task recorded before this field existed; written
+    # present-only so legacy-shaped state round-trips byte-stable. APPENDED.
+    dispatch_seq: int | None = None
 
     @property
     def terminal(self) -> bool:
         return self.phase in TERMINAL_PHASES
+
+    @property
+    def landing_phase(self) -> Phase:
+        """The phase a committed unit lands in: AWAITING_OPERATOR while it owes
+        operator actions, else DONE. Read off persisted state only, so a resumed
+        integration reaches the same verdict the live commit reached."""
+        return Phase.AWAITING_OPERATOR if self.operator_actions else Phase.DONE
+
+    @property
+    def settled(self) -> bool:
+        """No session runs for this task again in this run unless an operator
+        re-arms it: terminal, or BUILT (committed, awaiting only integration)."""
+        return self.terminal or self.phase is Phase.BUILT
 
     @property
     def charged_attempts(self) -> int:
@@ -1182,6 +1221,8 @@ class StoryTask:
             "artifact_payload": deepcopy(self.artifact_payload),
             "artifact_publication_complete": self.artifact_publication_complete,
             "integration_attempt": deepcopy(self.integration_attempt),
+            "dispatch_base": self.dispatch_base,
+            "integration_candidate": deepcopy(self.integration_candidate),
             "spec_file": self._serialized_worktree_path(self.spec_file, mount_project),
             "dispatched_spec_file": self._serialized_worktree_path(
                 self.dispatched_spec_file, mount_project
@@ -1229,6 +1270,9 @@ class StoryTask:
             d["worked_s"] = self.worked_s
             d["restart_worked_s"] = self.restart_worked_s
             d["worked_since"] = self.worked_since
+        # present-only, like the worked-time fields above
+        if self.dispatch_seq is not None:
+            d["dispatch_seq"] = self.dispatch_seq
         return d
 
     def _serialized_worktree_path(
@@ -1325,6 +1369,9 @@ class StoryTask:
         self.artifact_payload = None
         self.artifact_publication_complete = False
         self.integration_attempt = None
+        # The candidate was composed for this mount's commit; `dispatch_base` is a
+        # dispatch fact and survives.
+        self.integration_candidate = None
         self.baseline_commit = None
         self.baseline_untracked = None
         self.baseline_artifacts = None
@@ -1495,6 +1542,8 @@ class StoryTask:
             artifact_payload=deepcopy(d.get("artifact_payload")),
             artifact_publication_complete=bool(d.get("artifact_publication_complete", False)),
             integration_attempt=deepcopy(d.get("integration_attempt")),
+            dispatch_base=(str(d["dispatch_base"]) if d.get("dispatch_base") else None),
+            integration_candidate=deepcopy(d.get("integration_candidate")),
             spec_file=d.get("spec_file"),
             dispatched_spec_file=d.get("dispatched_spec_file"),
             dispatched_spec_snapshot=dispatched_spec_snapshot,
@@ -1532,7 +1581,63 @@ class StoryTask:
             worked_s=_optional_seconds(d.get("worked_s")),
             restart_worked_s=_optional_seconds(d.get("restart_worked_s")),
             worked_since=_optional_seconds(d.get("worked_since")),
+            dispatch_seq=_optional_dispatch_seq(d.get("dispatch_seq")),
         )
+
+
+def _optional_dispatch_seq(raw: object) -> int | None:
+    """Rehydrate a present-only `StoryTask.dispatch_seq`: only a positive int
+    (never a bool) is a sequence number; anything else reads as never
+    dispatched."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return None
+
+
+def _integration_cursor_from(raw: object) -> int:
+    """Rehydrate `RunState.integration_cursor`: a non-negative int (never a
+    bool), else 0 — it is observability, never routing."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return 0
+
+
+def _workers_from(raw: object) -> dict[str, dict[str, Any]]:
+    """Rehydrate `RunState.workers`: a mapping of story key to record mapping;
+    anything else (legacy state, a malformed entry) reads back empty / dropped."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for key, record in cast(dict[object, object], raw).items():
+        if isinstance(record, dict):
+            out[str(key)] = {str(k): v for k, v in cast(dict[object, Any], record).items()}
+    return out
+
+
+def _draining_from(raw: object) -> dict[str, Any] | None:
+    """Rehydrate `RunState.draining`: a mapping, else None (legacy or malformed)."""
+    if not isinstance(raw, dict):
+        return None
+    return {str(k): v for k, v in cast(dict[object, Any], raw).items()}
+
+
+def _optional_str(raw: object) -> str | None:
+    """Rehydrate a present-only `RunState` worker pin string: absent or empty
+    is None (an ordinary run); anything else is its text."""
+    if raw is None or raw == "":
+        return None
+    return str(raw)
+
+
+def _optional_int(raw: object) -> int | None:
+    """Rehydrate a present-only `RunState` worker slot: absent is None. A present
+    value that is not an int fails loud, like every other persisted numeric
+    field."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"worker slot field is not an int: {raw!r}")
+    return raw
 
 
 def _optional_seconds(raw: object) -> float | None:
@@ -1749,6 +1854,21 @@ class RunState:
     # runs the run-end retrospective or auto-sweeps. Deliberately absent from
     # `documents.py`'s `--json` projection (schema 1).
     replay_of: str = ""
+    # Parallel fan-out only: a WORKER run's pins (`workerrun`). `worker_of` is the
+    # id of the coordinator run that spawned this worker, or None for every
+    # ordinary run. Pinned at mint like `replay_of` — resume never re-derives it.
+    # While set, `Engine._loop` drives only the seeded unit (`story_filter`) to
+    # BUILT and ends; it never integrates, picks or does run-level work.
+    # `worker_slot`/`worker_slots` are the 1-based slot and slot count ingested
+    # from the worker process env (`envvars.worker_slot_env`), exported to every
+    # session the worker starts. `worker_base` is the full dispatch-base sha the
+    # coordinator pinned: the unit's worktree opens on it, never on the target
+    # ref. All four deliberately absent from `documents.py`'s `--json`
+    # projection (schema 1) for now.
+    worker_of: str | None = None
+    worker_slot: int | None = None
+    worker_slots: int | None = None
+    worker_base: str | None = None
     # Version of the separately persisted sweep.json options format. Zero means
     # a pre-marker run, where a missing options file is the legacy unrestricted
     # shape. Selector-capable sweeps stamp the current nonzero version at launch,
@@ -1881,6 +2001,28 @@ class RunState:
     # Persisted so a plugin's cross-stage state survives pause/resume; values
     # MUST be JSON-serializable. Empty + untouched on a zero-plugin run.
     plugin_shared: dict[str, Any] = field(default_factory=dict)
+    # Worktree isolation only: the integration lane. `integration_queue` holds the
+    # story keys of dispatched isolated units the lane has not retired yet, in
+    # ascending `StoryTask.dispatch_seq`. Only the head integrates: a head that is
+    # BUILT is merged onto the target, a head that is terminal (or names no task)
+    # is retired, and any other head blocks everything behind it (head-of-line),
+    # so units land in dispatch order whatever order they finish building in.
+    # `integration_cursor` is the highest `dispatch_seq` retired so far: the
+    # order proof, observability only. Both always written; legacy state reads
+    # back empty / 0.
+    integration_queue: list[str] = field(default_factory=list)
+    integration_cursor: int = 0
+    # Parallel fan-out only: a COORDINATOR run's worker runs, keyed by story key
+    # (`coordinator.WorkerRecord.to_dict` shapes: run_id, slot, pid, dispatch_seq,
+    # dispatch_base, state, detail). Empty on every other run; legacy state
+    # reads back empty.
+    workers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Parallel fan-out only: the coordinator's drain in progress
+    # (`coordinator.Drain.to_dict`: reason, trigger_unit, pause_reason,
+    # reset_at, limit_class, and lane — the lane pause's stage, reason,
+    # story_key, reset_at, limit_class, or None), None when not draining. Persisted so a crashed
+    # coordinator does not forget it; cleared by the next resume.
+    draining: dict[str, Any] | None = None
     tasks: dict[str, StoryTask] = field(default_factory=dict)
 
     @property
@@ -1976,6 +2118,22 @@ class RunState:
         self.crashed = snapshot.crashed
         self.crash_error = snapshot.crash_error
 
+    def in_flight_keys(self) -> list[str]:
+        """The story keys of this coordinator's worker runs still building: every
+        `workers` record whose ``state`` is ``running``, in record
+        ``dispatch_seq`` order (a missing or non-int seq sorts last), then key.
+        The one definition of "in flight"."""
+        running: list[tuple[int, int, str]] = []
+        for key, record in self.workers.items():
+            if record.get("state") != "running":
+                continue
+            seq: object = record.get("dispatch_seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                running.append((0, seq, key))
+            else:
+                running.append((1, 0, key))
+        return [key for _, _, key in sorted(running)]
+
     def cache_read_weight(self) -> float:
         """The run's cache-read weight from its persisted policy snapshot; the
         product default (policy.LimitsPolicy.cache_read_weight = 0.1) when the
@@ -1994,6 +2152,19 @@ class RunState:
             except (KeyError, TypeError, ValueError):
                 pass
         return 0.1
+
+    def max_parallel_snapshot(self) -> int:
+        """The run's ``[scm] max_parallel`` from its persisted policy snapshot; 1
+        (serial) when the snapshot predates the field or holds anything but an
+        int >= 1. The snapshot is the value the engine enforces (re-stamped at
+        every engine start, as for :meth:`cache_read_weight`), so read-model
+        surfaces project it without importing Policy."""
+        scm: object = self.policy_snapshot.get("scm")
+        if isinstance(scm, dict):
+            value: object = cast("dict[str, object]", scm).get("max_parallel")
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+                return value
+        return 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2021,6 +2192,10 @@ class RunState:
             "crash_error": self.crash_error,
             "run_type": self.run_type,
             "replay_of": self.replay_of,
+            "worker_of": self.worker_of,
+            "worker_slot": self.worker_slot,
+            "worker_slots": self.worker_slots,
+            "worker_base": self.worker_base,
             "sweep_options_version": self.sweep_options_version,
             "sweep_options_digest": self.sweep_options_digest,
             "source": self.source,
@@ -2044,6 +2219,10 @@ class RunState:
             "sweeps_refused": self.sweeps_refused,
             "target_branch": self.target_branch,
             "plugin_shared": self.plugin_shared,
+            "integration_queue": list(self.integration_queue),
+            "integration_cursor": int(self.integration_cursor),
+            "workers": {k: dict(v) for k, v in self.workers.items()},
+            "draining": dict(self.draining) if self.draining is not None else None,
             "tasks": {k: t.to_dict(self.mount_project(t)) for k, t in self.tasks.items()},
         }
 
@@ -2074,6 +2253,10 @@ class RunState:
             crash_error=d.get("crash_error"),
             run_type=str(d.get("run_type", "story")),
             replay_of=str(d.get("replay_of", "")),
+            worker_of=_optional_str(d.get("worker_of")),
+            worker_slot=_optional_int(d.get("worker_slot")),
+            worker_slots=_optional_int(d.get("worker_slots")),
+            worker_base=_optional_str(d.get("worker_base")),
             sweep_options_version=int(d.get("sweep_options_version", 0)),
             sweep_options_digest=str(d.get("sweep_options_digest", "")),
             source=str(d.get("source", "sprint-status")),
@@ -2099,6 +2282,10 @@ class RunState:
             sweeps_refused={str(k): str(v) for k, v in d.get("sweeps_refused", {}).items()},
             target_branch=str(d.get("target_branch", "")),
             plugin_shared=dict(d.get("plugin_shared", {})),
+            integration_queue=[str(k) for k in d.get("integration_queue", [])],
+            integration_cursor=_integration_cursor_from(d.get("integration_cursor", 0)),
+            workers=_workers_from(d.get("workers")),
+            draining=_draining_from(d.get("draining")),
             tasks={k: StoryTask.from_dict(t) for k, t in d.get("tasks", {}).items()},
         )
 

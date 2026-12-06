@@ -70,7 +70,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** After every session, bmad-loop checks the work itself: what is on disk, the git state, and your own test and lint commands. Optional environment probes separate a broken environment from broken code.
 - **Properties:**
   - A dev result is accepted only if the spec exists with the expected workflow tag and status, the board matches in sprint mode, and code changed (operator parks and plan-only legs excepted).
-  - `[verify] commands` run in the code's git root, which is the unit's worktree under worktree isolation, after dev, fix and review sessions.
+  - `[verify] commands` run in the code's git root, which is the unit's worktree under worktree isolation, after dev, fix and review sessions, and per `[scm] verify_candidate` on the integration candidate a unit is composed into before the target advances.
   - With probes configured, a failing, timed-out or unstartable probe stops verification before any `[verify]` command runs.
   - `bmad-loop validate --probes` runs every probe, not stopping at the first failure, and fails validate if any probe fails.
   - A `repo_root` key in `_bmad/bmm/config.yaml` moves verify commands and git checks to a monorepo's code root.
@@ -201,10 +201,11 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - A session that completed before the interruption is not re-run; its recorded result is used on resume.
   - `bmad-loop stop` signals the engine and kills the agent session; a wedged engine is force-killed after 10 s only while its process identity still matches.
   - `stop --graceful` lets the in-flight story or bundle finish through commit, suppresses pending auto-sweeps, then stops resumable.
+  - On a parallel tickets run, a graceful stop lets every running worker run finish and land, and a hard stop also stops every running worker run.
   - `resume --accept-baseline` keeps commits above an in-place story's baseline instead of parking and resetting them, for that resume only.
   - `state.json` and `journal.jsonl` are written and re-read only in the run directory recorded at the run's creation; a directory swapped for a link or another directory is refused.
 - **Config:** `bmad-loop resume --accept-baseline`, `bmad-loop stop --graceful`, `bmad-loop stop --cancel-graceful`, `[adapter] cleanup_session_on_finish`
-- **Tested by:** `tests/test_engine.py`, `tests/test_cli.py`, `tests/test_runs.py`, `tests/test_journal.py`
+- **Tested by:** `tests/test_engine.py`, `tests/test_cli.py`, `tests/test_runs.py`, `tests/test_journal.py`, `tests/test_coordinator_engine.py`
 - **Docs:** [Stopping a run](reference/run-state.md#stopping-a-run), [Derived run status](reference/run-state.md#derived-run-status), [Run inventory](reference/run-state.md#run-inventory), [resume CLI reference](reference/cli.md#resume), [stop CLI reference](reference/cli.md#stop)
 
 ## Human control
@@ -312,24 +313,32 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - Each unit gets a `bmad-loop/<run-id>/<story>` branch (`bmad-loop/<run-id>` with `branch_per = "run"`), mounted under `.bmad-loop/runs/<run-id>/worktrees/`.
   - A gitignored sprint board is seeded into the unit, and only the story's own status advance is carried back to the main board.
   - A ticket store the code checkout does not track is shared: the unit reads and marks the project's store in place, never a copy.
-  - A finished unit merges into the target branch with `ff`, `merge` or `squash`; on success the worktree is removed and, by default, the branch deleted.
+  - A finished story unit is composed onto the latest target (`ff`, `merge` or `squash`) in a separate candidate worktree, and the target only ever fast-forwards to that candidate; a sweep bundle merges into the target directly. On success the worktree is removed and, by default, the branch deleted.
+  - `[verify]` reruns on the candidate per `verify_candidate`: by default (`if-moved`) whenever the target moved since the unit was cut; `always` and `never` force it on or off. A failing candidate keeps the branch and the candidate and escalates; the target is untouched.
   - A deferred unit's diff is saved to `.bmad-loop/runs/<run-id>/failed/<unit>/changes.patch`; its worktree and branch stay with `keep_failed`. An escalated unit's worktree stays mounted.
   - A failed merge-back keeps the unit's branch and worktree and escalates; if the main checkout is off the target branch, the run pauses (`merge-target-not-checked-out`).
-- **Config:** `[scm] isolation`, `[scm] branch_per`, `[scm] target_branch`, `[scm] merge_strategy`, `[scm] delete_branch`, `[scm] keep_failed`, `[scm] seed_adapter_defaults`, `[scm] worktree_seed`, `[scm] failed_diff_max_mb`, `[scm] failed_diff_unlimited`, `[scm] commit_message_template`; `bmad-loop resolve <run-id> --adopt-branch`
-- **Tested by:** `tests/test_engine_worktree.py`, `tests/test_sweep.py`, `tests/test_policy.py`
+  - Merge-back is serialized across concurrent runs on one repository by a lock in the git common dir; a run that waits longer than `integration_lock_timeout_min` pauses, and resume retries. A merge already in progress in the main checkout pauses the run (`merge-target-mid-merge`) and is never aborted.
+- **Config:** `[scm] isolation`, `[scm] branch_per`, `[scm] target_branch`, `[scm] merge_strategy`, `[scm] verify_candidate`, `[scm] delete_branch`, `[scm] keep_failed`, `[scm] seed_adapter_defaults`, `[scm] worktree_seed`, `[scm] failed_diff_max_mb`, `[scm] failed_diff_unlimited`, `[scm] commit_message_template`, `[scm] integration_lock_timeout_min`; `bmad-loop resolve <run-id> --adopt-branch`
+- **Tested by:** `tests/test_engine_worktree.py`, `tests/test_integrationlock.py`, `tests/test_verify_worktree.py`, `tests/test_sweep.py`, `tests/test_policy.py`
 - **Docs:** [[scm] settings](reference/configuration.md#scm), [Worktree merge-back failures](escalations-guide.md#worktree-merge-back-failures), [Adopt the kept branch](escalations-guide.md#adopt-the-kept-branch), [Run directory](reference/run-state.md#run-directory)
 
 ### Parallel units
 
-- **Stability:** planned
-- **Description:** Running several units at once, each in its own worktree, with merge-back serialized. The config key exists and is validated, but runs execute one unit at a time.
+- **Stability:** experimental
+- **Description:** In tickets mode under worktree isolation, up to `[scm] max_parallel` tickets build at once, each in its own worker run, worktree and multiplexer session, and land on the target one at a time in dispatch order.
 - **Properties:**
-  - `[scm] max_parallel` accepts integers ≥ 1; 0 or less fails policy load.
-  - Any value above 1 is clamped to 1, so units always run and merge back one at a time.
-  - The key is hidden from the TUI settings editor and from the configuration reference until the scheduler lands.
-- **Config:** `[scm] max_parallel`
-- **Tested by:** `tests/test_policy.py`, `tests/test_settings_schema.py`
-- **Docs:** [Roadmap: parallel unit execution](ROADMAP.md#parallel-unit-execution-scm-max_parallel)
+  - Above 1, policy load refuses the value unless `isolation = "worktree"`, `branch_per = "story"`, `merge_strategy` is `merge` or `squash`, and `[stories] source = "tickets"`.
+  - Above 1, `run --spec` exits 2, `run` on a parent initiative exits 1, and `resume` or `resolve` of a sprint, stories or chained-child run exits 1.
+  - A ticket is admitted only once its `after` prerequisites have landed on the target; a ticket of another epic waits until nothing is pending integration.
+  - Tickets are admitted in build order; a hitl, refine or refined plan-checkpoint ticket stops new admissions while running tickets finish, then pauses the run as a serial run would.
+  - Landing follows dispatch order, never completion order: a finished ticket waits behind an earlier one still building.
+  - Each ticket lands through the candidate integration of [Worktree isolation](#worktree-isolation), one at a time under the repository's shared integration lock; a conflict or a failing candidate `[verify]` keeps the branch and the candidate and escalates.
+  - A worker that pauses, dies or faults, a policy or profile change, or a graceful stop drains: nothing new is admitted, running tickets finish and land, then the run pauses (`worker-drain`, or the stage of a landing pause raised meanwhile) or stops. A hard stop stops every worker run.
+  - A worker run's sessions and the commands it runs (`[verify]`, `[environment]` probes, declarative plugin hooks) get `BMAD_LOOP_SLOT` (1-based) and `BMAD_LOOP_SLOTS`.
+  - `max_parallel = 1` (the default) builds one ticket at a time.
+- **Config:** `[scm] max_parallel`, `[scm] verify_candidate`, `[scm] integration_lock_timeout_min`; `bmad-loop attach <run-id> --story KEY`
+- **Tested by:** `tests/test_policy.py`, `tests/test_cli.py`, `tests/test_tickets_e2e.py`, `tests/test_coordinator.py`, `tests/test_coordinator_engine.py`, `tests/test_coordinator_io.py`, `tests/test_workerrun.py`, `tests/test_integrationlock.py`, `tests/test_engine_worktree.py`, `tests/test_tickets_engine.py`, `tests/test_tickets_source.py`, `tests/test_runs.py`, `tests/test_cleanup.py`, `tests/test_tui_data.py`, `tests/test_tui_app.py`
+- **Docs:** [Running tickets in parallel](tickets-guide.md#running-tickets-in-parallel), [[scm] settings](reference/configuration.md#scm)
 
 ## Agents & platforms
 
@@ -522,6 +531,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - The settings editor checks edits with the same policy parser a run uses, and will not save an invalid value.
   - Resized pane sizes are saved per project under `[tui]` in policy.toml and restored on the next launch.
   - In tickets mode the middle pane is a tickets board, and **Request replan** goes through `tickets.py mark`.
+  - In a parallel tickets run the header lists every live agent, worker runs have no row of their own, and the Log tab follows the first live worker while the run has no open session of its own.
   - A session parked on a permission prompt shows in the header with the CLI's auto-deny countdown. `Y` approves and `N` denies it only while a fresh pane capture still matches the profile's `[parked_answers]` guards.
   - The task table's `time` column shows the worked time the engine records in `state.json`: the total, plus the time since the last restart once the two differ. It leaves out pauses, usage-limit waits and parked prompts, ticks only while the run is `running`, and reads `-` for a run recorded before worked time was kept. `status` and `status --json` report the same figures.
 - **Config:** `bmad-loop tui --low-frame-rate`, `[tui] low_frame_rate`; profile keys `auto_deny_patterns`, `[parked_answers]`
@@ -538,6 +548,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - Runs past retention are archived to `.bmad-loop/archive/<run-id>.tar.gz`, or deleted with `--hard` or `archive_old = false`.
   - `delete` and `archive` refuse a run whose engine is provably live, unless `--force` is given.
   - With `auto_clean_on_finish` on, every `run` and `sweep` start removes worktrees left behind by finished runs. Stopped runs keep theirs for `resume` or `clean`.
+  - A parallel worker run is left untouched while its parent run is unfinished; `clean` reports it as held by that run.
 - **Config:** `[cleanup] run_retention`, `retention_days`, `trim_artifacts`, `archive_old`, `auto_clean_on_finish`, `clean_tmp`; `bmad-loop cleanup --dry-run --json`; `bmad-loop clean --dry-run --keep RUN_ID --retain N --hard --json`; `bmad-loop delete|archive --force <run-id>`
 - **Tested by:** `tests/test_cleanup.py`, `tests/test_runs.py`, `tests/test_cli.py`
 - **Docs:** [Reclaiming sessions and disk](reference/run-state.md#reclaiming-sessions-and-disk), [[cleanup] settings](reference/configuration.md#cleanup), [CLI: clean](reference/cli.md#clean), [CLI: cleanup](reference/cli.md#cleanup)
@@ -565,8 +576,8 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - In `--json` mode stdout holds exactly one JSON object, or nothing when `--out` redirects it. On an error stdout stays empty and the exit code is nonzero.
   - Every document carries an integer `schema_version` owned by its command. Breaking changes bump it; new fields are only ever added.
   - Exit codes are limited to 0 (OK), 1 (FAILURE), 2 (USAGE) and 130 (INTERRUPTED).
-  - `diagnose` defaults to the latest run. Its dump contains no code, specs, prompts, paths or PII; story keys and branches are pseudonymized.
+  - `diagnose` defaults to the latest run that is not a parallel worker run. Its dump contains no code, specs, prompts, paths or PII; story keys and branches are pseudonymized.
   - If the final leak check finds PII or a secret, `diagnose` emits no dump and exits 1.
 - **Config:** `bmad-loop diagnose [run_id] --all --out FILE --json --max-journal-entries N`; `--json` on status, list, decisions, confirm, validate, clean, cleanup, plugins, diagnose, probe-adapter
-- **Tested by:** `tests/test_cli.py`, `tests/test_diagnostics.py`, `tests/test_sanitize.py`, `tests/test_entry_point.py`
+- **Tested by:** `tests/test_cli.py`, `tests/test_diagnostics.py`, `tests/test_sanitize.py`, `tests/test_entry_point.py`, `tests/test_runs.py`
 - **Docs:** [Machine-readable output](reference/cli.md#machine-readable-output---json), [Exit codes](reference/cli.md#exit-codes), [CLI: diagnose](reference/cli.md#diagnose)

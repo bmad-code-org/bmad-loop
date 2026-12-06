@@ -220,12 +220,12 @@ def _replay_state(
     # Absolute spellings into the old mount must follow the move: the replay's
     # artifact gate reads the latest completed dev result's `spec_file`, which a
     # session reports as an absolute path in the tree it ran in.
-    seeded.spec_file = _rehomed(seeded.spec_file, src, mount)
-    seeded.dispatched_spec_file = _rehomed(seeded.dispatched_spec_file, src, mount)
-    seeded.restore_patch = _rehomed(seeded.restore_patch, src, mount)
+    seeded.spec_file = rehomed(seeded.spec_file, src, mount)
+    seeded.dispatched_spec_file = rehomed(seeded.dispatched_spec_file, src, mount)
+    seeded.restore_patch = rehomed(seeded.restore_patch, src, mount)
     for record in seeded.sessions:
         if record.result_json is not None and isinstance(record.result_json.get("spec_file"), str):
-            record.result_json["spec_file"] = _rehomed(record.result_json["spec_file"], src, mount)
+            record.result_json["spec_file"] = rehomed(record.result_json["spec_file"], src, mount)
     state = runsetup.build_run_state(
         run_id=run_id,
         project=project,
@@ -252,7 +252,7 @@ def _replay_state(
     return state
 
 
-def _rehomed(raw: str | None, src: Path, dst: Path) -> str | None:
+def rehomed(raw: str | None, src: Path, dst: Path) -> str | None:
     """``raw`` moved from under ``src`` to the same place under ``dst``; anything
     else (empty, relative, outside ``src``) unchanged."""
     if not raw or not Path(raw).is_absolute():

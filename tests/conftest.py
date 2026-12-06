@@ -3173,12 +3173,12 @@ def ignore_before_commit(project: ProjectPaths, *patterns: str) -> None:
 
 
 def crash_at_merge_back(engine, *, after: str = "merge") -> None:
-    """Kill the host inside the isolated DONE arm, in one of its three windows.
+    """Kill the host inside the isolated landing arm, in one of its three windows.
 
-    `WorktreeFlow.integrate_unit`'s DONE arm runs merge -> carry -> latch, and each
-    gap has its own recovery contract:
+    `WorktreeFlow.integrate_unit`'s landing arm runs merge -> carry -> latch, and
+    each gap has its own recovery contract:
 
-    - ``"commit"``: after the DONE save, before `merge_local` (DW-385). The unit
+    - ``"commit"``: after the BUILT save, before `merge_local` (DW-385). The unit
       commit exists on its mounted branch; no `unit-merge-started` row was written.
     - ``"merge"``: after `merge_local`, before `_carry_isolated_ledger_writes`. The
       branch landed and the worktree is gone; no ledger write happened.

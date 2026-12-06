@@ -254,6 +254,96 @@ def test_checkout_detach_frees_branch(project, tmp_path):
     assert wt2.is_dir()
 
 
+# ------------------------------------------------- integration candidates (L2)
+
+
+def test_worktree_add_detached_mounts_the_revision_without_a_branch(project, tmp_path):
+    """The candidate mount is detached: it is registered, holds no branch, sits on
+    exactly the revision asked for, and leaves the main checkout's branch alone."""
+    repo = project.project
+    head = verify.rev_parse_head(repo)
+    wt = tmp_path / "cand"
+
+    verify.worktree_add_detached(repo, wt, head)
+
+    assert wt.resolve() in [p.resolve() for p in verify.worktree_list(repo)]
+    assert verify.current_branch(wt) == "HEAD"
+    assert verify.rev_parse_head(wt) == head
+    assert verify.current_branch(repo) == "main"
+
+
+def test_worktree_add_detached_failure_raises_git_error(project, tmp_path):
+    with pytest.raises(verify.GitError, match="worktree add --detach"):
+        verify.worktree_add_detached(project.project, tmp_path / "cand", "no-such-rev")
+
+
+def test_open_candidate_worktree_reclaims_a_stale_registered_candidate(project, tmp_path):
+    """A candidate left behind (a crash, a preserved escalation, a recompose's first
+    round) is reclaimed: the reopen mounts fresh at the new revision."""
+    from bmad_loop.workspace import candidate_worktree_path, open_candidate_worktree
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    first = verify.rev_parse_head(repo)
+    stale = open_candidate_worktree(repo, run_dir, "1-1-a", first)
+    (stale / "scratch.txt").write_text("left over\n")
+    commit(repo, "moved.txt", msg="target moved")
+    second = verify.rev_parse_head(repo)
+
+    path = open_candidate_worktree(repo, run_dir, "1-1-a", second)
+
+    assert path.resolve() == candidate_worktree_path(run_dir, "1-1-a").resolve()
+    assert verify.rev_parse_head(path) == second
+    assert not (path / "scratch.txt").exists()
+    listed = [p.resolve() for p in verify.worktree_list(repo)]
+    assert listed.count(path.resolve()) == 1 and len(listed) == 2
+
+
+def test_discard_candidate_worktree_removes_it_and_the_empty_parent(project, tmp_path):
+    from bmad_loop.workspace import (
+        candidate_worktrees_dir,
+        discard_candidate_worktree,
+        open_candidate_worktree,
+    )
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    path = open_candidate_worktree(repo, run_dir, "1-1-a", verify.rev_parse_head(repo))
+
+    discard_candidate_worktree(repo, path, run_dir)
+
+    assert not path.exists()
+    assert not candidate_worktrees_dir(run_dir).exists()
+    assert [p.resolve() for p in verify.worktree_list(repo)] == [repo.resolve()]
+
+
+def test_discard_candidate_worktree_never_rmtrees_outside_candidates(
+    project, tmp_path, monkeypatch
+):
+    """The rmtree fallback (a `git worktree remove` that fails) is confined to the
+    run's `candidates/` dir: a path anywhere else — here a unit mount's sibling under
+    the run dir — survives. Ablation: drop the `root=` confinement and the default
+    root (`worktrees/`) admits this path, so it is deleted and this FAILS."""
+    from bmad_loop.workspace import discard_candidate_worktree, unit_worktrees_dir
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    outside = unit_worktrees_dir(run_dir) / "1-1-a"
+    outside.mkdir(parents=True)
+    (outside / "keep.txt").write_text("operator bytes\n")
+
+    def refuse(*_a, **_k):
+        raise verify.GitError("worktree remove refused")
+
+    monkeypatch.setattr(verify, "worktree_remove", refuse)
+
+    discard_candidate_worktree(repo, outside, run_dir)  # never raises
+
+    assert (outside / "keep.txt").read_text() == "operator bytes\n"
+
+
 # ---------------------------------------------------------------- merge
 
 
@@ -2624,6 +2714,67 @@ def test_merge_content_conflict_is_not_a_preflight_refusal(project, tmp_path, st
     assert not isinstance(ei.value, verify.MergePreflightError)
 
 
+@pytest.mark.parametrize("strategy", ["ff", "merge", "squash"])
+def test_merge_never_touches_a_merge_it_did_not_start(project, tmp_path, strategy):
+    """A merge ALREADY in progress when `merge_branch` is called — the operator's,
+    or another tool's — is refused before any leg runs and left exactly as it was.
+
+    Ablation: delete the `merge_in_progress` preflight. The `merge` row then fails on
+    MERGE_HEAD gone (git refuses with "MERGE_HEAD exists", the leg reads `started`
+    and its abort arm erases the operator's merge) or on the raised type; `ff` and
+    `squash` fail on the type (a plain pre-flight refusal)."""
+    repo = project.project
+    side = tmp_path / "side-wt"
+    verify.worktree_add(repo, side, "side", "main")
+    (side / "side.txt").write_text("side\n")
+    git(side, "add", "-A")
+    git(side, "commit", "-q", "-m", "side work")
+    side_sha = git(side, "rev-parse", "HEAD")
+    verify.worktree_remove(repo, side, force=True)
+    _cleanly_mergeable_branch(repo, tmp_path)
+    git(repo, "merge", "--no-ff", "--no-commit", "side")
+    head_before = git(repo, "rev-parse", "HEAD")
+    staged_before = git(repo, "diff", "--cached", "--name-only")
+    assert staged_before == "side.txt"
+
+    with pytest.raises(verify.MergeForeignStateError) as ei:
+        verify.merge_branch(repo, "feat", strategy=strategy)
+
+    assert isinstance(ei.value, verify.MergePreflightError)
+    assert git(repo, "rev-parse", "MERGE_HEAD") == side_sha
+    assert git(repo, "diff", "--cached", "--name-only") == staged_before
+    assert git(repo, "rev-parse", "HEAD") == head_before
+    assert not (repo / "feature.txt").exists()
+
+
+def test_merge_preflight_probe_fault_raises_before_anything_moves(project, tmp_path, monkeypatch):
+    """The foreign-merge preflight is a PRE-mutation reading, so an unread MERGE_HEAD
+    probe raises its `GitError` rather than reading as "no merge" — and nothing has
+    been written yet. Ablation: degrade the preflight to `_merge_in_progress`'s bare
+    boolean and the merge goes ahead (feature.txt lands)."""
+    repo = project.project
+    _cleanly_mergeable_branch(repo, tmp_path)
+    head_before = git(repo, "rev-parse", "HEAD")
+    _merge_state_probe_that_dies(monkeypatch, spare=0)
+
+    with pytest.raises(verify.GitSpawnError, match="state probe boom"):
+        verify.merge_branch(repo, "feat", strategy="merge")
+
+    assert git(repo, "rev-parse", "HEAD") == head_before
+    assert not (repo / "feature.txt").exists()
+
+
+def test_git_common_dir_of_a_linked_worktree_is_the_main_repos(project, tmp_path):
+    repo = project.project
+    wt = tmp_path / "linked"
+    verify.worktree_add(repo, wt, "feat", "main")
+    try:
+        assert verify.git_common_dir(wt) == (repo / ".git").resolve()
+        assert verify.git_common_dir(repo) == (repo / ".git").resolve()
+    finally:
+        verify.worktree_remove(repo, wt, force=True)
+
+
 def _cleanly_mergeable_branch(repo, tmp_path):
     """A `feat` branch that merges into main with nothing to reconcile: it adds one
     path neither main nor the working tree carries. Deliberately NOT `_branch_with`,
@@ -3423,16 +3574,26 @@ def _index_probe_that_dies(monkeypatch):
     monkeypatch.setattr(verify, "_git_out", dying)
 
 
-def _merge_state_probe_that_dies(monkeypatch):
+def _merge_state_probe_that_dies(monkeypatch, *, spare: int = 1):
     """Kill `_merge_in_progress`'s underlying read (`rev-parse --verify
     MERGE_HEAD`) through the `_git` seam, argv-matched. A `GitSpawnError` on
     purpose: the catch must hold for the taxonomy's subclasses, not just the
-    root."""
+    root.
+
+    The first `spare` readings answer for real: by default that is
+    `merge_branch`'s foreign-merge preflight, which reads MERGE_HEAD before any
+    leg runs, so the probe dies at the POST-merge reading these rows are about.
+    `spare=0` kills the preflight's own reading."""
     real = verify._git
+    seen = [0]
 
     def dying(repo, *args):
         if args == ("rev-parse", "-q", "--verify", "MERGE_HEAD"):
-            raise verify.GitSpawnError(f"git rev-parse failed to spawn in {repo}: state probe boom")
+            seen[0] += 1
+            if seen[0] > spare:
+                raise verify.GitSpawnError(
+                    f"git rev-parse failed to spawn in {repo}: state probe boom"
+                )
         return real(repo, *args)
 
     monkeypatch.setattr(verify, "_git", dying)

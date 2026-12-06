@@ -60,11 +60,15 @@ The TUI never runs an engine in-process.
   can read failures. Quitting or crashing the TUI does not touch them. The
   engine drives its agents in a separate `bmad-loop-<run-id>` session, torn down
   when the run finishes unless `[adapter] cleanup_session_on_finish = false`.
+  In a parallel tickets run each worker run is a detached process with no
+  control window, driving its agents in its own `bmad-loop-<worker-run-id>` session.
   Attach and stop only reach control windows tagged with this project.
 - **Observer.** The dashboard reads only the files in
   `.bmad-loop/runs/<run-id>/`: `state.json`, `journal.jsonl`,
   `logs/<task-id>.log`, `ATTENTION`, `engine.pid`, and `stop-request.json`
-  while a stop is pending. It polls the selected run
+  while a stop is pending, plus the `state.json`, `journal.jsonl` and
+  `engine.pid` of each worker run a parallel run has in flight, and the log of
+  the worker the Log tab follows. It polls the selected run
   every second, and the run list, sprint status and deferred-work ledger every 3
   seconds, re-parsing only files that changed. Runs started from a plain shell
   show up identically; the TUI has no privileged channel. See the
@@ -115,7 +119,11 @@ glyph, see [Status reference](#status-reference)), `run` (the id), `type`
 `story`, `spec`, `epic`, `gate`, `esc`, `env`), or `⏹ stop` when a stop request
 is pending. When any run is paused waiting for a human, the pane title shows
 **`⚑ N need attention`**. The newest run is selected on first load, and a run
-you launch is selected immediately, before its directory exists.
+you launch is selected immediately, before its directory exists. A parallel
+run's worker runs have no row of their own: their parent's row stands for them,
+and a worker whose parent is no longer listed shows as its own row. A nested
+worker cannot be selected; act on it with the CLI (`bmad-loop resume
+<worker-run-id>`, `bmad-loop resolve <worker-run-id>`).
 
 #### Sprint tree (middle)
 
@@ -225,6 +233,13 @@ passed, or `· auto-deny time unknown` when no countdown was read. Between sessi
 agent line shows the run's configured adapters from its policy snapshot. A run with no snapshot shows no agent line;
 an unreadable session identity shows `agent unreadable — <fault>`.
 
+When more than one agent is live (a parallel tickets run), the agent line becomes
+`agents N live`, followed by one line per agent, `<story>: <name> · <model> · <role>`,
+each with its own idle, quota-wait or parked note; the parent's own session comes
+first, then the workers in slot order. `· <model>` and `· <role>` are left out
+when unknown, and an agent whose identity cannot be read shows
+`agent unreadable — <fault> (run <run-id>)`.
+
 Situational banners below that:
 
 - `⏸ paused [<stage>] — <reason>`, then `press p to review · e to resume`: the
@@ -232,7 +247,9 @@ Situational banners below that:
   `plan checkpoint`, `story checkpoint`, `spec-approval gate`, `epic gate`,
   `story gate`, `escalation` and `environment fault`, plus the tickets-mode
   `hitl ticket`, `ticket needs refining`, `ticket tree` and `epic closure`
-  (see [Tickets mode](#tickets-mode)). At an escalation, `e`
+  (see [Tickets mode](#tickets-mode)). A parallel run's `worker-drain` pause
+  shows its raw stage name and has no `p` viewer: follow the remedies its reason
+  names per worker run, then `e`. At an escalation, `e`
   skips the escalated story; press `R` to resolve it instead. At an environment
   fault an `[environment]` probe failed; fix the environment and press `e` to
   re-probe and continue.
@@ -262,22 +279,24 @@ Situational banners below that:
   shows `state unavailable — <fault>`.
 - `⚠ journal.jsonl …` / `⚠ ATTENTION …` (dim): that file could not be read this
   poll; its tab keeps what it already showed.
+- `⚠ worker run <id> (<story>): …` (dim): a parallel run's worker files could
+  not be read this poll.
 
 ### Task table (middle right)
 
 One row per story (or sweep bundle and triage task) in the selected run:
 
-| Column   | Meaning                                                                                                                                                                                                                                                                                                                                                       |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `story`  | story key, or the sweep task id                                                                                                                                                                                                                                                                                                                               |
-| `phase`  | `pending` → `dev-running` → `dev-verify` → `review-running` → `review-verify` → `committing` → `done`, or `deferred` / `escalated` / `awaiting-operator` (committed, human action owed); sweep triage shows `triage-running` / `triage-verify`                                                                                                                |
-| `agent`  | `<name·model>` of the adapter driving or last driving this row (while a session drives it, the model its CLI reported, as on the agent line, else the configured model; `·model` dropped only when neither is known); `-` if none recorded                                                                                                                    |
-| `dev`    | dev attempt counter, `×N`; `↻M` follows when M of them were uncharged usage-limit relaunches                                                                                                                                                                                                                                                                  |
-| `review` | review cycle counter, `×N`; `↻M` follows when M of them were uncharged usage-limit relaunches                                                                                                                                                                                                                                                                 |
-| `tokens` | cost-weighted token total (cache reads at `limits.cache_read_weight`), the total budgets judge; `-` until known                                                                                                                                                                                                                                               |
-| `time`   | worked time the engine records: the total over every attempt, then the time since the work last started over once they differ (`12:04:05 (12:03)`); leaves out pauses, usage-limit waits and parked prompts; ticks only while the run is `running`; wall clock, so host sleep during a live session counts; `-` for runs recorded before worked time was kept |
-| `info`   | defer reason, or the first 12 characters of the commit SHA once committed                                                                                                                                                                                                                                                                                     |
-| `raw`    | unweighted token total, cache reads at full price                                                                                                                                                                                                                                                                                                             |
+| Column   | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `story`  | story key, or the sweep task id                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `phase`  | `pending` → `dev-running` → `dev-verify` → `review-running` → `review-verify` → `committing` → `done`, or `deferred` / `escalated` / `awaiting-operator` (committed, human action owed); under worktree isolation a unit passes through `built` (committed in its worktree, awaiting merge-back) between `committing` and `done` / `awaiting-operator` (or `escalated` when the merge-back fails); in a parallel run a unit reads `pending` until the parent adopts it from its worker run; sweep triage shows `triage-running` / `triage-verify` |
+| `agent`  | `<name·model>` of the adapter driving or last driving this row (while a session drives it, the model its CLI reported, as on the agent line, else the configured model; `·model` dropped only when neither is known); `-` if none recorded                                                                                                                                                                                                                                                                                                        |
+| `dev`    | dev attempt counter, `×N`; `↻M` follows when M of them were uncharged usage-limit relaunches                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `review` | review cycle counter, `×N`; `↻M` follows when M of them were uncharged usage-limit relaunches                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `tokens` | cost-weighted token total (cache reads at `limits.cache_read_weight`), the total budgets judge; `-` until known                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `time`   | worked time the engine records: the total over every attempt, then the time since the work last started over once they differ (`12:04:05 (12:03)`); leaves out pauses, usage-limit waits and parked prompts; ticks only while the run is `running`; wall clock, so host sleep during a live session counts; `-` for runs recorded before worked time was kept                                                                                                                                                                                     |
+| `info`   | defer reason, or the first 12 characters of the commit SHA once committed                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `raw`    | unweighted token total, cache reads at full price                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 ### Tabs (bottom right)
 
@@ -290,13 +309,24 @@ One row per story (or sweep bundle and triage task) in the selected run:
   ANSI colors, under a dim `— <task-id>.log —` header (suffixed
   `(pinned — esc to follow)` after a journal jump). The active task is the last
   `session-start` without a matching `session-end` (else the newest log), and
-  the tab follows the engine to the next session. Only the last 256 KB of a
+  the tab follows the engine to the next session. When the run has no open
+  session of its own, the tab follows the first worker on the agent line (the
+  lowest slot with an open session) instead, unless that worker's identity is
+  unreadable. Only the last 256 KB of a
   large log is read on first open. A session that ran a fullscreen
   (alt-screen) TUI shows a yellow note that the pane holds only the final
   frame, with the full transcript's path when known. When the log's session is
   parked on a permission prompt, the tab leads with a yellow
   `⚠ parked on a permission prompt — Y approve · N deny · a attach`, or
   `— a attach to answer` when its profile offers no answer keys.
+
+  Only the first agent on the agent line is reachable from the dashboard: while
+  the run has an open session of its own, or a lower-slot worker has one, a
+  worker's log, its parked prompt (`Y`/`N`) and `a` are out of reach (its parked
+  note still shows on its agent line). Answer such a prompt with
+  `bmad-loop attach <run-id> --story KEY`, or
+  `tmux attach -t bmad-loop-<worker-run-id>`.
+
 - **Attention**: the run's `ATTENTION` file (escalations, gate notices). New
   lines after the first poll also raise a warning toast.
 
@@ -553,7 +583,9 @@ which viewer `p` opens.
   sentinel. **Resolve** launches the same agent as `R`. **Re-arm & resume** is
   enabled once a resolution is recorded. It re-drives the story from scratch,
   so a recorded restore patch is dropped (the viewer warns); run
-  `bmad-loop resolve` to apply one.
+  `bmad-loop resolve` to apply one. **Re-arm & resume** and **Request replan**
+  refuse, with the text `resume` prints, a run the resume would refuse for
+  parallel fan-out, before anything is written.
 - **Spec-approval gate**: the spec viewer; **Approve & resume** continues.
 - **Story gate, epic boundary, environment**: a pause-reason viewer that names
   the blocking entries, or the failed probe, and the remedy. **Resume** re-checks
@@ -585,11 +617,15 @@ pick-time pause shows only the ref.
 
 `a` picks its target in this order:
 
-1. **A sweep waiting on a decision, or no live agent session**: the run's
+1. **A parallel run that has no `bmad-loop-<run-id>` session, whose Log tab
+   follows a worker**: that worker run's `bmad-loop-<worker-run-id>` session,
+   when it is live. Once the run has opened a session of its own, that session
+   stays until the run ends, and `a` goes there (step 3).
+2. **A sweep waiting on a decision, or no live agent session**: the run's
    orchestrator window in the control session (only runs launched from the TUI
    have one).
-2. **A live agent session**: the run's `bmad-loop-<run-id>` session.
-3. **Neither**: a warning that there is nothing to attach to.
+3. **A live agent session**: the run's `bmad-loop-<run-id>` session.
+4. **None of these**: a warning that there is nothing to attach to.
 
 Inside tmux, attach switches your client and the TUI keeps running. Outside
 tmux, the TUI suspends, attaches, and comes back when you detach (`ctrl-b d`).
@@ -617,7 +653,8 @@ The banner clears once the sweep journals its next event. Sweeps launched
 When a session waits on a permission prompt, the header shows it and the Log tab leads
 with the parked note. `Y` approves and `N` denies it, without attaching. They show in the
 footer and the palette only while the selected run's log session is parked and its
-profile declares `[parked_answers]` (the shipped `claude` profile does).
+profile declares `[parked_answers]` (the shipped `claude` profile does). When the Log
+tab follows a worker run, the answer goes to that worker's session.
 
 Before any key goes out, the answer re-checks that:
 

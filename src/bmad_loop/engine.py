@@ -46,10 +46,17 @@ from . import (
     ticketstore,
     verify,
     waitspans,
+    workerrun,
 )
 from .adapters.base import CodingCLIAdapter, SessionResult, SessionSpec, SpecSnapshot
 from .bmadconfig import ProjectPaths
-from .childrun import ChildInterrupted, install_stop_probe, reset_stop_probe
+from .childrun import (
+    ChildInterrupted,
+    install_env_overlay,
+    install_stop_probe,
+    reset_env_overlay,
+    reset_stop_probe,
+)
 from .escalation import (
     REVIEW_TIMEOUT_STATUSES,
     Action,
@@ -105,6 +112,7 @@ from .model import (
 )
 from .mountpaths import rebased_project
 from .platform_util import (
+    UnconfinedWriteError,
     atomic_replace,
     atomic_write_text,
     atomic_write_text_confined,
@@ -1174,6 +1182,10 @@ class Engine:
         # per gate by `_review_verify_gate`.
         self._review_reuse_eligible = False
         self._review_verify_reused = False
+        # The (head, waiting) pair `_integration_lane_step` last journaled as
+        # `integration-held`. In-memory dedupe on purpose: a restarted engine may
+        # journal the same hold once more.
+        self._lane_held_last: tuple[str, tuple[str, ...]] | None = None
         # Per-unit worktree isolation + integration flow (issue #244 F-3/F-9a).
         # Built from narrow deps + engine callbacks; the same-name Engine._* worktree
         # methods below delegate to it. `emit` is late-bound (a lambda, not the bound
@@ -1196,10 +1208,12 @@ class Engine:
             land_post_landing_writes=lambda task: self._land_post_landing_writes(task),
             reopen_unlanded_close=lambda task: self._reopen_unlanded_close(task),
             escalation_pause=self._escalation_pause,
+            hard_stop=self._hard_stop_requested,
             workspace_get=lambda: self.workspace,
             workspace_set=lambda ws: setattr(self, "workspace", ws),
             unit_branch_epic=lambda task: self._unit_branch_epic(task),
             sprint_board=lambda: self._has_sprint_board(),
+            verify_candidate=lambda task, cwd: self._verify_integration_candidate(task, cwd),
         )
         # Attempt rollback + recovery-ref preservation flow (issue #244 PR 2/2).
         # Same narrow-deps + engine-callbacks pattern as _worktree_flow: `emit` is
@@ -1236,6 +1250,12 @@ class Engine:
         worktree collaborator. Injected as a callable so ``worktree_flow`` need not
         import ``RunPaused`` — that would reintroduce a runtime<->engine cycle."""
         raise RunPaused(reason, PAUSE_ESCALATION, story_key) from cause
+
+    def _hard_stop_requested(self) -> NoReturn:
+        """Raise the hard ``RunStopped`` for a stop request the worktree
+        collaborator observed (an integration-lock wait); ``run()``'s hard arm
+        consumes the request, as for every other ``via="stop-request"`` raise."""
+        raise RunStopped(via="stop-request")
 
     # ------------------------------------------------------------- top level
 
@@ -1297,6 +1317,12 @@ class Engine:
         # only reads; consuming stays with the hard-stop arm below.
         probe_token = None
         runner_token = None
+        # A worker run's persisted slot pair, laid over every operator command's
+        # env (`childrun.install_env_overlay`) on the same outermost-only rule. A
+        # launched worker's process env already carries it; a resumed one's need
+        # not (an operator's shell, the TUI), and its verify commands must still
+        # see the slot its sessions get.
+        env_token = None
         nested_probe: _HardStopProbe | None = None
         if self._is_nested:
             nested_probe = _hard_stop_probe.get()
@@ -1306,6 +1332,9 @@ class Engine:
             probe = _HardStopProbe([self.run_dir])
             probe_token = _hard_stop_probe.set(probe)
             runner_token = install_stop_probe(probe)
+            slot_env = self._worker_slot_env()
+            if slot_env:
+                env_token = install_env_overlay(slot_env)
         try:
             return self._run_inner()
         finally:
@@ -1319,6 +1348,8 @@ class Engine:
                 pass
             if nested_probe is not None:
                 nested_probe.dirs.remove(self.run_dir)
+            if env_token is not None:
+                reset_env_overlay(env_token)
             if runner_token is not None:
                 reset_stop_probe(runner_token)
             if probe_token is not None:
@@ -1333,6 +1364,48 @@ class Engine:
         disk projections a drained schedule has already cleared. The predicate is
         ``escalation.unresolved_escalation_keys``, which resolve's admission shares."""
         return next(iter(unresolved_escalation_keys(self.state)), None)
+
+    def _fan_out_hard_stop(self) -> None:
+        """Stop the worker runs this run coordinates, ahead of its own session
+        teardown on a hard stop. A no-op here; a parallel coordinator
+        (`TicketsEngine`) stops each running worker run."""
+
+    def _fan_out_hard_stop_guarded(self) -> None:
+        """:meth:`_fan_out_hard_stop`, its failure journaled (`worker-stop-error`)
+        so it never masks the stop it runs inside. That journal line is best
+        effort too: the fault that failed the fan-out (a full or replaced run
+        dir) usually fails it as well, and it is then printed to stderr (the
+        parked control pane) so the session kill and ``stopped`` still run."""
+        try:
+            self._fan_out_hard_stop()
+        except Exception as exc:  # noqa: BLE001 — the stop must still record
+            try:
+                self.journal.append("worker-stop-error", error=str(exc))
+            except Exception as journal_exc:  # noqa: BLE001 — visible on stderr instead
+                print(
+                    f"bmad-loop: stopping the worker runs failed ({exc}); "
+                    f"the journal could not record it ({journal_exc})",
+                    file=sys.stderr,
+                )
+
+    def _replay_defers_to_lane(self, task: StoryTask, *, landing_recorded: bool) -> bool:
+        """Whether the resume's replay pass leaves BUILT ``task`` to the
+        integration lane. ``landing_recorded``: the journal holds a
+        ``unit-merged`` row for it on the run's target (a claim the replay
+        still validates against the target). False here; a parallel coordinator
+        (`TicketsEngine`) answers True for a queued unit, so it never lands
+        ahead of an unfinished unit dispatched before it."""
+        del task, landing_recorded
+        return False
+
+    def _lane_runs_after_story(self, task: StoryTask) -> bool:
+        """Whether the integration lane, not the resume's replay pass, runs
+        `_after_story` for ``task`` once it retires it. False here; a parallel
+        coordinator (`TicketsEngine`) answers True for a queued unit, whose lane
+        retirement runs it (`TicketsEngine._drain_lane`), so a unit the replay
+        pass finished never meets its done_checkpoint twice."""
+        del task
+        return False
 
     def _kill_run_session(self) -> None:
         """Tear down this run's agent session, journaling a kill the
@@ -1370,10 +1443,18 @@ class Engine:
                 # target-branch setup can raise RunPaused (detached HEAD, unborn
                 # repo), so it must sit inside the pause handler, not before it.
                 self._emit_run_boundary("pre_run")
-                self._ensure_target_branch()
-                self._prune_preserve_refs()
+                # A worker run (`workerrun`) skips the target checkout, the
+                # preserve-ref prune and the post-landing replay: repo-wide ref
+                # retention and every landing belong to its coordinator, and
+                # concurrent prunes from sibling workers would race. The carry
+                # replay still runs (a DEFERRED unit's harvest), minus its BUILT
+                # integration arm.
+                if not self.state.worker_of:
+                    self._ensure_target_branch()
+                    self._prune_preserve_refs()
                 self._replay_unlatched_ledger_carries()
-                self._replay_post_landing_writes()
+                if not self.state.worker_of:
+                    self._replay_post_landing_writes()
                 self._loop()
                 # A hard request that landed after `_loop`'s head check reaches none
                 # of the raise sites on an exhausted-queue return: sites A and B live
@@ -1394,7 +1475,12 @@ class Engine:
                     raise RunStopped(via="stop-request")
                 # GC first: it can pause (a pinned-config edit, DW-368, or an
                 # unpublished bundle source), and a run recorded finished refuses
-                # `bmad-loop resume`, the very remedy the pause names.
+                # `bmad-loop resume`, the very remedy the pause names. A BUILT unit
+                # must integrate (or pause) before GC, which skips it silently.
+                # A worker finishes with its unit BUILT on purpose (its coordinator
+                # integrates it), so the drain check would pause it.
+                if not self.state.worker_of:
+                    self._require_integration_drained()
                 self._gc_run_worktrees()
                 # Never stamp `finished` over an unresolved escalation (DW-386). A
                 # `resume` past an ESCALATED task skips it and can drain the queue, but
@@ -1482,7 +1568,9 @@ class Engine:
                     # Hard stop: the loop was interrupted inside adapter.run() (a
                     # signal), or unwound on either side of it because a hard stop
                     # request was honored — so the agent window may still be live.
-                    # Tear the whole run session down.
+                    # Stop a coordinator's worker runs first, then tear the whole
+                    # run session down.
+                    self._fan_out_hard_stop_guarded()
                     self._kill_run_session()
                     if self._is_nested:
                         raise  # nested auto-sweep: let the owner record the stop
@@ -1509,6 +1597,7 @@ class Engine:
                 # handler. Persist a controlled stop rather than letting the
                 # engine disappear with stale state.
                 self._stopping = True  # swallow stop signals landing mid-teardown
+                self._fan_out_hard_stop_guarded()
                 try:
                     self._kill_run_session()
                 except (
@@ -1575,9 +1664,15 @@ class Engine:
                     with contextlib.suppress(Exception):
                         self.journal.append("stop-request-discarded")
                 self._save()
+                if self.state.worker_of:
+                    self._write_worker_outcome()
         finally:
             self._restore_stop_signals()
         summary = self.summary()
+        if self.state.worker_of:
+            # The coordinator owns operator notification; the journal and
+            # worker-outcome.json carry everything this run did.
+            return summary
         if self._graceful_stopped:
             body = [summary.render()]
             if self._graceful_remaining is not None:
@@ -1700,13 +1795,149 @@ class Engine:
         return self._worktree_flow.engine_agent_ids()
 
     def _run_isolated(self, task: StoryTask, drive: Callable[[StoryTask], None]) -> None:
-        self._worktree_flow.run_isolated(task, drive)
+        unit = self._worktree_flow.run_isolated(task, drive)
+        if unit is None:
+            return
+        self._land_driven_unit(task, unit)
 
     def _failed_diff_max_bytes(self) -> int | None:
         return self._worktree_flow.failed_diff_max_bytes()
 
     def _integrate_unit(self, task: StoryTask, unit: UnitWorkspace) -> None:
         self._worktree_flow.integrate_unit(task, unit)
+
+    def _record_dispatch(self, task: StoryTask) -> None:
+        """Stamp ``task``'s dispatch order once (`StoryTask.dispatch_seq` = 1 +
+        the highest in the run) and, under worktree isolation, queue it for
+        integration. Idempotent; no save (the caller's persists it) and no
+        journal row."""
+        if task.dispatch_seq is None:
+            task.dispatch_seq = 1 + max(
+                (t.dispatch_seq or 0 for t in self.state.tasks.values()), default=0
+            )
+        if self._isolated:
+            self._enqueue_for_integration(task)
+
+    def _enqueue_for_integration(self, task: StoryTask) -> None:
+        """Insert ``task`` into `RunState.integration_queue` in ascending
+        `dispatch_seq` order (a missing task or an unset seq sorts as 0). A key
+        already queued stays where it is."""
+        queue = self.state.integration_queue
+        if task.story_key in queue:
+            return
+        seq = task.dispatch_seq or 0
+        for i, key in enumerate(queue):
+            other = self.state.tasks.get(key)
+            other_seq = (other.dispatch_seq or 0) if other is not None else 0
+            if other_seq > seq:
+                queue.insert(i, task.story_key)
+                return
+        queue.append(task.story_key)
+
+    def _integration_lane_step(
+        self, built: Mapping[str, UnitWorkspace] | None = None, *, limit: int | None = None
+    ) -> list[str]:
+        """Drain the integration lane from its head, in dispatch order.
+
+        A BUILT head is merged onto the target (`_integrate_unit`, through the
+        mounted unit in ``built`` when the caller holds it, else a reopened one)
+        and so reaches its landing phase. A head that is then terminal, or names
+        no task, is retired: popped, `integration_cursor` raised to its
+        `dispatch_seq`, saved. Any other head (still building) stops the step:
+        nothing behind it integrates first. A RunPaused out of the merge-back (an
+        escalation) propagates with the entry still queued; the next step
+        retires it as terminal. Never calls `_after_story`: callers do.
+        ``limit`` caps the heads retired by this call (None: until the lane
+        holds or empties), so a caller can run `_after_story` for one head
+        before the next integrates.
+
+        Returns the keys retired by this call, in retirement order; empty means
+        no progress."""
+        retired: list[str] = []
+        queue = self.state.integration_queue
+        while queue and (limit is None or len(retired) < limit):
+            key = queue[0]
+            task = self.state.tasks.get(key)
+            if task is not None and task.phase is Phase.BUILT:
+                self._integrate_unit(task, (built or {}).get(key) or self._reopen_unit(task))
+            elif task is not None and not task.terminal:
+                self._journal_lane_hold(key, task, queue)
+                return retired
+            queue.pop(0)
+            retired.append(key)
+            self._lane_held_last = None
+            if task is not None:
+                self.state.integration_cursor = max(
+                    self.state.integration_cursor, task.dispatch_seq or 0
+                )
+            self._save()
+        return retired
+
+    def _journal_lane_hold(self, head: str, task: StoryTask, queue: list[str]) -> None:
+        """Journal `integration-held` when built units wait behind an unfinished
+        lane head, once per distinct (head, waiting) set. Silent when nothing
+        built waits, which is always the case at one unit at a time."""
+        waiting = tuple(
+            k
+            for k in queue[1:]
+            if (other := self.state.tasks.get(k)) is not None and other.phase is Phase.BUILT
+        )
+        if not waiting or (head, waiting) == self._lane_held_last:
+            return
+        self.journal.append(
+            "integration-held", head_key=head, head_phase=str(task.phase), waiting=list(waiting)
+        )
+        self._lane_held_last = (head, waiting)
+
+    def _require_integration_drained(self) -> None:
+        """Integrate every BUILT unit before a clean finish, or pause naming it.
+
+        Run-end GC would otherwise skip a BUILT unit silently (it matches neither
+        `gc_run_worktrees` arm: not landed, not terminal), and the run would be
+        stamped finished over unintegrated work. Each BUILT task is first
+        (re)queued in dispatch order, a backstop for a unit missing from the
+        queue; one lane step then integrates any BUILT head and retires stale
+        terminal entries. A BUILT unit still waiting behind an unfinished head
+        pauses the run (`PAUSE_ESCALATION`) so `resume` integrates it."""
+        for task in list(self.state.tasks.values()):
+            if task.phase is Phase.BUILT:
+                self._record_dispatch(task)
+                self._enqueue_for_integration(task)
+        self._integration_lane_step()
+        queue = self.state.integration_queue
+        built = [k for k, t in self.state.tasks.items() if t.phase is Phase.BUILT]
+        if not built:
+            return
+        key = next((k for k in queue if k in built), built[0])
+        head = queue[0] if queue else key
+        ahead = f": {head!r} ahead of it in dispatch order is unfinished" if head != key else ""
+        self._save()
+        raise RunPaused(
+            f"unit {key!r} is built but not integrated{ahead}; "
+            f"`bmad-loop resume {self.state.run_id}` integrates it",
+            PAUSE_ESCALATION,
+            key,
+        )
+
+    def _land_driven_unit(self, task: StoryTask, unit: UnitWorkspace) -> None:
+        """Land a unit whose drive just returned with its workspace mounted. A
+        BUILT unit joins the integration lane (dispatch-ordered) and the lane is
+        stepped with the mounted unit in hand — at one unit at a time it
+        integrates at once. Any other phase (DEFERRED) goes straight to
+        `_integrate_unit`, whose teardown arm closes the worktree.
+
+        A worker run (`workerrun`) stops at BUILT on every landing path — the
+        first drive and each `_finish_inflight` recovery arm alike: no dispatch
+        stamp, no enqueue, no lane step. Its coordinator integrates the unit from
+        the kept worktree. A DEFERRED unit still takes the teardown arm."""
+        if task.phase is not Phase.BUILT:
+            self._integrate_unit(task, unit)
+            return
+        if self.state.worker_of:
+            return
+        self._record_dispatch(task)
+        self._enqueue_for_integration(task)
+        self._integration_lane_step(built={task.story_key: unit})
 
     def _merge_local(
         self,
@@ -1821,6 +2052,11 @@ class Engine:
         raise RunStopped(graceful=True)
 
     def _loop(self) -> None:
+        if self.state.worker_of:
+            # Ahead of `_finish_inflight`: its restart arm drives an unmounted unit
+            # in place when the run is not isolated, which for a worker is the main
+            # checkout its coordinator's integration lane writes.
+            self._require_worker_shape()
         self._finish_inflight()
         self._clear_accept_baseline()
         if self.state.replay_of:
@@ -1829,6 +2065,17 @@ class Engine:
             # run-end retrospective, no auto-sweep. `_run_inner` still GCs, runs the
             # DW-386 escalation check and records `finished`.
             return
+        if self.state.worker_of:
+            self._worker_loop()
+            return
+        self._pick_loop()
+
+    def _pick_loop(self) -> None:
+        """The sequential pick loop: pick a story, drive it, repeat until the
+        picker runs dry or ``max_stories`` is reached. `_loop` enters it after
+        `_finish_inflight`; a tickets coordinator that resumed with leftover
+        parallel work under ``max_parallel = 1`` enters it once that work has
+        landed (`TicketsEngine._loop`)."""
         while True:
             # First statement of the loop body: one site covers every story
             # boundary this base loop reaches — between stories, right after
@@ -1857,11 +2104,97 @@ class Engine:
             self.state.current_epic = story.epic
             task = StoryTask(story_key=story.key, epic=story.epic)
             self.state.tasks[story.key] = task
+            self._record_dispatch(task)
             self._work_clock_open(task, restart=True)
             self.journal.append("story-start", story_key=story.key)
             self._save()
             self._run_story(task)
             self._after_story(task)
+
+    def _worker_loop(self) -> None:
+        """A worker run's whole loop (`workerrun`): bind the seeded unit
+        (``story_filter``), drive it to BUILT, and return.
+
+        Never picks, crosses an epic boundary, runs the run-end retrospective,
+        auto-sweeps, steps the integration lane or runs `_after_story`; never
+        enqueues into ``integration_queue`` or stamps ``dispatch_seq`` — the
+        coordinator assigns both. A resumed worker whose unit is already
+        registered re-drives nothing new here: `_finish_inflight` recovered it,
+        and a BUILT unit is settled."""
+        self._check_stop_request()
+        key = self._require_worker_shape()
+        task = self.state.tasks.get(key)
+        if task is None:
+            # Bind first: an epic-level `gate:` token reads the epic from the
+            # binding (`TicketsEngine._gate_binding`). Neither registers the task,
+            # so a pause from either leaves the unit re-askable on resume.
+            self._bind_worker_unit(key)
+            self._refuse_gated_story(key)
+            task = StoryTask(story_key=key, epic=0, dispatch_base=self.state.worker_base)
+            self.state.tasks[key] = task
+            self._work_clock_open(task, restart=True)
+            self.journal.append("story-start", story_key=key)
+            self.journal.append(
+                "worker-start",
+                story_key=key,
+                worker_of=self.state.worker_of,
+                slot=self.state.worker_slot,
+                slots=self.state.worker_slots,
+                dispatch_base=self.state.worker_base,
+            )
+            self._save()
+            self._run_story(task)
+        if task.phase == Phase.BUILT:
+            self.journal.append(
+                "worker-built",
+                story_key=key,
+                commit_sha=task.commit_sha,
+                branch=task.branch,
+                worktree=task.worktree_path,
+            )
+
+    def _require_worker_shape(self) -> str:
+        """A worker run's seeded unit key; raises when the run has no seeded unit
+        or is not worktree-isolated. The CLI refuses both at launch and resume;
+        this is the engine's backstop, asked before any recovery arm runs."""
+        key = self.state.story_filter or ""
+        if not key or not self._isolated:
+            raise RuntimeError(
+                "a worker run needs its seeded unit and worktree isolation "
+                f"(unit {key!r}, isolated {self._isolated})"
+            )
+        return key
+
+    def _bind_worker_unit(self, key: str) -> None:
+        """Bind a worker run's seeded unit before its task is registered. Workers
+        build tickets only (the CLI refuses every other source), so the base engine
+        refuses; `TicketsEngine` overrides it."""
+        raise RuntimeError("worker runs build tickets only")
+
+    def _worker_slot_env(self) -> dict[str, str]:
+        """A worker run's slot pair for its sessions' env (`envvars.slot_env`);
+        ``{}`` for every other run. A mux pane does not inherit the engine's own
+        process env, so sessions get it explicitly from state; operator commands
+        get it from the env overlay `run` installs."""
+        slot, slots = self.state.worker_slot, self.state.worker_slots
+        if slot is None or slots is None:
+            return {}
+        return envvars.slot_env(slot, slots)
+
+    def _write_worker_outcome(self) -> None:
+        """Publish a worker run's ``worker-outcome.json`` from its current state.
+        Called from `_run_inner`'s finally after the last save, so it must never
+        raise: a write fault is journaled (``worker-outcome-unwritten``) and
+        printed, and the coordinator reads the absent file as "not finished"."""
+        try:
+            workerrun.write_worker_outcome(self.run_dir, workerrun.build_worker_outcome(self.state))
+        except (OSError, UnconfinedWriteError) as e:
+            with contextlib.suppress(Exception):
+                self.journal.append("worker-outcome-unwritten", error=str(e))
+            print(
+                f"warning: run {self.state.run_id}: worker-outcome.json not written: {e}",
+                file=sys.stderr,
+            )
 
     def _dispatched_count(self) -> int:
         """Stories this run has dispatched, counted durably from run state so the
@@ -2304,7 +2637,19 @@ class Engine:
                 # bundle's close names work whose code this defer discarded, and
                 # `open_ids` re-bundles only `open` entries, so a wrong `done` is
                 # invisible to every later sweep.
-                self._carry_harvested_deferrals(task)
+                with self._worktree_flow.integration_guard(task):
+                    # The carry commits onto whatever the main checkout has out.
+                    self._worktree_flow.require_integration_target(task)
+                    self._carry_harvested_deferrals(task)
+                continue
+            if self.state.worker_of and task.phase is Phase.BUILT:
+                # A worker never integrates: its BUILT unit is the coordinator's.
+                continue
+            if task.phase is Phase.BUILT and self._replay_defers_to_lane(
+                task,
+                landing_recorded=(task.story_key, task.branch, self.state.target_branch)
+                in merged_units,
+            ):
                 continue
             publication_pending = (
                 bool(task.dw_ids)
@@ -2316,6 +2661,7 @@ class Engine:
                 )
             )
             if (task.isolated_ledger_carried and not publication_pending) or task.phase not in (
+                Phase.BUILT,
                 Phase.DONE,
                 Phase.AWAITING_OPERATOR,
             ):
@@ -2341,143 +2687,180 @@ class Engine:
             # that keeps `_pick_next` from re-picking the finished story.
             # A shared ticket store's latched mark (tickets mode) is such a write
             # too: it is made only once the code has merged back.
-            if not task.worktree_path or not (
-                task.harvested_deferrals
-                or task.bundle_closes_intended
-                or task.story_closes_intended
-                or task.board_advance_intended
-                or publication_pending
-                or task.ticket_done_pending
-                or task.ticket_park_pending
-                or task.ticket_commit_pending
+            # A BUILT unit integrates on resume whether or not it recorded a ledger
+            # write: its code is committed only on its unit branch, and skipping it
+            # here would strand that branch for the resumed run's GC.
+            # A DONE unit with NO payload still replays while its landing is owed —
+            # a recorded commit, no `unit-merged` row, its mount still on disk: a
+            # state saved DONE before its merge (by a bmad-loop that predates
+            # BUILT) whose integration paused or crashed short of the merge left
+            # the code only on the unit branch, which the run-end GC would
+            # otherwise force-delete. The DW-385 arm below runs that first merge.
+            if not task.worktree_path or (
+                task.phase is not Phase.BUILT
+                and not (
+                    (
+                        bool(task.commit_sha)
+                        and merged_key not in merged_units
+                        and Path(task.worktree_path).is_dir()
+                    )
+                    or task.harvested_deferrals
+                    or task.bundle_closes_intended
+                    or task.story_closes_intended
+                    or task.board_advance_intended
+                    or publication_pending
+                    or task.ticket_done_pending
+                    or task.ticket_park_pending
+                    or task.ticket_commit_pending
+                )
             ):
                 continue
-            merged = merged_key in merged_units
-            if task.dw_ids and task.integration_attempt is not None:
-                # A live receipt's completion is never read from the record.
-                # The `unit-merged` row is the session's to append — it holds
-                # the writable run directory, the receipt's operation identity
-                # included — and so is the target's reflog transition under
-                # that identity: `git update-ref -m bmad-loop-integrate:<id>`
-                # writes exactly that row, on a branch checked out elsewhere
-                # too, and a session in a linked worktree shares the
-                # repository. Retiring the receipt on the two skipped the
-                # deterministic target validation over whatever the session
-                # had put there (#796 review). The replay below runs the
-                # merge, which finds the moved ref under the receipt and
-                # validates it (`landed`), or pauses with evidence.
-                merged = False
-            elif task.dw_ids and merged and self._integration_receipt_required(task):
-                # No live receipt: a successful integration retired it, or a
-                # host was lost before one was armed. The row and the reflog
-                # transition are both the session's to write (above), so
-                # neither stands for the completion (#796 review): while the
-                # source is still mounted the replay below runs the merge,
-                # which stages nothing again over a landed result,
-                # re-validates the target's bytes and re-records; once the
-                # completed integration has consumed the source (worktree
-                # torn down, branch gone) there is no merge to replay, and
-                # the completion stands only on the target as it is now —
-                # the unit's commit in its history and every accepted
-                # artifact blob in its tree and index — or pauses. The
-                # released legacy payload integrates without a receipt and
-                # keeps its bare row.
-                merged = self._consumed_source_completion_holds(task)
-            elif not task.dw_ids and merged:
-                # An ordinary story has no receipt, but its row is the
-                # session's to append all the same, so the target is the
-                # authority here too: a mounted source replays the merge, a
-                # consumed one holds only on the unit's commit or changes in
-                # the target, or pauses with the reason.
-                merged = self._ordinary_completion_holds(task)
-            if not merged:
-                source = task.commit_sha or ""
-                started_key = (*merged_key, source)
-                attempt = task.integration_attempt if task.dw_ids else None
-                if attempt is not None:
-                    replay_strategy = (
-                        str(attempt.get("strategy", "")) if isinstance(attempt, dict) else ""
-                    )
-                    self.journal.append(
-                        "resume-unit-merge",
-                        story_key=task.story_key,
-                        branch=task.branch,
-                        target=self.state.target_branch,
-                        strategy=replay_strategy,
-                        source=source,
-                        operation_id=(
-                            str(attempt.get("operation_identity", ""))
-                            if isinstance(attempt, dict)
-                            else ""
-                        ),
-                    )
-                    self._merge_local(
-                        task,
-                        self._reopen_unit(task),
-                        replay=True,
-                        replay_strategy=replay_strategy,
-                    )
-                    merged = True
-                    replay_strategy = None
-                else:
-                    replay_strategy = started_units.get(started_key)
-                if not merged and (not source or replay_strategy is None):
-                    if not source and not publication_pending:
-                        continue
-                    # Terminal unit persisted before merge intent (DW-385): the
-                    # recorded commit is finished, verified work, so integrate it
-                    # now — skipping would let GC force-discard the branch holding
-                    # it. A bundle with publication pending integrates here too,
-                    # before sweep can re-triage or GC can remove its sources.
-                    # With neither there is nothing to merge; the carry stays gated.
-                    self._merge_local(
-                        task, self._reopen_unit(task), replay=True, first_integration=True
-                    )
-                    merged = True
-                    replay_strategy = None
-                else:
-                    replay_strategy = str(replay_strategy)
+            if task.phase is Phase.BUILT:
+                self.journal.append(
+                    "resume-integrate",
+                    story_key=task.story_key,
+                    branch=task.branch,
+                    target=self.state.target_branch,
+                    source=task.commit_sha or "",
+                )
+            # The integration lock is taken only here, after the no-work filters
+            # above, so a resume with nothing to replay never waits. `_after_story`
+            # stays outside: it can pause at a checkpoint and must never hold it.
+            with self._worktree_flow.integration_guard(task):
+                # A landed merge skips `_merge_local` and its two target checks,
+                # yet the writes below still reach the main checkout: ask them first.
+                self._worktree_flow.require_integration_target(task)
+                merged = merged_key in merged_units
+                if task.dw_ids and task.integration_attempt is not None:
+                    # A live receipt's completion is never read from the record.
+                    # The `unit-merged` row is the session's to append — it holds
+                    # the writable run directory, the receipt's operation identity
+                    # included — and so is the target's reflog transition under
+                    # that identity: `git update-ref -m bmad-loop-integrate:<id>`
+                    # writes exactly that row, on a branch checked out elsewhere
+                    # too, and a session in a linked worktree shares the
+                    # repository. Retiring the receipt on the two skipped the
+                    # deterministic target validation over whatever the session
+                    # had put there (#796 review). The replay below runs the
+                    # merge, which finds the moved ref under the receipt and
+                    # validates it (`landed`), or pauses with evidence.
+                    merged = False
+                elif task.dw_ids and merged and self._integration_receipt_required(task):
+                    # No live receipt: a successful integration retired it, or a
+                    # host was lost before one was armed. The row and the reflog
+                    # transition are both the session's to write (above), so
+                    # neither stands for the completion (#796 review): while the
+                    # source is still mounted the replay below runs the merge,
+                    # which stages nothing again over a landed result,
+                    # re-validates the target's bytes and re-records; once the
+                    # completed integration has consumed the source (worktree
+                    # torn down, branch gone) there is no merge to replay, and
+                    # the completion stands only on the target as it is now —
+                    # the unit's commit in its history and every accepted
+                    # artifact blob in its tree and index — or pauses. The
+                    # released legacy payload integrates without a receipt and
+                    # keeps its bare row.
+                    merged = self._consumed_source_completion_holds(task)
+                elif not task.dw_ids and merged:
+                    # An ordinary story has no receipt, but its row is the
+                    # session's to append all the same, so the target is the
+                    # authority here too: a mounted source replays the merge, a
+                    # consumed one holds only on the unit's commit or changes in
+                    # the target, or pauses with the reason.
+                    merged = self._ordinary_completion_holds(task)
                 if not merged:
-                    # The write-ahead record is intent, never merge proof. Re-run the
-                    # exact merge and latch completion only after git confirms it;
-                    # merge/ff are naturally idempotent, while squash enables its
-                    # recovery-only clean-tree success arm.
-                    self.journal.append(
-                        "resume-unit-merge",
-                        story_key=task.story_key,
-                        branch=task.branch,
-                        target=self.state.target_branch,
-                        strategy=replay_strategy,
-                        source=source,
-                    )
-                    unit = self._reopen_unit(task)
-                    self._merge_local(
-                        task,
-                        unit,
-                        replay=True,
-                        replay_strategy=replay_strategy,
-                    )
-            if publication_pending and not task.artifact_publication_complete:
-                if task.artifact_payload is None:
-                    unit = self._reopen_unit(task)
-                    self._worktree_flow.prepare_publication(task, unit.workspace.paths)
-                    self._worktree_flow.finish_publication(task, unit)
-                else:
-                    # unit-merged proves integration; saved bytes are the source.
-                    # A removed original mount cannot invalidate this payload.
-                    self._worktree_flow.finish_publication(task, None)
-                    if Path(task.worktree_path).is_dir() and verify.worktree_is_registered(
-                        self.paths.repo_root, Path(task.worktree_path)
-                    ):
-                        self._worktree_flow.finish_publication(task, self._reopen_unit(task))
-            self.journal.append("resume-ledger-carry", story_key=task.story_key)
-            self._carry_isolated_ledger_writes(task)
-            task.isolated_ledger_carried = True
-            self._save()
-            self._land_post_landing_writes(task)
+                    source = task.commit_sha or ""
+                    started_key = (*merged_key, source)
+                    attempt = task.integration_attempt if task.dw_ids else None
+                    if attempt is not None:
+                        replay_strategy = (
+                            str(attempt.get("strategy", "")) if isinstance(attempt, dict) else ""
+                        )
+                        self.journal.append(
+                            "resume-unit-merge",
+                            story_key=task.story_key,
+                            branch=task.branch,
+                            target=self.state.target_branch,
+                            strategy=replay_strategy,
+                            source=source,
+                            operation_id=(
+                                str(attempt.get("operation_identity", ""))
+                                if isinstance(attempt, dict)
+                                else ""
+                            ),
+                        )
+                        self._merge_local(
+                            task,
+                            self._reopen_unit(task),
+                            replay=True,
+                            replay_strategy=replay_strategy,
+                        )
+                        merged = True
+                        replay_strategy = None
+                    else:
+                        replay_strategy = started_units.get(started_key)
+                    if not merged and (not source or replay_strategy is None):
+                        if not source and not publication_pending:
+                            continue
+                        # Terminal unit persisted before merge intent (DW-385): the
+                        # recorded commit is finished, verified work, so integrate it
+                        # now — skipping would let GC force-discard the branch holding
+                        # it. A bundle with publication pending integrates here too,
+                        # before sweep can re-triage or GC can remove its sources.
+                        # With neither there is nothing to merge; the carry stays gated.
+                        self._merge_local(
+                            task, self._reopen_unit(task), replay=True, first_integration=True
+                        )
+                        merged = True
+                        replay_strategy = None
+                    else:
+                        replay_strategy = str(replay_strategy)
+                    if not merged:
+                        # The write-ahead record is intent, never merge proof. Re-run the
+                        # exact merge and latch completion only after git confirms it;
+                        # merge/ff are naturally idempotent, while squash enables its
+                        # recovery-only clean-tree success arm.
+                        self.journal.append(
+                            "resume-unit-merge",
+                            story_key=task.story_key,
+                            branch=task.branch,
+                            target=self.state.target_branch,
+                            strategy=replay_strategy,
+                            source=source,
+                        )
+                        unit = self._reopen_unit(task)
+                        self._merge_local(
+                            task,
+                            unit,
+                            replay=True,
+                            replay_strategy=replay_strategy,
+                        )
+                # Merged (by evidence or by the replay above): a BUILT unit
+                # reaches its landing phase, persisted by the save below.
+                if task.phase is Phase.BUILT:
+                    advance(task, task.landing_phase)
+                if publication_pending and not task.artifact_publication_complete:
+                    if task.artifact_payload is None:
+                        unit = self._reopen_unit(task)
+                        self._worktree_flow.prepare_publication(task, unit.workspace.paths)
+                        self._worktree_flow.finish_publication(task, unit)
+                    else:
+                        # unit-merged proves integration; saved bytes are the source.
+                        # A removed original mount cannot invalidate this payload.
+                        self._worktree_flow.finish_publication(task, None)
+                        if Path(task.worktree_path).is_dir() and verify.worktree_is_registered(
+                            self.paths.repo_root, Path(task.worktree_path)
+                        ):
+                            self._worktree_flow.finish_publication(task, self._reopen_unit(task))
+                self.journal.append("resume-ledger-carry", story_key=task.story_key)
+                self._carry_isolated_ledger_writes(task)
+                task.isolated_ledger_carried = True
+                self._save()
+                self._land_post_landing_writes(task)
             # The failed integration unwound before _run_story returned, so the
             # loop never reached its normal post-integration continuation.
-            self._after_story(task)
+            if not self._lane_runs_after_story(task):
+                self._after_story(task)
 
     def _integration_receipt_required(self, task: StoryTask) -> bool:
         """Whether ``task`` integrates under a target receipt (modern authority).
@@ -2649,10 +3032,22 @@ class Engine:
             self.state.accept_baseline = False
             self._save()
 
+    def _inflight_owned_elsewhere(self, task: StoryTask) -> bool:
+        """Whether another run owns driving ``task`` to completion, so
+        `_finish_inflight` must leave it alone. Always False here; a parallel
+        coordinator (`TicketsEngine`) answers True for a unit a live or stopped
+        worker run still holds, whose task here is only a placeholder."""
+        del task
+        return False
+
     def _finish_inflight(self) -> None:
         """Complete or roll back tasks interrupted by a pause or crash."""
         for task in list(self.state.tasks.values()):
-            if task.terminal:
+            # A BUILT unit runs no session again: it belongs to the resume replay
+            # pass (`_replay_unlatched_ledger_carries`) and the integration lane.
+            if task.settled:
+                continue
+            if self._inflight_owned_elsewhere(task):
                 continue
             # The engine drives this task again. Carry-on arms keep counting the
             # same attempt; the restart arm below zeroes `restart_worked_s` once
@@ -2694,7 +3089,7 @@ class Engine:
                     self._defer(task, task.defer_reason)
                 finally:
                     self.workspace = prev
-                self._integrate_unit(task, unit)
+                self._land_driven_unit(task, unit)
             elif task.reverify_from and task.phase == Phase.DEV_VERIFY:
                 # `resolve --reverify` (DW-522) re-armed a DEFERRED or env-fault
                 # ESCALATED story onto its kept attempt product. Ahead of the
@@ -2712,7 +3107,7 @@ class Engine:
                         self._resume_reverify(task)
                     finally:
                         self.workspace = prev
-                    self._integrate_unit(task, unit)
+                    self._land_driven_unit(task, unit)
                 else:
                     self._release_orphaned_mount(task)
                     self._resume_reverify(task)
@@ -2735,7 +3130,7 @@ class Engine:
                         self._resume_after_dev_verify(task)
                     finally:
                         self.workspace = prev
-                    self._integrate_unit(task, unit)
+                    self._land_driven_unit(task, unit)
                 else:
                     self._release_orphaned_mount(task)
                     self._resume_after_dev_verify(task)
@@ -2770,7 +3165,7 @@ class Engine:
                         continuation()
                     finally:
                         self.workspace = prev
-                    self._integrate_unit(task, unit)
+                    self._land_driven_unit(task, unit)
                 else:
                     self._release_orphaned_mount(task)
                     continuation()
@@ -2805,7 +3200,7 @@ class Engine:
                         self._finalize_commit_phase(task)
                     finally:
                         self.workspace = prev
-                    self._integrate_unit(task, unit)
+                    self._land_driven_unit(task, unit)
                 else:
                     self._release_orphaned_mount(task)
                     self._finalize_commit_phase(task)
@@ -2831,7 +3226,7 @@ class Engine:
                         self._drive_story(task)
                     finally:
                         self.workspace = prev
-                    self._integrate_unit(task, unit)
+                    self._land_driven_unit(task, unit)
                 else:
                     self._release_orphaned_mount(task)
                     self._drive_story(task)
@@ -2853,7 +3248,7 @@ class Engine:
                         self._review_and_commit(task, resumed_loop=True)
                     finally:
                         self.workspace = prev
-                    self._integrate_unit(task, unit)
+                    self._land_driven_unit(task, unit)
                 else:
                     self._release_orphaned_mount(task)
                     self._review_and_commit(task, resumed_loop=True)
@@ -2896,7 +3291,7 @@ class Engine:
                         self._resume_reverify(task)
                     finally:
                         self.workspace = prev
-                    self._integrate_unit(task, unit)
+                    self._land_driven_unit(task, unit)
                 else:
                     self._release_orphaned_mount(task)
                     self._resume_reverify(task)
@@ -3177,7 +3572,10 @@ class Engine:
             base.update(
                 story_key=task.story_key,
                 epic=task.epic,
-                phase=str(task.phase),
+                # BUILT is orchestrator-internal: plugins (and BMAD_LOOP_PHASE)
+                # keep seeing the landing phase exactly as before the
+                # build/integrate split, from post_commit through pre_integrate.
+                phase=str(task.landing_phase if task.phase is Phase.BUILT else task.phase),
                 attempt=task.attempt,
                 worktree=task.worktree_path or str(self.workspace.root),
                 branch=task.branch or None,
@@ -5357,13 +5755,17 @@ class Engine:
             raise
         if task.dw_ids and task.worktree_path:
             self._worktree_flow.prepare_publication(task, self.workspace.paths)
-        # Final-phase rule: AWAITING_OPERATOR iff the task carries actions,
-        # otherwise DONE. Derived from PERSISTED task state, never from a local
-        # flag, so the crash-resume arm that re-enters this method reaches the
-        # same verdict the pre-crash run would have — the park latch is the only
-        # thing that has to survive, and it does.
+        # Final-phase rule (`StoryTask.landing_phase`): AWAITING_OPERATOR iff the
+        # task carries actions, otherwise DONE. Derived from PERSISTED task state,
+        # never from a local flag, so the crash-resume arm that re-enters this
+        # method reaches the same verdict the pre-crash run would have — the park
+        # latch is the only thing that has to survive, and it does. An isolated
+        # unit stops at BUILT instead: its code is committed in its worktree, not
+        # on the target, and the integration lane moves it to the landing phase
+        # after the merge-back. The commit-time rows below are journaled either
+        # way, exactly as before the split.
+        advance(task, Phase.BUILT if task.worktree_path else task.landing_phase)
         if task.operator_actions:
-            advance(task, Phase.AWAITING_OPERATOR)
             # The durable record of what a human owes: the actions themselves,
             # not just a count, because the journal and the spec frontmatter are
             # what survive the run. The follow-up review recommendation is the
@@ -5379,7 +5781,6 @@ class Engine:
             )
             self._notify_park(task)
         else:
-            advance(task, Phase.DONE)
             self.journal.append("story-done", story_key=task.story_key, commit=task.commit_sha)
         self._emit("post_commit", task)
         self._save()
@@ -7380,6 +7781,30 @@ class Engine:
         if outcome.ok and sequence is not None and before is not None:
             self._mint_verify_reuse(task, verification_stage, exclude, before, outcome, records)
         return outcome, records
+
+    def _verify_integration_candidate(self, task: StoryTask, cwd: Path) -> VerifyOutcome:
+        """Run ``[verify] commands`` on a unit's composed integration candidate at
+        ``cwd`` (`WorktreeFlow._prepare_candidate`) and classify the result.
+
+        The environment preflight probes the candidate root first; the command
+        results are journalled under the ``candidate`` verification stage, and a
+        hard stop that cut the pass short raises ``RunStopped`` before anything
+        decides on it. Deterministic subprocesses only, never a session. It mints
+        and voids no verify-reuse token and emits no ``post_dev_verify``: the
+        candidate is integration scaffolding, not a dev or review pass."""
+        if verify.preflight_required(self.policy):
+            probe = self._run_environment_probes(task, site="verify:candidate", root=cwd)
+            if not probe.ok:
+                return verify.environment_preflight_outcome(probe)
+        results = tuple(verify.run_verify_commands(self.policy, cwd))
+        self._journal_verify_command_results(task, "candidate", results)
+        self._stop_if_verify_interrupted(results)
+        return verify.verify_command_results_outcome(
+            list(results),
+            cwd,
+            env_fault_rc=self.policy.verify.env_fault_rc,
+            command_timeout_min=self.policy.verify.command_timeout_min,
+        )
 
     def _verify_reuse_supported(self) -> bool:
         """Whether this mode's skip-review gates may reuse a green pass
@@ -9624,6 +10049,8 @@ class Engine:
             "BMAD_LOOP_EVENTS_DIR": str(events_dir_for(self.paths.project, self.run_dir.name)),
             "BMAD_LOOP_TASK_ID": task_id,
             "BMAD_LOOP_STORY_KEY": task.story_key,
+            # A worker run's slot pair (`workerrun`); empty for every other run.
+            **self._worker_slot_env(),
         }
         # engine-variant env seam: StoriesEngine adds BMAD_LOOP_SPEC_FOLDER so the
         # dev adapter resolves the story spec deterministically by id instead of
@@ -11101,7 +11528,14 @@ class Engine:
             # the pre-terminal phase until that repair write succeeds: if its git
             # commit fails, ordinary inflight recovery must re-enter this decision
             # and then finish defer recording + unit teardown/integration.
-            self._carry_harvested_deferrals(task)
+            # That carry commits into the main checkout, so it holds the
+            # cross-run integration lock and checks the checkout is on the target
+            # with no foreign merge — only when there is a harvest to carry (the
+            # carry is a no-op without one, and must not wait on another run).
+            if task.harvested_deferrals:
+                with self._worktree_flow.integration_guard(task):
+                    self._worktree_flow.require_integration_target(task)
+                    self._carry_harvested_deferrals(task)
             advance(task, Phase.DEFERRED)
             self._record_defer(task, reason)
             return
@@ -13033,14 +13467,15 @@ class Engine:
 
     def _save(self) -> None:
         # The worked-time bank chokepoint: every open clock banks its stretch here,
-        # and a task that reached a terminal phase closes its clock, so done,
-        # deferred, escalated and awaiting-operator all stop counting centrally.
-        # O(tasks), in memory: the only IO stays save_state.
+        # and a settled task (terminal, or BUILT) closes its clock, so done,
+        # deferred, escalated, awaiting-operator and built all stop counting
+        # centrally — integration time stays out of `worked_s`. O(tasks), in
+        # memory: the only IO stays save_state.
         now = _wall_now()
         for task in self.state.tasks.values():
             if not task.clock_is_open:
                 continue
-            if task.terminal:
+            if task.settled:
                 task.clock_close(now)
             else:
                 task.clock_bank(now)
@@ -13049,9 +13484,11 @@ class Engine:
     def _work_clock_open(self, task: StoryTask, *, restart: bool) -> None:
         """Open ``task``'s worked-time clock as the engine starts driving it.
 
-        One unit at a time (``scm.max_parallel`` is clamped to 1), so any OTHER
-        open clock is banked and closed first. ``restart`` marks a fresh start of
-        the work (a new story, a rolled-back re-drive): it zeroes
+        This engine drives one unit at a time in-process (a parallel tickets run
+        drives each in-flight unit in its own worker run, whose engine keeps that
+        unit's clock), so any OTHER open clock is banked and closed first.
+        ``restart`` marks a fresh start of the work (a new story, a rolled-back
+        re-drive): it zeroes
         ``restart_worked_s`` while ``worked_s`` keeps every earlier attempt.
         Bookkeeping only; nothing routes on it. Persisted by the caller's save."""
         now = _wall_now()

@@ -201,6 +201,15 @@ class MergePreflightError(GitError):
     resolve a content conflict that never happened (#619)."""
 
 
+class MergeForeignStateError(MergePreflightError):
+    """A merge this call did not start was already in progress — MERGE_HEAD
+    existed before the call. Nothing was touched, and the foreign merge is left
+    intact: never aborted, never committed. A `MergePreflightError` because the
+    checkout is unchanged, so every caller already reading pre-flight as
+    "nothing happened" stays correct; a distinct type so the caller can name
+    the operator's own merge as the obstacle instead of git's pre-flight text."""
+
+
 class MergeConflictError(GitError):
     """The merge ran and the CONTENT collided: unmerged index stages exist (or
     did, before the leg's own rollback), and resolving them by hand is the
@@ -6997,6 +7006,16 @@ def worktree_add(
         raise GitError(f"git worktree add {path} ({branch} from {base}) failed: {out}")
 
 
+def worktree_add_detached(repo: Path, path: Path, revision: str) -> None:
+    """Mount a DETACHED worktree at `path` (which must not exist) on `revision`.
+
+    No branch is checked out, so it never contends with the target branch the main
+    checkout holds — the integration candidate composes there."""
+    rc, out = _git(repo, "worktree", "add", "--detach", str(path), revision)
+    if rc != 0:
+        raise GitError(f"git worktree add --detach {path} {revision} failed: {out}")
+
+
 def checkout_branch(repo: Path, name: str) -> None:
     """Switch the repo's checkout to `name`. Requires a clean tree."""
     rc, out = _git(repo, "checkout", name)
@@ -7587,6 +7606,28 @@ def clean_incoming_collisions(
     return apply_incoming_collision_plan(repo, plan, on_preserved=on_preserved)
 
 
+def git_common_dir(repo: Path) -> Path:
+    """The repository's git COMMON directory, absolute and resolved — the one
+    directory every linked worktree of `repo` shares (the main `.git`). A probe
+    failure raises `GitError`."""
+    rc, raw, detail = _git_raw_out(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if rc != 0:
+        raise GitError(f"git common directory probe failed in {repo}: {detail}")
+    return Path(raw.removesuffix("\n")).resolve()
+
+
+def merge_in_progress(repo: Path) -> bool:
+    """Whether a merge is mid-flight in `repo` (MERGE_HEAD exists).
+
+    The PRE-mutation reading of `_merge_in_progress`: nothing has been written
+    yet, so an unread probe raises its `GitError` rather than degrading — a
+    caller about to merge must not read "unmeasured" as "no merge"."""
+    in_progress, unread = _merge_in_progress(repo)
+    if unread is not None:
+        raise unread
+    return in_progress
+
+
 def _merge_in_progress(repo: Path) -> tuple[bool, GitError | None]:
     """`(a merge is mid-flight — MERGE_HEAD exists, the probe failure when the
     reading itself failed)`. A merge git refused at pre-flight (e.g. untracked
@@ -8004,6 +8045,14 @@ def merge_branch(
     be claimed raises `MergeResidueUnreadError`, and every dead probe is
     named in the message whichever class raises.
 
+    A merge ALREADY in progress when the call starts — MERGE_HEAD set by the
+    operator or another run — is refused first, before any leg runs, with
+    `MergeForeignStateError`, and left intact. Without that preflight the
+    `merge` leg's git refusal would read `started` as True and its abort arm
+    would run `git merge --abort` on a merge this call never started, while
+    `ff`/`squash` would misreport it as a plain pre-flight refusal. A probe
+    fault there raises its `GitError` with nothing mutated yet.
+
     ``allow_empty_squash`` is recovery-only: re-running a squash that committed
     before a host loss stages nothing because the target already has the merged
     tree. That clean result confirms the replay without manufacturing an empty
@@ -8019,6 +8068,11 @@ def merge_branch(
             env={**os.environ, "GIT_REFLOG_ACTION": reflog_action},
         )
 
+    if merge_in_progress(repo):
+        raise MergeForeignStateError(
+            f"a merge is already in progress in {repo} (MERGE_HEAD exists) that this "
+            "merge did not start; it was left untouched"
+        )
     if strategy == "ff":
         pre_dirty_paths, pre_untracked = _residue_snapshot(repo)
         rc, out = run_git("merge", "--ff-only", branch)

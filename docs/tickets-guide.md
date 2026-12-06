@@ -107,6 +107,39 @@ Tickets this run already touched are routed by their task state, never re-dispat
 
 A unit's commit carries a `Bmad-Ticket:` trailer, and a `Bmad-Plan:` trailer when the plan lies inside the code checkout (an external store's plan has none). Under worktree isolation its branch is `bmad-loop/<run>/<epic-slug>/<ref>`.
 
+## Running tickets in parallel
+
+Under worktree isolation a tickets run can build several tickets at once:
+
+```toml
+[scm]
+isolation = "worktree"
+max_parallel = 3
+
+[stories]
+source = "tickets"
+```
+
+Above 1, policy load refuses `isolation = "none"`, `branch_per = "run"`, `merge_strategy = "ff"` (a fast-forward cannot land a ticket cut from an older target) and any source other than `tickets`. `run --spec` exits 2, `run` on a parent initiative exits 1, and `resume` or `resolve` (except `--abandon`) of a sprint, stories or chained-child run exits 1 before writing anything (the TUI's re-arm and replan refuse it with an error notice); set `max_parallel = 1` for those.
+
+**Admission.** The run admits ready tickets in build order while a slot is free. A ticket waits until its `after` prerequisites have landed on the target, not merely built, and a ticket of another epic waits until nothing is pending integration. A hitl, refine or refined plan-checkpoint ticket stops new admissions; the running tickets finish and land, then the run pauses on it as described above. An unrefined plan-checkpoint ticket is admitted, and its worker's `plan-checkpoint` pause drains the run (see Draining). Each held admission is journaled `admission-held` with its reason.
+
+**Worker runs.** Each admitted ticket is built by a worker run, a run of its own under `.bmad-loop/runs/<worker-run-id>/` with its own state, journal, worktree and `bmad-loop-<worker-run-id>` agent session. Its process output goes to `.bmad-loop/runs/<run-id>/workers/<ticket>.log` in the parent run. A worker stops once its ticket is built; the parent run adopts the unit and lands it.
+
+**Landing.** Tickets land in dispatch order, never completion order: a ticket that finishes first waits behind an earlier one still building. Each is composed on the current target in a candidate worktree, and `[verify]` reruns there per `[scm] verify_candidate`: under the default `if-moved`, only when the target moved since the ticket was cut or the composed tree differs from the ticket's commit; `always` and `never` force it on or off. The target then fast-forwards to the candidate. A conflict or a failing candidate escalates; see [Worktree merge-back failures](escalations-guide.md#worktree-merge-back-failures).
+
+**Draining.** When a worker pauses (an escalation, a usage limit, a gate), dies or faults, or the policy, a profile or the plugin grants change on disk, the run drains: it admits nothing new, lets the running workers finish, lands what it can in dispatch order, and pauses at `worker-drain` (or at the stage of an integration pause the lane raised meanwhile). The pause reason names each blocking worker run and its remedy. Resolve a worker paused on an escalation, a usage limit included, with `bmad-loop resolve <worker-run-id>`. A worker paused at `plan-checkpoint` or `spec-approval` waits for you: review its plan, then `bmad-loop resume <worker-run-id>` approves it; the parent's resume never does. The parent's resume resumes a worker paused for any other reason (a failed `environment` probe, a story gate); clear the cause first (`bmad-loop status <worker-run-id>` shows it), or the worker pauses again. `bmad-loop stop --graceful` drains the same way and then stops; a hard stop also stops every worker run.
+
+**Resuming.** `bmad-loop resume <run-id>` re-adopts live workers, resumes the other paused ones, re-dispatches dead ones and retries a worker whose outcome it could not read or adopt. A dead worker whose run finished but never wrote its final outcome (none, or still the paused one from before you approved it) has the outcome rebuilt from its run state (`worker-outcome-republished`) instead of being resumed. A worker caught between composing its run and publishing its pid is waited out and re-adopted, never resumed a second time. A worker whose launch was cut off before the parent saved its pid has its run id fenced, so that launch can never start, and is then re-dispatched; if that launch had already claimed the run, the worker reads `faulted` until it has composed, or until you remove the claimed run directory when no worker process runs.
+
+**Unreadable outcomes.** A worker whose `worker-outcome.json` is unreadable faults again on every resume. Delete that file (the pause names it), and the next resume rebuilds the outcome from the worker's finished run state or resumes the worker.
+
+**Submodules.** Git cannot move a worktree that holds initialized submodules, so the parent cannot adopt a ticket whose build initialized a submodule: the worker reads `faulted`, and the pause names the cause and the commands to clear it. Push any commit made inside the submodule first, then run `git -C <worktree> submodule deinit --all --force`, remove the worktree's `modules` directory under its git dir, and resume the run: it adopts the ticket. Set `max_parallel = 1` for later runs of a project whose tickets initialize submodules; lowering it does not clear a faulted worker.
+
+**Lowering `max_parallel`.** A stopped or drained parallel run resumed with `max_parallel = 1` first lands the tickets its worker runs still hold: it re-adopts or resumes those workers, admits no new one, lands their tickets in dispatch order, then builds the remaining tickets one at a time. Resuming such a run under an `[scm]` config that cannot land them exits 1, naming the tickets and the settings to restore: landing them needs `isolation = "worktree"`, `branch_per = "story"` and a `merge` or `squash` `merge_strategy`.
+
+**Slots.** Each worker's sessions and the commands it runs (`[verify]`, `[environment]` probes, declarative plugin hooks) get `BMAD_LOOP_SLOT` (1-based, at most `BMAD_LOOP_SLOTS`) and `BMAD_LOOP_SLOTS` (`max_parallel`, or the highest slot a leftover worker holds after `max_parallel` was lowered). Use them to give each worker its own port or database. The candidate `[verify]` runs in the parent run, which has no slot.
+
 ## Pauses and how to clear them
 
 A pick pause fires before the ticket is registered, so a resume re-reads the tree and picks again. A resume never rebinds a unit it already started: it pauses at `ticket-tree` instead. `bmad-loop status <run-id>` and the TUI show the stage; the TUI badges the ticket stages `hitl`, `refine` and `tree`.
@@ -130,6 +163,7 @@ A pick pause fires before the ticket is registered, so a resume re-reads the tre
 | `escalation`       | a plan is `blocked` and this run did not park it, or a session escalated                                                                                                      | `bmad-loop resolve <run-id>` (see [Parking and resolve](#parking-and-resolve))                                                                                       |
 | `story-gate`       | a deferred-work `gate:` names the ticket, or a gate is a v6 story key no single ticket claims                                                                                 | close the entry or rewrite the token, then resume (see [Ledger and sweeps](#ledger-and-sweeps))                                                                      |
 | `story-gate`       | a `tickets.toml` cannot be read for its `v6_key` claims while a v6 story-key gate stands                                                                                      | fix the file, then resume                                                                                                                                            |
+| `worker-drain`     | a parallel run: a worker run paused, died, was stopped or faulted, or the policy or plugin grants changed; running workers finished first                                     | clear each worker's own pause as the reason names (see [Running tickets in parallel](#running-tickets-in-parallel)), then `bmad-loop resume <run-id>`                |
 
 Every resume also checks that this bmad-loop knows the run's work source, that the store layout is unchanged, and the isolation settings. The [escalations guide](escalations-guide.md) covers the stages tickets mode shares with the other modes.
 
@@ -152,7 +186,7 @@ Checkpoints follow upstream's entries in the epic file:
 
 - **Refined `plan_checkpoint`:** the run pauses at `plan-checkpoint` **before** dispatch. Review the ticket's story file; resuming records the approval (`ticket-story-approved`) and dispatches.
 - **Unrefined `plan_checkpoint`:** the run dispatches `ticket <ref> Halt after planning.`, verifies the plan reached `ready-for-dev`, and pauses at `plan-checkpoint`. Nothing is committed yet. Resuming dispatches the build leg on the uncommitted plan, and the unit's commit carries both. A session that builds past the halt pauses the run before its commit.
-- **`done_checkpoint`:** the run pauses at `story-checkpoint` after the ticket commits. It skips the pause for the last ticket, at `--max-stories`, and on a graceful stop.
+- **`done_checkpoint`:** the run pauses at `story-checkpoint` after the ticket commits. It skips the pause for the last ticket, at `--max-stories`, and on a graceful stop. On a parallel run the last ticket is the last to land: the pause stays while another dispatched ticket has still to land, and a graceful stop requested while a worker's pause drains the run does not skip it.
 
 ## Epic retrospective and closure
 
@@ -188,6 +222,7 @@ Sweeps run on v7 initiatives with no sprint board; each bundle writes `plan-<slu
 - `bmad-loop status <run-id>` prints the tickets board: the initiative's tickets grouped by epic in build order, with plan status, flags and the run's phase.
 - `bmad-loop status --json` adds a run-level `tickets` object (initiative, store layout, epic closures) and a per-task `ticket` object (ref, epic, plan, pending marks). See the [CLI reference](reference/cli.md).
 - The TUI shows a [tickets board](tui-guide.md#tickets-board-middle-tickets-mode), pause-reason and epic-closure viewers, and a tickets preview in the start-run dialog.
+- `status --json` carries `max_parallel`, `in_flight` (tickets still building), `draining`, `worker_of` / `worker_slot` (set on a worker run) and a per-task `worker` object (`slot`, `run_id`, `dispatch_seq`, `dispatch_base`, `state`; null on a serial run); `bmad-loop list` nests each worker run under its run; `bmad-loop attach <run-id> --story <ref>` attaches to a ticket's worker; the TUI header lists every live agent.
 
 ## Do not downgrade bmad-loop mid-run
 

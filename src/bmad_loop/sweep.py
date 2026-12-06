@@ -2806,7 +2806,7 @@ class SweepEngine(Engine):
         return from `_ensure_bundle_intent` is the only way out."""
         recovered = 0
         for task in list(self.state.tasks.values()):
-            if task.terminal or not BUNDLE_KEY_RE.match(task.story_key):
+            if task.settled or not BUNDLE_KEY_RE.match(task.story_key):
                 continue
             recovered += 1
             self.journal.append(
@@ -2825,6 +2825,7 @@ class SweepEngine(Engine):
             if self._recover_inflight_bundle(task):
                 continue
             self._ensure_bundle_intent(task)  # every refusal raises RunPaused
+            self._record_dispatch(task)  # idempotent: a stamped bundle keeps its order
             self._save()
             self._emit("pre_bundle", task)
             self._run_story(task)
@@ -3267,7 +3268,7 @@ class SweepEngine(Engine):
         for attempt in range(1, 10):
             name = bundle.name if attempt == 1 else f"{bundle.name}-{attempt}"
             task = self.state.tasks.get(self._bundle_key(name, cycle))
-            if task is not None and task.terminal and task.dw_ids and set(task.dw_ids) != wanted:
+            if task is not None and task.settled and task.dw_ids and set(task.dw_ids) != wanted:
                 continue
             return name, attempt
         # Bounded, so the search is provably finite — and loud on both surfaces,
@@ -3410,7 +3411,7 @@ class SweepEngine(Engine):
         name, attempt = resolved
         key = self._bundle_key(name, cycle)
         task = self.state.tasks.get(key)
-        if task is not None and task.terminal:
+        if task is not None and task.settled:
             return key  # finished (or adjudicated) in a previous resume cycle
         if attempt > 1:
             # Below the skip deliberately: the ordinary second-resume shape has
@@ -3470,6 +3471,10 @@ class SweepEngine(Engine):
         # name `_ensure_bundle_intent` recovers back out of the story key.
         written = bundle if name == bundle.name else replace(bundle, name=name)
         task.bundle_file = str(self._write_intent(written, dirname))
+        # Stamped before the drive, as `Engine._loop` stamps a story, so a host
+        # lost between the BUILT save and `_land_driven_unit` leaves the order
+        # (and the queue entry the run-end drain retires) on disk.
+        self._record_dispatch(task)
         self._save()
         self._emit("pre_bundle", task)
         self._run_story(task)
@@ -3499,7 +3504,9 @@ class SweepEngine(Engine):
         (returns True), and a dev-dispatch pause at PENDING returns False WITHOUT
         the rollback — none is owed: the pause came either before anything ran or
         (`_gate_relaunch`) after a usage-limited session whose rollback already
-        restored the baseline. An isolated unit is discarded for the fresh mount,
+        restored the baseline. A mounted bundle with a recorded `defer_reason`
+        finishes that interrupted defer first, as the base engine's `resume-defer`
+        arm does (returns True). An isolated unit is discarded for the fresh mount,
         an in-place tree is the one the bundle starts from. The
         COMMITTING window IS recovered, though — same as the base engine's
         resume-commit arm (#115). The base's `_pending_salvage_session` replay
@@ -3538,6 +3545,25 @@ class SweepEngine(Engine):
         env_role = self._take_env_dispatch_pause(task)
         mounted = bool(task.worktree_path)
         restart_isolated = self._isolated and mounted
+        if mounted and task.defer_reason is not None:
+            # An interrupted defer: the base `_finish_inflight` arm, mirrored. The
+            # isolated defer records its reason, then carries the harvest under the
+            # integration lock before its terminal advance — a lock timeout, a
+            # target-check pause or a carry fault leaves the bundle pre-terminal
+            # with the intent and the mount intact. The restart arm below would
+            # discard that mount and start a fresh attempt that clears the harvest;
+            # finish the recorded decision instead. A repeat pause propagates
+            # before the advance, keeping the intent for the next resume.
+            self.journal.append("resume-defer", story_key=task.story_key)
+            unit = self._reopen_unit(task)
+            prev = self.workspace
+            self.workspace = unit.workspace
+            try:
+                self._defer(task, task.defer_reason)
+            finally:
+                self.workspace = prev
+            self._integrate_unit(task, unit)
+            return True
         if env_role == "review" and task.phase == Phase.REVIEW_VERIFY:
             resumable = self._resumable_session(task)
             if resumable is not None and resumable[0] == "review":
@@ -3553,7 +3579,7 @@ class SweepEngine(Engine):
                         self._review_and_commit(task, resume_result=resumable[1])
                     finally:
                         self.workspace = prev
-                    self._integrate_unit(task, unit)
+                    self._land_driven_unit(task, unit)
                 else:
                     self._review_and_commit(task, resume_result=resumable[1])
                 return True
@@ -3581,7 +3607,7 @@ class SweepEngine(Engine):
                     self._finalize_commit_phase(task)
                 finally:
                     self.workspace = prev
-                self._integrate_unit(task, unit)
+                self._land_driven_unit(task, unit)
             else:
                 self._finalize_commit_phase(task)
             return True
@@ -3600,7 +3626,7 @@ class SweepEngine(Engine):
                     self._resume_after_dev_verify(task)
                 finally:
                     self.workspace = prev
-                self._integrate_unit(task, unit)
+                self._land_driven_unit(task, unit)
             else:
                 self._resume_after_dev_verify(task)
             return True
@@ -9413,9 +9439,11 @@ class SweepEngine(Engine):
         not hold, so the close is reopened FIRST, ahead of the base's terminal
         save, and the publish never commits a ``done`` for discarded code. A raise
         from that reopen propagates before any defer is recorded, so the task is
-        not yet terminal: resume takes ``_recover_inflight_bundle``'s restart arm
-        (a re-verify that defers again, or a re-drive), and a later defer of this
-        bundle undoes the same close, its operation id being per run and bundle.
+        not yet terminal: on a first defer resume takes ``_recover_inflight_bundle``'s
+        restart arm (a re-verify that defers again, or a re-drive); on a resumed
+        defer — ``defer_reason`` already recorded — it takes the ``resume-defer``
+        arm again. Either way a later defer of this bundle undoes the same close,
+        its operation id being per run and bundle.
         An unshared ledger copy dies with the worktree, as before. A raise from
         the base (a ``RunPaused`` from its rollback included) propagates
         untouched, with no publish."""

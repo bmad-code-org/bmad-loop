@@ -53,6 +53,12 @@ class Action(StrEnum):
 REVIEW_TIMEOUT_STATUSES = frozenset({"timeout", "stalled", "over_budget"})
 
 
+USAGE_LIMIT_REASON_PREFIX = "usage limit: "
+"""The prefix of every usage-limit pause reason: :func:`pause_title` keys on it,
+and a parallel coordinator reads it off a worker run's pause to latch one
+run-wide usage-limit drain (`coordinator.Drain`)."""
+
+
 @dataclass(frozen=True)
 class UsageLimitPause:
     """The structured facts of a pause on a usage limit (DW-591), recorded on
@@ -346,7 +352,8 @@ def usage_limit_pause_reason(role: str, result: SessionResult) -> str:
     past the limit on its own."""
     resets = f"; resets {result.usage_limit_resets}" if result.usage_limit_resets else ""
     return (
-        f"usage limit: {session_failure_reason(role, result)} ({result.usage_limited}{resets}; "
+        f"{USAGE_LIMIT_REASON_PREFIX}{session_failure_reason(role, result)} "
+        f"({result.usage_limited}{resets}; "
         "the coding CLI is blocked by a usage limit — add credits, switch model or "
         "wait for the reset, then bmad-loop resolve <run>)"
     )
@@ -424,7 +431,7 @@ def noncompletion_verdict(result: SessionResult) -> tuple[str, str] | None:
         verdict = "env-fault" if result.env_fault else "parked"
         if result.usage_limited:
             resets = f"; resets {result.usage_limit_resets}" if result.usage_limit_resets else ""
-            return verdict, f"usage limit: {result.usage_limited}{resets}"
+            return verdict, f"{USAGE_LIMIT_REASON_PREFIX}{result.usage_limited}{resets}"
         if result.env_fault:
             return verdict, f"environment fault: {env_fault_detail(result)}"
         evidence = result.parked_evidence or "parked-session signal"
@@ -462,7 +469,7 @@ def pause_title(reason: str, story_key: str, *, env_fault_site: str | None = Non
         kind = "parked prompt"
     elif reason.startswith("no work produced: "):
         kind = "no work"
-    elif reason.startswith("usage limit: "):
+    elif reason.startswith(USAGE_LIMIT_REASON_PREFIX):
         kind = "usage limit"
     elif reason.startswith(HOOK_CHANNEL_SILENT_PREFIX):
         kind = "hook channel silent"

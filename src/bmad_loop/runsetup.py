@@ -45,11 +45,13 @@ from . import bmadconfig, install
 from . import policy as policy_mod
 from . import runs, ticketstore, worksource
 from .checks import Finding
+from .coordinator import coordination_config_ok, stranded_parallel_reason, unsettled_parallel_units
 from .journal import Journal, save_state, state_lock
 from .model import RunState
 from .platform_util import atomic_replace, is_link_like, is_wsl_unc_path
-from .plugins.grants import GrantSet
+from .plugins.grants import GrantSet, grants_digest
 from .runs import RUNS_DIR
+from .workerrun import WorkerSeed
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -466,6 +468,14 @@ def config_digest(
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def live_config_digest(project: Path) -> str:
+    """:func:`config_digest` of the project's config as it is on disk now
+    (policy re-read, profiles re-resolved): what a worker run launched now would
+    compute, for a parallel coordinator's config-drift check."""
+    pol = policy_mod.load(project / policy_mod.POLICY_FILE)
+    return config_digest(pol, project, profiles=resolve_profiles(pol, project))
+
+
 def make_adapters(
     project: Path,
     run_dir: Path,
@@ -868,6 +878,7 @@ def build_run_state(
     store_topology: dict[str, str | None] | None = None,
     ticket_epic_filter: str = "",
     parent_initiative: str | None = None,
+    worker: WorkerSeed | None = None,
 ) -> RunState:
     """Assemble the launch-time :class:`RunState` for a fresh run.
 
@@ -898,9 +909,22 @@ def build_run_state(
     ticket store (``ticketstore.StoreTopology.to_dict``), and ``ticket_epic_filter``
     the ``--epic`` selector resolved to an epic slug, likewise tickets only.
     ``parent_initiative`` is a chained child run's parent (``initiative`` then
-    names the child), likewise tickets only."""
+    names the child), likewise tickets only.
+
+    ``worker`` seeds a parallel fan-out worker run (`workerrun`): the four tree
+    pins (``initiative``, ``initiative_folder``, ``parent_initiative``,
+    ``store_topology``) and ``target_branch`` come verbatim from the seed — the
+    coordinator's — instead of the arguments, the unit rides ``story_filter`` with
+    ``max_stories = 1``, and the ``worker_*`` pins are stamped."""
     tickets = source == worksource.SOURCE_TICKETS
-    return RunState(
+    if worker is not None:
+        initiative = worker.initiative
+        initiative_folder = worker.initiative_folder
+        parent_initiative = worker.parent_initiative
+        store_topology = worker.store_topology
+        story_filter = worker.unit
+        max_stories = 1
+    state = RunState(
         run_id=run_id,
         project=str(project),
         repo_root=str(repo_root),
@@ -919,6 +943,13 @@ def build_run_state(
         parent_initiative=parent_initiative if tickets else None,
         trusted_config_digest=trusted_config_digest,
     )
+    if worker is not None:
+        state.target_branch = worker.target_branch
+        state.worker_of = worker.worker_of
+        state.worker_slot = worker.slot
+        state.worker_slots = worker.slots
+        state.worker_base = worker.base
+    return state
 
 
 def _run_store_topology(
@@ -989,6 +1020,53 @@ class ComposedRun:
     run_dir: Path
     state: RunState
     journal: Journal
+
+
+def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str | None:
+    """The refusal text when ``state``'s run cannot be resumed or re-armed under
+    the live ``[scm]`` policy ``scm`` because of parallel fan-out, else None.
+    Every gesture that resumes or re-arms a run judges it before its first
+    write: ``resume`` (``cli._prepare_resume_locked``), each ``resolve`` path
+    (``cli._resolve_pre_session_gates``, ahead of ``--reverify``,
+    ``--adopt-branch`` and the re-arm, and ``cli._resolve_config_refusal``),
+    a finished run's ``--reverify`` before it mints the replay run
+    (``cli._resolve_reverify_finished``), the TUI re-arm (``TuiApp._do_rearm``,
+    re-judged under the state lock) and the TUI replan (``TuiApp._do_replan``,
+    ``TuiApp._ticket_replan_worker``).
+
+    Under ``max_parallel > 1`` a story run whose recorded work source is not
+    tickets (a sprint or stories run, including one ``run --spec`` started), or
+    a chained initiative child run (``parent_initiative`` set), which the
+    coordinator never engages for, would otherwise build one unit at a time
+    under a policy that asks for more, in silence. A run still holding parallel
+    units not landed (`coordinator.unsettled_parallel_units`) needs its
+    coordinator whatever max_parallel now says, so a config that cannot run one
+    (`coordinator.coordination_config_ok`) is refused too.
+
+    ``run_type`` is checked because a sweep persists no source: its ``source``
+    reads as the ``"sprint-status"`` default, yet a sweep runs one bundle at a
+    time whatever max_parallel says, so it is never refused (a chained parent's
+    run-end sweep carries ``parent_initiative`` too)."""
+    if state.run_type != "story":
+        return None
+    n = scm.max_parallel
+    if n > 1 and state.source != worksource.SOURCE_TICKETS:
+        return (
+            f"run {state.run_id}: [scm] max_parallel = {n} runs tickets only, and this "
+            f"run's work source is {state.source!r}; set max_parallel = 1 to resume it"
+        )
+    if n > 1 and state.parent_initiative:
+        return (
+            f"run {state.run_id}: [scm] max_parallel = {n} builds a single initiative's "
+            f"tickets in parallel, and this run is a child of initiative chain "
+            f"{state.parent_initiative}; set max_parallel = 1 to resume it"
+        )
+    units = unsettled_parallel_units(state.workers, state.integration_queue)
+    if units and not coordination_config_ok(
+        isolation=scm.isolation, branch_per=scm.branch_per, merge_strategy=scm.merge_strategy
+    ):
+        return stranded_parallel_reason(state.run_id, units)
+    return None
 
 
 class SweepOptionsError(ValueError):
@@ -1442,6 +1520,7 @@ def compose_run(
     plugin_grants: GrantSet = GrantSet.empty(),
     ticket_epic_filter: str = "",
     parent_initiative: str | None = None,
+    worker: WorkerSeed | None = None,
 ) -> ComposedRun:
     """Stand up a run: allocate the run dir, persist state + pid, build the
     adapters, and wire the engine — everything ``cmd_run`` did inline between its
@@ -1482,16 +1561,30 @@ def compose_run(
     ``[[initiative]]`` table does not list — or a parent with no such table, or
     whose table cannot be read. The caller arms ``sweep_factory`` with the same
     parent.
+
+    ``worker`` composes a parallel fan-out worker run (`workerrun`) for one ticket
+    unit. ``paths`` are already re-rooted on the coordinator's state
+    (:func:`runs.paths_for_state`), so the chained-child pre-check is skipped, and
+    the store topology is NOT re-classified: the tree pins, ``target_branch``, the
+    unit (``story_filter``, with ``max_stories = 1``) and the ``worker_*`` pins all
+    come from the seed (:func:`build_run_state`). The caller passes a
+    ``sweep_factory`` that refuses, since a worker never sweeps.
     """
-    if parent_initiative is not None and (
+    if worker is not None:
+        story_filter = worker.unit
+        max_stories = 1
+    elif parent_initiative is not None and (
         refusal := _chained_child_refusal(paths, parent_initiative)
     ):
         raise ValueError(refusal)
     run_id = run_id or runs.new_run_id()
     run_dir = project / RUNS_DIR / run_id
     # Before the claim: a store that changed since the preflight leaves nothing behind.
-    store_topology = _run_store_topology(
-        paths, policy, source, chained=parent_initiative is not None
+    # A worker copies its coordinator's classification verbatim (`build_run_state`).
+    store_topology = (
+        _run_store_topology(paths, policy, source, chained=parent_initiative is not None)
+        if worker is None
+        else None
     )
     # Outside the try below, and it must stay there: a collision refusal that
     # reached `_unwind_composition` would delete the run it exists to protect.
@@ -1529,6 +1622,7 @@ def compose_run(
             store_topology=store_topology,
             ticket_epic_filter=ticket_epic_filter,
             parent_initiative=parent_initiative,
+            worker=worker,
         )
         journal = Journal(run_dir, pin=state)
         # State becoming resumable and the pid making this process live are one
@@ -1541,6 +1635,9 @@ def compose_run(
             # stamp that cannot be written fails the launch before an observer can
             # see a live run.
             runs.write_trusted_config_digest(project, run_id, trusted_config_digest)
+            # The grant set this launch read, for the parallel workers it may
+            # spawn: each refuses unless the store still digests to this.
+            runs.write_trusted_grants_digest(project, run_id, grants_digest(plugin_grants))
             runs.write_pid(run_dir)
         adapters = make_adapters(project, run_dir, policy, profiles=profiles)
         journal.append(
