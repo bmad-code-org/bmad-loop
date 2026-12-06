@@ -61,9 +61,10 @@ from bmad_loop.model import (
     RunState,
     StoryTask,
     TicketBinding,
+    VerifyOutcome,
 )
 from bmad_loop.platform_util import root_identity_record, safe_segment
-from bmad_loop.policy import Policy, ScmPolicy
+from bmad_loop.policy import Policy, ScmPolicy, VerifyPolicy
 from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.tickets_engine import TicketsEngine
 from bmad_loop.tickettree import TicketsCrashed
@@ -3011,6 +3012,122 @@ def test_resume_finishes_a_landing_whose_worktree_was_already_torn_down(project_
     assert {final.tasks[k].phase for k in ("1.1", "1.2", "1.3")} == {Phase.DONE}
     assert _landed_order(project_v7, third, spawner) == ["1.1", "1.2", "1.3"]
     assert [e["story_key"] for e in _kinds(third, "checkpoint-pause")] == ["1.1"]
+
+
+@pytest.mark.parametrize("merge_strategy", ["merge", "squash"])
+def test_lane_head_whose_recorded_candidate_landed_finishes_without_recomposing(
+    project_v7, monkeypatch, merge_strategy
+):
+    """The lane composes `1.1`'s candidate (write-ahead record), advances the
+    target to it, and the host is lost before `unit-merged`: `1.1` is BUILT at
+    the lane head with no recorded landing, so the resume's replay pass leaves
+    it to the lane. A foreign commit then lands on the target, one `[verify]`
+    on `1.1`'s candidate would fail. The lane finds the recorded candidate on
+    the target and finishes `1.1` as landed — no recompose, no candidate verify,
+    no escalation; `1.2` behind it still composes, verifies and lands after it.
+    Ablation (performed): drop the `_candidate_landed` replay in
+    `WorktreeFlow.integrate_unit` — `merge` recomposes over the landed result
+    and the failing verify escalates `1.1`; `squash` refuses the empty squash
+    commit and escalates; this FAILS for both."""
+    policy = dataclasses.replace(
+        _policy(),
+        scm=dataclasses.replace(_scm(2), merge_strategy=merge_strategy),
+        verify=VerifyPolicy(commands=("verify",)),
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_coord_policy", lambda max_parallel=2: policy)
+    verified: list[tuple[str, bool]] = []
+
+    def fake_verify(self: TicketsEngine, task: StoryTask, cwd: Path) -> VerifyOutcome:
+        foreign = (cwd / "foreign.txt").exists()
+        verified.append((task.story_key, foreign))
+        if foreign and task.story_key == "1.1":
+            return VerifyOutcome(ok=False, reason="foreign commit breaks 1.1")
+        return VerifyOutcome(ok=True)
+
+    monkeypatch.setattr(TicketsEngine, "_verify_integration_candidate", fake_verify)
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.1")
+            spawner.complete("1.2")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    real_append = first.journal.append
+
+    def host_lost(kind: str, **fields: Any) -> None:
+        if kind == "unit-merged" and fields.get("story_key") == "1.1":
+            raise RuntimeError("host lost after the target advanced")
+        real_append(kind, **fields)
+
+    monkeypatch.setattr(first.journal, "append", host_lost)
+    assert first.run().crashed
+    crashed = load_state(first.run_dir)
+    a = crashed.tasks["1.1"]
+    assert a.phase is Phase.BUILT and a.integration_candidate is not None
+    landed = a.integration_candidate["candidate_sha"]
+    assert git(project_v7.project, "rev-parse", f"refs/heads/{crashed.target_branch}") == landed
+    assert crashed.integration_queue == ["1.1", "1.2"]
+    assert crashed.tasks["1.2"].phase is Phase.BUILT
+    assert [e["story_key"] for e in _kinds(first, "candidate-composed")] == ["1.1"]
+
+    (project_v7.project / "foreign.txt").write_text("foreign\n", encoding="utf-8")
+    git(project_v7.project, "add", "foreign.txt")
+    git(project_v7.project, "commit", "-q", "-m", "foreign commit")
+    verified.clear()
+
+    def resumed(engine: TicketsEngine) -> RunState:
+        state = _resumed(engine)
+        state.crashed, state.crash_error = False, None
+        return state
+
+    second, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=resumed(first)
+    )
+    summary = second.run()
+
+    assert not summary.paused and not summary.crashed, summary
+    final = load_state(second.run_dir)
+    assert final.finished
+    assert {final.tasks[k].phase for k in ("1.1", "1.2")} == {Phase.DONE}
+    target = f"refs/heads/{_target(second)}"
+    for key in ("1.1", "1.2"):  # a squash lands the bytes, not the unit commit
+        assert git(project_v7.project, "show", f"{target}:unit-{key}.txt") == f"built {key}"
+    assert verify.is_ancestor(project_v7.project, landed, target)
+    # `1.1` was never recomposed nor re-verified; `1.2` behind it took the
+    # ordinary compose + verify on the moved target.
+    assert [e["story_key"] for e in _kinds(second, "candidate-composed")] == ["1.1", "1.2"]
+    assert verified == [("1.2", True)]
+    assert [e["story_key"] for e in _kinds(second, "resume-unit-merge")] == ["1.1"]
+    assert [e["story_key"] for e in _kinds(second, "unit-merged")] == ["1.1", "1.2"]
+
+
+def test_a_landed_candidate_behind_an_unfinished_head_waits_in_the_lane(project_v7, monkeypatch):
+    """Only the lane head integrates: a BUILT unit behind an unfinished head
+    whose recorded candidate is (by whatever means) already on the target is
+    neither integrated nor retired ahead of it. A guard for the landed-candidate
+    replay of `WorktreeFlow.integrate_unit`, which the lane reaches only for its
+    head."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=FakeWorkerSpawner(), clock=TickClock()
+    )
+    head_sha = git(project_v7.project, "rev-parse", f"refs/heads/{_target(engine)}")
+    head = StoryTask(story_key="1.1", epic=0, phase=Phase.PENDING)
+    behind = StoryTask(story_key="1.2", epic=0, phase=Phase.BUILT)
+    behind.integration_candidate = {"candidate_sha": head_sha}
+    engine.state.tasks.update({"1.1": head, "1.2": behind})
+    engine.state.integration_queue = ["1.1", "1.2"]
+    assert engine._worktree_flow._candidate_landed(behind)
+
+    def refuse(task: StoryTask, unit: Any) -> None:  # pragma: no cover - the guard
+        raise AssertionError(f"{task.story_key} integrated ahead of the lane head")
+
+    monkeypatch.setattr(engine, "_integrate_unit", refuse)
+    assert engine._integration_lane_step() == []
+    assert behind.phase is Phase.BUILT
+    assert engine.state.integration_queue == ["1.1", "1.2"]
 
 
 def test_replay_finishes_only_the_lane_head_whose_landing_is_recorded(project_v7):

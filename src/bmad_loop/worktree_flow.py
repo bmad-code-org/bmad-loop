@@ -3154,7 +3154,27 @@ class WorktreeFlow:
             # lock: each step writes the main checkout another run may be merging
             # into.
             with self.integration_guard(task):
-                self.merge_local(task, unit)
+                # A recorded candidate already on the target is a landing cut short
+                # between the target's advance and `unit-merged`: a coordinator's
+                # resume leaves that unit to its integration lane (its landing is
+                # not recorded), which reaches here only for the lane's head. Finish
+                # it as the resume's replay does (`merge_local`'s `_candidate_landed`
+                # arm) instead of recomposing over the landed result — a squash
+                # would refuse the empty commit and a moved target re-verify, and
+                # either escalates work already on the target. A fresh unit has no
+                # candidate record, and an unlanded one (a refused or interrupted
+                # advance) is no ancestor of the target: both compose as usual.
+                replay = not task.dw_ids and self._candidate_landed(task)
+                if replay:
+                    self.journal.append(
+                        "resume-unit-merge",
+                        story_key=task.story_key,
+                        branch=task.branch,
+                        target=self.state.target_branch,
+                        strategy=scm.merge_strategy,
+                        source=task.commit_sha or "",
+                    )
+                self.merge_local(task, unit, replay=replay)
                 # The code is on the target: the unit reaches its landing phase,
                 # persisted by the post-carry save below.
                 if task.phase is Phase.BUILT:
@@ -3727,8 +3747,10 @@ class WorktreeFlow:
 
         The candidate record is saved before the target moves, so on a replay a
         ``candidate_sha`` that is an ancestor of the target head proves the advance
-        happened: nothing is left to merge. An unreadable target head reads False —
-        the replay recomposes, which is safe over a landed result."""
+        happened: nothing is left to merge. Asked by `merge_local` on a replay and by
+        `integrate_unit` before the integration lane's head merges (a coordinator's
+        resume leaves an unrecorded landing to the lane). An unreadable target head
+        reads False — the replay recomposes, which is safe over a landed result."""
         record = task.integration_candidate
         sha = str(record.get("candidate_sha") or "") if isinstance(record, dict) else ""
         if not sha:
