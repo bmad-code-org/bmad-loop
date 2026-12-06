@@ -40,4 +40,4 @@ rules:
       # webhooks. Its sole job calls the org reusable bridge under contents: read,
       # which checks out only bmad-code-org/.github@main and never checks out or
       # runs fork PR code.
-      - discord.yaml:6
+      - discord.yaml
