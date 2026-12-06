@@ -308,6 +308,13 @@ One row per story (or sweep bundle and triage task) in the selected run:
   parked on a permission prompt, the tab leads with a yellow
   `⚠ parked on a permission prompt — Y approve · N deny · a attach`, or
   `— a attach to answer` when its profile offers no answer keys.
+
+  No key picks another worker: while a lower slot is live, a higher-slot
+  worker's log, its parked prompt (`Y`/`N`) and `a` cannot be reached from
+  the dashboard. Answer such a prompt with
+  `bmad-loop attach <run-id> --story KEY`, or
+  `tmux attach -t bmad-loop-<worker-run-id>`.
+
 - **Attention**: the run's `ATTENTION` file (escalations, gate notices). New
   lines after the first poll also raise a warning toast.
 

@@ -13,7 +13,8 @@ breaking changes may land in a minor release.
   isolation: each runs in its own worker run, worktree and agent session, is admitted once
   its prerequisites have landed, and lands on the target in dispatch order through a
   composed candidate (`[scm] verify_candidate`). A worker pause, usage limit or graceful stop
-  drains: no new admissions, running tickets finish and land; a resume with `max_parallel`
+  drains: no new admissions, running tickets finish and the run lands what it can in
+  dispatch order; a resume with `max_parallel`
   lowered to 1 lands the workers' tickets before building the rest serially. A worker
   paused for plan or spec approval waits for its own `resume`. A worker's
   sessions and `[verify]` commands get `BMAD_LOOP_SLOT` / `BMAD_LOOP_SLOTS`.
@@ -186,7 +187,9 @@ breaking changes may land in a minor release.
 
 - Refuse `[scm] max_parallel` above 1 at policy load unless `isolation = "worktree"`,
   `branch_per = "story"`, `merge_strategy` is `merge` or `squash` and
-  `[stories] source = "tickets"`; it was clamped to 1.
+  `[stories] source = "tickets"`; it was clamped to 1. Under it, a sprint, stories or
+  chained-initiative child run is refused before a resume, `resolve`, TUI re-arm or
+  replan, or finished-run replay changes anything.
 - Integrate worktree units through a detached candidate composed on the latest target,
   then fast-forward the target; a stale base no longer lands unverified.
 - Leave a bus-owned `BMAD_LOOP_*` declarative-hook variable with no value unset in the

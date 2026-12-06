@@ -381,12 +381,13 @@ Untracked strays, and tracked files changed only in the working tree, do not blo
 
 With `[scm] max_parallel` above 1 ([Running tickets in parallel](tickets-guide.md#running-tickets-in-parallel)), worker runs build tickets and only the parent run lands them, one at a time in dispatch order.
 
-- **Candidate conflict or failing candidate `[verify]`.** The parent escalates the ticket as in the table above: the branch and candidate are kept and the target is untouched. While other workers are still building, the parent first drains: it admits nothing new and lands nothing more, lets them finish, then pauses at `escalation` with the same reason. Fix it, then `bmad-loop resolve <run-id>` on the parent run.
+- **Candidate conflict or failing candidate `[verify]`.** The parent escalates the ticket as in the table above: the branch and candidate are kept and the target is untouched. While other workers are still building, the parent first drains: it admits nothing new and lands nothing more, lets them finish, then pauses at `escalation` with the same reason. Fix the kept branch, then `bmad-loop resolve <run-id> --adopt-branch` on the parent run, as the table above directs; a plain `bmad-loop resolve <run-id>` instead rebuilds the ticket from the target and drops the kept branch's work.
 - **Integration lock timeout.** The parent waits on the repository's integration lock like any run and pauses the same way (`integration-lock-timeout` above).
 - **`worker-drain`.** A worker run paused (an escalation, gate or usage limit) or died, or the policy changed on disk. The parent admitted nothing new, let the other workers finish and landed what it could. The reason names each blocking worker run and its remedy:
   - paused on an escalation: `bmad-loop resolve <worker-run-id>`;
   - paused at `plan-checkpoint` or `spec-approval`: review the plan it names, then `bmad-loop resume <worker-run-id>` to approve it (the parent's resume keeps it paused);
-  - any other pause, `died`, `was stopped` or `faulted` (an outcome the parent could not read or adopt): nothing, the parent's resume resumes, re-dispatches or retries it;
+  - any other pause (a usage limit, a failed `environment` probe), `died` or `was stopped`: clear the cause first (`bmad-loop status <worker-run-id>` shows it), or the worker pauses again; the parent's resume resumes or re-dispatches it;
+  - `faulted` (an outcome the parent could not read or adopt): fix what the reason names, then the parent's resume retries it. An unreadable `worker-outcome.json` faults again on every resume: delete that file, and the resume rebuilds it from the worker's finished run state or resumes the worker;
   - a policy change: restore it.
 
   Then `bmad-loop resume <run-id>` on the parent, which re-adopts live workers and re-dispatches dead ones, even with `max_parallel` lowered to 1 (it then admits no new worker and builds the rest one at a time once they land). An integration pause (an escalation or a refused landing) raised while the run drains freezes the lane; once the drain settles the run pauses at that stage instead, its reason naming the blocking workers after it.
