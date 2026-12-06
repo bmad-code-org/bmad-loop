@@ -21,6 +21,10 @@ real-spawn budget (the fake tree never spawns `tickets.py`).
 from __future__ import annotations
 
 import dataclasses
+import subprocess
+import sys
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -46,7 +50,7 @@ from bmad_loop.coordinator import (
 from bmad_loop.coordinator_io import WorkerAdoptionError, WorkerHandle, WorkerSpawnRequest
 from bmad_loop.engine import RunPaused, RunStopped
 from bmad_loop.escalation import USAGE_LIMIT_REASON_PREFIX
-from bmad_loop.journal import Journal, load_state, save_state
+from bmad_loop.journal import Journal, load_state, save_state, state_lock
 from bmad_loop.model import (
     PAUSE_ESCALATION,
     PAUSE_PLAN_CHECKPOINT,
@@ -1658,6 +1662,95 @@ def test_resume_holds_an_unrecorded_launch_that_claimed_its_run(project_v7):
     record = final.workers["1.1"]
     assert (record["state"], record["run_id"]) == ("faulted", req.run_id)
     assert "may still be starting" in record["detail"]
+
+
+@pytest.mark.parametrize("publishes", [True, False])
+def test_resume_readopts_an_unrecorded_launch_caught_mid_publication(project_v7, publishes):
+    """A launch whose pid was never saved has composed its run (``state.json``
+    is there) but not yet published ``engine.pid``: its composer holds the
+    worker's state lock between the two. The resume waits that publication
+    out and re-adopts the live engine the pid file then names
+    (`worker-readopted` ``alive``, its pid recorded), never a ``resume`` that
+    would only refuse and leave the record following that exited process.
+    With no engine published (the composer died before its pid), the run is
+    resumed in place as today.
+    Ablation (performed): drop the `composed_worker_engine` re-read in
+    `_readopt_workers` — the publishing worker is resumed (`worker-redispatched`
+    ``resume``) and the ``publishes`` case FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+    state, req = _resumed_after_an_unrecorded_launch(project_v7, tree, spawner)
+    worker_dir = runs.run_dir_for(project_v7.project, req.run_id)
+    worker_dir.mkdir(parents=True)
+    save_state(
+        worker_dir,
+        RunState(
+            run_id=req.run_id,
+            project=str(project_v7.project),
+            started_at="now",
+            source="tickets",
+            worker_of=state.run_id,
+            worker_slot=req.slot,
+            worker_slots=req.slots,
+            worker_base=req.base,
+            tasks={"1.1": StoryTask(story_key="1.1", epic=0)},
+        ),
+    )
+    assert not (worker_dir / runs.PID_FILE).exists()
+    # The launched worker: a live process held by this test (its Popen handle
+    # keeps the pid from reuse).
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    held = threading.Event()
+
+    def compose() -> None:
+        with state_lock(worker_dir):
+            held.set()
+            time.sleep(0.5)  # long past the resume's first liveness read
+            runs.write_named_pid(worker_dir / runs.PID_FILE, worker.pid)
+
+    composer = threading.Thread(target=compose, daemon=True)
+    holder: dict[str, TicketsEngine] = {}
+
+    def resumed_tick(n: int) -> None:
+        if publishes and n == 1:
+            record = load_state(holder["engine"].run_dir).workers["1.1"]
+            assert (record["state"], record["pid"]) == ("running", worker.pid)
+        if publishes and n == 2:
+            worker.kill()  # the published engine exits, its unit built
+            worker.wait(timeout=30)
+            spawner.complete("1.1")
+        if not publishes and "1.1" in spawner.running() and "1.1" not in spawner.commits:
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(resumed_tick), state=state
+    )
+    holder["engine"] = engine
+    try:
+        if publishes:
+            composer.start()
+            assert held.wait(30)
+        summary = engine.run()
+    finally:
+        if publishes:
+            composer.join(30)
+        if worker.poll() is None:
+            worker.kill()
+        worker.wait(timeout=30)
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    readopted = [(e["story_key"], e["liveness"]) for e in _kinds(engine, "worker-readopted")]
+    redispatched = [(e["story_key"], e["mode"]) for e in _kinds(engine, "worker-redispatched")]
+    if publishes:
+        assert readopted == [("1.1", "alive")]
+        assert not redispatched and not spawner.resumes
+    else:
+        assert not readopted
+        assert redispatched == [("1.1", "resume")]
+        assert [r[1] for r in spawner.resumes] == [req.run_id]
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    final = load_state(engine.run_dir)
+    assert final.finished and final.tasks["1.1"].phase == Phase.DONE
 
 
 def test_poll_reads_dead_a_worker_whose_pid_file_names_its_recorded_pid(project_v7, monkeypatch):

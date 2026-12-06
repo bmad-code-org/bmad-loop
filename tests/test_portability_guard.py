@@ -326,6 +326,9 @@ RUN_STATE_TRANSACTIONS = {
     # a resumed coordinator republishing a finished worker's missing
     # `worker-outcome.json` from its locked, re-validated state
     ("coordinator_io.py", "republish_worker_outcome"),
+    # a no-pid worker record's composed run re-read under the WORKER run's lock,
+    # so a composer between its `state.json` and its `engine.pid` finishes first
+    ("coordinator_io.py", "composed_worker_engine"),
 }
 
 # The two refusal surfaces review iteration 6 kept re-finding by hand, enumerated so

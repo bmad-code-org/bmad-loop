@@ -5146,6 +5146,71 @@ def test_cmd_stop_fences_a_worker_whose_launch_pid_was_never_recorded(
     assert fence.is_file()
 
 
+@pytest.mark.parametrize("publishes", [True, False])
+def test_cmd_stop_waits_out_a_worker_composed_but_not_yet_pid_published(
+    tmp_path, monkeypatch, capsys, publishes
+):
+    """A worker record with no pid (its coordinator died between the spawn and
+    the save) whose run already has ``state.json`` but no ``engine.pid``: its
+    composer is mid-publication, holding the worker's state lock. `stop` waits
+    that publication out, re-reads the pid file and stops the live engine it
+    names, rather than skipping a run that read dead. With nothing published
+    (the composer died before its pid) the worker stays skipped and `stop`
+    still exits 0.
+    Ablation (performed): drop the `composed_worker_engine` re-read in
+    `_stop_live_workers` — the publishing worker is skipped, only the parent
+    is stopped, and the ``publishes`` case FAILS."""
+    import threading
+    import time
+
+    from bmad_loop.journal import state_lock
+
+    parent = "20260101-000000-aaaa"
+    w1 = "20260101-000001-bbbb"
+    _make_run_with_state(
+        tmp_path, parent, source="tickets", workers={"1.1": _worker_rec(w1, 1, "running")}
+    )
+    worker_dir = _make_run_with_state(tmp_path, w1, source="tickets", worker_of=parent)
+    assert not (worker_dir / runs.PID_FILE).exists()
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    # A live process held by this test (a Popen handle keeps its pid from reuse).
+    engine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    held = threading.Event()
+
+    def compose() -> None:
+        with state_lock(worker_dir):
+            held.set()
+            time.sleep(0.5)  # long past the stop's first liveness read
+            runs.write_named_pid(worker_dir / runs.PID_FILE, engine.pid)
+
+    composer = threading.Thread(target=compose, daemon=True)
+    try:
+        if publishes:
+            composer.start()
+            assert held.wait(30)
+        rc = _stop_parent(tmp_path, parent)
+    finally:
+        if publishes:
+            composer.join(30)
+        engine.kill()
+        engine.wait(timeout=30)
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    if publishes:
+        assert stopped == [parent, w1]
+        assert f"worker run {w1} (1.1): stopped" in out
+    else:
+        assert stopped == [parent]
+        assert "worker run " not in out
+
+
 # --- graceful stop: `stop --graceful` / `--cancel-graceful` + the status field ---
 
 

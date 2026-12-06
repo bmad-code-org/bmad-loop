@@ -10939,18 +10939,27 @@ def _stop_live_workers(project: Path, run_dir: Path) -> bool:
     process its record names is alive — a hard stop of a worker that may still
     run is the safe answer. So does a record with no pid and no composed run
     (its launch was interrupted before the pid was saved): its stop fences the
-    run id against that launch (`coordinator_io.fence_worker_launch`). The
+    run id against that launch (`coordinator_io.fence_worker_launch`). Such a
+    record whose run is composed but reads dead is re-read once its composer's
+    publication under the worker's state lock is done
+    (`coordinator_io.composed_worker_engine`), so a worker read between its
+    ``state.json`` and its ``engine.pid`` is stopped, not skipped. The
     parent's state is not written here (its engine stays the single writer of
     it): its resume reads each stopped worker dead and re-dispatches it.
     ``--graceful`` never comes here: the coordinator drains instead.
 
-    Returns False when any worker could not be stopped (each still attempted,
-    the error on stderr), so ``stop`` exits 1 rather than report success over
+    Returns False when any worker could not be stopped or checked (each still
+    attempted, the error on stderr), so ``stop`` exits 1 rather than report success over
     a worker that may still run. A parent state that cannot be read returns
     False too, an error on stderr: the parent itself was stopped, but its
     worker records, and so whether a worker may still run, are unknown."""
     from .coordinator import WorkerRecord
-    from .coordinator_io import ProcessWorkerSpawner, stop_worker_runs, worker_liveness
+    from .coordinator_io import (
+        ProcessWorkerSpawner,
+        composed_worker_engine,
+        stop_worker_runs,
+        worker_liveness,
+    )
 
     try:
         state = load_state(run_dir)
@@ -10965,6 +10974,7 @@ def _stop_live_workers(project: Path, run_dir: Path) -> bool:
     if not state.workers:
         return True
     keys: list[str] = []
+    ok = True
     for key, raw in state.workers.items():
         record = WorkerRecord.from_dict(key, raw)
         if record.state in ("built", "deferred", "integrated"):
@@ -10976,9 +10986,18 @@ def _stop_live_workers(project: Path, run_dir: Path) -> bool:
             pid=record.pid,
             identity=record.pid_identity,
         )
+        if liveness == "dead" and not record.pid and runs.is_run(worker_dir):
+            try:
+                liveness = composed_worker_engine(worker_dir)[0]
+            except Exception as e:  # noqa: BLE001 — reported, and fails the stop's exit
+                ok = False
+                print(
+                    f"worker run {record.run_id} ({key}): could not be checked: {e}",
+                    file=sys.stderr,
+                )
+                continue
         if liveness != "dead" or (not record.pid and not runs.is_run(worker_dir)):
             keys.append(key)
-    ok = True
     for key, run_id, outcome, error in stop_worker_runs(
         project, state, spawner=ProcessWorkerSpawner(), keys=keys
     ):

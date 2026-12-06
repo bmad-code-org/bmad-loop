@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from bmad_loop import (
     verify,
     workerrun,
 )
-from bmad_loop.journal import Journal, load_state, save_state
+from bmad_loop.journal import Journal, load_state, save_state, state_lock
 from bmad_loop.model import PAUSE_PLAN_CHECKPOINT, Phase, RunState, StoryTask
 from bmad_loop.platform_util import root_identity_record, safe_segment
 from bmad_loop.process_host import get_process_host
@@ -769,6 +770,48 @@ def test_worker_liveness_reprobes_a_pid_file_published_after_the_observed_read(
 
     assert coordinator_io.worker_liveness("dead", tmp_path, pid=4242, identity=7.5) == "alive"
     assert probed == [(4242, 7.5)]
+
+
+def test_composed_worker_engine_waits_out_a_composer_mid_publication(tmp_path, child):
+    """A composer that saved ``state.json`` holds the worker's state lock until
+    its ``engine.pid`` lands (`runsetup.compose_run`). `composed_worker_engine`
+    takes that lock, so it reads the pid file the composer publishes and
+    probes the live engine it names, never the empty pid slot before it.
+    Ablation (performed): read the pid file without taking `state_lock` — it
+    reads ``("dead", None, None)`` and this FAILS."""
+    held = threading.Event()
+
+    def compose() -> None:
+        with state_lock(tmp_path):
+            held.set()
+            time.sleep(0.5)
+            runs.write_named_pid(tmp_path / runs.PID_FILE, child.pid)
+
+    composer = threading.Thread(target=compose, daemon=True)
+    composer.start()
+    try:
+        assert held.wait(30)
+        liveness, pid, identity = coordinator_io.composed_worker_engine(tmp_path)
+    finally:
+        composer.join(30)
+
+    assert (liveness, pid) == ("alive", child.pid)
+    assert identity == runs.read_pid_identity(tmp_path)[1]
+
+
+def test_composed_worker_engine_reads_dead_with_no_live_engine(tmp_path, child):
+    """No pid file reads ``dead`` with no pid; a pid file naming an exited
+    process reads ``dead`` with that pid; an unreadable one reads ``unknown``,
+    never ``dead``."""
+    assert coordinator_io.composed_worker_engine(tmp_path) == ("dead", None, None)
+    runs.write_named_pid(tmp_path / runs.PID_FILE, child.pid)
+    child.kill()
+    child.wait(timeout=30)
+    liveness, pid, _ = coordinator_io.composed_worker_engine(tmp_path)
+    assert (liveness, pid) == ("dead", child.pid)
+    (tmp_path / runs.PID_FILE).unlink()
+    (tmp_path / runs.PID_FILE).mkdir()  # a read fault, not an absence
+    assert coordinator_io.composed_worker_engine(tmp_path) == ("unknown", None, None)
 
 
 def test_recorded_pid_alive_tells_a_reused_pid_from_the_launched_process(child):

@@ -173,6 +173,7 @@ from .coordinator_io import (
     WorkerSpawner,
     WorkerSpawnRequest,
     adopt_worker_unit,
+    composed_worker_engine,
     fence_worker_launch,
     republish_worker_outcome,
     stop_worker_runs,
@@ -854,7 +855,13 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         * alive, or ``unknown`` (incl. a pid file not yet naming the recorded
           pid while that pid is alive, `_worker_liveness`) → ``running``
           (`worker-readopted`); never re-dispatched, so a worker is never driven
-          twice;
+          twice. A record with no pid whose run is composed but read dead is
+          re-read once the composer's publication under the worker's state lock
+          is done (`composed_worker_engine`): a pid file then naming a process
+          that is not dead readopts that process, its pid and identity recorded,
+          never a ``resume`` that would only refuse and leave the record
+          following its exit; a pid file that cannot be re-read is ``faulted``
+          plus a pause drain;
         * dead with a BUILT/DEFERRED outcome → ``running``, so the first poll
           adopts it as for any exited worker;
         * dead with no outcome, or a stale one (not BUILT/DEFERRED: a pause the
@@ -894,6 +901,18 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             record = WorkerRecord.from_dict(key, self.state.workers[key])
             run_dir = runs.run_dir_for(self.paths.project, record.run_id)
             liveness = self._worker_liveness(record, run_dir)
+            if liveness == "dead" and not record.pid and runs.is_run(run_dir):
+                try:
+                    liveness, pid, identity = composed_worker_engine(run_dir)
+                except RunStopped:
+                    raise  # a hard stop landing mid-read is a stop, never this worker's fault
+                except Exception as e:  # noqa: BLE001 — a fault this worker drains on, visibly
+                    self._fault_worker(
+                        record, f"its run's engine pid cannot be re-read ({e}); inspect it"
+                    )
+                    continue
+                if pid is not None and liveness != "dead":
+                    record = replace(record, pid=pid, pid_identity=identity)
             if liveness != "dead":
                 self._put_worker(replace(record, state="running"))
                 self._save()

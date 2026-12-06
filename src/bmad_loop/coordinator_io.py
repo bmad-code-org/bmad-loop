@@ -174,6 +174,28 @@ def worker_liveness(
     return "unknown" if _recorded_pid_alive(pid, identity) else observed
 
 
+def composed_worker_engine(run_dir: Path) -> tuple[str, int | None, float | None]:
+    """The liveness, pid and identity of composed worker run ``run_dir``'s
+    engine, read once any composition of it in flight has published its pid.
+
+    For a worker record with no pid (its coordinator died between the spawn and
+    the save) whose run is composed (``state.json`` exists) but whose engine
+    read ``dead``: the composer publishes ``state.json`` and then ``engine.pid``
+    under the run's state lock (`runsetup.compose_run`), so that read may have
+    fallen between the two writes while the launched worker runs on. Taking
+    the lock waits that publication out; the pid file is then re-read and
+    probed (`runs.probe_liveness`). ``dead`` means no engine published a pid
+    (pid None) or the one it names exited; a pid file that cannot be read
+    answers ``unknown`` with pid None (`runs.engine_liveness`), never
+    ``dead``. Shared by the coordinator's re-adoption and ``bmad-loop stop``;
+    the lock is the worker's, so neither caller may hold another run's."""
+    with state_lock(run_dir):
+        pid, identity = runs.read_pid_identity(run_dir)
+        if pid is None:
+            return runs.engine_liveness(run_dir), None, None
+    return runs.probe_liveness(pid, identity), pid, identity
+
+
 WORKER_LAUNCH_FENCE: Final = "worker-launch-fence"
 """The marker `fence_worker_launch` leaves in a worker run dir it claimed."""
 
