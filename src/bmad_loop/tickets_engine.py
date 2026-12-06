@@ -697,8 +697,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             if drain is None and (
                 self._policy_drifted or (self._admission_wanted(records) and self._config_drifted())
             ):
-                self._note_hold("", HOLD_POLICY_DRIFT)
-                self._start_drain(Drain("policy-drift", "", pause_reason=_POLICY_DRIFT_REASON))
+                self._start_policy_drift_drain()
                 drain = self._drain()
             if drain is not None:
                 self._note_hold(drain.trigger_unit, HOLD_DRAINING)
@@ -712,6 +711,12 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             self._coordinator_sleep(COORDINATOR_TICK_S)
 
     # -------------------------------------------------------- drain / resume
+
+    def _start_policy_drift_drain(self) -> None:
+        """Hold admission on a config-digest drift (`admission-held`,
+        ``policy-drift``) and record the ``policy-drift`` drain."""
+        self._note_hold("", HOLD_POLICY_DRIFT)
+        self._start_drain(Drain("policy-drift", "", pause_reason=_POLICY_DRIFT_REASON))
 
     def _drain(self) -> Drain | None:
         raw = self.state.draining
@@ -1359,9 +1364,15 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             self._note_hold("", HOLD_PICK_HALT, cause=stop.reason)
         for n, decision in enumerate(ready.dispatches):
             # The run loop probed the digest before this round; a spawn in it
-            # can drift the config, so every later dispatch probes again (the
-            # next tick starts the `policy-drift` drain).
+            # can drift the config, so every later dispatch probes again. A
+            # drift records its `policy-drift` drain here, not at the next tick:
+            # a graceful stop lodged in between would otherwise become a `stop`
+            # drain first, and the run would stop (its landed units skipping
+            # their done_checkpoint) instead of pausing on the drift. Recorded
+            # first, the drift outranks that stop (`merge_drain`), which is only
+            # noted (`drain-stop-noted`).
             if n and self._config_drifted():
+                self._start_policy_drift_drain()
                 break
             try:
                 self._dispatch_ref(decision)

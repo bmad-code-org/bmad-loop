@@ -795,6 +795,57 @@ def test_coordinator_rechecks_policy_drift_between_dispatches_of_one_round(proje
     assert state.tasks["1.1"].phase == state.tasks["1.2"].phase == Phase.DONE
 
 
+def test_a_graceful_stop_after_a_mid_round_drift_still_pauses_on_the_drift(project_v7):
+    """At `max_parallel = 3` with `1.1` running, spawning `1.2` drifts the config
+    digest and a graceful stop is lodged before the next tick. The round's
+    probe before `1.3` records the `policy-drift` drain at once, so the tick-head
+    stop check only notes the stop (`drain-stop-noted`): the run pauses at
+    `worker-drain` on the drift instead of stopping gracefully.
+    Ablation (performed): drop the drain the per-dispatch probe in `_admit`
+    records (only `break`) — the stop becomes a `stop` drain first, the drift is
+    never recorded, the run stops and this FAILS."""
+    tree = _tree(
+        project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3"))
+    )
+    digest = Digest("")
+    holder: dict[str, TicketsEngine] = {}
+
+    def drift(req: WorkerSpawnRequest) -> None:
+        if req.unit == "1.2":
+            digest.value = "drifted"
+            _lodge(holder["engine"], "graceful")
+
+    spawner = FakeWorkerSpawner(on_spawn=drift)
+
+    def on_tick(n: int) -> None:
+        if n >= 3:
+            for key in spawner.running():
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        digest=digest,
+        max_parallel=3,
+    )
+    holder["engine"] = engine
+
+    summary = engine.run()
+
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
+    assert summary.paused
+    [started] = _kinds(engine, "drain-started")
+    assert started["reason"] == "policy-drift"
+    assert [e["reason"] for e in _kinds(engine, "drain-stop-noted")] == ["policy-drift"]
+    state = load_state(engine.run_dir)
+    assert not state.stopped
+    assert state.paused_stage == PAUSE_WORKER_DRAIN
+    assert "config digest mismatch" in (state.paused_reason or "")
+    assert state.tasks["1.1"].phase == state.tasks["1.2"].phase == Phase.DONE
+
+
 # ------------------------------------------------------- drain / stop / resume
 
 
