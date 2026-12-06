@@ -101,7 +101,7 @@ breaking changes may land in a minor release.
   `rate_limit` is split by its message into a usage-limit pause or the quota wait. Older
   CLIs are left unregistered with a warning; re-run `bmad-loop init` to register it in
   place (#865). A window that dies after a usage-limit or account StopFailure, or during
-  a quota wait, pauses uncharged (#959).
+  a quota wait, keeps that classification instead of being charged as a crash (#959).
 - Add the `hooks.events-incomplete` validate warning: a profile hook event whose relay is
   not registered, with the `init` that registers it or the CLI version it needs.
 - Add opt-in `[limits] usage_limit_action = "relaunch"`: a session that ends on a usage
@@ -259,9 +259,9 @@ breaking changes may land in a minor release.
   server's reply and exit 0 with nothing, which the liveness probe took for a crashed CLI
   and the control-window prune for a verified kill. That listing now counts as a failed
   probe: the session runs on and the prune reports the kill as undetermined.
-- Open agent task windows detached, so a tmux config hook's view-mode lands on the
-  `shell` window, not the agent pane; `bmad-loop attach` and the TUI's `a` select the task
-  window.
+- Open agent task windows detached in an unwatched session, so a tmux config hook's
+  view-mode lands on the `shell` window, not the agent pane; a watched session still
+  follows each task, and `bmad-loop attach` and the TUI's `a` select the task window.
 - Keep `probe-adapter codex --probe`'s hook config in a stable per-user workspace, so
   Codex hook trust persists and the probe can launch; the untrusted report says how to
   accept the trust prompts.
