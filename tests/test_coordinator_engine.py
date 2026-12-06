@@ -1527,6 +1527,88 @@ def test_resume_keeps_waiting_on_a_worker_that_has_not_published_its_pid(project
     assert final.finished and final.tasks["1.1"].phase == Phase.DONE
 
 
+def _resumed_after_an_unrecorded_launch(
+    layout: V7Layout, tree: FakeTicketTree, spawner: FakeWorkerSpawner
+) -> tuple[RunState, WorkerSpawnRequest]:
+    """A coordinator that died between `1.1`'s worker spawn and the save of its
+    pid: the record is ``running`` with no pid, and its run reads dead (it has
+    published no pid file). Returns the state a resume hands the next engine."""
+    first, req = _hard_stopped_with_one_worker(layout, tree, spawner)
+    state = _resumed(first)
+    state.workers["1.1"] = {
+        **state.workers["1.1"],
+        "state": "running",
+        "pid": 0,
+        "pid_identity": None,
+    }
+    spawner.forced[req.run_id] = "dead"
+    return state, req
+
+
+def test_resume_fences_an_unrecorded_launch_before_it_redispatches(project_v7):
+    """A launch whose pid was never saved left no trace yet (no run dir): the
+    resume claims its run id first, so that launch, if it is still starting,
+    can never compose it (its composer refuses the run id), and only then spawns
+    `1.1` fresh under a new run id.
+    Ablation (performed): drop the `_fence_unrecorded_launch` call in
+    `_readopt_workers` — the old run id stays open to the launch and this FAILS."""
+    from bmad_loop import coordinator_io, runsetup
+
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+    state, req = _resumed_after_an_unrecorded_launch(project_v7, tree, spawner)
+    old_dir = runs.run_dir_for(project_v7.project, req.run_id)
+    assert not old_dir.exists()
+
+    def resumed_tick(n: int) -> None:
+        del n
+        if "1.1" in spawner.running() and "1.1" not in spawner.commits:
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(resumed_tick), state=state
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    redispatched = [(e["story_key"], e["mode"]) for e in _kinds(engine, "worker-redispatched")]
+    assert redispatched == [("1.1", "fresh")]
+    assert spawner.request("1.1").run_id != req.run_id
+    assert (old_dir / coordinator_io.WORKER_LAUNCH_FENCE).is_file()
+    with pytest.raises(SystemExit, match="already exists"):
+        runsetup._claim_run_dir(old_dir)
+    assert load_state(engine.run_dir).tasks["1.1"].phase == Phase.DONE
+
+
+def test_resume_holds_an_unrecorded_launch_that_claimed_its_run(project_v7):
+    """A launch whose pid was never saved already claimed its run dir but has
+    not composed it: it may still be starting, so the resume never spawns a
+    second worker for `1.1`. The record is faulted naming that launch and the
+    run pauses at worker-drain; a later resume asks again.
+    Ablation (performed): drop the `_fence_unrecorded_launch` call in
+    `_readopt_workers` — `1.1` is spawned a second time and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+    state, req = _resumed_after_an_unrecorded_launch(project_v7, tree, spawner)
+    runs.run_dir_for(project_v7.project, req.run_id).mkdir(parents=True)  # the launch's claim
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(limit=10), state=state
+    )
+
+    summary = engine.run()
+
+    assert summary.paused
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    assert not _kinds(engine, "worker-redispatched") and not spawner.resumes
+    final = load_state(engine.run_dir)
+    assert final.paused_stage == PAUSE_WORKER_DRAIN
+    record = final.workers["1.1"]
+    assert (record["state"], record["run_id"]) == ("faulted", req.run_id)
+    assert "may still be starting" in record["detail"]
+
+
 def test_poll_reads_dead_a_worker_whose_pid_file_names_its_recorded_pid(project_v7, monkeypatch):
     """The recorded-pid fallback never masks an exit: `1.1`'s run reads dead and
     its own pid file names the recorded pid, so the poll reads it dead even
@@ -1567,11 +1649,13 @@ def test_hard_stop_passes_each_worker_its_launch_handle_and_recorded_identity(pr
     has not published its pid file is stopped through its own process."""
     tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
     seen: list[tuple[WorkerHandle | None, int, float | None]] = []
+    spawned: list[WorkerHandle] = []
 
     class Spawner(FakeWorkerSpawner):
         def spawn(self, req: WorkerSpawnRequest) -> WorkerHandle:
-            handle = super().spawn(req)
-            return dataclasses.replace(handle, identity=123.5)
+            handle = dataclasses.replace(super().spawn(req), identity=123.5)
+            spawned.append(handle)
+            return handle
 
         def stop(
             self, run_dir: Path, handle: WorkerHandle | None, *, pid: int, identity: float | None
@@ -1583,7 +1667,10 @@ def test_hard_stop_passes_each_worker_its_launch_handle_and_recorded_identity(pr
     first, req = _hard_stopped_with_one_worker(project_v7, tree, spawner)
 
     [(handle, pid, identity)] = seen
-    assert handle is not None and handle.run_id == req.run_id and handle.identity == 123.5
+    # The very handle the spawn returned, never one rebuilt from the record (a
+    # rebuilt one would lose `proc`, the only way to stop an unpublished worker).
+    assert handle is spawned[0]
+    assert handle.run_id == req.run_id and handle.identity == 123.5
     assert pid == handle.pid and identity == 123.5
     record = load_state(first.run_dir).workers["1.1"]
     assert (record["pid"], record["pid_identity"], record["state"]) == (pid, 123.5, "stopped")

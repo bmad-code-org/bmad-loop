@@ -173,6 +173,7 @@ from .coordinator_io import (
     WorkerSpawner,
     WorkerSpawnRequest,
     adopt_worker_unit,
+    fence_worker_launch,
     republish_worker_outcome,
     stop_worker_runs,
     worker_liveness,
@@ -858,7 +859,11 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
           run refuses ``resume``;
         * dead and never composed as a run (no ``state.json``) → a fresh spawn
           under a new run id in the same slot, dispatch order and base
-          (`worker-redispatched`, ``fresh``);
+          (`worker-redispatched`, ``fresh``). A record with no pid (its launch
+          interrupted before the pid was saved, so nothing proves that launch
+          gone) first has its run id fenced (`_fence_unrecorded_launch`); a run
+          dir that launch already claimed is unresolved → ``faulted`` plus a
+          pause drain, never a second worker;
         * dead with an unreadable outcome or run state → ``faulted`` plus a
           pause drain (`_fault_worker`), and the next worker is still re-adopted;
           the next resume retries it;
@@ -889,6 +894,8 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 )
                 continue
             if not runs.is_run(run_dir):
+                if not record.pid and not self._fence_unrecorded_launch(record, run_dir):
+                    continue
                 self._redispatch_fresh(record)
                 continue
             try:
@@ -1002,6 +1009,30 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         ]
         records.sort(key=lambda r: (r.dispatch_seq is None, r.dispatch_seq or 0, r.story_key))
         return [r.story_key for r in records]
+
+    def _fence_unrecorded_launch(self, record: WorkerRecord, run_dir: Path) -> bool:
+        """Whether ``record``'s launch, interrupted before its pid was saved, is
+        ruled out: its run id is fenced (`fence_worker_launch`), so a launch still
+        starting can never compose it. Otherwise that launch claimed the run dir
+        and may still be composing it (or died mid-composition), or the fence
+        cannot be written: the record is ``faulted`` with a pause drain
+        (`_fault_worker`), and the next resume asks again."""
+        try:
+            if fence_worker_launch(run_dir):
+                return True
+            detail = (
+                f"its launch was interrupted before its pid was recorded, and that launch "
+                f"claimed worker run {record.run_id} without composing it, so it may still "
+                f"be starting; resume again once it has composed, or remove {run_dir} if no "
+                "worker process runs"
+            )
+        except OSError as e:
+            detail = (
+                f"its launch was interrupted before its pid was recorded, and worker run "
+                f"{record.run_id} cannot be fenced against it ({e}); inspect it"
+            )
+        self._fault_worker(record, detail)
+        return False
 
     def _redispatch_fresh(self, record: WorkerRecord) -> None:
         """Spawn a worker whose run was never composed again, under a new run id

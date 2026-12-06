@@ -677,6 +677,7 @@ def test_worker_liveness_reads_a_recorded_pid_only_before_its_pid_file(
         return recorded_alive
 
     monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", recorded)
+    monkeypatch.setattr(runs, "probe_liveness", lambda pid, identity: "dead")  # it exited
     held = coordinator_io.WorkerHandle(_WORKER, 4242, _FakeProc(0)) if handle else None  # type: ignore[arg-type]
 
     got = coordinator_io.worker_liveness(observed, tmp_path, pid=4242, identity=7.5, handle=held)
@@ -684,6 +685,29 @@ def test_worker_liveness_reads_a_recorded_pid_only_before_its_pid_file(
     assert got == want
     assert probed in ([], [(4242, 7.5)])
     assert coordinator_io.worker_liveness("dead", tmp_path, pid=0, identity=None) == "dead"
+
+
+def test_worker_liveness_reprobes_a_pid_file_published_after_the_observed_read(
+    tmp_path, monkeypatch
+):
+    """``observed`` read ``dead`` before the worker published its pid file; by
+    the time `worker_liveness` reads the file it names the recorded pid. That
+    earlier ``dead`` says nothing about the published engine, so the pid file
+    is probed afresh and its ``alive`` governs.
+    Ablation (performed): return ``observed`` when the pid file names the
+    recorded pid (the old code) — the worker reads dead and this FAILS."""
+    (tmp_path / runs.PID_FILE).write_text("4242 7.5", encoding="utf-8")
+    probed: list[tuple[int, float | None]] = []
+
+    def probe(pid: int, identity: float | None) -> str:
+        probed.append((pid, identity))
+        return "alive"
+
+    monkeypatch.setattr(runs, "probe_liveness", probe)
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    assert coordinator_io.worker_liveness("dead", tmp_path, pid=4242, identity=7.5) == "alive"
+    assert probed == [(4242, 7.5)]
 
 
 def test_recorded_pid_alive_tells_a_reused_pid_from_the_launched_process(child):
@@ -781,6 +805,92 @@ def test_stop_of_an_exited_uncomposed_worker_is_already_finished(tmp_path, monke
 
     spawner = coordinator_io.ProcessWorkerSpawner()
     assert spawner.stop(tmp_path, gone, pid=1, identity=None) == "already-finished"
+
+
+def _unreadable_pid_file(run_dir: Path) -> None:
+    """A composed run whose ``engine.pid`` exists but cannot be read."""
+    (run_dir / runs.PID_FILE).mkdir()
+    (run_dir / "state.json").write_text("{}", encoding="utf-8")
+    assert runs.engine_liveness(run_dir) == "unknown" and runs.read_pid(run_dir) is None
+
+
+def test_stop_terminates_a_launched_worker_whose_pid_file_cannot_be_read(
+    tmp_path, monkeypatch, child
+):
+    """An unreadable pid file reads ``unknown``, and `runs.stop_run` could
+    signal nothing through it yet would mark the run stopped: a worker this
+    process launched is terminated through its handle instead, and reported
+    ``stopped`` only once it is gone.
+    Ablation (performed): route every non-``dead`` liveness to `runs.stop_run`
+    (the old ``!= "dead"`` test) — the stop_run guard trips and this FAILS."""
+    _unreadable_pid_file(tmp_path)
+    monkeypatch.setattr(coordinator_io, "WORKER_STOP_WAIT_S", 1.0)
+    monkeypatch.setattr(runs, "stop_run", _no_stop_run)
+    handle = coordinator_io.WorkerHandle(_WORKER, child.pid, child)
+
+    outcome = coordinator_io.ProcessWorkerSpawner().stop(
+        tmp_path, handle, pid=child.pid, identity=None
+    )
+
+    assert outcome == "stopped"
+    assert child.poll() is not None
+
+
+def test_stop_refuses_an_unreadable_pid_file_with_no_launched_pid(tmp_path, monkeypatch):
+    """With an unreadable pid file, no launch handle and no recorded pid,
+    nothing names the worker's process: the stop refuses, never ``stopped``.
+    Ablation (performed): drop the refusal — `runs.stop_run` is called (its
+    guard trips with an AssertionError, not a StopRunError) and this FAILS."""
+    _unreadable_pid_file(tmp_path)
+    monkeypatch.setattr(runs, "stop_run", _no_stop_run)
+
+    with pytest.raises(runs.StopRunError, match="pid file cannot be read"):
+        coordinator_io.ProcessWorkerSpawner().stop(tmp_path, None, pid=0, identity=None)
+
+
+def test_fence_worker_launch_claims_the_run_id_once_and_for_good(tmp_path):
+    """The fence is the composer's own claim: a later launch of the run id
+    refuses it, and a second fence still reads fenced. A run dir a launch
+    claimed first is not fenced."""
+    from bmad_loop import runsetup
+
+    run_dir = tmp_path / "runs" / _WORKER
+
+    assert coordinator_io.fence_worker_launch(run_dir)
+    assert (run_dir / coordinator_io.WORKER_LAUNCH_FENCE).is_file()
+    with pytest.raises(SystemExit, match="already exists"):
+        runsetup._claim_run_dir(run_dir)
+    assert coordinator_io.fence_worker_launch(run_dir)
+
+    claimed = tmp_path / "runs" / "20990101-000002-f00d"
+    runsetup._claim_run_dir(claimed)
+    assert not coordinator_io.fence_worker_launch(claimed)
+    assert not (claimed / coordinator_io.WORKER_LAUNCH_FENCE).exists()
+
+
+def test_stop_fences_an_unrecorded_launch(tmp_path, monkeypatch):
+    """A record with no pid and no composed run (its launch was interrupted
+    before the pid was saved): the stop fences the run id, so that launch can
+    never compose it, and only then answers ``already-finished``. A run dir
+    the launch already claimed is refused while it is not composed, and stopped
+    as any run once it is.
+    Ablation (performed): drop the `_stop_unrecorded_launch` branch — no fence
+    is written, the claimed-run case answers ``already-finished``, and this FAILS."""
+    calls: list[Path] = []
+    monkeypatch.setattr(runs, "stop_run", lambda run_dir: calls.append(run_dir) or True)
+    spawner = coordinator_io.ProcessWorkerSpawner()
+    run_dir = tmp_path / _WORKER
+
+    assert spawner.stop(run_dir, None, pid=0, identity=None) == "already-finished"
+    assert (run_dir / coordinator_io.WORKER_LAUNCH_FENCE).is_file()
+
+    claimed = tmp_path / "20990101-000002-f00d"
+    claimed.mkdir()
+    with pytest.raises(runs.StopRunError, match="may still be starting"):
+        spawner.stop(claimed, None, pid=0, identity=None)
+    (claimed / "state.json").write_text("{}", encoding="utf-8")
+    assert spawner.stop(claimed, None, pid=0, identity=None) == "stopped"
+    assert calls == [claimed]
 
 
 def test_stop_worker_runs_hands_each_stop_its_handle_and_record(tmp_path):

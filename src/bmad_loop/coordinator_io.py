@@ -20,7 +20,11 @@ its journal gets one ``worker-handoff`` pointer.
 by the coordinator (re-adopting and polling) and ``bmad-loop stop``: a worker
 run publishes its pid file only once composed, so in its first seconds — or
 after a resume relaunched it over the previous engine's stale pid file — its
-run reads ``dead`` while the process the record names still runs.
+run reads ``dead`` while the process the record names still runs. A record
+whose launch was interrupted before its pid was saved names no process at
+all: :func:`fence_worker_launch` claims its run id first, so that launch can
+never compose it, before a resume re-dispatches the unit or a stop calls it
+finished.
 
 :func:`stop_worker_runs` is the hard-stop fan-out: a coordinator's own hard
 stop (`TicketsEngine._fan_out_hard_stop`, ahead of its session teardown) and
@@ -156,13 +160,45 @@ def worker_liveness(
     yet — a worker publishes it only once composed — or the previous engine's
     stale one under a resumed run), and that recorded pid still names the
     launched process (`_recorded_pid_alive`). An exited worker still reads
-    ``dead``: its recorded pid is gone, or its own pid file names it and the
-    observed read governs."""
+    ``dead``: its recorded pid is gone, or its own pid file names it and a probe
+    of that pid file reads it dead. That probe is re-taken from this read of the
+    pid file, never the ``observed`` one: ``observed`` may predate the worker
+    publishing its pid file, and its ``dead`` then says nothing about the pid
+    the file now names."""
     if observed != "dead" or not pid or (handle is not None and handle.proc is not None):
         return observed
-    if runs.read_pid_identity(run_dir)[0] == pid:
-        return observed
+    file_pid, file_identity = runs.read_pid_identity(run_dir)
+    if file_pid == pid:
+        return runs.probe_liveness(pid, file_identity)
     return "unknown" if _recorded_pid_alive(pid, identity) else observed
+
+
+WORKER_LAUNCH_FENCE: Final = "worker-launch-fence"
+"""The marker `fence_worker_launch` leaves in a worker run dir it claimed."""
+
+
+def fence_worker_launch(run_dir: Path) -> bool:
+    """Close worker run ``run_dir`` to a launch whose pid was never recorded
+    (its coordinator died between the spawn and the save), so that launch can
+    never compose it. True when the run id is fenced, by this call or an earlier
+    one; False when a launch already claimed the run dir (it may still be
+    composing, or died mid-composition), which leaves that launch unresolved.
+
+    The fence is the composer's own claim (`runsetup._claim_run_dir`, an
+    exclusive ``mkdir``), so exactly one of the two wins: a launch that comes
+    later refuses its run id and exits. The claimed dir holds a
+    `WORKER_LAUNCH_FENCE` marker and stays for good, since removing it would
+    reopen the run id to that launch. An ``OSError`` propagates."""
+    marker = run_dir / WORKER_LAUNCH_FENCE
+    try:
+        run_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        return marker.is_file()
+    marker.write_text(
+        "fenced: a launch of this worker run was interrupted before its pid was recorded\n",
+        encoding="utf-8",
+    )
+    return True
 
 
 def _open_log(log_path: Path) -> IO[bytes]:
@@ -232,12 +268,19 @@ class ProcessWorkerSpawner:
         about to start — the launched process itself is terminated: through
         ``handle`` (this process's own child) or else the recorded ``pid``,
         which is signalled only while its ``identity`` proves it the launched
-        process. ``stopped`` only once that process is seen gone; one still
+        process. A pid file that exists but cannot be read (``engine_liveness``
+        ``unknown`` with no pid in it) takes that path too: ``stop_run`` could
+        signal nothing through it, and would still mark the run stopped.
+        ``stopped`` only once that process is seen gone; one still
         running past the grace window, or a recorded pid that cannot be proven
         the worker's, raises `runs.StopRunError` (never reported stopped). With
         no launched process left, a composed run is settled by ``stop_run``
-        and an uncomposed one is ``already-finished``."""
-        if runs.engine_liveness(run_dir) != "dead":
+        and an uncomposed one is ``already-finished``. A record with no pid
+        (its launch interrupted before the pid was saved) and no composed run
+        is fenced (`_stop_unrecorded_launch`); with a composed run whose pid
+        file cannot be read, nothing names its process, so it is refused."""
+        published = runs.engine_liveness(run_dir)
+        if published == "alive" or (published == "unknown" and runs.read_pid(run_dir) is not None):
             return _stop_run(run_dir)
         proc = handle.proc if handle is not None else None
         if proc is not None:
@@ -245,6 +288,8 @@ class ProcessWorkerSpawner:
                 # Our own unreaped child: its pid cannot be reused while it runs.
                 _stop_launched(proc.pid, alive=lambda: proc.poll() is None, ours=lambda: True)
                 return "stopped"
+        elif not pid and not runs.is_run(run_dir):
+            return _stop_unrecorded_launch(run_dir)
         elif worker_liveness("dead", run_dir, pid=pid, identity=identity) != "dead":
             from .process_host import get_process_host
 
@@ -261,12 +306,36 @@ class ProcessWorkerSpawner:
             )
             return "stopped"
         if runs.is_run(run_dir):
+            if published == "unknown" and proc is None and not pid:
+                raise runs.StopRunError(
+                    f"worker run {run_dir.name}: its pid file cannot be read and its record "
+                    "names no launched pid, so it cannot be stopped or proven gone; "
+                    "stop it yourself"
+                )
             return _stop_run(run_dir)
         return "already-finished"
 
 
 def _stop_run(run_dir: Path) -> str:
     return "stopped" if runs.stop_run(run_dir) else "already-finished"
+
+
+def _stop_unrecorded_launch(run_dir: Path) -> str:
+    """Stop the worker run of a record whose launch pid was never saved and
+    whose run is not composed: fence the run id (`fence_worker_launch`), so a
+    launch still starting can never compose it, and answer
+    ``already-finished``. A run dir such a launch already claimed is stopped as
+    any run once it is composed; while it is not, it is refused, never
+    reported stopped."""
+    if fence_worker_launch(run_dir):
+        return "already-finished"
+    if runs.is_run(run_dir):
+        return _stop_run(run_dir)
+    raise runs.StopRunError(
+        f"worker run {run_dir.name} was claimed by a launch whose pid was never recorded "
+        "and is not composed yet, so it may still be starting; stop it once it is "
+        f"composed, or remove {run_dir} if no worker process runs"
+    )
 
 
 def _stop_launched(pid: int, *, alive: Callable[[], bool], ours: Callable[[], bool]) -> None:
