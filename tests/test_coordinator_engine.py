@@ -1105,6 +1105,78 @@ def test_done_checkpoint_pauses_before_the_next_head_integrates(project_v7, b_es
     assert [e["story_key"] for e in _kinds(engine, "checkpoint-pause")] == ["1.1"]
 
 
+@pytest.mark.parametrize("bound", ["schedule-dry", "max-stories"])
+def test_done_checkpoint_pauses_while_a_dispatched_unit_has_still_to_land(project_v7, bound):
+    """`1.1` (done_checkpoint) and `1.2` are both dispatched, so when `1.1` lands
+    no further ticket will dispatch: with `schedule-dry` none is eligible (the
+    pick skips `1.2` as touched), with `max-stories` the cap of 2 is reached
+    while `1.3` is still eligible. `1.2` still has to land after `1.1`, so
+    `1.1`'s done_checkpoint is not the run's last and still pauses (recorded on
+    a drain while `1.2` builds): `1.2` stays BUILT and queued, off the target.
+    Ablation (performed): drop the `_units_left_to_land` term of `_after_story`
+    — `1.1`'s checkpoint is skipped (`checkpoint-skip-last`), `1.2` integrates
+    without the review and this FAILS for both bounds."""
+    rows = [ticket_row("1.1", done_checkpoint=True), ticket_row("1.2")]
+    if bound == "max-stories":
+        rows.append(ticket_row("1.3"))
+    tree = _tree(project_v7, ready_to_start=tuple(rows))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1")
+        if n == 6:
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    if bound == "max-stories":
+        engine.max_stories = 2
+
+    summary = engine.run()
+
+    assert summary.paused, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
+    state = load_state(engine.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_STORY_CHECKPOINT, "1.1")
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+    assert not _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert state.tasks["1.2"].phase == Phase.BUILT
+    assert state.integration_queue == ["1.2"]
+    assert [e["story_key"] for e in _kinds(engine, "checkpoint-pause")] == ["1.1"]
+    assert _kinds(engine, "checkpoint-skip-last") == []
+
+
+@pytest.mark.parametrize("bound", ["schedule-dry", "max-stories"])
+def test_done_checkpoint_of_the_last_unit_to_land_is_skipped(project_v7, bound):
+    """The converse: `1.1` and `1.2` (done_checkpoint) are dispatched and `1.2`
+    lands last, with no further ticket to dispatch (none eligible, or the cap
+    of 2 reached with `1.3` still eligible). Nothing is left to land after it,
+    so its done_checkpoint is skipped (`checkpoint-skip-last`) and the run
+    ends without pausing, as a sequential run's last story does."""
+    rows = [ticket_row("1.1"), ticket_row("1.2", done_checkpoint=True)]
+    if bound == "max-stories":
+        rows.append(ticket_row("1.3"))
+    tree = _tree(project_v7, ready_to_start=tuple(rows))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1")
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    if bound == "max-stories":
+        engine.max_stories = 2
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
+    assert _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert [e["story_key"] for e in _kinds(engine, "checkpoint-skip-last")] == ["1.2"]
+    assert _kinds(engine, "checkpoint-pause") == []
+
+
 def test_graceful_stop_drains_and_integrates_running_workers(project_v7):
     """A graceful stop while two workers run stops no worker: both finish, are
     adopted and integrated, nothing more is admitted, and the run ends

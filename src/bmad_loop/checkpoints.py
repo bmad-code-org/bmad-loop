@@ -300,12 +300,19 @@ class CheckpointFlowMixin(_MixinBase):
         # committed-story count, not the resume-reset _loop counter — is what keeps
         # a done_checkpoint pause from letting a resume leapfrog past the bound (the
         # pause+resume would otherwise reset the local counter and dispatch more).
+        # Neither holds while another dispatched unit has still to land
+        # (`_units_left_to_land`): under parallel dispatch the schedule runs dry
+        # and the cap is reached while units are still building or queued, and
+        # each would integrate after this one with its review skipped.
         # A pending graceful stop also skips the done_checkpoint pause: the
         # loop-head check will end the run as `stopped` on the next iteration, so
         # pausing here would strand it `paused` instead — the stop must win (see
         # the plan's "done_checkpoint + graceful after same story" disposition).
         graceful = self._graceful_stop_pending()
-        if self._schedule_complete() or self._max_stories_reached() or graceful:
+        last = not self._units_left_to_land(task) and (
+            self._schedule_complete() or self._max_stories_reached()
+        )
+        if last or graceful:
             fields: dict[str, Any] = {"story_key": task.story_key, "checkpoint": "story"}
             if graceful:
                 # tag the cause so the journal distinguishes a graceful-stop skip
@@ -327,6 +334,22 @@ class CheckpointFlowMixin(_MixinBase):
             f"story checkpoint for {task.story_key}: review, then resume",
             PAUSE_STORY_CHECKPOINT,
             task.story_key,
+        )
+
+    def _units_left_to_land(self, task: StoryTask) -> bool:
+        """Whether a unit other than ``task`` was dispatched and has still to
+        land: a worker run still building (`RunState.in_flight_keys`), or an
+        integration-queue entry whose task is not terminal (built, building,
+        or held by a paused, dead or faulted worker run). Always False at one
+        unit at a time, where nothing dispatches before ``task`` settles."""
+        state = self.state
+        if any(key != task.story_key for key in state.in_flight_keys()):
+            return True
+        return any(
+            key != task.story_key
+            and (other := state.tasks.get(key)) is not None
+            and not other.terminal
+            for key in state.integration_queue
         )
 
     def _max_stories_reached(self) -> bool:
