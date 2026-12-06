@@ -26,6 +26,7 @@ from bmad_loop import (
     verify,
     workerrun,
 )
+from bmad_loop.engine import RunStopped
 from bmad_loop.journal import Journal, load_state, save_state, state_lock
 from bmad_loop.model import PAUSE_PLAN_CHECKPOINT, Phase, RunState, StoryTask
 from bmad_loop.platform_util import root_identity_record, safe_segment
@@ -925,6 +926,29 @@ def test_recorded_pid_alive_tells_a_reused_pid_from_the_launched_process(child):
 
     assert coordinator_io._recorded_pid_alive(child.pid, identity)
     assert not coordinator_io._recorded_pid_alive(child.pid, identity + 1000.0)
+
+
+@pytest.mark.parametrize("probe", ["liveness_of", "identity"])
+def test_process_probes_let_a_hard_stop_through(monkeypatch, probe):
+    """A stop signal landing mid-probe raises `RunStopped` out of the engine's
+    handler; the probe helpers' fail-closed catch must not fold it into a
+    liveness or identity answer, or the coordinator skips its hard-stop
+    fan-out. Ablation (performed): drop either helper's ``except RunStopped``
+    arm and its case FAILS (it returns True / None instead)."""
+
+    class _Host:
+        def liveness_of(self, pid, identity):
+            raise RunStopped(graceful=False)
+
+        def identity(self, pid):
+            raise RunStopped(graceful=False)
+
+    monkeypatch.setattr("bmad_loop.process_host.get_process_host", lambda: _Host())
+    with pytest.raises(RunStopped):
+        if probe == "liveness_of":
+            coordinator_io._recorded_pid_alive(4242, 1.0)
+        else:
+            coordinator_io._launch_identity(4242)
 
 
 def test_stop_terminates_a_launched_worker_before_its_pid_file(tmp_path, monkeypatch, child):

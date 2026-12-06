@@ -123,11 +123,14 @@ def _launch_identity(pid: int) -> float | None:
     """The identity of a process this one just launched (its child, so its pid
     cannot have been reused yet). None when the host cannot read one: the
     record then degrades to a bare existence probe for liveness, and a stop
-    without the launch handle refuses to signal it (`ProcessWorkerSpawner.stop`)."""
+    without the launch handle refuses to signal it (`ProcessWorkerSpawner.stop`).
+    The engine's hard-stop ``RunStopped`` propagates."""
     from .process_host import get_process_host
 
     try:
         return get_process_host().identity(pid)
+    except RunStopped:
+        raise  # a hard stop landing mid-read is a stop, never an unknown identity
     except Exception:  # noqa: BLE001 — unknown identity is the documented fail-closed value
         return None
 
@@ -136,11 +139,14 @@ def _recorded_pid_alive(pid: int, identity: float | None) -> bool:
     """Whether a worker record's pid still names its launched process. A pid
     whose identity no longer matches (reused) reads gone; one whose identity
     cannot be read, and a probe that raises, read alive: never treat a worker
-    that may still run as exited."""
+    that may still run as exited. The engine's hard-stop ``RunStopped``
+    propagates."""
     from .process_host import get_process_host
 
     try:
         return get_process_host().liveness_of(pid, identity) != "dead"
+    except RunStopped:
+        raise  # a hard stop landing mid-probe is a stop, never a liveness answer
     except Exception:  # noqa: BLE001 — unverifiable is not dead
         return True
 
