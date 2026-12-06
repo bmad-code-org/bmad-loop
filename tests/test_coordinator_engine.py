@@ -60,6 +60,7 @@ from bmad_loop.platform_util import root_identity_record, safe_segment
 from bmad_loop.policy import Policy, ScmPolicy
 from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.tickets_engine import TicketsEngine
+from bmad_loop.tickettree import TicketsCrashed
 from bmad_loop.workspace import unit_branch_name, unit_worktrees_dir
 
 # ------------------------------------------------------------------ fakes
@@ -2228,3 +2229,37 @@ def test_a_stop_signal_while_reading_a_paused_worker_spec_hint_stops_the_run(
 
     _assert_hard_stopped(engine)
     assert "spec path cannot be read" not in str(load_state(engine.run_dir).workers["1.1"])
+
+
+def test_resume_never_gates_a_worker_owned_placeholder_on_its_binding(project_v7):
+    """A coordinator hard-stopped with `1.1`'s worker still alive is resumed
+    while `tickets.py find` faults. The stale-binding gate asks only of units
+    the parent drives itself: `1.1`'s placeholder is its worker's, so the resume
+    re-adopts the worker (`worker-readopted`) instead of pausing at
+    `ticket-tree` before it, and the unit lands once the worker builds it.
+    Ablation (performed): gate every unsettled task in
+    `TicketsEngine._finish_inflight` again — the resume pauses at `ticket-tree`
+    on the find fault and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+    first, req = _hard_stopped_with_one_worker(project_v7, tree, spawner)
+    assert load_state(first.run_dir).workers["1.1"]["state"] == "stopped"
+    spawner.forced[req.run_id] = "alive"
+    tree.faults["find"] = TicketsCrashed("tickets.py died")
+
+    def resumed_tick(n: int) -> None:
+        if n == 1:
+            del tree.faults["find"]
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(resumed_tick), state=_resumed(first)
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, (summary.crash_error, summary)
+    readopted = [(e["story_key"], e["liveness"]) for e in _kinds(engine, "worker-readopted")]
+    assert readopted == [("1.1", "alive")]
+    final = load_state(engine.run_dir)
+    assert final.finished and final.tasks["1.1"].phase == Phase.DONE

@@ -2096,7 +2096,10 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         under the launch-time project, so a resume at ``REVIEW_VERIFY`` after a
         move would gate the review on a plan that is gone and retry forever. An
         isolated unit's paths are persisted relative to its mount and re-anchored
-        by the base; a path outside the recorded project is left as recorded."""
+        by the base; a path outside the recorded project is left as recorded.
+        The stale-binding gate asks only of a unit this run drives itself: a
+        worker run's placeholder (`_inflight_owned_elsewhere`) is that worker's,
+        and the coordinator re-adopts it before any binding of it is read."""
         for task in self.state.tasks.values():
             if task.terminal or task.worktree_path:
                 continue
@@ -2108,7 +2111,7 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                     )
                     setattr(task, name, str(live))
         for task in self.state.tasks.values():
-            if not task.settled:
+            if not task.settled and not self._inflight_owned_elsewhere(task):
                 self._gate_stale_binding(task)
         super()._finish_inflight()
 
