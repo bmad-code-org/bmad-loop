@@ -2696,10 +2696,11 @@ class WorktreeFlow:
                 self.paths,
                 self.state.run_id,
                 task.story_key,
-                # A base already pinned (a restart re-cut, or a worker run's
-                # coordinator-pinned dispatch base) wins over the target ref, so a
-                # worker never reads the target.
-                task.dispatch_base or self.state.target_branch,
+                # A worker opens at its coordinator-pinned dispatch base, so it
+                # never reads the target. Any other unit opens at the target: a
+                # restart re-cut builds on what the target holds now (an operator's
+                # fix while paused included), not on its first dispatch's base.
+                (task.dispatch_base if self.state.worker_of else None) or self.state.target_branch,
                 self.policy.scm.branch_per,
                 self.run_dir,
                 # The accepted spec the reclaim must not destroy. `_accepted_spec_seed`

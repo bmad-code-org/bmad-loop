@@ -141,7 +141,9 @@ def _make_flow(
         state=(
             state
             if state is not None
-            else SimpleNamespace(target_branch="", run_id="run-1", tasks={}, source="sprint-status")
+            else SimpleNamespace(
+                worker_of=None, target_branch="", run_id="run-1", tasks={}, source="sprint-status"
+            )
         ),
         journal=journal if journal is not None else _RecordingJournal(),
         run_dir=tmp_path,
@@ -187,7 +189,9 @@ def test_failed_diff_max_bytes_caps_and_uncaps(tmp_path):
 
 
 def test_merge_message_format(tmp_path):
-    flow = _make_flow(tmp_path, state=SimpleNamespace(target_branch="main", run_id="r", tasks={}))
+    flow = _make_flow(
+        tmp_path, state=SimpleNamespace(worker_of=None, target_branch="main", run_id="r", tasks={})
+    )
     task = StoryTask(story_key="1-1", epic=1)
     task.branch = "bmad-loop/1-1"
     assert flow.merge_message(task) == "Merge bmad-loop/1-1 into main (bmad-loop)"
@@ -1420,7 +1424,12 @@ def test_run_isolated_records_every_pinned_rewrite(tmp_path, monkeypatch):
     monkeypatch.setattr(worktree_flow, "provision_worktree", provision)
     monkeypatch.setattr(worktree_flow, "worktree_seed_undelivered", stop)
     state = SimpleNamespace(
-        target_branch="main", run_id="run-1", source="sprint", tasks={}, parent_initiative=None
+        worker_of=None,
+        target_branch="main",
+        run_id="run-1",
+        source="sprint",
+        tasks={},
+        parent_initiative=None,
     )
     flow = _make_flow(
         tmp_path,
@@ -1847,7 +1856,7 @@ def test_run_isolated_relativizes_local_accepted_spec_before_open(tmp_path):
     flow = _make_flow(
         tmp_path,
         paths=paths,
-        state=SimpleNamespace(target_branch="main", run_id="run-1", tasks={}),
+        state=SimpleNamespace(worker_of=None, target_branch="main", run_id="run-1", tasks={}),
         open_unit_workspace=stop_after_observation,
     )
 
@@ -1906,6 +1915,7 @@ def test_mount_resolution_fault_is_typed_and_defers_only_the_unit(
     assert excinfo.value.__cause__.args == resolve_fault.args
 
     state = SimpleNamespace(
+        worker_of=None,
         target_branch="main",
         run_id="run-1",
         source="sprint",
@@ -2002,7 +2012,9 @@ def test_run_isolated_escalates_provisioning_root_failure_before_result_probes(
                 f"result probe {_probe} ran after provisioning failed"
             ),
         )
-    state = SimpleNamespace(target_branch="main", run_id="run-1", source="sprint", tasks={})
+    state = SimpleNamespace(
+        worker_of=None, target_branch="main", run_id="run-1", source="sprint", tasks={}
+    )
     flow = _make_flow(
         tmp_path,
         paths=paths,
@@ -2071,7 +2083,9 @@ def test_run_isolated_escalates_an_unparseable_hook_config(tmp_path, monkeypatch
         raise verify.GitError(parse_refusal)
 
     monkeypatch.setattr(worktree_flow, "provision_worktree", unparseable_hook_config)
-    state = SimpleNamespace(target_branch="main", run_id="run-1", source="sprint", tasks={})
+    state = SimpleNamespace(
+        worker_of=None, target_branch="main", run_id="run-1", source="sprint", tasks={}
+    )
     flow = _make_flow(
         tmp_path,
         paths=paths,
@@ -2097,7 +2111,8 @@ def test_run_isolated_escalates_an_unparseable_hook_config(tmp_path, monkeypatch
 
 def test_escalate_unit_marks_escalated_notifies_and_pauses(tmp_path):
     flow = _make_flow(
-        tmp_path, state=SimpleNamespace(target_branch="main", run_id="run-9", tasks={})
+        tmp_path,
+        state=SimpleNamespace(worker_of=None, target_branch="main", run_id="run-9", tasks={}),
     )
     task = StoryTask(story_key="2-3", epic=2)
     task.phase = Phase.DONE
@@ -2118,7 +2133,8 @@ def test_escalate_unit_titles_a_non_critical_pause_by_its_kind(tmp_path):
 
     Ablation: restore the literal CRITICAL title in `escalate_unit` and this fails."""
     flow = _make_flow(
-        tmp_path, state=SimpleNamespace(target_branch="main", run_id="run-9", tasks={})
+        tmp_path,
+        state=SimpleNamespace(worker_of=None, target_branch="main", run_id="run-9", tasks={}),
     )
     task = StoryTask(story_key="2-3", epic=2)
     with pytest.raises(_Pause):
@@ -2129,7 +2145,9 @@ def test_escalate_unit_titles_a_non_critical_pause_by_its_kind(tmp_path):
 
 
 def test_reopen_unit_escalates_when_worktree_missing(tmp_path):
-    flow = _make_flow(tmp_path, state=SimpleNamespace(target_branch="main", run_id="r", tasks={}))
+    flow = _make_flow(
+        tmp_path, state=SimpleNamespace(worker_of=None, target_branch="main", run_id="r", tasks={})
+    )
     task = StoryTask(story_key="1-1", epic=1)
     task.worktree_path = str(tmp_path / "gone")  # never created
     with pytest.raises(_Pause) as excinfo:
@@ -2167,7 +2185,9 @@ def test_gc_retains_unpublished_bundle_sources(project, tmp_path):
     task = StoryTask(
         story_key="dw-fix", epic=0, phase=Phase.DONE, dw_ids=["DW-1"], worktree_path=str(mount)
     )
-    state = SimpleNamespace(target_branch="main", run_id="run-1", tasks={task.story_key: task})
+    state = SimpleNamespace(
+        worker_of=None, target_branch="main", run_id="run-1", tasks={task.story_key: task}
+    )
     flow = _make_flow(tmp_path, paths=project, state=state, policy=_policy(isolation="worktree"))
     with pytest.raises(_Pause, match="publication incomplete"):
         flow.gc_run_worktrees()
@@ -2187,7 +2207,9 @@ def test_gc_reclaims_published_awaiting_operator_source(project, tmp_path, monke
         worktree_path=str(mount),
         artifact_publication_complete=True,
     )
-    state = SimpleNamespace(target_branch="main", run_id="run-1", tasks={task.story_key: task})
+    state = SimpleNamespace(
+        worker_of=None, target_branch="main", run_id="run-1", tasks={task.story_key: task}
+    )
     flow = _make_flow(tmp_path, paths=project, state=state, policy=_policy(isolation="worktree"))
 
     def discard(_repo, path, _branch, **_kwargs):
@@ -2207,7 +2229,9 @@ def test_gc_legacy_bundle_with_already_removed_mount_stays_compatible(project, t
         dw_ids=["DW-1"],
         worktree_path=str(tmp_path / "removed-before-upgrade"),
     )
-    state = SimpleNamespace(target_branch="main", run_id="run-1", tasks={task.story_key: task})
+    state = SimpleNamespace(
+        worker_of=None, target_branch="main", run_id="run-1", tasks={task.story_key: task}
+    )
     flow = _make_flow(tmp_path, paths=project, state=state, policy=_policy(isolation="worktree"))
     flow.gc_run_worktrees()
     assert flow.calls.pauses == []
@@ -2279,7 +2303,9 @@ def _shared_store_flow(tmp_path, *, source: str = "sprint-status") -> WorktreeFl
     flow = _artifact_flow(tmp_path)
     store = flow.paths.project / "_bmad-output"
     flow.paths = dataclasses.replace(flow.paths, shared_store=store)
-    flow.state = SimpleNamespace(target_branch="", run_id="run-1", tasks={}, source=source)
+    flow.state = SimpleNamespace(
+        worker_of=None, target_branch="", run_id="run-1", tasks={}, source=source
+    )
     flow.paths.deferred_work.write_text("# Deferred Work\n", encoding="utf-8")
     flow.paths.sprint_status.write_text("development_status: {}\n", encoding="utf-8")
     return flow
@@ -2402,6 +2428,7 @@ def _isolated_v7_flow(tmp_path, monkeypatch, layout, *, shared=True, child=None)
     monkeypatch.setattr(worktree_flow, "provision_worktree", provision)
     monkeypatch.setattr(worktree_flow, "worktree_seed_undelivered", stop)
     state = SimpleNamespace(
+        worker_of=None,
         target_branch="main",
         run_id="run-1",
         source="tickets",

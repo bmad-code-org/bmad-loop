@@ -15445,6 +15445,43 @@ def test_dispatch_base_is_the_open_base_and_survives_a_target_move(project, monk
     assert "change for 1-1-a" in (project.project / "src.txt").read_text()
 
 
+@pytest.mark.parametrize("worker", [False, True], ids=["ordinary", "worker"])
+def test_restart_recut_opens_at_the_target_unless_a_worker(project, worker):
+    """A restart re-cut of an ordinary unit opens at the target as it stands now,
+    not at the stamped first-dispatch base: an operator's fix committed while the
+    run was paused is built on, and ff can still land the rebuilt commit. Only a
+    worker run opens at its coordinator-pinned base.
+
+    Ablation (performed): open at `task.dispatch_base or target_branch` for every
+    unit -> the `ordinary` row opened at the stale base and FAILED."""
+
+    class _Opened(BaseException):
+        pass
+
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    stale = rev_parse_head(project.project)
+    _commit_on_target(project, "operator.txt", "fix while paused\n")
+    engine, _ = make_engine(project, [], policy=wt_policy(merge_strategy="ff"))
+    engine.state.target_branch = "main"
+    if worker:
+        engine.state.worker_of = "20990101-000000-c0de"
+    task = StoryTask("1-1-a", 1, dispatch_base=stale)
+    engine.state.tasks[task.story_key] = task
+    bases: list[str] = []
+
+    def record_base(_repo, _paths, _run_id, _key, base, *_a, **_k):
+        bases.append(base)
+        raise _Opened
+
+    engine._worktree_flow._open_unit_workspace = record_base
+
+    with pytest.raises(_Opened):
+        engine._run_isolated(task, lambda _task: None)
+
+    assert bases == [stale if worker else "main"]
+    assert task.dispatch_base == stale
+
+
 def test_target_moved_after_compose_recomposes_once(project):
     """The compare-and-swap pre-check: the target moves after the first compose, so
     the run journals `target-moved` (at=advance) and recomposes on the new head,
