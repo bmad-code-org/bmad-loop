@@ -173,6 +173,7 @@ from .coordinator_io import (
     WorkerSpawner,
     WorkerSpawnRequest,
     adopt_worker_unit,
+    republish_worker_outcome,
     stop_worker_runs,
     worker_liveness,
     worker_log_path,
@@ -850,6 +851,11 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
           twice;
         * dead with a BUILT/DEFERRED outcome → ``running``, so the first poll
           adopts it as for any exited worker;
+        * dead with no outcome but a finished BUILT/DEFERRED run state (it died
+          before publishing, or the write faulted) → its outcome republished
+          from that state (`republish_worker_outcome`,
+          ``worker-outcome-republished``), then ``running`` as above: a finished
+          run refuses ``resume``;
         * dead and never composed as a run (no ``state.json``) → a fresh spawn
           under a new run id in the same slot, dispatch order and base
           (`worker-redispatched`, ``fresh``);
@@ -902,6 +908,26 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             except Exception as e:  # noqa: BLE001 — a fault this worker drains on, visibly
                 self._fault_worker(record, f"its run state cannot be read ({e}); inspect it")
                 continue
+            if outcome is None and worker_state.finished:
+                try:
+                    republished = republish_worker_outcome(
+                        run_dir, parent_run_id=self.state.run_id, story_key=key
+                    )
+                except Exception as e:  # noqa: BLE001 — a fault this worker drains on, visibly
+                    self._fault_worker(
+                        record, f"its finished state's outcome cannot be republished ({e})"
+                    )
+                    continue
+                if republished is not None:
+                    self._put_worker(replace(record, state="running"))
+                    self._save()
+                    self.journal.append(
+                        "worker-outcome-republished",
+                        story_key=key,
+                        run_id=record.run_id,
+                        phase=republished,
+                    )
+                    continue
             if resume_skipped_escalation_keys(worker_state):
                 reason = worker_state.paused_reason or "escalated"
                 self._put_worker(

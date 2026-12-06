@@ -1761,6 +1761,57 @@ def test_resume_faults_an_unreadable_worker_and_still_readopts_the_rest(project_
     assert state.workers["1.2"]["state"] == "built"
 
 
+def test_resume_republishes_a_finished_workers_missing_outcome(project_v7):
+    """`1.1`'s worker saves its finished BUILT state but never publishes
+    `worker-outcome.json` (it died between the two, or the write faulted). The
+    first run reads it dead without an outcome and pauses. The resume — whose
+    `bmad-loop resume <worker>` a finished run would refuse, modeled by a
+    relaunch that exits at once — republishes the outcome from the worker's
+    validated state (`worker-outcome-republished`), never relaunches it, and
+    adopts and lands `1.1` ahead of `1.2`.
+    Ablation (performed): drop the republish arm in `_readopt_workers` — the
+    worker is relaunched, still has no outcome, the resume pauses again and this
+    FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1")
+            req = spawner.request("1.1")
+            (runs.run_dir_for(req.project, req.run_id) / workerrun.WORKER_OUTCOME_FILE).unlink()
+        if n == 5:
+            spawner.complete("1.2")
+
+    first, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    assert first.run().paused
+    assert load_state(first.run_dir).workers["1.1"]["state"] == "dead"
+
+    real_resume = spawner.resume
+
+    def finished_refuses(project: Path, run_id: str, log_path: Path, *, slot: int, slots: int):
+        handle = real_resume(project, run_id, log_path, slot=slot, slots=slots)
+        spawner.forced[run_id] = "dead"
+        return handle
+
+    spawner.resume = finished_refuses  # type: ignore[method-assign]
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(first)
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert spawner.resumes == []
+    [republished] = _kinds(engine, "worker-outcome-republished")
+    assert republished["story_key"] == "1.1" and republished["phase"] == "built"
+    assert republished["run_id"] == spawner.request("1.1").run_id
+    final = load_state(engine.run_dir)
+    assert final.tasks["1.1"].phase == final.tasks["1.2"].phase == Phase.DONE
+    assert _landed_order(project_v7, engine, spawner)[:2] == ["1.1", "1.2"]
+
+
 def test_a_deferred_unit_its_worker_tore_down_retires_without_pausing(project_v7):
     """Under ``keep_failed = false`` a worker removes its DEFERRED unit's tree
     itself. The coordinator adopts it unmounted and the lane retires it; `1.2`

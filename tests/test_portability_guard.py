@@ -323,6 +323,9 @@ RUN_STATE_TRANSACTIONS = {
     # the worker's state, the worktree move and the `worker-handoff` row, under
     # the WORKER run's lock
     ("coordinator_io.py", "adopt_worker_unit"),
+    # a resumed coordinator republishing a finished worker's missing
+    # `worker-outcome.json` from its locked, re-validated state
+    ("coordinator_io.py", "republish_worker_outcome"),
 }
 
 # The two refusal surfaces review iteration 6 kept re-finding by hand, enumerated so
@@ -1900,6 +1903,10 @@ JOURNAL_KINDS = frozenset(
         # coordinator could not take (unreadable outcome or run state, a refused
         # adoption) — `story_key` and `error` routed by name, `run_id` benign.
         "worker-faulted",
+        # tickets_engine.py `_readopt_workers`: a finished worker's missing
+        # outcome republished from its run state — `story_key` routed by name,
+        # `run_id` benign, `phase` a closed token (built | deferred).
+        "worker-outcome-republished",
         # a resume that lowered max_parallel to 1 over parallel units not yet
         # landed: the coordinator settles them first (`count` benign).
         "coordinator-settling",

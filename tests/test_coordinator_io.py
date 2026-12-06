@@ -14,7 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from bmad_loop import coordinator_io, envvars, platform_util, runs, statemachine, verify
+from bmad_loop import (
+    coordinator_io,
+    envvars,
+    platform_util,
+    runs,
+    statemachine,
+    verify,
+    workerrun,
+)
 from bmad_loop.journal import Journal, load_state, save_state
 from bmad_loop.model import Phase, RunState, StoryTask
 from bmad_loop.platform_util import root_identity_record, safe_segment
@@ -280,6 +288,213 @@ def test_adopt_admits_a_deferred_unit(project):
     dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
     assert task.phase == Phase.DEFERRED
     assert Path(task.worktree_path or "") == dst and dst.is_dir() and not src.exists()
+
+
+def _rewrite_worker(worker_dir: Path, edit) -> bytes:
+    """Load the saved worker state, apply ``edit`` and save it; return the bytes."""
+    state = load_state(worker_dir)
+    edit(state)
+    save_state(worker_dir, state)
+    return (worker_dir / "state.json").read_bytes()
+
+
+def test_adopt_raises_a_worker_state_schema_fault_as_an_adoption_error(project):
+    """A worker `state.json` missing a required field makes `load_state` raise
+    `KeyError`; adoption refuses with `WorkerAdoptionError`, nothing moved, so
+    the coordinator drains on it instead of crashing out of its poll.
+    Ablation (performed): drop the `load_state` normalization — the bare
+    KeyError escapes and `pytest.raises` FAILS."""
+    import json
+
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    raw = json.loads((worker_dir / "state.json").read_text(encoding="utf-8"))
+    del raw["started_at"]
+    (worker_dir / "state.json").write_text(json.dumps(raw), encoding="utf-8")
+    state_before = (worker_dir / "state.json").read_bytes()
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="KeyError") as exc:
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert isinstance(exc.value.__cause__, KeyError)
+    _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
+
+
+def test_adopt_refuses_a_mounted_unit_with_no_recorded_dispatch_base(project):
+    """The parent expects base A and the worker recorded none for a unit it
+    built in a worktree: refused, never stamped with A.
+    Ablation (performed): restore the `task.dispatch_base and` guard — the unit
+    is adopted carrying A and `pytest.raises` FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+
+    def no_base(state: RunState) -> None:
+        state.tasks[_KEY].dispatch_base = None
+
+    state_before = _rewrite_worker(worker_dir, no_base)
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="with no recorded base"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
+
+
+def test_adopt_admits_an_unmounted_deferred_unit_with_no_dispatch_base(project):
+    """A unit DEFERRED before its worktree opened built nothing and recorded no
+    base: it is still adopted, unmounted."""
+    worker_dir, parent_dir, src, base = _worker_unit(project, phase=Phase.DEFERRED)
+    verify.worktree_remove(project.project, src, force=True)
+
+    def never_mounted(state: RunState) -> None:
+        task = state.tasks[_KEY]
+        task.dispatch_base = None
+        task.worktree_path = ""
+        task.worktree_identity = None
+
+    _rewrite_worker(worker_dir, never_mounted)
+
+    task = _adopt(project, worker_dir, parent_dir, seq=5, base=base)
+
+    assert task.phase == Phase.DEFERRED and not task.worktree_path
+    assert task.dispatch_seq == 5
+
+
+def test_adopt_refuses_an_occupied_destination(project):
+    """With the source still in place, an existing directory at the destination
+    refuses before the move: git would move the tree INSIDE it and succeed.
+    Ablation (performed): drop the occupied-destination check — the tree lands at
+    `dst/<src name>` and `pytest.raises` FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    state_before = (worker_dir / "state.json").read_bytes()
+    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
+    dst.mkdir(parents=True)
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="already occupied"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert src.is_dir() and src.resolve() in _registered(project)
+    assert list(dst.iterdir()) == []
+    assert (worker_dir / "state.json").read_bytes() == state_before
+    assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+
+
+def test_adopt_retry_refuses_a_plain_directory_at_the_destination(project):
+    """The source is gone and an ordinary directory sits at the destination: it
+    is not the worker's tree (another inode, unregistered), so the retry refuses.
+    Ablation (performed): drop `_check_moved_mount` — the directory is adopted
+    as the mount and `pytest.raises` FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    verify.worktree_remove(project.project, src, force=True)
+    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
+    dst.mkdir(parents=True)
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="another inode"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+
+
+def test_adopt_retry_refuses_a_moved_tree_git_does_not_register(project):
+    """The worker's own tree (same inode) sits at the destination but git's
+    admin entry still names the source — a rename git never recorded. The retry
+    refuses and names `git worktree repair`.
+    Ablation (performed): drop the registration check — the unregistered tree is
+    adopted and `pytest.raises` FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
+    dst.parent.mkdir(parents=True)
+    src.rename(dst)
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="git worktree repair"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+
+
+def test_adopt_names_a_submodule_checkout_git_cannot_move(project, tmp_path):
+    """A build that initialized a submodule leaves a worktree git refuses to
+    move; the refusal names the cause and the way out, nothing moved.
+    Ablation (performed): drop the submodule hint — the raw git refusal alone
+    does not match and this FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    sub = tmp_path / "sub"
+    for argv in (
+        ["init", "-q", str(sub)],
+        ["-C", str(sub), "commit", "-q", "--allow-empty", "-m", "s"],
+    ):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "protocol.file.allow=always",
+            "-C",
+            str(src),
+            "submodule",
+            "add",
+            "-q",
+            str(sub),
+            "vendor/sub",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    state_before = (worker_dir / "state.json").read_bytes()
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="initialized a submodule") as exc:
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert "max_parallel = 1" in str(exc.value)
+    _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
+
+
+def test_republish_publishes_a_finished_workers_missing_outcome(project):
+    """A finished BUILT worker with no `worker-outcome.json` gets the outcome its
+    own state builds; a second call, with the file there, writes nothing.
+    Ablation (performed): drop the `write_worker_outcome` call — no outcome is
+    read back and this FAILS."""
+    worker_dir, _parent_dir, _src, _base = _worker_unit(project)
+    assert workerrun.read_worker_outcome(worker_dir) is None
+
+    phase = coordinator_io.republish_worker_outcome(
+        worker_dir, parent_run_id=_PARENT, story_key=_KEY
+    )
+
+    assert phase == "built"
+    outcome = workerrun.read_worker_outcome(worker_dir)
+    assert outcome == workerrun.build_worker_outcome(load_state(worker_dir))
+    written = (worker_dir / workerrun.WORKER_OUTCOME_FILE).read_bytes()
+    again = coordinator_io.republish_worker_outcome(
+        worker_dir, parent_run_id=_PARENT, story_key=_KEY
+    )
+    assert again is None
+    assert (worker_dir / workerrun.WORKER_OUTCOME_FILE).read_bytes() == written
+
+
+@pytest.mark.parametrize("case", ["unfinished", "foreign", "other-unit", "escalated"])
+def test_republish_writes_nothing_for_a_worker_that_does_not_qualify(project, case):
+    """Only a finished worker of this coordinator, scoped to this unit, holding
+    it BUILT or DEFERRED is republished.
+    Ablation (performed): drop each clause of the qualification in turn — its
+    case writes an outcome and FAILS."""
+    worker_dir, _parent_dir, _src, _base = _worker_unit(project)
+
+    def edit(state: RunState) -> None:
+        if case == "unfinished":
+            state.finished = False
+        elif case == "foreign":
+            state.worker_of = "20990101-000009-dead"
+        elif case == "other-unit":
+            state.story_filter = "9.9"
+        else:
+            state.tasks[_KEY].phase = Phase.ESCALATED
+
+    _rewrite_worker(worker_dir, edit)
+
+    phase = coordinator_io.republish_worker_outcome(
+        worker_dir, parent_run_id=_PARENT, story_key=_KEY
+    )
+
+    assert phase is None
+    assert not (worker_dir / workerrun.WORKER_OUTCOME_FILE).exists()
 
 
 # ------------------------------------------------------------------ spawner
