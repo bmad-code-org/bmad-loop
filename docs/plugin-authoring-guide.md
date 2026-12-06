@@ -433,6 +433,7 @@ A `[hooks.<stage>]` shell command. The bus runs it with:
   | `BMAD_LOOP_SWEEP_BUNDLE`                                                          | `1` on a sweep bundle (`ctx.sweep_bundle`)                                                   |
   | `BMAD_LOOP_GATE_STARTED_AT`                                                       | epoch seconds, as a decimal, when the unit's `pre_commit_gate` began (`ctx.gate_started_at`) |
   | `BMAD_LOOP_PLUGIN`                                                                | your plugin's name                                                                           |
+  | `BMAD_LOOP_SLOT` / `BMAD_LOOP_SLOTS`                                              | parallel tickets worker runs only: the worker's 1-based slot and the slot count              |
   | `BMAD_LOOP_SETTING_<KEY>`                                                         | each resolved setting                                                                        |
 
   Every row but `BMAD_LOOP_SETTING_<KEY>` is **unset** when its value is absent
@@ -606,7 +607,9 @@ story in the run's state. A veto on either pre-stage fails the retrospective
 | `pre_worktree_teardown` / `post_worktree_teardown` | around teardown (in a `finally`)                                                                                                             | **observe-only** — a veto here cannot un-tear-down    |
 | `pre_rollback` / `post_rollback`                   | around a failed attempt's `git reset --hard` (only when a rollback actually runs); `post_` pairs every `pre_`, even a paused/failed rollback | **observe-only** — a veto here cannot block the reset |
 | `pre_integrate`                                    | before integrating a finished unit                                                                                                           | —                                                     |
-| `pre_merge` / `post_merge`                         | around the local branch merge                                                                                                                | —                                                     |
+| `pre_merge` / `post_merge`                         | around landing the unit: composing its integration candidate and fast-forwarding the target (a sweep bundle: the direct merge)               | —                                                     |
+
+With `[scm] max_parallel` above 1, each worker run fires the run and story stages for its one ticket, and only the parent run, which lands the ticket, fires `pre_integrate` and `pre_merge` / `post_merge` for it.
 
 `post_story` fires after an isolated unit's worktree teardown. If the worktree was
 removed, a declarative `post_story` hook runs from the repo root and

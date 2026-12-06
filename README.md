@@ -83,7 +83,7 @@ sprint-status.yaml: 1-2-account-mgmt: ready-for-dev
   │          [limits] max_review_cycles rounds (default 3)
   ├─ VERIFY  the same checks again after review's patches
   └─ COMMIT  the orchestrator squashes the work into one story commit
-             (worktree isolation then merges the unit branch locally);
+             (worktree isolation then lands it on the target branch);
              epic boundary → gate / retrospective
 ```
 
@@ -96,7 +96,7 @@ Every pause and its remedy is in [Recovering paused runs](docs/escalations-guide
 - **Sprint mode (default).** Stories come from `sprint-status.yaml`; the loop picks `backlog` and `ready-for-dev` stories by key.
 - **Stories mode (opt-in, BMAD v6).** Stories come from the typed `stories.yaml` that `bmad-spec`'s Story Breakdown (BMAD-METHOD 6.12) writes beside `SPEC.md`, dispatched by spec folder and story id in list order. Each entry can set `spec_checkpoint` (pause after planning, before code) and `done_checkpoint` (pause after the commit).
 
-- **Ticket-tree mode (opt-in, BMAD v7, experimental).** Tickets come from the active initiative's ticket tree, which Sofia (`bmad-agent-po`) plans: she creates the initiative, slices it into epics and stories, and refines and readies the tickets. The loop dispatches each startable ticket in build order and marks it done through the project's `tickets.py`.
+- **Ticket-tree mode (opt-in, BMAD v7, experimental).** Tickets come from the active initiative's ticket tree, which Sofia (`bmad-agent-po`) plans: she creates the initiative, slices it into epics and stories, and refines and readies the tickets. The loop dispatches each startable ticket in build order and marks it done through the project's `tickets.py`. With worktree isolation and `[scm] max_parallel` above 1 it builds several tickets at once, each in its own worker run, and lands them in dispatch order.
 
 Turn stories mode on with `[stories] source = "stories"` and `spec_folder`, or per run with `bmad-loop run --spec <folder>`; turn ticket-tree mode on with `[stories] source = "tickets"`. Everything downstream is the same loop. See [Stories mode](docs/FEATURES.md#stories-mode) and the [ticket-tree mode guide](docs/tickets-guide.md).
 
@@ -175,7 +175,7 @@ Every key, default, allowed value and environment variable is in the [configurat
 
 ### Worktree isolation
 
-With `[scm] isolation = "worktree"`, each story and sweep bundle runs in its own git worktree on a `bmad-loop/<run-id>/<story>` branch and merges back into the target branch locally (`ff`, `merge` or `squash`). Run state stays in the main repo, failed units keep their worktree and branch for inspection, and no PRs are opened. For a monorepo, set `repo_root` in `_bmad/bmm/config.yaml`; worktree isolation then needs the project inside `repo_root`. See [Worktree isolation](docs/FEATURES.md#worktree-isolation).
+With `[scm] isolation = "worktree"`, each story and sweep bundle runs in its own git worktree on a `bmad-loop/<run-id>/<story>` branch. A finished story is composed onto the latest target (`ff`, `merge` or `squash`) in a separate candidate worktree, re-verified there when the target moved, and the target branch then fast-forwards to it; a sweep bundle merges directly. Concurrent runs on one repository take turns landing. Run state stays in the main repo, failed units keep their worktree and branch for inspection, and no PRs are opened. For a monorepo, set `repo_root` in `_bmad/bmm/config.yaml`; worktree isolation then needs the project inside `repo_root`. See [Worktree isolation](docs/FEATURES.md#worktree-isolation).
 
 <p align="center">
 <img src="docs/images/settings-scm.png" alt="The settings editor with the [scm] section expanded: isolation, branch_per, merge_strategy, the seed-adapter-configs switch, and the extra-worktree-seed-files field." width="880">

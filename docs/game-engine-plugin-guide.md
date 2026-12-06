@@ -115,8 +115,9 @@ bind one Editor per folder and can't be repointed live. So an engine's
   on the project your warm Editor already has open. Zero relaunches, full live MCP,
   the Editor stays open across stories. The recommended starting point.
 - **`per_worktree`** requires `[scm] isolation = "worktree"` — one **managed Editor
-  per worktree**, one at a time unless `[scm] max_parallel` is above 1, each launched
-  by your `pre_worktree_setup` hook.
+  per worktree**, run one at a time, each launched by your `pre_worktree_setup` hook.
+  Keep `[scm] max_parallel = 1` with it: parallel workers' Editors share ports and
+  the MCP endpoint, and the parent moves a worker's worktree while its Editor is open.
 
 The bundled Unity plugin **enforces** this coupling in its `validate(policy)`
 (raising at startup on a mismatch — e.g. `editor_mode = "per_worktree"` with

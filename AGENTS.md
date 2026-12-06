@@ -25,6 +25,7 @@ Things that break silently. Never violate; when in doubt, read the named module'
 - No LLM calls in the orchestrator control loop.
 - Sessions complete only on hook Stop events or window death — never on LLM prose. Never add another completion path. Post-session state is re-verified deterministically (`verify.py`).
 - `sprintstatus.advance()` is the orchestrator's sole write path to sprint-status.yaml (internally serialized cross-process; the dev skill flips only spec frontmatter; the engine mirrors it onto the board pre-verify). Legal phase transitions live only in `statemachine.py`. `TicketTree.mark` is the orchestrator's sole write path to a ticket plan's `status`/`blocked_*` in tickets mode, and `TicketTree.restore_preimage` the sole byte-exact restore of a pre-image captured by the same transaction; legal plan transitions live in `statemachine.py`; the build skill writes plan status itself and bmad-loop never marks while a session for that ticket is live. `TicketTree.mark_initiative_done` is the sole write path to a child initiative file's `status` (transition in `statemachine.py`): only for a drained child of a chained run, never while a session for that child is live.
+- Worktree merge-back writes to the main checkout only inside `WorktreeFlow.integration_guard` (the `integrationlock.py` lock in the git common dir); that lock may span git subprocesses but never a coding-CLI session or an operator pause. A parallel worker run (`workerrun.py`) never integrates; only its coordinator lands units, and the coordinator never writes a worker's `state.json`.
 - All git subprocess calls in `src/bmad_loop` go through the `_run_git` chokepoint in `verify.py` (timeouts, `LC_ALL=C`) — no bare subprocess git; `tests/test_portability_guard.py` enforces it. Tests, `scripts/`, and CI workflows deliberately spawn their own git: a harness must not depend on the artifact it validates.
 - Every new policy field needs an entry in `src/bmad_loop/data/settings/core.toml` (a sync test enforces defaults/options match `policy.py`). New core env vars register in `envvars.py`; plugin-owned env-var families stay with their plugin.
 - Version strings are stamped only by `scripts/sync_version.py` from `src/bmad_loop/__init__.py` — never hand-edit pyproject.toml, module.yaml, marketplace.json, bmod.toml, or uv.lock versions.
@@ -41,20 +42,21 @@ Two orthogonal seams:
 - **Which CLI** (adapter axis): `adapters/base.py` `CodingCLIAdapter`, TOML profiles in `src/bmad_loop/data/profiles/`, user overlay `.bmad-loop/profiles/*.toml`. A new coding CLI is a TOML profile plus `bmad-loop probe-adapter`, not Python. A CLI needing its own adapter **class** registers one in `adapters/registry.py` (`register_adapter`, `bmad_loop.adapters` entry point), selected by the profile's `adapter` field.
 - **Which transport** (mux axis): `adapters/multiplexer.py` `TerminalMultiplexer` registry. Selection: `BMAD_LOOP_MUX_BACKEND` env > policy `[mux] backend` > platform default > first available match > fallback — full 5-step precedence in [docs/multiplexer-backends.md](docs/multiplexer-backends.md).
 
-| Module                                               | Role                                                                                        |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `cli.py`                                             | argparse CLI, all `cmd_*` handlers; injectable `engine_cls`/`make_adapters` seams           |
-| `engine.py`                                          | `Engine` — the deterministic control loop                                                   |
-| `worktree_flow.py`, `recovery_flow.py`               | engine collaborators: worktree isolation/merge; rollback + recovery-ref preservation        |
-| `sweep.py`, `stories_engine.py`, `tickets_engine.py` | deferred-work sweep run type; stories.yaml mode; BMAD v7 ticket-tree mode                   |
-| `statemachine.py`, `model.py`, `policy.py`           | pure typed core (pyright-strict): transitions, data model, policy.toml → frozen dataclasses |
-| `verify.py`                                          | deterministic post-session verification; `_run_git` chokepoint                              |
-| `machine.py`, `documents.py`                         | `--json` contract; read-model projections                                                   |
-| `adapters/`                                          | coding-CLI adapters + mux backends (see seams above)                                        |
-| `tui/`                                               | Textual dashboard (`tui` extra); observer/launcher only — never runs engines in-process     |
-| `plugins/`                                           | manifest-driven extension layer (`plugin.toml`, trust tiers, hook bus)                      |
+| Module                                                                      | Role                                                                                                                                                         |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cli.py`                                                                    | argparse CLI, all `cmd_*` handlers; injectable `engine_cls`/`make_adapters` seams                                                                            |
+| `engine.py`                                                                 | `Engine` — the deterministic control loop                                                                                                                    |
+| `worktree_flow.py`, `recovery_flow.py`                                      | engine collaborators: worktree isolation, candidate integration and merge-back; rollback + recovery-ref preservation                                         |
+| `sweep.py`, `stories_engine.py`, `tickets_engine.py`                        | deferred-work sweep run type; stories.yaml mode; BMAD v7 ticket-tree mode                                                                                    |
+| `coordinator.py`, `coordinator_io.py`, `workerrun.py`, `integrationlock.py` | parallel ticket fan-out: pure scheduling core (pyright-strict); worker spawn, liveness and adoption; the worker-run contract; the cross-run integration lock |
+| `statemachine.py`, `model.py`, `policy.py`                                  | pure typed core (pyright-strict): transitions, data model, policy.toml → frozen dataclasses                                                                  |
+| `verify.py`                                                                 | deterministic post-session verification; `_run_git` chokepoint                                                                                               |
+| `machine.py`, `documents.py`                                                | `--json` contract; read-model projections                                                                                                                    |
+| `adapters/`                                                                 | coding-CLI adapters + mux backends (see seams above)                                                                                                         |
+| `tui/`                                                                      | Textual dashboard (`tui` extra); observer/launcher only — never runs engines in-process                                                                      |
+| `plugins/`                                                                  | manifest-driven extension layer (`plugin.toml`, trust tiers, hook bus)                                                                                       |
 
-43 further leaf modules — read the module docstring before assuming. Deeper maps: [docs/FEATURES.md](docs/FEATURES.md), [docs/adapter-authoring-guide.md](docs/adapter-authoring-guide.md), [docs/multiplexer-backends.md](docs/multiplexer-backends.md).
+50 further leaf modules — read the module docstring before assuming. Deeper maps: [docs/FEATURES.md](docs/FEATURES.md), [docs/adapter-authoring-guide.md](docs/adapter-authoring-guide.md), [docs/multiplexer-backends.md](docs/multiplexer-backends.md).
 
 ## Testing
 
