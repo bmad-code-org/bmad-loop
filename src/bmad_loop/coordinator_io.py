@@ -480,7 +480,7 @@ def adopt_worker_unit(
     too). Its worktree is moved to ``<parent_run_dir>/worktrees/<key>``, which
     must not exist yet; a tree already there with the source gone is a crash
     retry, already moved, accepted only as the worker's own registered tree
-    (`_check_moved_mount`). A DEFERRED unit whose tree is gone
+    on its branch (`_check_moved_mount`). A DEFERRED unit whose tree is gone
     from both places was torn down by its own worker (``keep_failed = false``):
     it lands nothing, so it is adopted unmounted (``worktree_path`` cleared, the
     handoff row's ``worktree`` empty); a BUILT one is refused. The copy goes
@@ -630,8 +630,18 @@ def _check_moved_mount(worker: RunState, task: StoryTask, story_key: str, dst: P
     moved (its source gone) only when it still is that tree: not a link, the same
     inode the worker recorded for its mount (a ``git worktree move`` is a rename,
     so the inode follows; ``st_dev`` is not compared, it can renumber across a
-    reboot), and registered as a worktree of the worker's code root. A plain
-    directory at ``dst`` refuses."""
+    reboot), registered as a worktree of the worker's code root, and the worktree
+    git has the task's ``branch`` checked out at. A plain directory at ``dst``
+    refuses.
+
+    The branch check is what proves ownership when the worker recorded no
+    identity (`platform_util.root_identity_record` answers None on an unpinnable
+    or zero-inode mount): registration alone would accept any other worktree of
+    the same repository sitting at ``dst``. It runs when the identity is present
+    too: an inode can be reused once the moved tree is deleted, and fan-out units
+    are always ``branch_per = "story"`` trees attached to their own branch (the
+    lane lands that branch), so the worker's own tree never fails it — one a
+    session detached is refused with the ``checkout`` that re-attaches it."""
     where = f"worker run {worker.run_id}'s worktree of {story_key} at {dst}"
     if dst.is_symlink():
         raise WorkerAdoptionError(f"{where} is a symlink, not the moved worktree")
@@ -650,6 +660,21 @@ def _check_moved_mount(worker: RunState, task: StoryTask, story_key: str, dst: P
         raise WorkerAdoptionError(
             f"{where} is not a registered worktree of {worker.code_root}; if it is the "
             f"moved tree, run `git worktree repair {dst}`, then resume"
+        )
+    if not task.branch:
+        raise WorkerAdoptionError(f"{where}: the worker recorded no branch to prove it")
+    try:
+        holder = verify.branch_checkout_path(worker.code_root, task.branch)
+        ours = holder is not None and holder.resolve(strict=True) == dst.resolve(strict=True)
+    except verify.GitError as e:
+        raise WorkerAdoptionError(f"{where}: its branch cannot be read ({e})") from e
+    except (OSError, RuntimeError) as e:
+        raise WorkerAdoptionError(f"{where}: its branch checkout cannot be resolved ({e})") from e
+    if not ours:
+        raise WorkerAdoptionError(
+            f"{where} does not have the unit branch {task.branch} checked out "
+            f"({f'it is checked out at {holder}' if holder else 'no worktree has it'}); "
+            f"if it is the moved tree, run `git -C {dst} checkout {task.branch}`, then resume"
         )
 
 

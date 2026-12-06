@@ -378,20 +378,84 @@ def test_adopt_refuses_an_occupied_destination(project):
     assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
 
 
+def _forget_identity(worker_dir: Path) -> None:
+    """Clear the saved mount identity, as an unpinnable mount records it."""
+
+    def edit(state: RunState) -> None:
+        state.tasks[_KEY].worktree_identity = None
+
+    _rewrite_worker(worker_dir, edit)
+
+
 def test_adopt_retry_refuses_a_plain_directory_at_the_destination(project):
     """The source is gone and an ordinary directory sits at the destination: it
-    is not the worker's tree (another inode, unregistered), so the retry refuses.
+    is not a registered worktree, so the retry refuses. The saved identity is
+    cleared so the refusal does not depend on the filesystem pinning one.
     Ablation (performed): drop `_check_moved_mount` — the directory is adopted
     as the mount and `pytest.raises` FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
+    _forget_identity(worker_dir)
     verify.worktree_remove(project.project, src, force=True)
     dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
     dst.mkdir(parents=True)
 
-    with pytest.raises(coordinator_io.WorkerAdoptionError, match="another inode"):
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="not a registered worktree"):
         _adopt(project, worker_dir, parent_dir, base=base)
 
     assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+
+
+def test_adopt_retry_refuses_a_destination_of_another_inode(project):
+    """A directory at the destination that is not the inode the worker recorded
+    refuses. It is created while the source still stands, so the two cannot
+    share an inode.
+    Ablation (performed): drop the inode comparison — the registration check
+    refuses instead ("not a registered worktree") and this FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
+    dst.mkdir(parents=True)
+    src_identity, dst_identity = root_identity_record(src), root_identity_record(dst)
+    if src_identity is None or dst_identity is None:
+        pytest.skip("this filesystem pins no mount identity")
+    assert src_identity[1] != dst_identity[1]
+    verify.worktree_remove(project.project, src, force=True)
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="another inode"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+
+def test_adopt_retry_without_identity_refuses_another_worktree_at_the_destination(project):
+    """With no recorded identity, a registered worktree of the same repository
+    on another branch at the destination is not the worker's tree: the branch
+    check refuses it.
+    Ablation (performed): drop the branch check — the substitute passes the
+    registration check, is adopted as the mount and `pytest.raises` FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    _forget_identity(worker_dir)
+    verify.worktree_remove(project.project, src, force=True)
+    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
+    dst.parent.mkdir(parents=True)
+    verify.worktree_add(project.project, dst, "someone-else", base)
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match=f"unit branch {_BRANCH}"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+
+
+def test_adopt_retry_without_identity_accepts_the_moved_tree(project):
+    """With no recorded identity, the worker's own moved tree — registered at
+    the destination with its branch checked out — is still adopted.
+    Ablation (performed): refuse whenever the identity is missing — this FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    _forget_identity(worker_dir)
+    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
+    dst.parent.mkdir(parents=True)
+    verify.worktree_move(project.project, src, dst)
+
+    task = _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert Path(task.worktree_path or "") == dst
 
 
 def test_adopt_retry_refuses_a_moved_tree_git_does_not_register(project):
