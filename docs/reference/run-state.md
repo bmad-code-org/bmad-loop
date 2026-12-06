@@ -31,7 +31,8 @@ Each project gets a subtree keyed by the first 16 hex characters of the SHA-256 
 └── <project key>/
     ├── <run-id>/               the run's control plane
     │   ├── events/             hook-event files written by `bmad-loop relay` (BMAD_LOOP_EVENTS_DIR)
-    │   └── config-digest       baseline digest of the host-exec config, checked on resume and at each worker run's launch
+    │   ├── config-digest       baseline digest of the host-exec config, checked on resume and at each worker run's launch
+    │   └── grants-digest       digest of the plugin grants the run launched or resumed with; a worker run refuses a store that differs
     ├── _mux/                   per-project multiplexer registry (psmux)
     ├── _plugin-snapshots/      verified copies of granted project plugins
     └── plugin-grants.json      project-plugin trust grants (`bmad-loop plugins`)

@@ -12,12 +12,12 @@ breaking changes may land in a minor release.
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
   admitted once its `after` prerequisites have landed, and lands on the target in dispatch
-  order. A worker that pauses, dies or faults, a policy change on disk, or
-  `stop --graceful` drains the run: nothing new is admitted, running tickets finish and
+  order. A worker that pauses, dies or faults, a policy or plugin-grant change on disk,
+  or `stop --graceful` drains the run: nothing new is admitted, running tickets finish and
   land, then the run pauses at `worker-drain` or stops. A resume with `max_parallel`
   lowered to 1 lands the workers' tickets, then builds the rest one at a time. Worker
   sessions, `[verify]` commands, probes and plugin hooks get `BMAD_LOOP_SLOT` /
-  `BMAD_LOOP_SLOTS`.
+  `BMAD_LOOP_SLOTS`, and run only the plugin grants the run was launched or resumed with.
 - Show parallel workers: `status --json` `max_parallel`, `in_flight`, `draining`,
   `worker_of`, `worker_slot` and a per-task `worker`; `list` nests worker runs under their
   run; `attach --story KEY`; the TUI lists every live agent and follows a worker's log.
