@@ -133,11 +133,12 @@ finishes past the epic its ticket finished.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import re
 import stat
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, NoReturn, Protocol
@@ -1232,11 +1233,18 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         self._drift_reason = reason
 
     def _note_hold(
-        self, key: str, reason: str, *, cause: str | None = None, stage: str | None = None
+        self,
+        key: str,
+        reason: str,
+        *,
+        cause: str | None = None,
+        stage: str | None = None,
+        detail: str | None = None,
     ) -> None:
         """Journal `admission-held` once per (ticket, reason) per process: ``cause``
-        (a pick halt's) and ``stage`` (a pick-time pause's) only when given. Each
-        optional field is a literal key of ``extra`` so the journal guard reads it."""
+        (a pick halt's), ``stage`` and ``detail`` (a pick-time pause's stage and
+        reason) only when given. Each optional field is a literal key of ``extra``
+        so the journal guard reads it."""
         if (key, reason) in self._admission_noted:
             return
         self._admission_noted.add((key, reason))
@@ -1245,7 +1253,21 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             extra["cause"] = cause
         if stage is not None:
             extra["stage"] = stage
+        if detail is not None:
+            extra["detail"] = detail
         self.journal.append("admission-held", story_key=key or None, reason=reason, **extra)
+
+    @contextlib.contextmanager
+    def _quiet_pause_probe(self) -> Iterator[None]:
+        """Run the coordinator's admission gates with ``_quiet_pauses`` on: a
+        pick-time gate still raises its `RunPaused`, but journals no pause row and
+        sends no notice, since admission holds the ticket rather than pausing the
+        run. Restored in ``finally``, so any exception leaves the flag off."""
+        self._quiet_pauses = True
+        try:
+            yield
+        finally:
+            self._quiet_pauses = False
 
     def _poll_workers(self) -> None:
         """Observe every running worker run once. An exited worker is classified
@@ -1443,13 +1465,16 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                 self._start_policy_drift_drain()
                 break
             try:
-                self._dispatch_ref(decision)
-                self._refuse_gated_story(decision.ref)
+                with self._quiet_pause_probe():
+                    self._dispatch_ref(decision)
+                    self._refuse_gated_story(decision.ref)
             except RunPaused as p:
                 # Not a pause while units are pending: the ticket waits, and the
                 # sequential pick at zero pending meets the same gate for real.
+                # The probe kept the gate's pause row and notice unwritten (they
+                # would repeat every round), so the hold carries the reason.
                 self._picked.pop(decision.ref, None)
-                self._note_hold(decision.ref, HOLD_PICK_PAUSE, stage=p.stage)
+                self._note_hold(decision.ref, HOLD_PICK_PAUSE, stage=p.stage, detail=p.reason)
                 break
             self._dispatch_worker(decision.ref)
         return False
@@ -2088,14 +2113,15 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
             )
         else:
             reason = f"{halt.detail} — then {self._resume_hint()}"
-        self.journal.append(
-            "ticket-pick-halt",
-            ref=halt.key or None,
-            cause=halt.cause,
-            stage=halt.stage,
-            detail=halt.detail,
-        )
-        gates.notify(self.policy, self.run_dir, f"tickets run paused: {halt.cause}", reason)
+        if not self._quiet_pauses:  # the coordinator's admission probe holds instead
+            self.journal.append(
+                "ticket-pick-halt",
+                ref=halt.key or None,
+                cause=halt.cause,
+                stage=halt.stage,
+                detail=halt.detail,
+            )
+            gates.notify(self.policy, self.run_dir, f"tickets run paused: {halt.cause}", reason)
         raise RunPaused(reason, halt.stage, halt.key or None)
 
     def _pause_blocked_plan(self, halt: Halt) -> NoReturn:
@@ -2677,14 +2703,15 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         try:
             super()._refuse_gated_story(story_key)
         except TicketsV6KeyUnreadable as e:
-            self.journal.append("story-gate-unreadable", story_key=story_key, error=str(e))
             reason = (
                 f"{e.path} cannot be read ({e.detail}), so the v6 story-key `gate:` "
                 f"tokens in {self.paths.deferred_work.name} could not be resolved to "
                 f"tickets and the gates protecting {story_key} could not be evaluated — "
                 f"fix the file, then `bmad-loop resume {self.state.run_id}`"
             )
-            gates.notify(self.policy, self.run_dir, f"story gated: {story_key}", reason)
+            if not self._quiet_pauses:  # the coordinator's admission probe holds instead
+                self.journal.append("story-gate-unreadable", story_key=story_key, error=str(e))
+                gates.notify(self.policy, self.run_dir, f"story gated: {story_key}", reason)
             raise RunPaused(reason, PAUSE_STORY_GATE, story_key) from e
         finally:
             self._gate_claims = None

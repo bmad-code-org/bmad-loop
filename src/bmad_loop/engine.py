@@ -1077,6 +1077,11 @@ class Engine:
         self.max_stories = max_stories
         self.epic_filter = epic_filter
         self.story_filter = story_filter
+        # Quiet-pause probe: while True, the pick-time gate pause sites still
+        # raise their `RunPaused` but skip its journal row and notify. Set only by
+        # `TicketsEngine`'s coordinator admission probe, which holds the ticket
+        # instead of pausing; every other path leaves it False.
+        self._quiet_pauses = False
         # the runtime work source this engine picks from (worksource.WorkSource).
         # Built without I/O — SweepEngine inherits this __init__ — but it parses
         # the --epic/--story selector here, so a bad --story still raises now.
@@ -2295,6 +2300,10 @@ class Engine:
         Which tokens gate which key is :meth:`_gate_hits`; tokens in a grammar the
         queue no longer reads (:meth:`_legacy_gate_tokens`) pause every pick, since
         no key can be shown free of them.
+
+        Under the quiet-pause probe (``_quiet_pauses``, the tickets coordinator's
+        admission) both pauses raise unchanged but write no journal row and send
+        no notice: the coordinator holds the ticket rather than pausing the run.
         """
         ledger = self.paths.deferred_work
         # OBSERVATION arm of the ledger-read contract (DW-146), kept inline rather
@@ -2319,13 +2328,14 @@ class Engine:
             except (FileNotFoundError, NotADirectoryError):
                 text = ""
         except (OSError, ValueError) as e:
-            self.journal.append("story-gate-unreadable", story_key=story_key, error=str(e))
             reason = (
                 f"{ledger} cannot be read ({e}), so the `gate:` hard gates protecting "
                 f"{story_key} could not be evaluated — fix the file, then "
                 f"`bmad-loop resume {self.state.run_id}`"
             )
-            gates.notify(self.policy, self.run_dir, f"story gated: {story_key}", reason)
+            if not self._quiet_pauses:
+                self.journal.append("story-gate-unreadable", story_key=story_key, error=str(e))
+                gates.notify(self.policy, self.run_dir, f"story gated: {story_key}", reason)
             raise RunPaused(reason, PAUSE_STORY_GATE, story_key) from e
         blocking: list[tuple[str, list[str]]] = []
         legacy: list[tuple[str, tuple[str, ...]]] = []
@@ -2355,8 +2365,9 @@ class Engine:
         reason = "; ".join(clauses) + f", then `bmad-loop resume {self.state.run_id}`"
         dw_ids = [dw_id for dw_id, _ in blocking]
         dw_ids += [dw_id for dw_id, _ in legacy if dw_id not in dw_ids]
-        self.journal.append("story-gated", story_key=story_key, dw_ids=dw_ids)
-        gates.notify(self.policy, self.run_dir, f"story gated: {story_key}", reason)
+        if not self._quiet_pauses:
+            self.journal.append("story-gated", story_key=story_key, dw_ids=dw_ids)
+            gates.notify(self.policy, self.run_dir, f"story gated: {story_key}", reason)
         raise RunPaused(reason, PAUSE_STORY_GATE, story_key)
 
     def _gate_hits(self, entry: deferredwork.DWEntry, story_key: str) -> list[str]:

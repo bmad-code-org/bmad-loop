@@ -707,7 +707,8 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     "ticket-pick-halt": frozenset({"cause"}),
     # tickets_engine.py `_note_hold`: a held admission's pick-halt cause (the same
     # closed `tickets_source.HALT_*` token, or a `Skip`'s closed `SKIP_*` reason);
-    # `stage` rides the by-name benign row, `reason` is dropped by name.
+    # `stage` rides the by-name benign row, `reason` and `detail` are dropped by
+    # name.
     "admission-held": frozenset({"cause"}),
     # tickets_engine.py `_spec_status_write`: the plan status a refused engine write
     # targeted and the closed refusal token (`no-plan-reason` / `unbound` /
@@ -1893,7 +1894,8 @@ JOURNAL_KINDS = frozenset(
         # (`dispatch_base` kind-aliased as a commit), a worker observed finished
         # (`commit_sha` kind-aliased, `outcome` kind-benign), and a ticket the
         # admission pass held back (`story_key` routed, `reason` dropped by name,
-        # `cause`/`stage` resolved through `_note_hold`'s literal `extra` keys).
+        # `cause`/`stage`/`detail` resolved through `_note_hold`'s literal `extra`
+        # keys, `detail` then dropped by name).
         "worker-dispatched",
         "worker-finished",
         # tickets_engine.py `_poll_workers`: an adoption whose worker journal could
