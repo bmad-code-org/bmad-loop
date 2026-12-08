@@ -808,6 +808,28 @@ async def test_task_table_shows_weighted_and_raw_tokens(project_tree):
         assert "660 tokens (1,160 raw)" in header
 
 
+async def test_task_table_labels_built_phase_awaiting_merge(project_tree):
+    """DW-673: the task table's phase cell reads `awaiting-merge` for a unit
+    committed in its worktree (phase `built`), apart from the v7 plan status
+    `built`; other phases show their value. Ablation (performed): render
+    `str(task.phase)` and this FAILS."""
+    root = project_tree.project
+    built = StoryTask(story_key="1-1-login", epic=1, phase=Phase.BUILT)
+    done = StoryTask(story_key="1-2-logout", epic=1, phase=Phase.DONE)
+    make_run(
+        root, "20260611-100000-aaaa", finished=True, tasks={"1-1-login": built, "1-2-logout": done}
+    )
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        tasks_table = screen.query_one("#tasks", DataTable)
+        await until(pilot, lambda: screen.selected_run_id == "20260611-100000-aaaa")
+        await until(pilot, lambda: tasks_table.row_count == 2)
+        assert tasks_table.get_cell("1-1-login", "phase") == "awaiting-merge"
+        assert tasks_table.get_cell("1-2-logout", "phase") == "done"
+
+
 async def test_task_table_marks_usage_relaunch_refunds(project_tree):
     """DW-614: a counter that includes uncharged usage-limit relaunches (#959)
     carries a `↻M` marker, so `×5` past the attempt cap is explained; a counter

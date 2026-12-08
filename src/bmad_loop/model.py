@@ -57,6 +57,19 @@ class Phase(StrEnum):
 # and ESCALATED do not.
 TERMINAL_PHASES = frozenset({Phase.DONE, Phase.DEFERRED, Phase.ESCALATED, Phase.AWAITING_OPERATOR})
 
+# Operator-facing labels for phases whose value would mislead on screen. `built`
+# is also a v7 plan status (the build skill's verified-implementation mark) shown
+# beside the task phase in tickets mode, so the run phase reads `awaiting-merge`.
+# Display only: state.json and the `--json` documents keep the Phase value.
+_PHASE_LABELS: dict[Phase, str] = {Phase.BUILT: "awaiting-merge"}
+
+
+def phase_label(phase: Phase) -> str:
+    """The text `status` and TUI label for ``phase``: its value, except where
+    `_PHASE_LABELS` gives an unambiguous operator-facing word."""
+    return _PHASE_LABELS.get(phase, phase.value)
+
+
 # Pause stages recorded in RunState.paused_stage
 PAUSE_SPEC_APPROVAL = "spec-approval"
 PAUSE_EPIC_BOUNDARY = "epic-boundary"
@@ -1863,8 +1876,8 @@ class RunState:
     # from the worker process env (`envvars.worker_slot_env`), exported to every
     # session the worker starts. `worker_base` is the full dispatch-base sha the
     # coordinator pinned: the unit's worktree opens on it, never on the target
-    # ref. All four deliberately absent from `documents.py`'s `--json`
-    # projection (schema 1) for now.
+    # ref. `documents.py`'s `--json` projection (schema 1) carries `worker_of`
+    # and `worker_slot`; `worker_slots` and `worker_base` are deliberately absent.
     worker_of: str | None = None
     worker_slot: int | None = None
     worker_slots: int | None = None

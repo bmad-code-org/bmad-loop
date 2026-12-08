@@ -208,7 +208,7 @@ breaking changes may land in a minor release.
   candidate and never touches the main checkout. Sweep bundles merge directly.
 - Hold a worktree unit at a new `built` phase between its commit and its merge-back: a
   resume lands it first (`resume-integrate`), and a clean finish pauses rather than leave
-  one unmerged.
+  one unmerged. Text `status` and the TUI show the phase as `awaiting-merge`.
 - Leave a bus-owned `BMAD_LOOP_*` declarative-hook variable with no value unset in the
   hook env, rather than inherited from the orchestrator's environment.
 - Name the project hook config in `validate`'s `hooks.registered` problem and

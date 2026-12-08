@@ -107,6 +107,7 @@ from .model import (
     Phase,
     RunState,
     StoryTask,
+    phase_label,
     worked_cell,
 )
 from .platform_util import (
@@ -6264,7 +6265,7 @@ def _print_tickets_board(state: RunState, status_view: ticketmodel.StatusView) -
         for row in members:
             label = tickets_source.row_label(row)
             task = state.tasks.get(label)
-            mine = f"  [run: {task.phase}]" if task is not None else ""
+            mine = f"  [run: {phase_label(task.phase)}]" if task is not None else ""
             plan = row.status or "no plan"
             print(
                 f"    {label:8s} {row.state:12s} {plan:14s}{_ticket_badge(row)}  {row.title}{mine}"
@@ -11020,11 +11021,11 @@ def cmd_status(args: argparse.Namespace) -> int:
             if task.worked_s is not None
             else ""
         )
-        # 17 = len("awaiting-operator"), the longest Phase token; a narrower
+        # 17 = len("awaiting-operator"), the longest phase label; a narrower
         # field does not truncate, it shifts every following column on that one
         # row, which reads as corrupt output rather than as a long status.
         print(
-            f"  {key:40s} {task.phase:17s} dev×{task.attempt} review×{task.review_cycle}"
+            f"  {key:40s} {phase_label(task.phase):17s} dev×{task.attempt} review×{task.review_cycle}"
             f"{relaunched} {tokens}{worked} {extra}"
         )
     _STATUS_PRINTERS[worksource.resumed_traits_for(state.source).name](state, project)
@@ -12994,7 +12995,11 @@ def main(argv: list[str] | None = None) -> int:
     # shareable — it reverses the pseudonyms.
     diag_p.add_argument("--legend", help=argparse.SUPPRESS)
 
-    attach_p = add("attach", cmd_attach, "tmux attach to a run's session")
+    attach_p = add(
+        "attach",
+        cmd_attach,
+        "attach to a run's live agent session or control window (--story: a parallel run's worker)",
+    )
     attach_p.add_argument("run_id", nargs="?")
     attach_p.add_argument(
         "--story",
@@ -13002,14 +13007,15 @@ def main(argv: list[str] | None = None) -> int:
         help="attach to the worker run building this story in a parallel run",
     )
 
-    stop_p = add("stop", cmd_stop, "stop a live run (engine + agent session)")
+    stop_p = add("stop", cmd_stop, "stop a live run: its engine, agent session and any worker runs")
     stop_p.add_argument("run_id")
     stop_grp = stop_p.add_mutually_exclusive_group()
     stop_grp.add_argument(
         "--graceful",
         action="store_true",
-        help="finish the in-flight item (through commit), then stop cleanly and stay "
-        "resumable — instead of the default hard stop; also suppresses pending auto-sweeps",
+        help="instead of the default hard stop, let the in-flight story or bundle finish "
+        "through commit (a parallel run admits nothing new and lets its running worker "
+        "runs finish and land), then stop resumably; also suppresses pending auto-sweeps",
     )
     stop_grp.add_argument(
         "--cancel-graceful",

@@ -2310,10 +2310,11 @@ class BmadLoopApp(App[None]):
         self.push_screen(
             ConfirmModal(
                 "graceful stop",
-                f"stop run {run_id} after the current item finishes?\n"
-                "the in-flight story/bundle completes through commit, then the run "
-                "finalizes and stops (resumable). `x` instead abandons the "
-                "in-flight item.",
+                f"stop run {run_id} after its in-flight work finishes?\n"
+                "the in-flight story/bundle completes through commit; a parallel run "
+                "admits nothing new and lets its running worker runs finish and land. "
+                "then the run finalizes and stops (resumable). `x` instead abandons "
+                "in-flight work (a live parent stops its worker runs).",
                 confirm_label="graceful stop",
             ),
             done,

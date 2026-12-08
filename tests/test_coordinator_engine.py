@@ -350,7 +350,8 @@ def _scm(max_parallel: int) -> ScmPolicy:
 
 
 def _coord_policy(max_parallel: int = 2) -> Policy:
-    # Built directly: `policy.loads` clamps max_parallel to 1.
+    # Built directly, like `_policy()`: no policy.toml round-trip, so none of
+    # `policy.loads`' max_parallel > 1 checks (they are tested in test_policy).
     return dataclasses.replace(_policy(), scm=_scm(max_parallel))
 
 

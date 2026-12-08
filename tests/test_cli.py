@@ -2002,6 +2002,24 @@ def test_status_sprint_prints_backlog_remaining(project, capsys):
     assert err == ""
 
 
+def test_status_task_line_labels_built_awaiting_merge(project, capsys):
+    """DW-673: a unit committed in its worktree (phase `built`) reads
+    `awaiting-merge` in the text task row, while `--json` keeps `built`.
+    Ablation (performed): print `task.phase` raw and this FAILS."""
+    from bmad_loop.model import Phase, StoryTask
+
+    task = StoryTask(story_key="1-1-login", epic=1, phase=Phase.BUILT)
+    _make_run_with_tokens(project, {"1-1-login": task}, weight=0.1)
+
+    assert cli.main(["status", "--project", str(project.project)]) == 0
+    assert _story_row(capsys.readouterr().out)[1] == "awaiting-merge"
+
+    assert cli.main(["status", "--project", str(project.project), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    (task_doc,) = doc["tasks"]
+    assert task_doc["phase"] == "built"
+
+
 def test_status_task_line_omits_relaunch_count_when_zero(project, capsys):
     """No uncharged usage-limit relaunch → the plain task line is unchanged:
     no `↻` marker, `review×N` followed directly by the token cell."""
@@ -3546,6 +3564,30 @@ def test_status_text_tickets_board_groups_by_epic(project, capsys, monkeypatch):
     assert body[2][-2:] == ["[run:", "awaiting-operator]"]
     assert "[hitl]" in board[7] and "[run:" not in board[7]
     assert board[8] == "  epic-loose  1/1 done  (not in the initiative table)"
+
+
+def test_status_text_tickets_board_labels_a_built_run_phase_awaiting_merge(
+    project, capsys, monkeypatch
+):
+    """DW-673: on the board, a ticket whose plan is `built` and whose run phase is
+    `built` (committed in its worktree, awaiting merge-back) reads the run phase as
+    `awaiting-merge`, so the two `built`s no longer share a word. Ablation
+    (performed): print `task.phase` raw in the `[run: …]` tag and this FAILS."""
+    from bmad_loop.model import Phase, StoryTask
+
+    tree = FakeTicketTree(
+        project.project,
+        status_view=fake_status_view((ticket_row("1.1", status="built", title="Cart model"),)),
+    )
+    _board_tree(monkeypatch, tree)
+    built = StoryTask(story_key="1.1", epic=0, phase=Phase.BUILT, ticket=_binding("1.1"))
+    _make_tickets_status_run(project.project, tasks={"1.1": built})
+
+    assert cli.main(["status", "--project", str(project.project)]) == 0
+
+    out = capsys.readouterr().out
+    (row,) = [line.split() for line in out.splitlines() if line.startswith("    1.1 ")]
+    assert row[2] == "built" and row[-2:] == ["[run:", "awaiting-merge]"]
 
 
 def test_status_text_tickets_board_names_an_unsliced_epic(project, capsys, monkeypatch):

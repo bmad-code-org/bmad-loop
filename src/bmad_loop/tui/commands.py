@@ -34,9 +34,18 @@ PALETTE: dict[str, tuple[str, str]] = {
     "resolve_run": ("Resolve escalation", "Resolve a run paused at an escalation, then re-arm"),
     "reverify_run": ("Re-verify story", "Re-verify a story's kept work (pick target)"),
     "answer_decisions": ("Answer decisions", "Answer deferred-work decisions sweeps left open"),
-    "attach": ("Attach to session", "Attach to the selected run's live session or window"),
-    "stop_run": ("Stop run", "Stop the selected live run, abandoning the in-flight item"),
-    "graceful_stop_run": ("Soft-stop run", "Finish the in-flight item, then finalize and stop"),
+    "attach": (
+        "Attach to session",
+        "Attach to the selected run's live session or window, or the worker its Log follows",
+    ),
+    "stop_run": (
+        "Stop run",
+        "Stop the selected live run, abandoning in-flight work (a live parent stops its workers)",
+    ),
+    "graceful_stop_run": (
+        "Soft-stop run",
+        "Finish in-flight work through commit (a parallel run drains), then stop",
+    ),
     "delete_run": ("Delete run", "Delete the selected run's directory"),
     "archive_run": ("Archive run", "Archive the selected run to .bmad-loop/archive"),
     "cleanup_sessions": ("Clean up sessions", "Clean up multiplexer sessions of finished runs"),

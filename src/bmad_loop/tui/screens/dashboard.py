@@ -43,7 +43,7 @@ from ... import sprintstatus, stories
 from ...adapters import multiplexer
 from ...adapters.multiplexer import MultiplexerError
 from ...adapters.profile import ProfileError, get_profile
-from ...model import RunState, StoryTask
+from ...model import RunState, StoryTask, phase_label
 from ...runs import RUNS_DIR
 from .. import data, launch
 from ..widgets import (
@@ -1361,7 +1361,7 @@ class DashboardScreen(Screen[None]):
                 None if task.restart_worked_s is None else task.restart_worked_s + live,
             )
             cells = {
-                "phase": str(task.phase),
+                "phase": phase_label(task.phase),
                 "agent": self._agent_cell(task, key, agents),
                 "dev": _counter_cell(task.attempt, task.dev_usage_relaunches),
                 "review": _counter_cell(task.review_cycle, task.review_usage_relaunches),

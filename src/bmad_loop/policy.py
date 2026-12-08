@@ -704,8 +704,10 @@ def adapter_policy_from_snapshot(snapshot: dict[str, Any] | None) -> AdapterPoli
 class ScmPolicy:
     # isolation = none  -> work happens in place on the checked-out branch
     #                      (today's behavior; no branches, no merge-back).
-    # isolation = worktree -> each unit runs in its own git worktree/branch and
-    #                      merges back into target_branch locally (Phase 3).
+    # isolation = worktree -> each unit runs in its own git worktree/branch; its
+    #                      merge-back composes it onto the latest target_branch in
+    #                      an integration candidate, then fast-forwards the target
+    #                      (a sweep bundle merges directly).
     isolation: str = "none"  # none | worktree
     branch_per: str = "story"  # story | run (worktree mode only)
     target_branch: str = ""  # "" = the branch checked out at run start
@@ -1829,7 +1831,7 @@ clean_tmp = true             # let engine plugins clean their /tmp scratch on fi
 isolation = "none"           # none | worktree
 branch_per = "story"         # story | run (worktree mode only; "run" forces delete_branch = false)
 target_branch = ""           # "" = the branch checked out at run start
-merge_strategy = "merge"     # ff | merge | squash (worktree mode merges the unit branch into target locally)
+merge_strategy = "merge"     # ff | merge | squash (worktree mode: how a unit is composed onto the latest target in its integration candidate before the target fast-forwards; sweep bundles merge directly)
 verify_candidate = "if-moved"  # if-moved | always | never (worktree mode: run [verify] on the composed integration candidate; if-moved = only when the target moved since the unit was cut)
 delete_branch = true         # delete the unit branch after a successful merge
 keep_failed = true           # keep a failed unit's worktree+branch for inspection

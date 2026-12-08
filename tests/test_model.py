@@ -26,6 +26,7 @@ from bmad_loop.model import (
     TokenUsage,
     VerifyOutcome,
     env_fault_site_reverifiable,
+    phase_label,
     result_mapping,
     settle_by_model,
 )
@@ -105,6 +106,17 @@ def test_landing_phase_follows_operator_actions():
     assert task.landing_phase is Phase.AWAITING_OPERATOR
     # read off persisted state, so a resumed task reaches the same verdict
     assert StoryTask.from_dict(task.to_dict()).landing_phase is Phase.AWAITING_OPERATOR
+
+
+def test_phase_label_renames_built_only_and_keeps_the_persisted_value():
+    """DW-673: the run phase `built` reads `awaiting-merge` on screen, apart from
+    the v7 plan status `built`; every other phase shows its value. The persisted
+    value is untouched."""
+    assert phase_label(Phase.BUILT) == "awaiting-merge"
+    for phase in Phase:
+        if phase is not Phase.BUILT:
+            assert phase_label(phase) == phase.value
+    assert StoryTask(story_key="1-1-a", epic=1, phase=Phase.BUILT).to_dict()["phase"] == "built"
 
 
 def test_run_state_code_root_restamp_pending_round_trips_and_defaults_false():
