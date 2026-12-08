@@ -16287,6 +16287,50 @@ def test_candidate_verify_is_reused_when_the_target_is_unmoved(project, monkeypa
     assert task.integration_candidate["verify_ok"] is True
 
 
+def test_candidate_verify_runs_when_the_composed_tree_differs_on_an_unmoved_target(
+    project, monkeypatch
+):
+    """`if-moved` with an unmoved target still runs `[verify]` in the candidate when
+    the composed tree differs from the unit commit's (a hook-rewritten compose):
+    the reused verify would vouch for bytes it never saw. The compose is faulted
+    by committing one extra file in the candidate right after the real merge.
+
+    Ablation (performed): make the tree comparison in
+    `_verify_candidate_or_escalate` always equal and the row reads
+    `reused`/`unmoved` with no candidate pass in `ran`: FAILS."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=_verified_wt_policy(merge_strategy="merge", verify_candidate="if-moved"),
+    )
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    real_merge = verify.merge_branch
+
+    def merge_then_rewrite(repo, *a, **k):
+        staged = real_merge(repo, *a, **k)
+        if Path(repo).resolve().is_relative_to(candidates):
+            (Path(repo) / "hook-added.txt").write_text("rewritten by a hook\n")
+            git(Path(repo), "add", "--", "hook-added.txt")
+            git(Path(repo), "commit", "-q", "-m", "hook rewrites the compose")
+        return staged
+
+    monkeypatch.setattr(verify, "merge_branch", merge_then_rewrite)
+    ran = _spy_candidate_verify(engine, monkeypatch)
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused
+    task = engine.state.tasks["1-1-a"]
+    assert task.phase == Phase.DONE
+    assert candidate_worktree_path(engine.run_dir, "1-1-a").resolve() in ran
+    row = _candidate_verify_row(engine)
+    assert (row["verify"], row["cause"], row["verify_ok"]) == ("ran", "tree-differs", True)
+    assert task.integration_candidate is not None
+    assert task.integration_candidate["verify"] == "ran"
+    assert (project.project / "hook-added.txt").read_text() == "rewritten by a hook\n"
+    assert "change for 1-1-a" in (project.project / "src.txt").read_text()
+
+
 def _target_commit(project, subject: str) -> str:
     return git(project.project, "log", "-1", "--format=%H", f"--grep={subject}")
 

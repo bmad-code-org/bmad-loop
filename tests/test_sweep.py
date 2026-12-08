@@ -52,7 +52,9 @@ from conftest import (
     write_sprint,
 )
 
-from bmad_loop import artifact_publication, deferredwork, platform_util, runs
+from bmad_loop import artifact_publication, deferredwork, platform_util
+from bmad_loop import policy as policy_mod
+from bmad_loop import runs, runsetup
 from bmad_loop import sweep as sweep_mod
 from bmad_loop import ticketstore, verify
 from bmad_loop import worktree_flow as worktree_flow_mod
@@ -3393,6 +3395,82 @@ def test_isolated_bundle_with_a_tracked_ledger_seeds_nothing(project):
     assert engine.state.tasks["dw-fix"].phase == Phase.DONE
     assert ledger_entries(project)["DW-1"].status.startswith("done")
     assert "worktree-seed-skipped" not in journal_kinds(engine)
+
+
+_PARALLEL_POLICY_TOML = """\
+[gates]
+mode = "none"
+
+[notify]
+desktop = false
+file = true
+
+[scm]
+isolation = "worktree"
+branch_per = "story"
+merge_strategy = "merge"
+max_parallel = 2
+
+[stories]
+source = "tickets"
+"""
+
+
+def test_sweep_under_max_parallel_runs_one_bundle_at_a_time(project):
+    """A sweep runs one bundle at a time whatever `[scm] max_parallel` says: under
+    a valid `max_parallel = 2` policy (parsed by `policy.loads`, as a user would
+    write it), bundle `second`'s worktree is cut after bundle `first` landed, so
+    it already holds `first`'s change — a parallel fan-out, cutting both from the
+    same target, could not. No worker runs, both ledger closes land, and the
+    parallel resume guard (`parallel_source_conflict`) never refuses the sweep.
+    The sweep path has no coordinator to delete, so the ablations are structural.
+    Ablations (performed): pin every unit cut in `WorktreeFlow` to the target head
+    of the first cut (a fan-out's shared base) — `second` no longer sees
+    `first`'s change, its merge content-conflicts and the run pauses: FAILS. Drop
+    `self.state.run_type = "sweep"` in `SweepEngine` — the state reads as a
+    sprint-status story run and the guard refuses it: FAILS."""
+    write_ledger(project, {"DW-1": "open", "DW-2": "open"})
+    policy = policy_mod.loads(_PARALLEL_POLICY_TOML)
+    assert policy.scm.max_parallel == 2
+    plan = triage_result(
+        ["DW-1", "DW-2"],
+        bundles=[
+            {"name": "first", "dw_ids": ["DW-1"], "intent": "fix one"},
+            {"name": "second", "dw_ids": ["DW-2"], "intent": "fix two"},
+        ],
+    )
+    seen: dict[str, str] = {}
+    dev_first = wt_bundle_dev(project, name="first", dw_ids=("DW-1",))
+    dev_second = wt_bundle_dev(project, name="second", dw_ids=("DW-2",))
+
+    def record_then(name, effect):
+        def run(spec):
+            seen[name] = (spec.cwd / "src.txt").read_text()
+            return effect(spec)
+
+        return run
+
+    engine, adapter = make_sweep(
+        project,
+        [triage_effect(plan), record_then("first", dev_first), record_then("second", dev_second)],
+        policy=policy,
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.paused_reason
+    assert len(adapter.sessions) == 3
+    assert "change for dw-second" not in seen["first"]
+    assert "change for dw-first" in seen["second"]
+    bundles = {k: t.phase for k, t in engine.state.tasks.items() if k.startswith("dw-")}
+    assert bundles == {"dw-first": Phase.DONE, "dw-second": Phase.DONE}
+    entries = ledger_entries(project)
+    assert entries["DW-1"].status.startswith("done")
+    assert entries["DW-2"].status.startswith("done")
+    landed = (project.project / "src.txt").read_text()
+    assert "change for dw-first" in landed and "change for dw-second" in landed
+    assert engine.state.workers == {}
+    assert runsetup.parallel_source_conflict(engine.state, policy.scm) is None
 
 
 def test_isolated_bundle_carries_its_gitignored_ledger_close_to_the_main_checkout(project):

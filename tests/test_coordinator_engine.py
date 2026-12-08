@@ -862,6 +862,56 @@ def test_admission_holds_a_pick_time_gate_quietly_until_nothing_is_pending(
     assert engine._quiet_pauses is False
 
 
+def test_a_refined_plan_checkpoint_halt_drains_running_workers_then_pauses(project_v7):
+    """`1.1` runs while the next ready ticket `1.2` is a refined, unapproved plan
+    checkpoint: admission stops at that halt instead of passing over it, so `1.3`
+    behind it never spawns. While `1.1` is pending the halt is journaled once as
+    an `admission-held` `pick-halt` row for `1.2` (cause `plan-checkpoint`), with
+    no pause; once `1.1` lands, the sequential pick meets the same halt and the run
+    pauses at `plan-checkpoint` on `1.2`, naming the story file to approve.
+    Ablation (performed): make `decide_ready` treat a halt as skip-and-continue —
+    `1.3` spawns while `1.1` runs and this FAILS."""
+    row = ticket_row("1.2", refined=True, plan_checkpoint=True, file="story-cart-model.md")
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), row, ticket_row("1.3")))
+    story_file = tree.finds["1.2"].story_file
+    assert story_file is not None
+    spawner = FakeWorkerSpawner()
+    pending: dict[str, Any] = {}
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            pending["spawned"] = [r.unit for r in spawner.requests]
+            pending["holds"] = [
+                e for e in _kinds(engine, "admission-held") if e["reason"] == HOLD_PICK_HALT
+            ]
+            pending["halts"] = list(_kinds(engine, "ticket-pick-halt"))
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(on_tick), max_parallel=3
+    )
+
+    summary = engine.run()
+
+    # pending phase: only `1.1` spawned, the halt held quietly
+    assert pending["spawned"] == ["1.1"]
+    assert [(h["story_key"], h.get("cause")) for h in pending["holds"]] == [
+        ("1.2", "plan-checkpoint")
+    ]
+    assert pending["halts"] == []
+    # nothing pending: `1.1` landed, then the real pause on `1.2`
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_PLAN_CHECKPOINT, "1.2")
+    assert (state.paused_reason or "").startswith(f"approve story file {story_file} ")
+    [halt] = _kinds(engine, "ticket-pick-halt")
+    assert (halt["ref"], halt["cause"]) == ("1.2", "plan-checkpoint")
+    assert "1.3" not in state.tasks
+
+
 def test_quiet_pause_probe_resets_the_flag_when_an_exception_escapes(project_v7):
     """The probe turns `_quiet_pauses` on only inside its block and always back
     off: a `RunStopped` (or any non-`RunPaused` exception) escaping it leaves the
