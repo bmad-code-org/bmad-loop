@@ -75,6 +75,7 @@ from bmad_loop.policy import (
     LimitsPolicy,
     NotifyPolicy,
     OperatorPolicy,
+    ParallelPolicy,
     Policy,
     ScmPolicy,
     SkillsPolicy,
@@ -6011,6 +6012,160 @@ def test_worktree_merge_conflict_escalates_and_keeps_branch(project):
     assert task.phase == Phase.ESCALATED
     # the unit branch is kept for manual merge
     assert branch_exists(project.project, "bmad-loop/test-run/1-1-a")
+
+
+def _run_with_target_append(project, policy):
+    """Run one unit whose dev session appends to `src.txt` while the target, right
+    after the worktree is cut, appends its own line to the same file — the
+    `test_worktree_merge_conflict_escalates_and_keeps_branch` divergence, on the
+    one path both sides touch."""
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=policy,
+    )
+    import bmad_loop.engine as eng
+
+    real_open = eng.open_unit_workspace
+
+    def diverging_open(*a, **k):
+        unit = real_open(*a, **k)
+        src = project.project / "src.txt"
+        src.write_text(src.read_text() + "target line\n")
+        git(project.project, "add", "-A")
+        git(project.project, "commit", "-q", "-m", "target appends")
+        return unit
+
+    eng.open_unit_workspace = diverging_open
+    try:
+        summary = engine.run()
+    finally:
+        eng.open_unit_workspace = real_open
+    return engine, summary
+
+
+def _shared_append_policy(strategy: str, shared_append: tuple[str, ...]) -> Policy:
+    return replace(
+        wt_policy(merge_strategy=strategy), parallel=ParallelPolicy(shared_append=shared_append)
+    )
+
+
+@pytest.mark.parametrize("strategy", ["merge", "squash"])
+def test_shared_append_path_appended_on_both_sides_lands(project, strategy):
+    """R1: a `[parallel] shared_append` path appended on both the target and the
+    unit composes with git's union driver in the candidate, so the unit lands and
+    the file holds the target's line, then the unit's. `candidate-composed` names
+    the list, and the attributes file lives in the run dir.
+
+    Ablation, performed: drop the `config=` argument from `_prepare_candidate`'s
+    `merge_branch` call and both rows escalate the content conflict instead."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(
+        project, _shared_append_policy(strategy, ("src.txt",))
+    )
+
+    assert summary.done == 1 and not summary.paused and summary.escalated == 0
+    assert (project.project / "src.txt").read_text() == (
+        "original\ntarget line\nchange for 1-1-a\n"
+    )
+    composed = [e for e in engine.journal.entries() if e["kind"] == "candidate-composed"]
+    assert [e.get("shared_append") for e in composed] == [["src.txt"]]
+    assert "shared-append-overridden" not in journal_kinds(engine)
+    assert (engine.run_dir / "shared-append.attributes").read_bytes() == (b"/src.txt merge=union\n")
+    assert not (project.project / ".gitattributes").exists()
+
+
+def test_shared_append_leaves_an_unlisted_conflict_escalating(project):
+    """R2: only listed paths compose by union; a conflict on any other path
+    escalates exactly as before."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(
+        project, _shared_append_policy("merge", ("CHANGELOG.md",))
+    )
+
+    assert summary.paused and summary.escalated == 1
+    assert engine.state.tasks["1-1-a"].phase == Phase.ESCALATED
+    assert "candidate-composed" not in journal_kinds(engine)
+    assert branch_exists(project.project, "bmad-loop/test-run/1-1-a")
+
+
+def test_shared_append_unset_composes_with_no_attributes_override(project, monkeypatch):
+    """R3: the default empty list writes no attributes file and the merge argv
+    carries no `-c core.attributesFile`; the conflict escalates as today."""
+    seen: list[list[str]] = []
+    real_run_git = verify._run_git
+
+    def spy(argv, *a, **k):
+        seen.append(list(argv))
+        return real_run_git(argv, *a, **k)
+
+    monkeypatch.setattr(verify, "_run_git", spy)
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(project, wt_policy(merge_strategy="merge"))
+
+    assert summary.paused and summary.escalated == 1
+    merges = [argv for argv in seen if "merge" in argv and "--no-ff" in argv]
+    assert merges, "the candidate merge never ran"
+    assert not any(arg.startswith("core.attributesFile=") for argv in merges for arg in argv)
+    assert not (engine.run_dir / "shared-append.attributes").exists()
+    assert "shared-append-overridden" not in journal_kinds(engine)
+
+
+def test_shared_append_overridden_by_repo_attributes_is_journaled(project):
+    """R4: a tracked `.gitattributes` outranks the run's `core.attributesFile`, so a
+    listed path it gives `merge=binary` keeps that driver. The override is journaled
+    (`shared-append-overridden`, path -> value) and the compose runs normally: the
+    conflict escalates.
+
+    Ablation: drop the journal row in `_shared_append_config` and this reddens."""
+    (project.project / ".gitattributes").write_text("src.txt merge=binary\n")
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(project, _shared_append_policy("merge", ("src.txt",)))
+
+    assert summary.paused and summary.escalated == 1
+    rows = [e for e in engine.journal.entries() if e["kind"] == "shared-append-overridden"]
+    assert [(r["story_key"], r["overridden"]) for r in rows] == [("1-1-a", {"src.txt": "binary"})]
+
+
+def test_shared_append_unreadable_global_attributes_escalates(project):
+    """R6: a global attributes file that exists but cannot be read is a compose
+    failure, escalated with the git-or-filesystem class, never an empty copy."""
+    unreadable = project.project.parent / "global-attrs-dir"
+    unreadable.mkdir()
+    git(project.project, "config", "core.attributesFile", unreadable.as_posix())
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(project, _shared_append_policy("merge", ("src.txt",)))
+
+    assert summary.paused and summary.escalated == 1
+    reason = next(e for e in engine.journal.entries() if e["kind"] == "story-escalated")["reason"]
+    assert "git or the filesystem failed" in reason
+    assert "candidate-composed" not in journal_kinds(engine)
+    assert not (engine.run_dir / "shared-append.attributes").exists()
+
+
+def test_shared_append_has_no_effect_under_ff(project):
+    """Under `merge_strategy = "ff"`, which never content-merges, `shared_append`
+    is inert: the compose neither reads the global attributes file nor writes
+    the run's, and `candidate-composed` does not name the list. The unreadable
+    global attributes file (an R6 fault under `merge`) proves the step never ran.
+
+    Ablation, performed: drop the `strategy == "ff"` guard in `_prepare_candidate`
+    and this unit escalates on the unreadable file instead of landing."""
+    unreadable = project.project.parent / "global-attrs-dir"
+    unreadable.mkdir()
+    git(project.project, "config", "core.attributesFile", unreadable.as_posix())
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=_shared_append_policy("ff", ("src.txt",)),
+    )
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused and summary.escalated == 0
+    composed = [e for e in engine.journal.entries() if e["kind"] == "candidate-composed"]
+    assert len(composed) == 1 and "shared_append" not in composed[0]
+    assert not (engine.run_dir / "shared-append.attributes").exists()
 
 
 def test_host_loss_in_unit_escalation_notify_leaves_escalated_on_disk(project, monkeypatch):

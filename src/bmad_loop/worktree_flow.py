@@ -91,6 +91,7 @@ from .install import (
 from .model import Phase
 from .mountpaths import rebased_project
 from .platform_util import (
+    atomic_write_bytes_confined,
     atomic_write_text,
     comparable_path,
     filesystem_type,
@@ -3883,12 +3884,16 @@ class WorktreeFlow:
                     at="compose",
                 )
             path = open_candidate_worktree(repo, self.run_dir, task.story_key, target_before)
+            # `ff` never content-merges, so `shared_append` has no effect there:
+            # nothing is read, written, checked or journaled for it.
+            config = () if strategy == "ff" else self._shared_append_config(task, path)
             verify.merge_branch(
                 path,
                 source,
                 strategy=strategy,
                 message=self.merge_message(task),
                 allow_empty_squash=replay,
+                config=config,
             )
             sha = verify.rev_parse_head(path)
             task.integration_candidate = {
@@ -3899,6 +3904,9 @@ class WorktreeFlow:
                 "verify_ok": None,
             }
             self._save()
+            composed: dict[str, Any] = {}
+            if config:
+                composed["shared_append"] = list(self.policy.parallel.shared_append)
             self.journal.append(
                 "candidate-composed",
                 story_key=task.story_key,
@@ -3909,6 +3917,7 @@ class WorktreeFlow:
                 candidate=sha,
                 dispatch_base=task.dispatch_base,
                 path=str(path),
+                **composed,
             )
             self._verify_candidate_or_escalate(
                 task, unit, path=path, sha=sha, source=source, target_before=target_before
@@ -3916,6 +3925,40 @@ class WorktreeFlow:
             return _Candidate(path=path, sha=sha, target_before=target_before)
         except (verify.GitError, OSError) as e:
             self._escalate_candidate_failure(task, unit, e, path, target_before, strategy=strategy)
+
+    def _shared_append_config(self, task: StoryTask, candidate: Path) -> tuple[str, ...]:
+        """The ``-c`` settings that compose ``[parallel] shared_append`` paths with
+        git's built-in ``merge=union`` driver in ``candidate``; ``()`` when the list
+        is empty, with nothing written and nothing journaled.
+
+        The attributes file lives in the run dir, never in the candidate (whose
+        tree `merge_branch`'s preflight expects clean), the main checkout,
+        ``info/attributes`` or a tracked ``.gitattributes``: it reaches git only
+        through the merge's own ``-c core.attributesFile``. That override REPLACES
+        the operator's global attributes file, so its bytes are copied in first
+        and the ``/<path> merge=union`` lines follow. ``core.attributesFile`` is
+        the lowest-precedence source, so a listed path a tracked
+        ``.gitattributes`` or ``info/attributes`` gives another ``merge`` value
+        keeps that value: it is journaled ``shared-append-overridden`` and
+        composes normally. A read or write fault raises into the caller's
+        compose-failure escalation."""
+        listed = self.policy.parallel.shared_append
+        if not listed:
+            return ()
+        body = verify.global_attributes_bytes(candidate)
+        if body and not body.endswith(b"\n"):
+            body += b"\n"
+        body += b"".join(f"/{rel} merge=union\n".encode() for rel in listed)
+        attributes = self.run_dir / "shared-append.attributes"
+        atomic_write_bytes_confined(attributes, body, confine_root=self.run_dir)
+        config = (f"core.attributesFile={attributes.as_posix()}",)
+        values = verify.merge_attr_values(candidate, listed, config=config)
+        overridden = {rel: value for rel, value in values.items() if value != "union"}
+        if overridden:
+            self.journal.append(
+                "shared-append-overridden", story_key=task.story_key, overridden=overridden
+            )
+        return config
 
     def _verify_candidate_or_escalate(
         self,

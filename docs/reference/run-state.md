@@ -67,6 +67,7 @@ Each project gets a subtree keyed by the first 16 hex characters of the SHA-256 
 ├── verify/                     verifier stdout/stderr streams the journal points at
 ├── worktrees/                  per-story git worktrees ([scm] isolation = "worktree")
 ├── candidates/<unit>/          composed integration candidates (detached worktrees; kept when integration escalates)
+├── shared-append.attributes    worktree mode with [parallel] shared_append: the per-merge attributes file the candidate composes with
 ├── workers/<ticket>.log        parallel tickets runs: each worker run's process output
 ├── worker-outcome.json         worker runs: the unit's outcome for the parent run
 ├── mount-leases/<replay-run-id>  a kept worktree under this run lent to a replay run (see Reclaiming sessions and disk)

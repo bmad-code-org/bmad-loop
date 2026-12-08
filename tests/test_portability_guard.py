@@ -2639,6 +2639,9 @@ JOURNAL_KINDS = frozenset(
         "candidate-composed",
         "candidate-verify",
         "target-moved",
+        # `[parallel] shared_append`: a listed path a repository attributes source
+        # gives another `merge` value, composed normally.
+        "shared-append-overridden",
         "isolated-ledger-writes-uncarried",
         "isolation-flip-orphan-preserved",
         "merge-preflight-refused",

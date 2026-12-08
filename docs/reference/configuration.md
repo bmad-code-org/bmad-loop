@@ -243,6 +243,14 @@ Git isolation, branching & merge-back.
 | `failed_diff_max_mb` | integer | `5` | ≥ 1 | per-file size limit for untracked files captured into a kept-failed unit's changes.patch · oversized files are skipped with a marker |
 | `failed_diff_unlimited` | boolean | `false` |  | ⚠ ON: capture failed-unit diffs with NO size limit (overrides the cap above) — may produce very large patches; a warning is logged when active |
 
+### `[parallel]`
+
+Composing units that touch the same files.
+
+| Key | Type | Default | Allowed | Description |
+| --- | --- | --- | --- | --- |
+| `shared_append` | array of strings | `[]` |  | worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (the target's lines, then the unit's); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · sweep bundles merge directly and are not covered |
+
 ### `[cleanup]`
 
 Disk reclamation for .bmad-loop/runs, plus each run's out-of-tree control-plane dir (terminal runs only).

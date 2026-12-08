@@ -1405,6 +1405,40 @@ def test_auto_retro_path_lists_reduce_to_counts(kind, field, values):
     assert all(value not in json.dumps(scrubbed) for value in values)
 
 
+def test_shared_append_paths_never_ship_by_name():
+    """`[parallel] shared_append`: the composed list ships as a count and the
+    overridden `{path: value}` map as presence, so a listed file name never rides
+    `scrub_json` into the dump.
+
+    Ablation: drop either kind's row from `_JOURNAL_KIND_COUNTLIST_FIELDS` and the
+    identifier-shaped `AcmeVault.md` ships verbatim."""
+    pseudo = sanitize.Pseudonymizer(salt=b"fixed")
+    composed = diagnostics._scrub_entry(
+        {"kind": "candidate-composed", "shared_append": ["AcmeVault.md"]}, pseudo, {}, None
+    )
+    overridden = diagnostics._scrub_entry(
+        {"kind": "shared-append-overridden", "overridden": {"AcmeVault.md": "binary"}},
+        pseudo,
+        {},
+        None,
+    )
+
+    assert composed == {"kind": "candidate-composed", "shared_append_count": 1}
+    assert overridden == {"kind": "shared-append-overridden", "overridden_present": True}
+
+
+def test_policy_snapshot_ships_shared_append_as_a_count():
+    """`parallel.shared_append` names customer files: a `diagnose` policy snapshot
+    ships its length, never the names (its analogue `worktree_seed` does the same).
+
+    Ablation: drop `shared_append` from `_POLICY_COUNT_KEYS` and the
+    identifier-shaped `AcmeVault.md` ships verbatim."""
+    scrubbed = diagnostics._scrub_policy({"parallel": {"shared_append": ["AcmeVault.md"]}})
+
+    assert scrubbed == {"parallel": {"shared_append_count": 1}}
+    assert "AcmeVault" not in json.dumps(scrubbed)
+
+
 def test_unrecognized_severity_items_reduce_to_a_count():
     """#913: the harvest's unrecognized-severity items carry the dev session's own
     summary and severity text, so a dump ships their count, never the text.

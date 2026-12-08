@@ -405,6 +405,207 @@ def test_merge_squash_no_merge_commit(project, tmp_path):
     assert "squash feat" in git(repo, "log", "-1", "--pretty=%s")
 
 
+def _shared_append_fixture(project, tmp_path):
+    """`c.md` and `o.txt` appended on both sides of a `feat` branch, and a detached
+    linked candidate worktree on `main` — the shape `_prepare_candidate` composes in."""
+    repo = project.project
+    commit(repo, "c.md", "base\n", "shared base")
+    commit(repo, "o.txt", "base\n", "other base")
+    wt = tmp_path / "unit"
+    verify.worktree_add(repo, wt, "feat", "main")
+    (wt / "c.md").write_text("base\nunit\n")
+    commit(wt, "o.txt", "base\nunit\n", "unit appends")
+    (repo / "c.md").write_text("base\ntarget\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "target appends")
+    cand = tmp_path / "cand"
+    git(repo, "worktree", "add", "-q", "--detach", str(cand), "main")
+    return repo, cand
+
+
+@pytest.mark.parametrize("strategy", ["merge", "squash"])
+def test_merge_branch_config_unions_a_listed_path_in_a_linked_worktree(project, tmp_path, strategy):
+    """`config=` reaches git as `-c` on the merge (and the squash commit): a
+    per-invocation `core.attributesFile` carrying `/c.md merge=union` composes both
+    appends, target first, without touching the repository's own attributes.
+
+    Ablation, in-row: the same compose without `config=` conflicts."""
+    repo, cand = _shared_append_fixture(project, tmp_path)
+    attrs = tmp_path / "attrs"
+    attrs.write_bytes(b"/c.md merge=union\n")
+    info = repo / git(repo, "rev-parse", "--git-common-dir") / "info" / "attributes"
+    info_before = info.read_bytes() if info.exists() else None
+
+    with pytest.raises(verify.MergeConflictError):
+        verify.merge_branch(cand, "feat", strategy=strategy)
+    assert verify.worktree_clean(cand)
+
+    verify.merge_branch(
+        cand, "feat", strategy=strategy, config=(f"core.attributesFile={attrs.as_posix()}",)
+    )
+
+    assert (cand / "c.md").read_text() == "base\ntarget\nunit\n"
+    assert (cand / "o.txt").read_text() == "base\nunit\n"
+    assert not (repo / ".gitattributes").exists()
+    assert (info.read_bytes() if info.exists() else None) == info_before
+    unset = subprocess.run(
+        ["git", "-C", str(repo), "config", "--get-all", "core.attributesFile"],
+        capture_output=True,
+        text=True,
+    )
+    assert unset.returncode == 1  # the override never reached the repository's config
+
+
+def test_merge_branch_config_leaves_an_unlisted_path_conflicting(project, tmp_path):
+    """Union composes only the listed path; the unlisted `o.txt` still conflicts."""
+    repo, cand = _shared_append_fixture(project, tmp_path)
+    (repo / "o.txt").write_text("base\ntarget\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "target appends other")
+    git(cand, "checkout", "-q", "--detach", "main")
+    attrs = tmp_path / "attrs"
+    attrs.write_bytes(b"/c.md merge=union\n")
+
+    with pytest.raises(verify.MergeConflictError, match="o.txt"):
+        verify.merge_branch(
+            cand, "feat", strategy="merge", config=(f"core.attributesFile={attrs.as_posix()}",)
+        )
+
+
+def test_merge_attr_values_reports_union_and_a_gitattributes_override(project, tmp_path):
+    """`check-attr -z merge` under the same `-c`: the listed path reads `union`, and a
+    tracked `.gitattributes` (higher precedence) wins with its own value."""
+    repo = project.project
+    attrs = tmp_path / "attrs"
+    attrs.write_bytes(b"/c.md merge=union\n/b.md merge=union\n")
+    commit(repo, ".gitattributes", "b.md merge=binary\n", "tracked attributes")
+    config = (f"core.attributesFile={attrs.as_posix()}",)
+
+    values = verify.merge_attr_values(repo, ["c.md", "b.md", "x.md"], config=config)
+
+    assert values == {"c.md": "union", "b.md": "binary", "x.md": "unspecified"}
+    assert verify.merge_attr_values(repo, ["c.md"]) == {"c.md": "unspecified"}
+    assert verify.merge_attr_values(repo, []) == {}
+
+
+def test_global_attributes_bytes_reads_the_configured_file(project, tmp_path):
+    repo = project.project
+    attrs = tmp_path / "global-attrs"
+    attrs.write_bytes(b"*.bin binary\r\n")
+    git(repo, "config", "core.attributesFile", attrs.as_posix())
+
+    assert verify.global_attributes_bytes(repo) == b"*.bin binary\r\n"
+
+    attrs.unlink()
+    assert verify.global_attributes_bytes(repo) == b""
+
+
+def test_global_attributes_bytes_resolves_a_relative_value_against_repo(project):
+    repo = project.project
+    (repo / "rel-attrs").write_bytes(b"x merge=binary\n")
+    git(repo, "config", "core.attributesFile", "rel-attrs")
+
+    assert verify.global_attributes_bytes(repo) == b"x merge=binary\n"
+
+
+def test_global_attributes_bytes_falls_back_to_xdg_when_unset(project, tmp_path, monkeypatch):
+    repo = project.project
+    xdg = tmp_path / "xdg"
+    (xdg / "git").mkdir(parents=True)
+    (xdg / "git" / "attributes").write_bytes(b"*.md diff=markdown\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    assert verify.global_attributes_bytes(repo) == b"*.md diff=markdown\n"
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-xdg"))
+    assert verify.global_attributes_bytes(repo) == b""
+
+
+def test_global_attributes_bytes_keeps_a_path_with_surrounding_whitespace(project, tmp_path):
+    """Only `git var`'s one trailing newline is framing; a stripped read would name
+    a different file and miss the one git reads."""
+    repo = project.project
+    # Win32 trims a trailing space off a file name, so that half is POSIX-only.
+    attrs = tmp_path / (" spaced attrs" + ("" if sys.platform == "win32" else " "))
+    attrs.write_bytes(b"*.txt text\n")
+    git(repo, "config", "core.attributesFile", attrs.as_posix())
+
+    assert verify.global_attributes_bytes(repo) == b"*.txt text\n"
+
+
+def test_global_attributes_bytes_reads_not_a_directory_as_absent(project, tmp_path):
+    """A path running through a regular file is absent to git, not a fault."""
+    repo = project.project
+    (tmp_path / "plain").write_bytes(b"x")
+    git(repo, "config", "core.attributesFile", (tmp_path / "plain" / "attrs").as_posix())
+
+    assert verify.global_attributes_bytes(repo) == b""
+
+
+def _fake_git_bytes(monkeypatch, answers):
+    """Answer the named `git_bytes` subcommands; pass every other call through."""
+    real = verify.git_bytes
+    seen: list[tuple[str, ...]] = []
+
+    def fake(repo, *args, **kwargs):
+        seen.append(args)
+        for prefix, (rc, out) in answers.items():
+            if args[: len(prefix)] == prefix:
+                return subprocess.CompletedProcess(["git", *args], rc, out, b"fault")
+        return real(repo, *args, **kwargs)
+
+    monkeypatch.setattr(verify, "git_bytes", fake)
+    return seen
+
+
+def test_global_attributes_bytes_reads_the_path_git_var_answers(project, tmp_path, monkeypatch):
+    """git's own answer (`git var GIT_ATTR_GLOBAL`) names the file, so a Git for
+    Windows `%APPDATA%` preference or git's own HOME is honoured without this code
+    re-deriving either."""
+    repo = project.project
+    attrs = tmp_path / "git-var-attrs"
+    attrs.write_bytes(b"from git var\n")
+    seen = _fake_git_bytes(monkeypatch, {("var",): (0, os.fsencode(str(attrs)) + b"\n")})
+
+    assert verify.global_attributes_bytes(repo) == b"from git var\n"
+    assert seen[0] == ("var", "GIT_ATTR_GLOBAL")
+
+
+def test_global_attributes_bytes_raises_when_a_capable_git_var_fails(project, monkeypatch):
+    _fake_git_bytes(monkeypatch, {("var",): (1, b""), ("version",): (0, b"git version 2.42.0\n")})
+
+    with pytest.raises(verify.GitError, match="GIT_ATTR_GLOBAL"):
+        verify.global_attributes_bytes(project.project)
+
+
+def test_global_attributes_bytes_falls_back_below_git_2_42(project, tmp_path, monkeypatch):
+    """A git without `GIT_ATTR_GLOBAL` falls back to `core.attributesFile`, then XDG."""
+    repo = project.project
+    _fake_git_bytes(monkeypatch, {("var",): (1, b""), ("version",): (0, b"git version 2.41.0\n")})
+    xdg = tmp_path / "xdg-old"
+    (xdg / "git").mkdir(parents=True)
+    (xdg / "git" / "attributes").write_bytes(b"xdg\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    assert verify.global_attributes_bytes(repo) == b"xdg\n"
+
+    configured = tmp_path / " configured"
+    configured.write_bytes(b"configured\n")
+    git(repo, "config", "core.attributesFile", configured.as_posix())
+    assert verify.global_attributes_bytes(repo) == b"configured\n"
+
+
+def test_global_attributes_bytes_raises_on_an_unreadable_file(project, tmp_path):
+    """Missing reads empty, as git treats it; a file that exists and cannot be read
+    is an `OSError`, never an empty answer a caller cannot tell from "none"."""
+    repo = project.project
+    unreadable = tmp_path / "attrs-dir"
+    unreadable.mkdir()
+    git(repo, "config", "core.attributesFile", unreadable.as_posix())
+
+    with pytest.raises(OSError):
+        verify.global_attributes_bytes(repo)
+
+
 @pytest.mark.parametrize("strategy", ["merge", "squash", "ff"])
 def test_merge_operation_identity_resolves_exact_reflog_transition(project, tmp_path, strategy):
     repo = project.project

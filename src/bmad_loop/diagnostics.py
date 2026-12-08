@@ -590,6 +590,12 @@ _JOURNAL_KIND_COUNTLIST_FIELDS: dict[str, frozenset[str]] = {
     # ships.
     "spec-deferrals-severity-unrecognized": frozenset({"items"}),
     "stale-restore-excluded": frozenset({"files"}),
+    # `[parallel] shared_append`: the customer's own file paths, as the list the
+    # candidate was composed with and as the `{path: merge value}` map of listed
+    # paths a repository attributes source overrides (a map, so it ships as
+    # `overridden_present`).
+    "candidate-composed": frozenset({"shared_append"}),
+    "shared-append-overridden": frozenset({"overridden"}),
 }
 
 # ``kind -> the field names that kind's record is DECLARED to carry``. On a kind
@@ -709,7 +715,7 @@ _JOURNAL_KIND_SCHEMAS: dict[str, frozenset[str]] = {
 # Policy keys whose values can carry secrets/paths/free text. Dropped or reduced
 # rather than scrubbed, since a single-token API key or repo name could be
 # identifier-shaped and survive a plain scrub.
-_POLICY_COUNT_KEYS = frozenset({"extra_args", "env", "worktree_seed"})
+_POLICY_COUNT_KEYS = frozenset({"extra_args", "env", "worktree_seed", "shared_append"})
 _POLICY_BOOL_KEYS = frozenset({"commit_message_template"})
 _POLICY_KEYSET_KEYS = frozenset({"settings"})  # plugins.settings -> plugin ids only
 

@@ -8007,6 +8007,7 @@ def merge_branch(
     message: str | None = None,
     allow_empty_squash: bool = False,
     reflog_action: str | None = None,
+    config: Sequence[str] = (),
 ) -> str | None:
     """Merge `branch` into the branch currently checked out in `repo`.
 
@@ -8117,13 +8118,20 @@ def merge_branch(
     before a host loss stages nothing because the target already has the merged
     tree. That clean result confirms the replay without manufacturing an empty
     commit; ordinary squash calls keep commit failures strict.
+
+    ``config`` holds ``key=value`` settings passed as ``-c`` in front of the merge
+    and the squash leg's commit, and nowhere else: the candidate composition's
+    ``[parallel] shared_append`` hands its per-invocation ``core.attributesFile``
+    here, so the union attributes never reach the repository's own config.
     """
+    config_args = tuple(arg for setting in config for arg in ("-c", setting))
 
     def run_git(*args: str) -> tuple[int, str]:
         if reflog_action is None:
-            return _git(repo, *args)
+            return _git(repo, *config_args, *args)
         return _git_env(
             repo,
+            *config_args,
             *args,
             env={**os.environ, "GIT_REFLOG_ACTION": reflog_action},
         )
@@ -8383,6 +8391,112 @@ def merge_branch(
             raise MergeCommitRefusedError(detail, restored=restored, staged=not restored)
         return staged_tree
     raise GitError(f"unknown merge strategy: {strategy!r}")
+
+
+# `git var GIT_ATTR_GLOBAL` landed in git 2.42.0 (RelNotes): the global attributes
+# path exactly as git itself resolves it.
+_GIT_VAR_ATTR_GLOBAL = (2, 42)
+
+
+def _global_attributes_path(repo: Path) -> Path | None:
+    """The global attributes file git applies in ``repo``, or None when disabled.
+
+    Asked of git (`git var GIT_ATTR_GLOBAL`), never derived here: git's own answer
+    already folds in ``core.attributesFile``, the XDG fallback, git's notion of
+    ``HOME`` (which differs from ``Path.home()`` on Windows) and Git for Windows'
+    ``%APPDATA%/Git/attributes`` preference. stdout is read raw and only its one
+    trailing newline is dropped, so a path with surrounding whitespace survives;
+    empty output means the file is disabled. A relative answer resolves against
+    ``repo``, the directory git runs in.
+
+    Below 2.42 `git var` does not know the variable, so the fallback reads
+    ``core.attributesFile`` raw (``-z``), then ``$XDG_CONFIG_HOME/git/attributes``
+    when that is non-empty, else ``~/.config/git/attributes`` expanded by git
+    through a command-scope ``-c`` probe (as ``install._shield_home_git_ignore``
+    does). At 2.42 or newer a failing `git var` raises `GitError`, as does any
+    failing fallback probe."""
+    var = git_bytes(repo, "var", "GIT_ATTR_GLOBAL")
+    if var.returncode == 0:
+        raw = os.fsdecode(var.stdout)
+        value = raw[:-1] if raw.endswith("\n") else raw
+        return (repo / value) if value else None
+    version = git_bytes(repo, "version")
+    if version.returncode == 0 and git_version_at_least(
+        os.fsdecode(version.stdout), _GIT_VAR_ATTR_GLOBAL
+    ):
+        detail = os.fsdecode(var.stderr).strip() or f"git exited {var.returncode}"
+        raise GitError(f"git var GIT_ATTR_GLOBAL failed in {repo}: {detail}")
+    configured = git_bytes(repo, "config", "-z", "--path", "--get", "core.attributesFile")
+    if configured.returncode == 0:
+        value = os.fsdecode(configured.stdout.split(b"\0", 1)[0])
+        return (repo / value) if value else None
+    if configured.returncode != 1:
+        detail = os.fsdecode(configured.stderr).strip() or f"git exited {configured.returncode}"
+        raise GitError(f"git config --get core.attributesFile failed in {repo}: {detail}")
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    if xdg:
+        return repo / xdg / "git" / "attributes"
+    key = "bmadloop.attrhomeprobe"
+    probe = git_bytes(
+        repo, "-c", f"{key}=~/.config/git/attributes", "config", "-z", "--type=path", "--get", key
+    )
+    if probe.returncode != 0:
+        detail = os.fsdecode(probe.stderr).strip() or f"git exited {probe.returncode}"
+        raise GitError(f"git could not resolve its own home directory: {detail}")
+    return Path(os.fsdecode(probe.stdout.split(b"\0", 1)[0]))
+
+
+def global_attributes_bytes(repo: Path) -> bytes:
+    """The bytes of the global attributes file git applies in ``repo``, at the
+    path `_global_attributes_path` asks git for.
+
+    A disabled, missing or not-a-directory-on-the-way file reads ``b""``, as git
+    treats it. Any other read failure raises its ``OSError``, and a git probe
+    that fails raises `GitError`.
+
+    Exists because a ``-c core.attributesFile=<file>`` override REPLACES the
+    global file rather than adding to it: a caller writing its own attributes
+    file through that override copies these bytes in first, so the operator's
+    global attributes keep applying."""
+    source = _global_attributes_path(repo)
+    if source is None:
+        return b""
+    try:
+        return source.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return b""
+
+
+def merge_attr_values(
+    repo: Path, paths: Sequence[str], *, config: Sequence[str] = ()
+) -> dict[str, str]:
+    """The ``merge`` attribute value git resolves for each of ``paths`` in
+    ``repo``, under the same ``-c`` ``config`` a merge would run with.
+
+    The value is git's ``check-attr`` answer verbatim: ``unspecified``, ``set``,
+    ``unset``, or the driver name (``union``, ``binary``). A caller that wrote
+    ``merge=union`` for a path through a low-precedence ``core.attributesFile``
+    reads any other value as a higher-precedence source (a tracked
+    ``.gitattributes``, ``info/attributes``) overriding it. Raises `GitError`
+    when git fails or answers in a shape this parser does not read."""
+    if not paths:
+        return {}
+    config_args = tuple(arg for setting in config for arg in ("-c", setting))
+    rc, raw, diag = _git_raw_out(repo, *config_args, "check-attr", "-z", "merge", "--", *paths)
+    if rc != 0:
+        raise GitError(f"git check-attr merge failed in {repo}: {diag}")
+    fields = raw.split("\0")
+    if fields and fields[-1] == "":
+        fields.pop()
+    if len(fields) % 3 != 0:
+        raise GitError(f"git check-attr -z merge answered an unreadable record in {repo}: {raw!r}")
+    values: dict[str, str] = {}
+    for i in range(0, len(fields), 3):
+        path, attr, value = fields[i : i + 3]
+        if attr != "merge":
+            raise GitError(f"git check-attr -z merge answered attribute {attr!r} in {repo}")
+        values[path] = value
+    return values
 
 
 def capture_diff(repo: Path, baseline: str, *, max_file_bytes: int | None = None) -> str:
