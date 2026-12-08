@@ -1873,9 +1873,10 @@ class Engine:
         mounted unit in ``built`` when the caller holds it, else a reopened one)
         and so reaches its landing phase. A head that is then terminal, or names
         no task, is retired: popped, `integration_cursor` raised to its
-        `dispatch_seq`, saved. Any other head (still building) stops the step:
-        nothing behind it integrates first. A RunPaused out of the merge-back (an
-        escalation) propagates with the entry still queued; the next step
+        `dispatch_seq`, saved. A DEFERRED head is first settled
+        (`_settle_deferred_head`), still queued. Any other head (still building)
+        stops the step: nothing behind it integrates first. A RunPaused out of
+        the merge-back (an escalation) propagates with the entry still queued; the next step
         retires it as terminal. Never calls `_after_story`: callers do.
         ``limit`` caps the heads retired by this call (None: until the lane
         holds or empties), so a caller can run `_after_story` for one head
@@ -1893,6 +1894,8 @@ class Engine:
             elif task is not None and not task.terminal:
                 self._journal_lane_hold(key, task, queue)
                 return retired
+            elif task is not None and task.phase is Phase.DEFERRED:
+                self._settle_deferred_head(task)
             queue.pop(0)
             retired.append(key)
             self._lane_held_last = None
@@ -1902,6 +1905,12 @@ class Engine:
                 )
             self._save()
         return retired
+
+    def _settle_deferred_head(self, task: StoryTask) -> None:
+        """Settle a DEFERRED lane head before the lane retires it. It runs while
+        the head is still queued, so a crash before the retirement is saved runs
+        it again on the next step: an override must be idempotent. Base: nothing
+        to settle."""
 
     def _journal_lane_hold(self, head: str, task: StoryTask, queue: list[str]) -> None:
         """Journal `integration-held` when built units wait behind an unfinished

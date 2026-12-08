@@ -372,6 +372,10 @@ REFUSAL_HELPER_DEFS = {
     # test_reject_parallel_source_refuses_a_chained_child_run_only
     ("cli.py", "_reject_parallel_source"),
     ("cli.py", "_reject_under_floor_git"),
+    # a resumed coordinator's parallel units under an [scm] config that cannot
+    # coordinate; test_coordinator_engine.py
+    # test_resume_refuses_to_run_leftover_workers_sequentially_without_a_coordinator
+    ("coordinator_flow.py", "_refuse_stranded_units"),
     ("engine.py", "_refuse_gated_story"),
     # #770: a prompt skill that a pre_session hook's env hid from the CLI or swapped
     # for another copy; test_engine.py
@@ -397,10 +401,6 @@ REFUSAL_HELPER_DEFS = {
     # DW-554: the v6_key claims read fault pause around the base gate check;
     # test_tickets_engine.py test_tickets_gate_unreadable_ticket_file_pauses
     ("tickets_engine.py", "_refuse_gated_story"),
-    # a resumed coordinator's parallel units under an [scm] config that cannot
-    # coordinate; test_coordinator_engine.py
-    # test_resume_refuses_to_run_leftover_workers_sequentially_without_a_coordinator
-    ("tickets_engine.py", "_refuse_stranded_units"),
     # the locked double-replay guard: a lease for the same unit whose replay run
     # exists (from another source: while it still needs the tree), or an unreadable
     # one; test_unitreplay.py
@@ -711,7 +711,7 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # tickets_engine.py: the pick's closed halt token (`tickets_source.HALT_*`);
     # `ref` and `stage` ride the by-name benign row, `detail` is dropped by name.
     "ticket-pick-halt": frozenset({"cause"}),
-    # tickets_engine.py `_note_hold`: a held admission's pick-halt cause (the same
+    # coordinator_flow.py `_note_hold`: a held admission's pick-halt cause (the same
     # closed `tickets_source.HALT_*` token, or a `Skip`'s closed `SKIP_*` reason);
     # `stage` rides the by-name benign row, `reason` and `detail` are dropped by
     # name.
@@ -739,14 +739,14 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # The candidate verify decision: its mode (skipped | reused | ran), the
     # pass result (a bool or None) and the decision's cause, all fixed enums.
     "candidate-verify": frozenset({"verify", "verify_ok", "cause"}),
-    # tickets_engine.py `_poll_workers`: the worker's closed `coordinator.WorkerState`
+    # coordinator_flow.py `_poll_workers`: the worker's closed `coordinator.WorkerState`
     # token (`built` / `deferred` / `paused` / `dead` / ...). `commit_sha` is
     # kind-aliased; `run_id` and `phase` ride the by-name benign row.
     "worker-finished": frozenset({"outcome"}),
-    # tickets_engine.py `_fan_out_hard_stop`: the spawner's closed stop token
+    # coordinator_flow.py `_fan_out_hard_stop`: the spawner's closed stop token
     # (`stopped` / `already-finished` / `error`); `run_id` rides the by-name row.
     "worker-stop": frozenset({"outcome"}),
-    # tickets_engine.py `_readopt_workers`: the worker's tri-state liveness token
+    # coordinator_flow.py `_readopt_workers`: the worker's tri-state liveness token
     # (`alive` / `unknown`) as the resumed coordinator read it.
     "worker-readopted": frozenset({"liveness"}),
 }
@@ -1896,7 +1896,7 @@ JOURNAL_KINDS = frozenset(
         "worker-start",
         "worker-built",
         "worker-outcome-unwritten",
-        # tickets_engine.py, the parallel coordinator: a worker launched
+        # coordinator_flow.py, the parallel coordinator: a worker launched
         # (`dispatch_base` kind-aliased as a commit), a worker observed finished
         # (`commit_sha` kind-aliased, `outcome` kind-benign), and a ticket the
         # admission pass held back (`story_key` routed, `reason` dropped by name,
@@ -1904,7 +1904,7 @@ JOURNAL_KINDS = frozenset(
         # keys, `detail` then dropped by name).
         "worker-dispatched",
         "worker-finished",
-        # tickets_engine.py `_poll_workers`: an adoption whose worker journal could
+        # coordinator_flow.py `_poll_workers`: an adoption whose worker journal could
         # not be read, so the handoff row skipped its dedupe (`story_key` routed,
         # `run_id` benign, `reason` dropped by name).
         "worker-handoff-dedupe-unread",
@@ -1912,7 +1912,7 @@ JOURNAL_KINDS = frozenset(
         # coordinator_io.py `_journal_handoff`: a worker's unit handed to its
         # coordinator — `from_worktree`/`worktree` routed by name, `parent_run` benign.
         "worker-handoff",
-        # tickets_engine.py, the coordinator's drain/stop/resume: a drain started
+        # coordinator_flow.py, the coordinator's drain/stop/resume: a drain started
         # or cleared (`reason` dropped by name, `story_key` routed — the trigger
         # unit), a pause the lane raised recorded on the drain (`stage` benign,
         # `story_key` routed), a graceful stop noted under a pause drain, a worker
@@ -1928,11 +1928,11 @@ JOURNAL_KINDS = frozenset(
         "worker-stop-error",
         "worker-readopted",
         "worker-redispatched",
-        # tickets_engine.py `_fault_worker`: an exited worker whose outcome the
+        # coordinator_flow.py `_fault_worker`: an exited worker whose outcome the
         # coordinator could not take (unreadable outcome or run state, a refused
         # adoption) — `story_key` and `error` routed by name, `run_id` benign.
         "worker-faulted",
-        # tickets_engine.py `_readopt_workers`: a finished worker's missing
+        # coordinator_flow.py `_readopt_workers`: a finished worker's missing
         # outcome republished from its run state — `story_key` routed by name,
         # `run_id` benign, `phase` a closed token (built | deferred).
         "worker-outcome-republished",
