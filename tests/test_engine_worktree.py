@@ -13947,6 +13947,42 @@ def test_chained_replay_leases_the_physical_holder(project, tmp_path, monkeypatc
     assert handoff["kind"] == "unit-replay-handoff" and handoff["replay_run"] == r2.name
 
 
+@pytest.mark.parametrize("chained", [False, True], ids=["direct", "chained"])
+def test_replay_lease_is_written_under_the_holders_lock(project, tmp_path, monkeypatch, chained):
+    """Every lease-gated removal (delete, archive, the reclaim, `clean`) reads the
+    lease under the holder's state lock, so the mint writes the lease and re-proves
+    the mount under that lock too — the origin's for a replay of a replay, though
+    the mint was asked to replay R1. Probed with `platform_util.file_lock` on the
+    origin's own sidecar, not `state_lock`, whose thread-local reentrancy would
+    re-enter it.
+
+    Ablation (performed): write the chained lease under R1's lock only — the
+    origin's lock was free at the lease write and this FAILED."""
+    if chained:
+        engine, finished = _re_deferred_replay(project, tmp_path, monkeypatch)
+    else:
+        engine, _marker = _finished_kept_unit(project, tmp_path)
+        finished = engine.run_dir
+    lock_path = runs.lock_path_for(engine.run_dir / "state.json", follow_final_symlink=False)
+    probes: list[bool] = []
+    real_write = runs.write_mount_lease
+
+    def write(lender, **kwargs):
+        try:
+            with platform_util.file_lock(lock_path, blocking=False):
+                probes.append(False)
+        except platform_util.LockUnavailableError:
+            probes.append(True)
+        return real_write(lender, **kwargs)
+
+    monkeypatch.setattr(runs, "write_mount_lease", write)
+
+    replay = _mint_from(project, engine, finished)
+
+    assert probes == [True], "the origin's state lock was held at the lease write"
+    assert runs.lease_borrowers(engine.run_dir) == [replay.name]
+
+
 def test_chained_replay_from_a_legacy_replay_leases_it(project, tmp_path, monkeypatch):
     """A replay run an older binary minted moved the tree under its own
     ``worktrees/``: it is the physical holder, so a replay of it leases it, not

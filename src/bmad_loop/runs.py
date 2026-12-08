@@ -67,6 +67,7 @@ from .mountpaths import project_offset
 from .platform_util import (
     MAX_SEGMENT,
     NEVER_MATCHING_IDENTITY,
+    LockUnavailableError,
     RootIdentityRecord,
     UnconfinedWriteError,
     _mkstemp_beside,
@@ -4583,6 +4584,12 @@ def reconcile_stale_worktrees(
     finished run that lends a kept worktree to an unfinished replay run is spared
     the same way (:func:`lease_held`): the replay re-verifies in that tree.
 
+    Both holds are read, and the worktrees removed, under the run's
+    :func:`state_lock`, taken without waiting: a replay mint writes its lease
+    under that same lock (`unitreplay.mint_replay_run`), so a lease cannot land
+    between the read and the removal. A run whose lock is held is skipped — in
+    use, which is what a hold means here — and the next start reconsiders it.
+
     ``(handled, fault)``: ``fault`` joins :func:`list_run_dirs`' (DW-468) — a run
     the listing could not read was not reconciled — with each distinct
     :func:`reconcile_orphan_worktrees` fault (DW-470), so the caller says so
@@ -4591,9 +4598,15 @@ def reconcile_stale_worktrees(
     run_dirs, fault = list_run_dirs(project)
     faults = [fault] if fault is not None else []
     for run_dir in run_dirs:
-        if not is_finished(run_dir) or worker_held(run_dir) or lease_held(run_dir):
+        if not is_finished(run_dir):
             continue
-        run_handled, run_fault = reconcile_orphan_worktrees(repo, run_dir, dry_run=dry_run)
+        try:
+            with state_lock(run_dir, blocking=False):
+                if worker_held(run_dir) or lease_held(run_dir):
+                    continue
+                run_handled, run_fault = reconcile_orphan_worktrees(repo, run_dir, dry_run=dry_run)
+        except LockUnavailableError:
+            continue
         handled += run_handled
         # A listing fault is repo-wide and repeats per run verbatim; say it once.
         if run_fault is not None and run_fault not in faults:

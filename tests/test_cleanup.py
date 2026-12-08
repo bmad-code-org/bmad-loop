@@ -928,7 +928,8 @@ def test_cmd_clean_text_names_a_lock_held_run_and_keeps_its_siblings(project, ca
 
     assert rc == 0  # not an aborted clean
     out, err = capsys.readouterr()
-    assert f"run {held.name}: run state locked by another process — not removed" in err
+    # Refused ahead of its worktree reconcile and trim, so nothing of it was touched.
+    assert f"run {held.name}: run state locked by another process — left untouched" in err
     assert "engine resumed mid-clean" not in err
     assert "agent session appeared mid-clean" not in err
     assert held.is_dir() and not early.exists() and not late.exists()
@@ -1830,6 +1831,103 @@ def test_clean_reports_and_keeps_a_leased_run(project, capsys):
     assert (lender / runs.MOUNT_LEASES_DIR / _BORROWER).is_file()
     err = capsys.readouterr().err
     assert f"run {_LENDER}: held by replay run {_BORROWER} — left untouched" in err
+
+
+def _kept_lender(repo):
+    """A finished run holding a real kept worktree, lent to nobody yet."""
+    lender = _state_run(repo, _LENDER, finished=True)
+    wt = lender / "worktrees" / "1-1-a"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "lb", "main")
+    return lender, wt
+
+
+def _lease_lands_after(monkeypatch, name, lender, wt):
+    """Right after a ``runs.<name>(lender)`` read, mint a replay that leases ``wt``
+    — when no lease holds yet and the lender's state lock is free, as a real mint
+    (`unitreplay._lease_mount`) needs it; under a held lock the mint would wait,
+    so nothing lands. The interleaving a lock-free read followed by a removal
+    loses to."""
+    real, held = getattr(runs, name), runs.lease_held
+    lock_path = runs.lock_path_for(lender / STATE_FILE, follow_final_symlink=False)
+
+    def landing(run_dir, *args, **kwargs):
+        answer = real(run_dir, *args, **kwargs)
+        if run_dir == lender and not held(lender):
+            try:
+                with platform_util.file_lock(lock_path, blocking=False):
+                    _state_run(lender.parent.parent.parent, _BORROWER, paused_reason="gate")
+                    _lease(lender, worktree=str(wt))
+            except platform_util.LockUnavailableError:
+                pass
+        return answer
+
+    monkeypatch.setattr(runs, name, landing)
+
+
+def test_reclaim_reads_the_lease_under_the_lenders_lock(project, monkeypatch):
+    """A mint writes its lease under the lender's state lock, so the stale reclaim
+    reads the lease, and removes, under that lock: no lease can land between the
+    read and the removal. The tree is reclaimed before any lease, never under one.
+
+    Ablation (performed): read `lease_held` before taking the lock in
+    `reconcile_stale_worktrees` — the lease landed after the read, the tree was
+    reclaimed under it and this FAILED."""
+    repo = project.project
+    lender, wt = _kept_lender(repo)
+    _lease_lands_after(monkeypatch, "lease_held", lender, wt)
+
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+
+    assert fault is None
+    assert [p.name for p in handled] == ["1-1-a"] and not wt.exists()
+    assert runs.read_mount_leases(lender) == [], "no lease landed under the held lock"
+
+
+def test_reclaim_skips_a_run_whose_state_lock_is_held(project):
+    """A finished run whose state lock is held (a replay mint mid-lease) is in use:
+    the reclaim skips it without waiting, and reclaims it once the lock is free.
+
+    Held through `platform_util.file_lock` on the run's own sidecar, not
+    `state_lock`, whose thread-local reentrancy would let the reclaim re-enter it.
+
+    Ablation (performed): drop the `state_lock(run_dir, blocking=False)` in
+    `reconcile_stale_worktrees` — the tree was reclaimed under the held lock and
+    this FAILED."""
+    repo = project.project
+    lender, wt = _kept_lender(repo)
+    lock_path = runs.lock_path_for(lender / STATE_FILE, follow_final_symlink=False)
+
+    with platform_util.file_lock(lock_path):
+        handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+    assert handled == [] and fault is None
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+    assert [p.name for p in handled] == ["1-1-a"] and fault is None
+    assert not wt.exists()
+
+
+@pytest.mark.parametrize("retain", [0, 5], ids=["past-retention", "trim-only"])
+def test_clean_rereads_the_lease_under_the_lenders_lock(project, monkeypatch, capsys, retain):
+    """`clean` collects its candidates lock-free, then reconciles and trims each
+    under the run's state lock with the holds re-read there: a lease that lands
+    after the candidate scan spares the tree and the run, reported on stderr.
+
+    Ablation (performed): drop the re-read under the lock in `cmd_clean` — the
+    worktree was reconciled away under the new lease and this FAILED."""
+    install_bmad_config(project)
+    repo = project.project
+    lender, wt = _kept_lender(repo)
+    _lease_lands_after(monkeypatch, "reclaimable", lender, wt)
+
+    rc = cli.cmd_clean(_clean_args(repo, retain=retain, hard=True))
+
+    assert rc == 0
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert (lender / STATE_FILE).is_file()
+    err = capsys.readouterr().err
+    assert f"run {_LENDER}: became held by another run mid-clean — left untouched" in err
 
 
 def test_delete_of_a_stateless_borrower_releases_the_lease(tmp_path):

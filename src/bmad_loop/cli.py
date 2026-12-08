@@ -11818,7 +11818,39 @@ def cmd_clean(args: argparse.Namespace) -> int:
         run_bytes = _dir_size(run_dir)
         # collect, never print-as-you-mutate: the document is emitted once at the
         # end, so every per-item line has to survive the loop as data
-        run_worktrees, wt_fault = runs.reconcile_orphan_worktrees(repo, run_dir, dry_run=dry)
+        # The worktree reconcile and the trim (which takes `worktrees/` too) run
+        # under the run's state lock, the holds re-read there: a replay mint
+        # writes its mount lease under the lender's lock (`unitreplay._lease_mount`),
+        # so a lease cannot land between the read and the removal. Released before
+        # `delete_run`/`archive_run`, which take the same lock and re-check both.
+        try:
+            with state_lock(run_dir, blocking=False):
+                if runs.worker_held(run_dir) or runs.lease_held(run_dir):
+                    protected.append(run_dir.name)
+                    if not args.json:
+                        print(
+                            f"run {run_dir.name}: became held by another run mid-clean "
+                            "— left untouched",
+                            file=sys.stderr,
+                        )
+                    continue
+                run_worktrees, wt_fault = runs.reconcile_orphan_worktrees(
+                    repo, run_dir, dry_run=dry
+                )
+                if run_dir.name in past:
+                    shrunk = runs.trim_run_dir(run_dir, dry_run=dry)  # shrink before archiving
+                elif pol.cleanup.trim_artifacts:
+                    shrunk = runs.trim_run_dir(run_dir, dry_run=dry)
+                else:
+                    shrunk = False
+        except LockUnavailableError:
+            protected.append(run_dir.name)
+            if not args.json:
+                print(
+                    f"run {run_dir.name}: run state locked by another process — left untouched",
+                    file=sys.stderr,
+                )
+            continue
         if wt_fault is not None:
             # DW-470: not "no orphaned worktrees". The passes below still run —
             # their git admin entries may outlive a trim, which `git worktree
@@ -11835,7 +11867,6 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 print(f"{'would remove' if dry else 'removed'} worktree {wt}")
         if run_dir.name in past:
             freed += run_bytes
-            shrunk = runs.trim_run_dir(run_dir, dry_run=dry)  # shrink before archiving
             try:
                 if args.hard or not pol.cleanup.archive_old:
                     if not dry:
@@ -11891,10 +11922,9 @@ def cmd_clean(args: argparse.Namespace) -> int:
                         f"run {run_dir.name}: {reason} — not removed",
                         file=sys.stderr,
                     )
-        elif pol.cleanup.trim_artifacts:
-            if runs.trim_run_dir(run_dir, dry_run=dry):
-                freed += heavy_bytes
-                trimmed.append(run_dir.name)
+        elif shrunk:
+            freed += heavy_bytes
+            trimmed.append(run_dir.name)
 
     # After the loop, so the counterparts the removals above already took are gone
     # from the enumeration rather than counted twice. Their bytes stay out of

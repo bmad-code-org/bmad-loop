@@ -26,7 +26,7 @@ resume for `resolve --reverify` to ride (DW-522 re-arms a PAUSED run). The contr
   closes it) or its dir is gone. The replay run's teardown is confined to the
   lender's ``worktrees/`` through the lease (`WorktreeFlow.mount_confinement_root`,
   `_leased_mount_root`).
-* The double-replay guard is the lease scan under the finished run's state lock
+* The double-replay guard is the lease scan under the lender's state lock
   (`_refuse_leased_rival`: a lease for the same unit whose replay run dir exists
   refuses) plus the journal hand-off (`runs.standalone_replay_refusal` refuses a
   unit already handed to a published replay run).
@@ -36,9 +36,12 @@ resume for `resolve --reverify` to ride (DW-522 re-arms a PAUSED run). The contr
   run's journal opens with ``unit-replay-start``.
 * The mint is a transaction. Under the FINISHED run's state lock: the locked
   re-check (state re-loaded, the refusal re-run, liveness, ``generation``
-  unchanged), the lease scan, the run dir claim, the lease, then a re-proof that the
-  mount still stands (there, not a link, registered, the recorded inode) — the lender
-  may be another run, and a reclaim takes no lock. The replay run's own publication
+  unchanged). Under the LENDER's state lock — the same lock when the finished run
+  lends its own tree; for a chained replay the finished run's lock is released
+  first, as locks never nest: the lease scan, the run dir claim, the lease, then a
+  re-proof that the mount still stands (there, not a link, registered, the recorded
+  inode). Every lease-gated removal reads the lease under that lock too, so none
+  can interleave with the lease write (`_lease_mount`). The replay run's own publication
   follows outside the lock, because `journal.state_lock` refuses to nest two runs'
   locks (and `save_state` / `runs.delete_run` take the replay run's). Any failure
   unlinks the lease this mint wrote and removes the claimed run dir; the worktree
@@ -124,9 +127,7 @@ def mint_replay_run(
     saw; a different one under the lock refuses (the story changed meanwhile).
     ``force`` admits an ``unknown`` engine liveness, as `resolve --force` does; a
     provably-live engine always refuses. Raises ReplayError."""
-    new_dir: Path | None = None
-    claim = None
-    lease: Path | None = None
+    lent = _Lent()
     try:
         with state_lock(finished_run_dir):
             finished = load_state(finished_run_dir)
@@ -160,30 +161,25 @@ def mint_replay_run(
             src = runs.rebase_recorded_project_path(recorded_src, finished, project)
             code_root = runs.rebase_recorded_code_root(finished, project)
             lender = _physical_lender(src, project)
-            _refuse_leased_rival(lender, finished.run_id, story_key)
-            run_id = runs.new_run_id()
-            new_dir = project / runs.RUNS_DIR / run_id
-            try:
-                claim = runsetup._claim_run_dir(new_dir)
-            except SystemExit as e:  # an id collision: the claim refuses, never adopts
-                new_dir = None
-                raise ReplayError(f"replay run id {run_id} already exists — retry") from e
-            # Claim → lease → re-prove: a reclaim that reads this lease finds its
-            # borrower dir present with no state yet, and holds.
-            try:
-                lease = runs.write_mount_lease(
-                    lender,
-                    replay_run=run_id,
-                    replay_of=finished.run_id,
-                    story_key=story_key,
-                    worktree=str(src),
+            chained = comparable_path(lender) != comparable_path(finished_run_dir)
+            if not chained:
+                _lease_mount(
+                    lent, project, lender, finished.run_id, story_key, code_root, src, task
                 )
-            except (OSError, ValueError) as e:
-                raise ReplayError(
-                    f"cannot lease the kept worktree of story {story_key} from run "
-                    f"{lender.name} to the replay run ({type(e).__name__}: {e})"
-                ) from e
-            _reprove_mount(code_root, src, task, story_key)
+        if chained:
+            # A replay of a replay borrows the origin's tree, so the lender is
+            # another run. Every lease-gated removal (`runs.delete_run`,
+            # `runs.archive_run`, the reclaim, `clean`) reads the lease under the
+            # LENDER's state lock, so the lease is written and the mount re-proved
+            # under that lock. `state_lock` never nests two runs: the finished
+            # run's lock is released first, and a rival mint that passes its checks
+            # meanwhile meets this one's lease under the lender's lock and refuses.
+            with state_lock(lender):
+                _lease_mount(
+                    lent, project, lender, finished.run_id, story_key, code_root, src, task
+                )
+        assert lent.new_dir is not None and lent.run_id is not None and lent.claim is not None
+        new_dir, run_id = lent.new_dir, lent.run_id
         state = _replay_state(
             finished,
             task,
@@ -195,21 +191,72 @@ def mint_replay_run(
             src=recorded_src,
             mount=src,
             trusted_config_digest=trusted_config_digest,
-            run_dir_identity=runsetup._claim_identity(claim),
+            run_dir_identity=runsetup._claim_identity(lent.claim),
         )
         _publish_replay_run(new_dir, state, story_key, src=src, project=project)
         _journal_handoff(finished_run_dir, finished, story_key, replay_run=run_id, src=src, dst=src)
     except BaseException:
-        if lease is not None:
+        if lent.lease is not None:
             # Best effort: the unwind below removes the borrower dir, and a lease
             # whose borrower dir is absent releases (`runs.lease_held`) and no longer
             # blocks a later mint (`_refuse_leased_rival`) — a leftover is inert.
             with contextlib.suppress(OSError):
-                lease.unlink()
-        if claim is not None and new_dir is not None:
-            runsetup._unwind_composition(project, new_dir, None, claim)
+                lent.lease.unlink()
+        if lent.claim is not None and lent.new_dir is not None:
+            runsetup._unwind_composition(project, lent.new_dir, None, lent.claim)
         raise
     return new_dir
+
+
+@dataclass
+class _Lent:
+    """What `_lease_mount` has taken so far, for `mint_replay_run`'s unwind."""
+
+    run_id: str | None = None
+    new_dir: Path | None = None
+    claim: os.stat_result | None = None
+    lease: Path | None = None
+
+
+def _lease_mount(
+    lent: _Lent,
+    project: Path,
+    lender: Path,
+    replay_of: str,
+    story_key: str,
+    code_root: Path,
+    src: Path,
+    task: StoryTask,
+) -> None:
+    """Claim the replay run dir, lease the kept worktree at ``src`` from ``lender``
+    to it, and re-prove the mount, recording each step on ``lent``. The caller
+    holds ``lender``'s state lock: a lease-gated removal reads the lease under it.
+
+    Claim → lease → re-prove: a removal that reads this lease finds its borrower
+    dir present with no state yet, and holds. One that ran before the lease was
+    written left the mount gone, which the re-proof refuses."""
+    _refuse_leased_rival(lender, replay_of, story_key)
+    run_id = runs.new_run_id()
+    new_dir = project / runs.RUNS_DIR / run_id
+    try:
+        lent.claim = runsetup._claim_run_dir(new_dir)
+    except SystemExit as e:  # an id collision: the claim refuses, never adopts
+        raise ReplayError(f"replay run id {run_id} already exists — retry") from e
+    lent.run_id, lent.new_dir = run_id, new_dir
+    try:
+        lent.lease = runs.write_mount_lease(
+            lender,
+            replay_run=run_id,
+            replay_of=replay_of,
+            story_key=story_key,
+            worktree=str(src),
+        )
+    except (OSError, ValueError) as e:
+        raise ReplayError(
+            f"cannot lease the kept worktree of story {story_key} from run "
+            f"{lender.name} to the replay run ({type(e).__name__}: {e})"
+        ) from e
+    _reprove_mount(code_root, src, task, story_key)
 
 
 def _physical_lender(src: Path, project: Path) -> Path:
@@ -279,9 +326,9 @@ def _reprove_mount(code_root: Path, src: Path, task: StoryTask, story_key: str) 
     """Raise ReplayError unless ``src`` still holds the kept unit after its lease was
     written: there, not a link, registered as a worktree of ``code_root``, and the
     inode the finished run recorded for it (when it recorded one; ``st_dev`` is not
-    compared, it can renumber across a reboot). The lender may not be the run whose
-    lock the mint holds (a chained replay), and a reclaim takes no lock, so one
-    that read the lender before the lease landed is caught here."""
+    compared, it can renumber across a reboot). Runs under the lender's state lock,
+    which every lease-gated removal takes too, so no removal can interleave with it;
+    one that finished before the lease was written (or a hand removal) is caught here."""
     where = f"the kept worktree of story {story_key} at {src}"
     if not os.path.lexists(src):
         raise ReplayError(f"{where} is gone; recover the work by hand from its branch")

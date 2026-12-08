@@ -174,8 +174,8 @@ def test_failed_mint_leaves_no_lease(project, tmp_path, monkeypatch):
 def test_mint_refuses_when_the_mount_vanishes_after_the_lease(
     project, tmp_path, monkeypatch, change
 ):
-    """The lender may be another run than the one whose lock the mint holds, and a
-    reclaim takes no lock: the mount is re-proved after the lease lands. A tree
+    """A removal that ran before the lease (a reclaim, or one by hand) leaves no
+    tree to lend: the mount is re-proved after the lease lands. A tree
     removed, or replaced by a plain directory, then refuses, and the lease and the
     claimed run dir are unwound.
 
@@ -217,7 +217,7 @@ def _strip_handoff_rows(run_dir: Path) -> None:
 
 def test_mint_refuses_a_rival_on_the_lease_before_the_handoff_row(project, tmp_path):
     """The journal hand-off is appended after the finished run's lock is released,
-    so it cannot close the rival-mint window alone: the lease scan under that lock
+    so it cannot close the rival-mint window alone: the lease scan under the lender's lock
     refuses a second replay of the unit while the first's run dir exists, naming
     it, and mints nothing.
 
