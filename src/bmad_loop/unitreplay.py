@@ -70,6 +70,9 @@ stays with each caller). Under the replay run's state lock it parks any
 uncommitted state of the kept worktree (or a detached HEAD's commits the unit branch
 lacks) on a ``refs/attempt-preserve-dirty/*-abandon`` ref
 (`workspace.preserve_abandoned_unit`) and journals it as ``replay-abandon-snapshot``,
+discards the integration candidate a failed compose preserved under the run's
+``candidates/`` (the ``replay-abandoned`` row's ``candidate_worktree``) and refuses
+while any other worktree is registered under the run dir (DW-659), then
 removes the worktree with
 `workspace.discard_worktree` passing no branch — the kept branch always survives;
 for a leased mount its rmtree fallback is confined to the lender's ``worktrees/`` —
@@ -105,6 +108,8 @@ from .platform_util import (
 from .policy import Policy
 from .workspace import (
     WORKTREE_DIRNAME,
+    candidate_worktree_path,
+    discard_candidate_worktree,
     discard_worktree,
     preserve_abandoned_unit,
     unit_worktrees_dir,
@@ -558,9 +563,10 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
     the run's state lock (reentrant, so a caller already holding it may call this).
 
     Order: re-check → registered and owned (`_foreign_worktree_refusal`) →
-    snapshot → journal the snapshot → teardown → verify gone, with no worktree left
-    under the run dir and none holding the unit under its lender → journal → save
-    state. The snapshot row is written BEFORE the teardown so the ref
+    snapshot → journal the snapshot → discard the run's own integration candidate
+    (`_discard_own_candidate`) → no other worktree under the run dir
+    (`_refuse_worktrees_left_under_run`) → teardown → verify gone, with none
+    holding the unit under its lender → journal → save state. The snapshot row is written BEFORE the teardown so the ref
     is durably on record while the worktree that held the work still stands. A crash
     or fault after the teardown leaves a paused run with no worktree; re-running
     abandon completes it, reporting the newest snapshot row's ref (after a crash
@@ -619,6 +625,11 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
                     worktree=str(wt),
                     ref=ref,
                 )
+        # After the unit's own refusals and snapshot, before its teardown: the run's
+        # preserved candidate is disposable scaffolding (DW-659), and any other tree
+        # left under the run dir refuses here rather than after a partial teardown.
+        candidate = _discard_own_candidate(repo_root, run_dir, story_key, task, wt)
+        _refuse_worktrees_left_under_run(repo_root, run_dir, wt)
         try:
             if os.path.lexists(wt):
                 # A leased mount lives in its lender: the rmtree fallback is confined
@@ -638,7 +649,6 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
                 # since, and reporting it as parked would point at nothing.
                 ref_pruned = ref is not None and not verify.ref_exists_checked(repo_root, ref)
             _verify_worktree_gone(repo_root, wt)
-            _refuse_worktrees_left_under_run(repo_root, run_dir, wt)
             _refuse_unit_left_in_lender(repo_root, run_dir, wt, task)
             # Checked, not `branch_exists`: an unreadable answer must not be journaled
             # as `branch_kept: false` and printed as a deleted recovery branch.
@@ -657,6 +667,7 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
             worktree=str(wt),
             ref=ref,
             ref_pruned=ref_pruned,
+            candidate_worktree=candidate,
         )
         state.clear_pause()
         state.finished = True
@@ -822,15 +833,90 @@ def _refuse_unit_left_in_lender(repo_root: Path, run_dir: Path, wt: Path, task: 
         )
 
 
+def _discard_own_candidate(
+    repo_root: Path, run_dir: Path, story_key: str, task: StoryTask, wt: Path
+) -> str | None:
+    """Remove the integration candidate ``<run_dir>/candidates/<unit>`` a failed
+    compose preserved for inspection, and prove it gone from disk and from git's
+    list; return its path, or None when there was none (DW-659).
+
+    The candidate is a detached throwaway the operator has decided against by
+    abandoning; left registered, it would trip `_refuse_worktrees_left_under_run`.
+    The path is derived from the run dir, never read from state. It is refused, not
+    removed, when it holds this unit instead — ``task.branch`` checked out there, or
+    the inode minted for the unit (``task.worktree_identity``) — a kept tree moved
+    there by hand — and when the recorded unit path ``wt`` is gone with no identity
+    on record to tell the two apart. Runs before the unit's teardown, so a refusal
+    leaves the unit as it was. Raises AbandonError."""
+    cand = candidate_worktree_path(run_dir, story_key)
+    target = comparable_path(cand)
+
+    def registered() -> bool:
+        try:
+            listed = verify.worktree_list(repo_root)
+        except verify.GitError as e:
+            raise AbandonError(
+                f"cannot list the worktrees of {repo_root} to discard the integration "
+                f"candidate {cand} ({e}); the run is still paused — re-run abandon"
+            ) from e
+        return any(comparable_path(p) == target for p in listed)
+
+    if not registered() and not os.path.lexists(cand):
+        return None
+    if is_link_like(cand) or is_link_like(cand.parent):
+        # git and the rmtree fallback would both act on the link's target.
+        raise AbandonError(
+            f"the integration candidate path {cand} is a link, not a candidate this run "
+            "composed; the run is still paused — inspect it, remove it by hand, then "
+            "re-run abandon"
+        )
+    if task.worktree_identity is None and not os.path.lexists(wt):
+        raise AbandonError(
+            f"{cand} may hold this unit: its recorded path {wt} is gone and no identity "
+            "was recorded to tell the two apart; the run is still paused — inspect it, "
+            "remove it by hand if it is only the integration candidate, then re-run "
+            "abandon"
+        )
+    try:
+        checked_out = verify.branch_checkout_path(repo_root, task.branch)
+    except verify.GitError as e:
+        raise AbandonError(
+            f"cannot tell whether {cand} holds branch {task.branch} ({e}); the run is "
+            "still paused — re-run abandon"
+        ) from e
+    info = pinned_root_identity(cand) if task.worktree_identity is not None else None
+    if (checked_out is not None and comparable_path(checked_out) == target) or (
+        info is not None
+        and task.worktree_identity is not None
+        and info.st_ino == task.worktree_identity[1]
+    ):
+        raise AbandonError(
+            f"{cand} holds this unit (branch {task.branch}), not an integration "
+            "candidate — the kept unit may have been moved there; the run is still "
+            f"paused — move it back to {wt} with `git worktree move`, then re-run abandon"
+        )
+    discard_candidate_worktree(repo_root, cand, run_dir)
+    if os.path.lexists(cand) or registered():
+        raise AbandonError(
+            f"the integration candidate {cand} survived its removal; the run is still "
+            f"paused — if it is locked, `git worktree unlock {cand}` first; then "
+            f"`git worktree remove --force {cand}` and re-run abandon"
+        )
+    return str(cand)
+
+
 def _refuse_worktrees_left_under_run(repo_root: Path, run_dir: Path, wt: Path) -> None:
-    """Raise AbandonError while any worktree registered with ``repo_root`` still sits
-    under ``run_dir``: the guard for the legacy shape. A replay minted by an older
-    binary moved its kept unit under its own run dir, and a tree moved again by hand
-    leaves the recorded path absent — reading as already gone — while the tree,
-    registered at its new path, still holds the work; a later `delete`'s rmtree of
-    the run dir would destroy it unsnapshotted. A replay minted in place never holds
-    a worktree under its own run dir (its tree lives in the lender, and
-    `_verify_worktree_gone` proves that tree's absence), so for it this is a no-op."""
+    """Raise AbandonError while any worktree registered with ``repo_root`` other
+    than the recorded unit path ``wt`` still sits under ``run_dir``: the guard for
+    the legacy shape. A replay minted by an older binary moved its kept unit under
+    its own run dir, and a tree moved again by hand leaves the recorded path absent
+    — reading as already gone — while the tree, registered at its new path, still
+    holds the work; a later `delete`'s rmtree of the run dir would destroy it
+    unsnapshotted. Runs before the teardown (``wt`` itself is the teardown's, and
+    `_verify_worktree_gone` proves its absence after), once
+    `_discard_own_candidate` has removed the run's own candidate, so a refusal tears
+    nothing down. A replay minted in place never holds another worktree under its
+    own run dir (its tree lives in the lender), so for it this is a no-op."""
     try:
         listed = verify.worktree_list(repo_root)
     except verify.GitError as e:
@@ -839,10 +925,12 @@ def _refuse_worktrees_left_under_run(repo_root: Path, run_dir: Path, wt: Path) -
             f"{run_dir.name} ({e}); the run is still paused — re-run abandon"
         ) from e
     root = comparable_path(run_dir)
+    own = comparable_path(wt)
     left = [
         str(p)
         for p in listed
-        if (c := comparable_path(p)) == root or c.startswith(root.rstrip(os.sep) + os.sep)
+        if ((c := comparable_path(p)) == root or c.startswith(root.rstrip(os.sep) + os.sep))
+        and c != own
     ]
     if left:
         raise AbandonError(

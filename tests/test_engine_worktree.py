@@ -14352,6 +14352,167 @@ def test_abandon_closes_an_escalated_replay_run_and_keeps_its_branch(
     assert _state_bytes(engine.run_dir) == origin_before
 
 
+def test_abandon_discards_the_preserved_integration_candidate(
+    project, tmp_path, monkeypatch, capsys
+):
+    """DW-659: the target takes a conflicting commit while a replay of the kept unit
+    waits, so the resume's candidate compose conflicts and escalates with the
+    candidate preserved under the replay run's `candidates/`. `--abandon` discards
+    that candidate before the teardown and closes the run: rc 0, `replay-abandoned`
+    naming the candidate, the candidate off disk and unregistered, the branch kept.
+
+    Ablation, performed: drop the `_discard_own_candidate` call in
+    `abandon_replay_run` and abandon exits 1 at the under-run-dir guard."""
+    engine, marker = _finished_kept_unit(project, tmp_path)
+
+    def conflicting_target_commit():
+        src = project.project / "src.txt"
+        src.write_text(src.read_text() + "the operator's line\n")
+
+    replay_dir = _mint_replay_then_resume(
+        project, engine, marker, monkeypatch, conflicting_target_commit
+    )
+    replay = load_state(replay_dir)
+    task = replay.tasks["1-1-a"]
+    assert replay.paused_stage == PAUSE_ESCALATION and task.phase == Phase.ESCALATED
+    cand = candidate_worktree_path(replay_dir, "1-1-a").resolve()
+    assert cand in [p.resolve() for p in worktree_list(project.project)]
+    assert "content conflict" in (replay.paused_reason or "")
+    unit, branch = Path(task.worktree_path), task.branch
+    sha = _branch_sha(project, branch)
+    monkeypatch.setattr(runs, "engine_liveness", lambda _run_dir: "dead")
+    monkeypatch.setattr(runs, "mux_sessions", lambda *, on_fault=None: [])
+    capsys.readouterr()
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 0, capsys.readouterr().err
+
+    assert not cand.exists() and not candidate_worktrees_dir(replay_dir).exists()
+    assert _registered_under(project, replay_dir) == []
+    assert not unit.exists() and _registered_under(project, unit.parent) == []
+    assert _branch_sha(project, branch) == sha
+    closed = load_state(replay_dir)
+    assert closed.finished and not closed.paused
+    row = Journal(replay_dir).entries()[-1]
+    assert row["kind"] == "replay-abandoned" and row["story_key"] == "1-1-a"
+    assert row["candidate_worktree"] is not None
+    assert Path(row["candidate_worktree"]).resolve() == cand
+
+
+@pytest.mark.parametrize("head", ["branch", "detached", "unpinned"])
+def test_abandon_refuses_a_kept_unit_moved_into_the_candidate_path(
+    project, tmp_path, monkeypatch, capsys, head
+):
+    """DW-659's discard is for a candidate only: the kept unit moved by hand to the
+    run's candidate path is refused, not removed, and the run stays as it was —
+    ``branch``: its branch checked out there (the recorded inode made stale, as a
+    cross-filesystem move would, so only the branch match can catch it);
+    ``detached``: detached at the inode the mint recorded; ``unpinned``: detached
+    with no identity on record, which cannot be told from a candidate.
+
+    Ablations (performed): drop the branch-checkout match in `_discard_own_candidate`
+    (``branch`` FAILS, the moved tree removed); drop its inode match (``detached``
+    FAILS); drop its no-identity refusal (``unpinned`` FAILS)."""
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    state = load_state(replay_dir)
+    task = state.tasks["1-1-a"]
+    unit = Path(task.worktree_path)
+    if head == "branch":
+        assert task.worktree_identity is not None
+        task.worktree_identity = (task.worktree_identity[0], task.worktree_identity[1] + 1)
+    elif head == "unpinned":
+        task.worktree_identity = None
+    save_state(replay_dir, state)
+    moved = candidate_worktree_path(replay_dir, "1-1-a")
+    moved.parent.mkdir()
+    git(project.project, "worktree", "move", str(unit), str(moved))
+    if head != "branch":
+        git(moved, "checkout", "-q", "--detach")
+    (moved / "extra-notes.txt").write_text("unsaved operator notes\n", encoding="utf-8")
+    before = _state_bytes(replay_dir)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    err = capsys.readouterr().err
+    assert str(moved) in err
+    assert ("may hold this unit" if head == "unpinned" else "not an integration candidate") in err
+    assert (moved / "extra-notes.txt").is_file()
+    assert _state_bytes(replay_dir) == before
+    assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
+
+
+def test_abandon_keeps_the_candidate_when_the_unit_snapshot_fails(
+    project, tmp_path, monkeypatch, capsys
+):
+    """The candidate is discarded only once the unit's own refusals and snapshot have
+    passed: a failed snapshot ("nothing was abandoned") leaves it registered for
+    inspection.
+
+    Ablation, performed: move the `_discard_own_candidate` call back above the unit's
+    preflight block and the candidate is gone after the refusal."""
+    from bmad_loop import unitreplay
+
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    cand = candidate_worktree_path(replay_dir, "1-1-a")
+    cand.parent.mkdir()
+    git(project.project, "worktree", "add", "-q", "--detach", str(cand), "HEAD")
+
+    def refuse(*_a, **_k):
+        raise verify.GitError("snapshot refused")
+
+    monkeypatch.setattr(unitreplay, "preserve_abandoned_unit", refuse)
+    untouched = _snapshot_untouched(project, replay_dir)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    assert "nothing was abandoned" in capsys.readouterr().err
+    assert cand.resolve() in [p.resolve() for p in worktree_list(project.project)]
+    assert _snapshot_untouched(project, replay_dir) == untouched
+
+
+def test_abandon_refuses_a_link_at_the_candidate_path(project, tmp_path, monkeypatch, capsys):
+    """A link at the run's candidate path is not a candidate this run composed: git
+    and the rmtree fallback would act on its target, so abandon refuses and the
+    target and the unit are left as they were.
+
+    Ablation, performed: drop the link refusal in `_discard_own_candidate` and the
+    message assertion FAILS (the removal then fails on the link instead)."""
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("not the run's\n", encoding="utf-8")
+    link = candidate_worktree_path(replay_dir, "1-1-a")
+    link.parent.mkdir()
+    link.symlink_to(outside, target_is_directory=True)
+    untouched = _snapshot_untouched(project, replay_dir)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    assert "is a link, not a candidate" in capsys.readouterr().err
+    assert (outside / "keep.txt").is_file()
+    assert _snapshot_untouched(project, replay_dir) == untouched
+
+
+def test_abandon_refuses_a_stray_worktree_under_the_run_before_any_teardown(
+    project, tmp_path, monkeypatch, capsys
+):
+    """A worktree other than the unit and its candidate registered under the replay
+    run dir refuses abandon BEFORE the unit worktree is torn down (DW-659: the guard
+    used to run after it, leaving a paused run with no unit worktree).
+
+    Ablation, performed: move the `_refuse_worktrees_left_under_run` call back after
+    `_verify_worktree_gone` and the unit worktree is gone after the refusal."""
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    stray = replay_dir / "stray"
+    git(project.project, "worktree", "add", "-q", "--detach", str(stray), "HEAD")
+    untouched = _snapshot_untouched(project, replay_dir)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    assert str(stray) in capsys.readouterr().err
+    assert _snapshot_untouched(project, replay_dir) == untouched
+    assert stray.is_dir()
+
+
 def test_abandon_admits_cleared_escalation_pause(project, tmp_path, monkeypatch, capsys):
     """#958: a resume clears the pause before its engine starts, so an engine exit
     before run end leaves the replay run unpaused with its unit still ESCALATED.

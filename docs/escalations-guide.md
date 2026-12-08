@@ -167,7 +167,7 @@ Replay before the next `run` or `sweep` starts: `[cleanup] auto_clean_on_finish`
 When an escalated replay run is no longer needed:
 
 1. `bmad-loop resolve <replay-run> --abandon`. `--no-interactive` skips the confirm. Do not combine it with `--resume` or `--no-resume` (usage error).
-2. The unmerged changes are parked on `refs/attempt-preserve-dirty/<run>-<head8>-abandon` and the printed ref names it. The worktree is removed from the finished run that holds it, the branch is kept, and the run is recorded finished. The board, the ledger and the original run are untouched.
+2. The unmerged changes are parked on `refs/attempt-preserve-dirty/<run>-<head8>-abandon` and the printed ref names it. The worktree is removed from the finished run that holds it, an integration candidate kept from a failed compose is discarded, the branch is kept, and the run is recorded finished. The board, the ledger and the original run are untouched.
 3. Copy the ref to a branch if you need it longer than `scm.preserve_keep` keeps it.
 
 Refused on a run that is not a replay run, a story that is not escalated, or a story with no kept unit.

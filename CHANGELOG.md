@@ -105,8 +105,9 @@ breaking changes may land in a minor release.
   `logs/<task-id>.provider-errors.log`, where outages pause as environment faults and
   quota failures as usage limits (#847).
 - Add `bmad-loop resolve <replay-run> --abandon`: close a replay run that escalated
-  because its story was finished meanwhile, keeping its branch and parking uncommitted
-  work on a preserve ref.
+  because its story was finished meanwhile, keeping its branch, parking uncommitted
+  work on a preserve ref and discarding an integration candidate kept from a failed
+  compose.
 - Add `bmad-loop plugins [list|enable|accept|revoke] [name]` (and `--json`) to list
   plugins and grant, re-pin or revoke a project plugin, and the `plugins.trust` validate
   check (#496, #497).

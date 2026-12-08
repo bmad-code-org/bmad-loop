@@ -9533,7 +9533,8 @@ def _resolve_abandon(
         f"{task.branch} is kept. Uncommitted tracked and untracked changes (plus the "
         "run's own spec/board/ledger copies), or commits on a detached HEAD the branch "
         "lacks, are parked on a refs/attempt-preserve-dirty/*-abandon ref first; other "
-        "git-ignored files are removed with the worktree",
+        "git-ignored files are removed with the worktree, and an integration candidate "
+        "kept from a failed compose is discarded",
         file=sys.stderr,
     )
     if args.interactive and not _confirm(

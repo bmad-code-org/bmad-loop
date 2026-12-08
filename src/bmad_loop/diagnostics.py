@@ -508,6 +508,10 @@ _JOURNAL_DROP_FIELDS = frozenset(
         # dir and the story slug, presence-only for `path`'s reason —
         # `story_key` already correlates the record.
         "from_worktree",
+        # The integration candidate `resolve --abandon` discarded (`replay-abandoned`,
+        # DW-659): a host path under the replay run dir's `candidates/`, presence-only
+        # for `from_worktree`'s reason.
+        "candidate_worktree",
         # `pinned-config-edit-refused`'s (DW-368) per-file descriptions of a story's
         # edit to a pinned hook config: each quotes the worktree-relative config
         # path, the changed top-level keys of the operator's settings, and an
