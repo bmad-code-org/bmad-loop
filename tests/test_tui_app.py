@@ -8535,6 +8535,12 @@ _LIFECYCLE_WORKERS = {"D": "_delete_run_worker", "A": "_archive_run_worker"}
             runs_mod.HeldSweepClosesError("20260611-100000-aaaa", ["DW-1"]),
             "delete failed",
         ),
+        (
+            "D",
+            "delete_run",
+            runs_mod.LeaseHeldError("run lends its kept worktree to a replay"),
+            "delete failed",
+        ),
         ("A", "archive_run", runs_mod.LiveEngineError("engine resumed"), "archive failed"),
         (
             "A",
@@ -8546,6 +8552,12 @@ _LIFECYCLE_WORKERS = {"D": "_delete_run_worker", "A": "_archive_run_worker"}
             "A",
             "archive_run",
             runs_mod.HeldSweepClosesError("20260611-100000-aaaa", ["DW-1"], action="archive"),
+            "archive failed",
+        ),
+        (
+            "A",
+            "archive_run",
+            runs_mod.LeaseHeldError("run lends its kept worktree to a replay"),
             "archive failed",
         ),
     ],
@@ -8561,7 +8573,9 @@ def test_lifecycle_workers_report_authoritative_failures_and_keep_the_run_visibl
     Ablation: omit either new exception type from the worker catch and its rows
     raise out of the worker body instead of posting the toast. Verified. The same
     holds for `HeldSweepClosesError` (a sweep run holding unlanded ledger closes,
-    DW-571, DW-572) in the delete and archive workers' catches."""
+    DW-571, DW-572) in the delete and archive workers' catches, and for
+    `LeaseHeldError` (catch `WorkerHeldError` instead of `RunHeldError` and its
+    rows raise; verified)."""
 
     def fail(*_args, **_kwargs):
         raise failure

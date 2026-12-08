@@ -2401,7 +2401,7 @@ class BmadLoopApp(App[None]):
             runs.LiveEngineError,
             runs.LiveSessionError,
             runs.HeldSweepClosesError,
-            runs.WorkerHeldError,
+            runs.RunHeldError,
         ) as e:
             # The modal's liveness sample is advisory. Surface authoritative
             # lifecycle refusals and lock/removal failures here rather than letting
@@ -2450,7 +2450,7 @@ class BmadLoopApp(App[None]):
             runs.LiveEngineError,
             runs.LiveSessionError,
             runs.HeldSweepClosesError,
-            runs.WorkerHeldError,
+            runs.RunHeldError,
         ) as e:
             # Same worker boundary as delete: report the authoritative transaction,
             # not the earlier modal sample.

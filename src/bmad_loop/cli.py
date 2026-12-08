@@ -11244,7 +11244,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
             # first. `delete_run` re-checks under the lock.
             runs.refuse_held_sweep_closes(project, run_dir)
             runs.refuse_worker_held(run_dir)
-        except (runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+        except (runs.HeldSweepClosesError, runs.RunHeldError) as e:
             print(str(e), file=sys.stderr)
             return 1
     rc = _stop_or_block_live_engine(run_dir, args.run_id, args.force)
@@ -11252,7 +11252,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
         return rc
     try:
         runs.delete_run(project, run_dir, force=args.force)
-    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.RunHeldError) as e:
         # `--force` waives none: the held refusals name their own remedies.
         print(str(e), file=sys.stderr)
         return 1
@@ -11276,7 +11276,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
             # As on `delete`: refuse a held run before `--force` can stop it.
             runs.refuse_held_sweep_closes(project, run_dir, "archive")
             runs.refuse_worker_held(run_dir, "archive")
-        except (runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+        except (runs.HeldSweepClosesError, runs.RunHeldError) as e:
             print(str(e), file=sys.stderr)
             return 1
     rc = _stop_or_block_live_engine(run_dir, args.run_id, args.force)
@@ -11284,7 +11284,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
         return rc
     try:
         dest = runs.archive_run(project, run_dir, force=args.force)
-    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.RunHeldError) as e:
         # `--force` waives none, as on `delete`.
         print(str(e), file=sys.stderr)
         return 1
@@ -11689,6 +11689,9 @@ def cmd_clean(args: argparse.Namespace) -> int:
     archive/delete runs past the retention window. Only terminal (finished or
     stopped) runs are touched; running, unknown-host, paused and interrupted
     runs, and sweep runs holding unlanded ledger closes, are always left intact.
+    So are a worker run its unfinished coordinator still integrates from and a
+    run that lends a kept worktree to an unfinished replay run, each named on
+    stderr.
 
     Every per-candidate refusal is DATA, never an abort: this is a sweep, so one
     busy run must not cost the operator the report of the runs already reclaimed
@@ -11726,6 +11729,16 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 print(
                     f"run {run_dir.name}: held by coordinator run "
                     f"{_worker_coordinator(run_dir)} — left untouched",
+                    file=sys.stderr,
+                )
+        elif runs.lease_held(run_dir):
+            # A run that lends a kept worktree to an unfinished replay run: the
+            # replay re-verifies in that tree. Reported the same way.
+            protected.append(run_dir.name)
+            if not args.json:
+                print(
+                    f"run {run_dir.name}: held by replay run "
+                    f"{runs.lease_borrowers_text(run_dir)} — left untouched",
                     file=sys.stderr,
                 )
         elif runs.reclaimable(run_dir):
@@ -11833,7 +11846,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 runs.LiveEngineError,
                 runs.LiveSessionError,
                 runs.HeldSweepClosesError,
-                runs.WorkerHeldError,
+                runs.RunHeldError,
                 LockUnavailableError,
             ) as e:
                 # A session or engine appeared between the loop-top sample and the
@@ -11865,6 +11878,8 @@ def cmd_clean(args: argparse.Namespace) -> int:
                         reason = _held_closes_reason(e)
                     elif isinstance(e, runs.WorkerHeldError):
                         reason = "worker run held by its unfinished coordinator"
+                    elif isinstance(e, runs.LeaseHeldError):
+                        reason = "run lends its kept worktree to an unfinished replay run"
                     elif isinstance(e, LockUnavailableError):
                         reason = "run state locked by another process"
                     else:
