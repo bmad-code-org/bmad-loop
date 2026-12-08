@@ -12,8 +12,9 @@ breaking changes may land in a minor release.
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
   admitted once its `after` prerequisites have landed, and lands on the target in dispatch
-  order. A worker that pauses, dies or faults, a policy or plugin-grant change on disk,
-  or `stop --graceful` drains the run: nothing new is admitted, running tickets finish and
+  order; a ticket whose build initialized a submodule is adopted and landed in place. A
+  worker that pauses, dies or faults, a policy or plugin-grant change on disk, or
+  `stop --graceful` drains the run: nothing new is admitted, running tickets finish and
   land, then the run pauses at `worker-drain` or stops. A resume with `max_parallel`
   lowered to 1 lands the workers' tickets, then builds the rest one at a time. Worker
   sessions, `[verify]` commands, probes and plugin hooks get `BMAD_LOOP_SLOT` /
@@ -262,6 +263,9 @@ breaking changes may land in a minor release.
 
 ### Fixed
 
+- Replay a finished run's kept unit (`resolve <run> --reverify --story`) in place when its
+  build initialized a submodule, instead of failing on `git worktree move`; the finished
+  run is held from cleanup until the replay finishes.
 - Serialize worktree merge-back across concurrent runs on one repository with a lock in
   the git common dir; a run that waits longer than `[scm] integration_lock_timeout_min`
   (default 30) pauses naming the other run; a hard `stop` during the wait stops it.

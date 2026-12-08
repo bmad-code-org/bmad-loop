@@ -9807,7 +9807,8 @@ def _resolve_reverify_finished(
         return 1
     pol = policy_mod.load(_policy_path(project))
     # The resume preflights the replay run will face, taken BEFORE anything is minted
-    # so a refusal there cannot strand a replay run that owns the moved worktree.
+    # so a refusal there cannot strand a replay run that holds a lease on the kept
+    # worktree.
     if (rc := _reject_under_floor_git(paths.project)) is not None:
         return rc
     if (rc := _reject_isolation_conflict(paths, pol)) is not None:
@@ -9869,8 +9870,10 @@ def _resolve_reverify_finished(
         f"{args.run_id} stays finished. The attempt is branch {task.branch} in its kept "
         f"worktree {wt}, HEAD {head[:12]} above baseline "
         f"{(task.baseline_commit or '')[:12]}, plus any uncommitted changes; the "
-        "worktree moves into the replay run's directory. No dev session and no resolve "
-        "agent run: the [verify] commands are replayed, then review follows policy and "
+        "replay re-verifies the worktree where it stands, and run "
+        f"{args.run_id} is held from cleanup until the replay run finishes. No dev "
+        "session and no resolve agent run: the [verify] commands are replayed, then "
+        "review follows policy and "
         f"the unit merges into target branch {target} on a pass",
         file=sys.stderr,
     )
