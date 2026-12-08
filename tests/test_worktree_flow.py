@@ -2155,6 +2155,96 @@ def test_reopen_unit_escalates_when_worktree_missing(tmp_path):
     assert "is gone" in excinfo.value.reason
 
 
+def test_reopen_unit_accepts_an_in_place_adopted_mount(project, tmp_path):
+    """A coordinator adopts a worker's unit IN PLACE, so the recorded mount lies
+    under the lending worker run's ``worktrees/``, not this flow's run dir.
+    `reopen_unit` validates the mount by registration + branch only and reopens
+    it where it is. Positive pin: it guards against a future placement check
+    (e.g. "the mount must be under this run's worktrees/") that would escalate
+    every resumed adopted unit."""
+    runs_dir = project.project / ".bmad-loop" / "runs"
+    run_dir = runs_dir / "20261207-000000-aaaa"
+    lender = runs_dir / "20261207-010203-beef"
+    unit = open_unit_workspace(
+        project.project, project, lender.name, "1-1", "main", "story", lender
+    )
+    assert unit.path.parent == unit_worktrees_dir(lender)
+    task = StoryTask(story_key="1-1", epic=1)
+    task.worktree_path = str(unit.path)
+    task.branch = unit.branch
+    task.baseline_commit = unit.baseline
+    flow = _make_flow(
+        tmp_path,
+        paths=project,
+        state=SimpleNamespace(
+            worker_of=None,
+            target_branch="main",
+            run_id=run_dir.name,
+            tasks={"1-1": task},
+            workers={"1-1": {"run_id": lender.name, "state": "done"}},
+        ),
+    )
+    flow.run_dir = run_dir
+
+    reopened = flow.reopen_unit(task)
+
+    assert flow.calls.pauses == []
+    assert reopened.path == unit.path
+    assert reopened.branch == unit.branch
+    assert reopened.workspace.root == unit.path
+
+
+def test_mount_confinement_root_only_names_this_runs_workers(tmp_path):
+    """The teardown rmtree fallback reaches a mount outside this run's own
+    ``worktrees/`` only for a unit adopted in place from one of THIS run's
+    workers: ``<runs>/<W>/worktrees`` where W is a valid run id that
+    ``state.workers`` records, a sibling of this run dir and not this run.
+    Everything else is None (this run's own ``worktrees/``).
+
+    Each refusal is isolated to one check: the bad-id and own-run cases are
+    listed in ``state.workers`` and the off-runs-dir case uses a listed id.
+
+    Ablations (performed), each failing its case below: return the
+    ``worktrees/`` parent without the workers membership check (the unlisted
+    sibling); drop the ``is_valid_run_id`` check (the bad id); drop the
+    own-run-name check (this run's own mount); drop the sibling-of-run-dir
+    check (the listed id outside the runs dir); drop the ``worktrees`` name
+    check (a listed worker's ``candidates/``). The empty-path guard has no
+    observable ablation: ``Path("")`` already fails the ``worktrees`` check."""
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "20261207-000000-aaaa"
+    worker = "20261207-010203-beef"
+    bad_id = "not.a-run-id"
+    flow = _make_flow(
+        tmp_path,
+        state=SimpleNamespace(
+            worker_of=None,
+            target_branch="main",
+            run_id=run_dir.name,
+            tasks={},
+            workers={
+                "1-1": {"run_id": worker, "state": "done"},
+                "1-2": {"run_id": bad_id, "state": "done"},
+                "1-3": {"run_id": run_dir.name, "state": "done"},
+            },
+        ),
+    )
+    flow.run_dir = run_dir
+
+    def root_of(path) -> Path | None:
+        return flow.mount_confinement_root(
+            StoryTask(story_key="1-1", epic=1, worktree_path=str(path))
+        )
+
+    assert root_of(runs_dir / worker / "worktrees" / "1-1") == runs_dir / worker / "worktrees"
+    assert root_of(runs_dir / "20261207-010203-cafe" / "worktrees" / "1-1") is None  # unlisted
+    assert root_of(tmp_path / worker / "worktrees" / "1-1") is None  # not under the runs dir
+    assert root_of(runs_dir / bad_id / "worktrees" / "1-1") is None  # listed, but not a run id
+    assert root_of(run_dir / "worktrees" / "1-1") is None  # this run's own mount
+    assert root_of(runs_dir / worker / "candidates" / "1-1") is None  # not a worktrees/ dir
+    assert root_of("") is None
+
+
 def test_gc_run_worktrees_noop_when_not_isolated(tmp_path):
     flow = _make_flow(tmp_path, policy=_policy(isolation="none"))
     flow.gc_run_worktrees()  # returns before touching git

@@ -9434,6 +9434,102 @@ def test_close_refuses_rmtree_outside_run_worktrees_dir(project, tmp_path):
     assert len(reports) == 1 and "rmtree refused" in reports[0]
 
 
+_LENDER_RUN_ID = "20261207-010203-beef"
+
+
+def _open_lent_units(project, keys):
+    """Mount real unit worktrees under a sibling WORKER run's ``worktrees/`` — the
+    in-place mount a coordinator adopts — and return (units, parent run dir,
+    lender worktrees dir). The parent is a different run of the same runs dir."""
+    from bmad_loop.workspace import open_unit_workspace, unit_worktrees_dir
+
+    commit_sprint(project, {key: "ready-for-dev" for key in keys})
+    lender = runs.run_dir_for(project.project, _LENDER_RUN_ID)
+    units = [
+        open_unit_workspace(project.project, project, _LENDER_RUN_ID, key, "main", "story", lender)
+        for key in keys
+    ]
+    return units, runs.run_dir_for(project.project, "test-run"), unit_worktrees_dir(lender)
+
+
+def _always_fail_worktree_remove(monkeypatch):
+    def always_fail(*a, **k):
+        raise verify.GitError("worktree remove boom")
+
+    monkeypatch.setattr(verify, "worktree_remove", always_fail)
+
+
+def test_close_unit_workspace_rmtree_fallback_reaches_a_lent_mount(project, monkeypatch):
+    """A coordinator tears down a unit it adopted IN PLACE: the mount lies under
+    the lending worker run's ``worktrees/``, not its own. With both `git worktree
+    remove` attempts failing, the rmtree fallback confined to ``root`` (the
+    lender's worktrees dir, `WorktreeFlow.mount_confinement_root`) reclaims the
+    mount; with ``root`` omitted the same fallback stays confined to the
+    parent's own ``worktrees/`` and refuses.
+
+    Ablation (performed): drop the ``root=root`` pass-through to
+    `_rmtree_confined` in `close_unit_workspace` and the first close refuses the
+    rmtree (the mount survives, the report names "rmtree refused"). Ablation
+    (performed): drop the ``relative_to(root)`` confinement in `_rmtree_confined`
+    and the root-less companion close deletes the mount it must refuse."""
+    from bmad_loop.workspace import close_unit_workspace
+
+    (lent, kept), parent_dir, lender_worktrees = _open_lent_units(project, ["1-1-a", "1-1-b"])
+    assert lent.path.parent == lender_worktrees  # really mounted under the lender
+    _always_fail_worktree_remove(monkeypatch)
+
+    reports: list[str] = []
+    close_unit_workspace(
+        lent,
+        success=True,
+        keep_failed=False,
+        run_dir=parent_dir,
+        unit_key="1-1-a",
+        root=lender_worktrees,
+        on_teardown_degraded=reports.append,
+    )
+    assert not lent.path.exists()  # the confined rmtree reached the lent mount
+    assert len(reports) == 1 and "fell back to rmtree+prune" in reports[0]
+    assert "rmtree refused" not in reports[0]
+
+    # companion: no root -> confined to the parent's own worktrees/, refused
+    reports.clear()
+    close_unit_workspace(
+        kept,
+        success=True,
+        keep_failed=False,
+        run_dir=parent_dir,
+        unit_key="1-1-b",
+        delete_branch=False,
+        on_teardown_degraded=reports.append,
+    )
+    assert kept.path.is_dir()
+    assert len(reports) == 1 and "rmtree refused" in reports[0]
+    assert "this run's worktrees dir" in reports[0]
+
+
+def test_discard_worktree_rmtree_fallback_reaches_a_lent_mount(project, monkeypatch):
+    """The resume-restart discard twin of the close test above: ``root`` lets the
+    rmtree fallback reclaim a mount adopted in place under a worker run's
+    ``worktrees/``; without it the fallback stays confined to the parent's own
+    ``worktrees/`` and spares the mount.
+
+    Ablation (performed): drop the ``root=root`` pass-through to
+    `_rmtree_confined` in `discard_worktree` and the lent mount survives; drop
+    the ``relative_to(root)`` confinement in `_rmtree_confined` and the root-less
+    discard deletes the mount it must spare."""
+    from bmad_loop.workspace import discard_worktree
+
+    (lent, kept), parent_dir, lender_worktrees = _open_lent_units(project, ["1-1-a", "1-1-b"])
+    _always_fail_worktree_remove(monkeypatch)
+
+    discard_worktree(project.project, str(lent.path), "", run_dir=parent_dir, root=lender_worktrees)
+    assert not lent.path.exists()
+
+    discard_worktree(project.project, str(kept.path), "", run_dir=parent_dir)
+    assert kept.path.is_dir()  # confined to the parent's own worktrees/: spared
+
+
 def test_engine_run_completes_when_worktree_remove_always_fails(project, monkeypatch):
     """gh-139 end-to-end: with `git worktree remove` failing on every call, a
     worktree-isolation run still merges the unit to the target and reaches

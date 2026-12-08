@@ -40,6 +40,7 @@ from . import (
     deferredwork,
     gates,
     integrationlock,
+    runs,
     skill_locate,
     sprintstatus,
     ticketstore,
@@ -89,7 +90,12 @@ from .install import (
 )
 from .model import Phase
 from .mountpaths import rebased_project
-from .platform_util import atomic_write_text, filesystem_type, root_identity_record
+from .platform_util import (
+    atomic_write_text,
+    comparable_path,
+    filesystem_type,
+    root_identity_record,
+)
 from .statemachine import advance
 from .workerrun import WorkerIntegrationRefused
 from .workspace import (
@@ -1952,6 +1958,34 @@ class WorktreeFlow:
     def isolated(self) -> bool:
         return self.policy.scm.isolation == "worktree"
 
+    def mount_confinement_root(self, task: StoryTask) -> Path | None:
+        """The dir the teardown rmtree fallback is confined to for ``task``'s
+        mount, or None for this run's own ``worktrees/`` (the default).
+
+        A coordinator adopts a worker's unit in place (`coordinator_io.adopt_worker_unit`),
+        so that mount lies under the WORKER run's ``worktrees/``. That dir is the
+        answer only when the mount's ``worktrees/`` parent is a sibling run dir
+        whose name is a valid run id that this run's own ``state.workers``
+        records name: derived from persisted records, never stored (the same
+        doctrine as `workspace.candidate_worktree_path`), so a corrupt
+        ``worktree_path`` can point the rmtree at no more than a worker of this
+        run's own ``worktrees/``. Anything else — this run's own mount, an
+        unrelated sibling run, a path outside the runs dir — is None, which
+        keeps `workspace._rmtree_confined` at this run's ``worktrees/``."""
+        if not task.worktree_path:
+            return None
+        wt = Path(task.worktree_path)
+        lender = wt.parent.parent
+        if (
+            wt.parent.name != "worktrees"
+            or lender.name == self.run_dir.name
+            or not runs.is_valid_run_id(lender.name)
+            or comparable_path(lender.parent) != comparable_path(self.run_dir.parent)
+        ):
+            return None
+        workers = {record.get("run_id") for record in self.state.workers.values()}
+        return wt.parent if lender.name in workers else None
+
     def _integration_lock_timeout_s(self) -> float:
         """How long `integration_guard` waits for another run's integration. A
         method so engine tests can patch in a sub-second wait."""
@@ -3209,6 +3243,7 @@ class WorktreeFlow:
                     "worktree-teardown-degraded", story_key=task.story_key, error=msg
                 ),
                 forensic_extra=self._pinned_config_forensic_extra(task, unit),
+                root=self.mount_confinement_root(task),
             )
             self.journal.append(
                 "unit-closed",
@@ -5527,6 +5562,7 @@ class WorktreeFlow:
             on_teardown_degraded=lambda msg: self.journal.append(
                 "worktree-teardown-degraded", story_key=task.story_key, error=msg
             ),
+            root=self.mount_confinement_root(task),
         )
         self._drop_pinned_config_record(task)
 
@@ -5844,6 +5880,7 @@ class WorktreeFlow:
             delete_branch=False,
             diff_max_file_bytes=self.failed_diff_max_bytes(),
             forensic_extra=self._pinned_config_forensic_extra(task, unit),
+            root=self.mount_confinement_root(task),
         )
         # A DONE unit whose code did not land: undo its pre-landing writes here,
         # since `escalate_unit` leaves a terminal task's alone (DW-569).
@@ -5970,7 +6007,13 @@ class WorktreeFlow:
                     # a resume does not replay finish_publication for every merged
                     # unit, so this is where a pinned-config edit would be lost
                     self._refuse_pinned_config_edits(task, wt)
-                    discard_worktree(repo, task.worktree_path, task.branch, run_dir=self.run_dir)
+                    discard_worktree(
+                        repo,
+                        task.worktree_path,
+                        task.branch,
+                        run_dir=self.run_dir,
+                        root=self.mount_confinement_root(task),
+                    )
                 # also once the operator removed a refused worktree by hand
                 self._drop_pinned_config_record(task)
             # A BUILT unit (neither landed nor terminal) is left alone and

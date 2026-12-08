@@ -433,6 +433,19 @@ def resolve_or_lexical(path: str | Path) -> Path:
         return lexical
 
 
+def comparable_path(path: Path) -> str:
+    """A comparable spelling of a path that may no longer exist: the existing prefix
+    resolved (symlinked tmp dirs, macOS ``/var`` → ``/private/var``), case-folded
+    where the filesystem folds. For equality tests between two spellings of one
+    place only — never a path to open: the ``OSError``/``RuntimeError`` fallback is
+    the raw spelling, which then simply compares unequal to a resolved one."""
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        resolved = path
+    return os.path.normcase(str(resolved))
+
+
 def _is_sharing_violation(exc: BaseException) -> bool:
     """Whether ``exc`` is the retryable open-handle denial a concurrent handle on
     the file triggers on Windows (WinError 5/32), not a genuine permission fault.

@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from conftest import remove_tree
+from conftest import git
 
 from bmad_loop import (
     coordinator_io,
@@ -95,43 +95,78 @@ def _registered(project) -> list[Path]:
     return [p.resolve() for p in verify.worktree_list(project.project)]
 
 
+def _handoffs(worker_dir: Path) -> list[dict]:
+    return [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+
+
 def _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before: bytes):
+    """The worker's tree still stands, registered, at ``src``; nothing reached
+    the parent's ``worktrees/``; the worker run is untouched and unjournaled."""
     assert src.is_dir()
     assert not (unit_worktrees_dir(parent_dir) / safe_segment(_KEY)).exists()
     assert src.resolve() in _registered(project)
     assert (worker_dir / "state.json").read_bytes() == state_before
-    assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+    assert not _handoffs(worker_dir)
 
 
 # ------------------------------------------------------------------ adoption
 
 
-def test_adopt_moves_the_worktree_and_rehomes_the_task(project):
+def test_adopt_takes_the_worktree_in_place(project):
+    """The coordinator adopts the worker's tree where the worker built it: the
+    copy keeps the worker's path and identity, its spec spelling is not
+    re-homed, and nothing appears under the parent's ``worktrees/``."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     state_before = (worker_dir / "state.json").read_bytes()
     old = load_state(worker_dir).tasks[_KEY]
 
     task = _adopt(project, worker_dir, parent_dir, seq=7, base=base)
 
-    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
-    assert Path(task.worktree_path or "") == dst
-    assert dst.is_dir() and not src.exists()
-    assert dst.resolve() in _registered(project)
-    assert src.resolve() not in _registered(project)
-    assert task.worktree_identity == root_identity_record(dst)
-    # the spec moved with the tree and its spelling followed it
-    assert task.spec_file is not None and Path(task.spec_file) == dst / _SPEC_REL
+    assert task.worktree_path == str(src)
+    assert old.worktree_identity is not None
+    assert task.worktree_identity == old.worktree_identity
+    assert src.is_dir() and src.resolve() in _registered(project)
+    assert not unit_worktrees_dir(parent_dir).exists()
+    # the spec stays in the worker's tree and its spelling with it
+    assert task.spec_file is not None and Path(task.spec_file) == src / _SPEC_REL
     assert Path(task.spec_file).is_file()
     # the coordinator's dispatch pins, the worker's build facts
     assert task.dispatch_seq == 7 and task.dispatch_base == base
     assert task.phase == Phase.BUILT
     assert task.branch == old.branch == _BRANCH and task.commit_sha == old.commit_sha
-    assert verify.current_branch(dst) == _BRANCH
+    assert verify.current_branch(src) == _BRANCH
     # the worker run: state.json untouched, one handoff pointer journaled
     assert (worker_dir / "state.json").read_bytes() == state_before
-    [handoff] = [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+    [handoff] = _handoffs(worker_dir)
     assert handoff["parent_run"] == _PARENT and handoff["story_key"] == _KEY
-    assert handoff["from_worktree"] == str(src) and handoff["worktree"] == str(dst)
+    assert handoff["from_worktree"] == handoff["worktree"] == str(src)
+
+
+def _tree_listing(root: Path) -> list[str]:
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+
+def test_adopt_in_place_replay_is_idempotent(project):
+    """A replayed adoption (the coordinator crashed before saving its copy)
+    yields the same copy, touches neither the tree nor git's worktree list, and
+    journals no second handoff row.
+    Ablation (performed): drop the replay dedupe in `_journal_handoff` — a
+    second ``worker-handoff`` row lands and the one-row unpack FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    state_before = (worker_dir / "state.json").read_bytes()
+
+    first = _adopt(project, worker_dir, parent_dir, seq=3, base=base)
+    listing = _tree_listing(src)
+    worktrees = git(project.project, "worktree", "list", "--porcelain")
+    second = _adopt(project, worker_dir, parent_dir, seq=3, base=base)
+
+    assert first.to_dict() == second.to_dict()
+    assert second.worktree_path == str(src)
+    [handoff] = _handoffs(worker_dir)
+    assert handoff["worktree"] == str(src)
+    assert _tree_listing(src) == listing
+    assert git(project.project, "worktree", "list", "--porcelain") == worktrees
+    assert (worker_dir / "state.json").read_bytes() == state_before
 
 
 def test_adopt_keeps_the_workers_dispatch_base_when_none_is_given(project):
@@ -181,25 +216,29 @@ def test_adopt_refuses_a_dispatch_base_mismatch(project):
     _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
 
 
+def _legacy_move(project, src: Path, dst: Path) -> None:
+    """Move the worker's tree to ``dst`` with git itself, as an adoption by an
+    earlier binary did before it crashed (the legacy shape)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    git(project.project, "worktree", "move", str(src), str(dst))
+    assert not src.exists() and dst.is_dir()
+
+
 def test_adopt_tolerates_a_tree_a_crashed_adoption_already_moved(project):
+    """The legacy shape: an earlier binary moved the tree under the parent run
+    and crashed. The retry accepts the moved tree and re-homes the copy onto it."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
-    dst.parent.mkdir(parents=True)
-    subprocess.run(
-        ["git", "worktree", "move", str(src), str(dst)],
-        cwd=project.project,
-        check=True,
-        capture_output=True,
-    )
-    assert not src.exists() and dst.is_dir()
+    _legacy_move(project, src, dst)
 
     task = _adopt(project, worker_dir, parent_dir, seq=2, base=base)
 
     assert Path(task.worktree_path or "") == dst and dst.is_dir()
+    assert task.worktree_identity == root_identity_record(dst)
     assert task.spec_file is not None and Path(task.spec_file) == dst / _SPEC_REL
     assert task.dispatch_seq == 2
-    [handoff] = [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
-    assert handoff["worktree"] == str(dst)
+    [handoff] = _handoffs(worker_dir)
+    assert handoff["from_worktree"] == str(src) and handoff["worktree"] == str(dst)
 
 
 def test_adopt_refuses_a_tree_gone_from_both_places(project):
@@ -234,18 +273,19 @@ def test_adopt_admits_a_deferred_unit_its_worker_tore_down(project):
     assert task.spec_file is not None and Path(task.spec_file) == src / _SPEC_REL
     assert task.dispatch_seq == 4 and task.dispatch_base == base
     assert not dst.exists()
-    [handoff] = [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+    [handoff] = _handoffs(worker_dir)
     assert handoff["from_worktree"] == str(src) and handoff["worktree"] == ""
 
 
-def test_adopt_raises_an_io_fault_as_an_adoption_error_with_the_tree_moved_back(
+def test_adopt_raises_an_io_fault_as_an_adoption_error_with_the_tree_untouched(
     project, monkeypatch
 ):
-    """An OSError after the move (here the handoff journal write: a full disk)
-    moves the tree back and is raised as `WorkerAdoptionError`, the coordinator's
-    one refusal to drain on.
-    Ablation (performed): drop the OSError/ValueError normalization — the bare
-    OSError escapes and `pytest.raises` FAILS."""
+    """An OSError during adoption (here the handoff journal write: a full disk)
+    is raised as `WorkerAdoptionError`, the coordinator's one refusal to drain
+    on; the tree never moved, so it still stands registered where the worker
+    built it.
+    Ablation (performed): drop OSError from the normalization's except tuple —
+    the bare OSError escapes and `pytest.raises` FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     state_before = (worker_dir / "state.json").read_bytes()
 
@@ -269,7 +309,11 @@ def test_adopt_raises_an_unparseable_worker_state_as_an_adoption_error(project):
         _adopt(project, worker_dir, parent_dir, base=base)
 
 
-def test_adopt_lets_a_non_exception_propagate_with_the_tree_moved_back(project, monkeypatch):
+def test_adopt_lets_a_non_exception_propagate_with_the_tree_untouched(project, monkeypatch):
+    """A KeyboardInterrupt mid-adoption is a stop, never a refused unit: it
+    propagates as is, the tree untouched where the worker built it.
+    Ablation (performed): widen the normalization to ``BaseException`` — the
+    interrupt is raised as `WorkerAdoptionError` and `pytest.raises` FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     state_before = (worker_dir / "state.json").read_bytes()
 
@@ -289,9 +333,10 @@ def test_adopt_admits_a_deferred_unit(project):
 
     task = _adopt(project, worker_dir, parent_dir, seq=1, base=base)
 
-    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
     assert task.phase == Phase.DEFERRED
-    assert Path(task.worktree_path or "") == dst and dst.is_dir() and not src.exists()
+    assert task.worktree_path == str(src) and src.is_dir()
+    assert src.resolve() in _registered(project)
+    assert not unit_worktrees_dir(parent_dir).exists()
 
 
 def _rewrite_worker(worker_dir: Path, edit) -> bytes:
@@ -361,23 +406,76 @@ def test_adopt_admits_an_unmounted_deferred_unit_with_no_dispatch_base(project):
     assert task.dispatch_seq == 5
 
 
-def test_adopt_refuses_an_occupied_destination(project):
-    """With the source still in place, an existing directory at the destination
-    refuses before the move: git would move the tree INSIDE it and succeed.
-    Ablation (performed): drop the occupied-destination check — the tree lands at
-    `dst/<src name>` and `pytest.raises` FAILS."""
+def test_adopt_in_place_ignores_an_occupied_destination(project):
+    """With the worker's tree still in place, a directory at the legacy
+    destination ``<parent>/worktrees/<key>`` is never used: the tree is taken in
+    place and the directory is left as it was found.
+    Ablation (performed): re-insert the move after the in-place check — git
+    moves the tree INSIDE the directory, leaving ``src`` gone, and this FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
-    state_before = (worker_dir / "state.json").read_bytes()
     dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
     dst.mkdir(parents=True)
 
-    with pytest.raises(coordinator_io.WorkerAdoptionError, match="already occupied"):
+    task = _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert task.worktree_path == str(src)
+    assert src.is_dir() and src.resolve() in _registered(project)
+    assert dst.is_dir() and list(dst.iterdir()) == []
+    [handoff] = _handoffs(worker_dir)
+    assert handoff["worktree"] == str(src)
+
+
+def test_adopt_refuses_a_swapped_in_place_tree(project):
+    """Another registered worktree (on another branch) standing at the worker's
+    recorded path is not the tree the worker built. It was created while the
+    worker's tree still stood, so its inode differs: the inode check refuses it
+    — registration alone would pass it, and in place the branch check runs only
+    without a recorded identity.
+    Ablation (performed): drop the `_check_worker_mount` call in the in-place
+    arm — the substitute is adopted and `pytest.raises` FAILS (DID NOT RAISE);
+    drop only the inode comparison — likewise adopted, so the refusal is the
+    inode check's."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    other = worker_dir / "other"
+    verify.worktree_add(project.project, other, "someone-else", base)
+    recorded = load_state(worker_dir).tasks[_KEY].worktree_identity
+    other_identity = root_identity_record(other)
+    if recorded is None or other_identity is None:
+        pytest.skip("this filesystem pins no mount identity")
+    assert recorded[1] != other_identity[1]
+    verify.worktree_remove(project.project, src, force=True)
+    git(project.project, "worktree", "move", str(other), str(src))
+    state_before = (worker_dir / "state.json").read_bytes()
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="another inode"):
         _adopt(project, worker_dir, parent_dir, base=base)
 
-    assert src.is_dir() and src.resolve() in _registered(project)
-    assert list(dst.iterdir()) == []
+    assert verify.current_branch(src) == "someone-else"
+    _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
+
+
+def test_adopt_refuses_a_symlink_at_the_in_place_tree(project):
+    """A symlink standing at the worker's recorded path is not the worker's
+    tree, wherever it points: refused, nothing journaled.
+    Ablation (performed): drop the `_check_worker_mount` call in the in-place
+    arm — the link is adopted as the mount and `pytest.raises` FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    state_before = (worker_dir / "state.json").read_bytes()
+    verify.worktree_remove(project.project, src, force=True)
+    target = worker_dir / "elsewhere"
+    target.mkdir()
+    try:
+        src.symlink_to(target, target_is_directory=True)
+    except OSError as e:  # Windows without SeCreateSymbolicLink / developer mode
+        pytest.skip(f"cannot create a symlink here: {e}")
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match="is a symlink"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert src.is_symlink()
+    assert not unit_worktrees_dir(parent_dir).exists()
     assert (worker_dir / "state.json").read_bytes() == state_before
-    assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+    assert not _handoffs(worker_dir)
 
 
 def _forget_identity(worker_dir: Path) -> None:
@@ -389,12 +487,46 @@ def _forget_identity(worker_dir: Path) -> None:
     _rewrite_worker(worker_dir, edit)
 
 
+def test_adopt_in_place_without_identity_accepts_the_workers_tree(project):
+    """With no recorded identity (an unpinnable mount), the worker's own tree
+    at its recorded path — registered, its branch checked out there — is
+    adopted in place, the copy recording no identity either."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    _forget_identity(worker_dir)
+
+    task = _adopt(project, worker_dir, parent_dir, base=base)
+
+    assert task.worktree_path == str(src) and task.worktree_identity is None
+    [handoff] = _handoffs(worker_dir)
+    assert handoff["worktree"] == str(src)
+
+
+def test_adopt_in_place_without_identity_refuses_another_worktree(project):
+    """With no recorded identity, a registered worktree of the same repository
+    on another branch standing at the worker's recorded path is not the
+    worker's tree: the branch check refuses it.
+    Ablation (performed): skip the branch check whenever ``moved`` is False
+    (not only with an identity) — the substitute passes the registration check,
+    is adopted and `pytest.raises` FAILS."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    _forget_identity(worker_dir)
+    verify.worktree_remove(project.project, src, force=True)
+    verify.worktree_add(project.project, src, "someone-else", base)
+    state_before = (worker_dir / "state.json").read_bytes()
+
+    with pytest.raises(coordinator_io.WorkerAdoptionError, match=f"unit branch {_BRANCH}"):
+        _adopt(project, worker_dir, parent_dir, base=base)
+
+    _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
+
+
 def test_adopt_retry_refuses_a_plain_directory_at_the_destination(project):
-    """The source is gone and an ordinary directory sits at the destination: it
-    is not a registered worktree, so the retry refuses. The saved identity is
-    cleared so the refusal does not depend on the filesystem pinning one.
-    Ablation (performed): drop `_check_moved_mount` — the directory is adopted
-    as the mount and `pytest.raises` FAILS."""
+    """Legacy shape. The source is gone and an ordinary directory sits at the
+    destination: it is not a registered worktree, so the retry refuses. The
+    saved identity is cleared so the refusal does not depend on the filesystem
+    pinning one.
+    Ablation (performed): drop the `_check_moved_mount` call in the legacy arm —
+    the directory is adopted as the mount and `pytest.raises` FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     _forget_identity(worker_dir)
     verify.worktree_remove(project.project, src, force=True)
@@ -404,15 +536,16 @@ def test_adopt_retry_refuses_a_plain_directory_at_the_destination(project):
     with pytest.raises(coordinator_io.WorkerAdoptionError, match="not a registered worktree"):
         _adopt(project, worker_dir, parent_dir, base=base)
 
-    assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+    assert not _handoffs(worker_dir)
 
 
 def test_adopt_retry_refuses_a_destination_of_another_inode(project):
-    """A directory at the destination that is not the inode the worker recorded
-    refuses. It is created while the source still stands, so the two cannot
-    share an inode.
-    Ablation (performed): drop the inode comparison — the registration check
-    refuses instead ("not a registered worktree") and this FAILS."""
+    """Legacy shape. A directory at the destination that is not the inode the
+    worker recorded refuses. It is created while the source still stands, so
+    the two cannot share an inode.
+    Ablation (performed): drop the inode comparison in `_check_worker_mount` —
+    the registration check refuses instead ("not a registered worktree") and
+    this FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
     dst.mkdir(parents=True)
@@ -427,11 +560,13 @@ def test_adopt_retry_refuses_a_destination_of_another_inode(project):
 
 
 def test_adopt_retry_without_identity_refuses_another_worktree_at_the_destination(project):
-    """With no recorded identity, a registered worktree of the same repository
-    on another branch at the destination is not the worker's tree: the branch
-    check refuses it.
-    Ablation (performed): drop the branch check — the substitute passes the
-    registration check, is adopted as the mount and `pytest.raises` FAILS."""
+    """Legacy shape. With no recorded identity, a registered worktree of the
+    same repository on another branch at the destination is not the worker's
+    tree: the branch check refuses it.
+    Ablation (performed): skip the branch check for the moved tree too (return
+    after the registration check whenever no identity gate applies) — the
+    substitute passes the registration check, is adopted and `pytest.raises`
+    FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     _forget_identity(worker_dir)
     verify.worktree_remove(project.project, src, force=True)
@@ -442,18 +577,19 @@ def test_adopt_retry_without_identity_refuses_another_worktree_at_the_destinatio
     with pytest.raises(coordinator_io.WorkerAdoptionError, match=f"unit branch {_BRANCH}"):
         _adopt(project, worker_dir, parent_dir, base=base)
 
-    assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+    assert not _handoffs(worker_dir)
 
 
 def test_adopt_retry_without_identity_accepts_the_moved_tree(project):
-    """With no recorded identity, the worker's own moved tree — registered at
-    the destination with its branch checked out — is still adopted.
-    Ablation (performed): refuse whenever the identity is missing — this FAILS."""
+    """Legacy shape. With no recorded identity, the worker's own moved tree —
+    registered at the destination with its branch checked out — is still
+    adopted.
+    Ablation (performed): refuse in `_check_worker_mount` whenever the identity
+    is missing — this FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     _forget_identity(worker_dir)
     dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
-    dst.parent.mkdir(parents=True)
-    verify.worktree_move(project.project, src, dst)
+    _legacy_move(project, src, dst)
 
     task = _adopt(project, worker_dir, parent_dir, base=base)
 
@@ -461,11 +597,12 @@ def test_adopt_retry_without_identity_accepts_the_moved_tree(project):
 
 
 def test_adopt_retry_refuses_a_moved_tree_git_does_not_register(project):
-    """The worker's own tree (same inode) sits at the destination but git's
-    admin entry still names the source — a rename git never recorded. The retry
-    refuses and names `git worktree repair`.
-    Ablation (performed): drop the registration check — the unregistered tree is
-    adopted and `pytest.raises` FAILS."""
+    """Legacy shape. The worker's own tree (same inode) sits at the destination
+    but git's admin entry still names the source — a rename git never recorded.
+    The retry refuses and names `git worktree repair`.
+    Ablation (performed): drop the registration check in `_check_worker_mount`
+    — the branch check then refuses on the stale admin path instead ("its branch
+    checkout cannot be resolved") and the `git worktree repair` match FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
     dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
     dst.parent.mkdir(parents=True)
@@ -474,17 +611,18 @@ def test_adopt_retry_refuses_a_moved_tree_git_does_not_register(project):
     with pytest.raises(coordinator_io.WorkerAdoptionError, match="git worktree repair"):
         _adopt(project, worker_dir, parent_dir, base=base)
 
-    assert not [e for e in Journal(worker_dir).entries() if e.get("kind") == "worker-handoff"]
+    assert not _handoffs(worker_dir)
 
 
-def _add_submodule(src: Path, tmp_path: Path) -> None:
-    """Initialize a submodule in the worktree ``src``, as a build can."""
+def _add_submodule(src: Path, tmp_path: Path) -> Path:
+    """Initialize a submodule in the worktree ``src``, as a build can; return
+    its populated checkout, which tracks one file, ``README``."""
     sub = tmp_path / "sub"
-    for argv in (
-        ["init", "-q", str(sub)],
-        ["-C", str(sub), "commit", "-q", "--allow-empty", "-m", "s"],
-    ):
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True)
+    ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", *ident, "init", "-q", str(sub)], check=True)
+    (sub / "README").write_text("sub\n", encoding="utf-8")
+    for argv in (["add", "README"], ["commit", "-q", "-m", "s"]):
+        subprocess.run(["git", *ident, "-C", str(sub), *argv], check=True)
     subprocess.run(
         [
             "git",
@@ -501,55 +639,40 @@ def _add_submodule(src: Path, tmp_path: Path) -> None:
         check=True,
         capture_output=True,
     )
+    checkout = src / "vendor" / "sub"
+    assert (checkout / "README").is_file()
+    return checkout
 
 
-def test_adopt_names_a_submodule_checkout_git_cannot_move(project, tmp_path):
+def test_adopt_takes_a_submodule_checkout_in_place(project, tmp_path):
     """A build that initialized a submodule leaves a worktree git refuses to
-    move; the refusal names the cause and the way out, nothing moved.
-    Ablation (performed): drop the submodule hint — the raw git refusal alone
-    does not match and this FAILS."""
+    move at any force level. Adoption never moves it: the tree is taken in
+    place, still registered and on its branch, the submodule checkout and its
+    uncommitted edit intact.
+    Ablation (performed): re-insert ``verify.worktree_move(worker.code_root,
+    src, dst)`` (with ``dst.parent.mkdir``) after the in-place check — git
+    refuses ("working trees containing submodules cannot be moved"), the
+    adoption raises and this FAILS."""
     worker_dir, parent_dir, src, base = _worker_unit(project)
-    _add_submodule(src, tmp_path)
+    dirty = _add_submodule(src, tmp_path) / "README"
+    dirty.write_text("uncommitted\n", encoding="utf-8")
     state_before = (worker_dir / "state.json").read_bytes()
-
-    with pytest.raises(coordinator_io.WorkerAdoptionError, match="initialized a submodule") as exc:
-        _adopt(project, worker_dir, parent_dir, base=base)
-
-    assert f"git -C {src} submodule deinit --all --force" in str(exc.value)
-    assert "then resume this run" in str(exc.value)
-    _assert_nothing_moved(project, worker_dir, parent_dir, src, state_before)
-
-
-def test_adopt_takes_a_submodule_checkout_after_the_hinted_remedy(project, tmp_path):
-    """The refusal's remedy works: once the submodule is deinitialized and its
-    clones under the worktree's git dir removed, the retried adoption (what a
-    resume does with the faulted record) moves the tree.
-    Ablation (performed): skip removing ``modules`` — git still refuses the move
-    and this FAILS, so deinit alone is not a remedy."""
-    worker_dir, parent_dir, src, base = _worker_unit(project)
-    _add_submodule(src, tmp_path)
-    with pytest.raises(coordinator_io.WorkerAdoptionError, match="initialized a submodule"):
-        _adopt(project, worker_dir, parent_dir, base=base)
-
-    subprocess.run(
-        ["git", "-C", str(src), "submodule", "deinit", "--all", "--force"],
-        check=True,
-        capture_output=True,
-    )
-    git_dir = subprocess.run(
-        ["git", "-C", str(src), "rev-parse", "--git-dir"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    # Git writes loose objects read-only; Windows refuses to delete those (WinError 5).
-    remove_tree((src / git_dir) / "modules")
+    recorded = load_state(worker_dir).tasks[_KEY].worktree_identity
 
     task = _adopt(project, worker_dir, parent_dir, base=base)
 
-    dst = unit_worktrees_dir(parent_dir) / safe_segment(_KEY)
-    assert Path(task.worktree_path or "") == dst and not src.exists()
-    assert dst.resolve() in _registered(project)
+    assert task.worktree_path == str(src)
+    assert task.worktree_identity == recorded
+    assert src.resolve() in _registered(project)
+    holder = verify.branch_checkout_path(project.project, _BRANCH)
+    assert holder is not None and holder.resolve() == src.resolve()
+    status = subprocess.run(["git", "-C", str(src), "status"], capture_output=True, check=False)
+    assert status.returncode == 0
+    assert dirty.read_text(encoding="utf-8") == "uncommitted\n"
+    assert not unit_worktrees_dir(parent_dir).exists()
+    assert (worker_dir / "state.json").read_bytes() == state_before
+    [handoff] = _handoffs(worker_dir)
+    assert handoff["worktree"] == str(src)
 
 
 def test_republish_publishes_a_finished_workers_missing_outcome(project):

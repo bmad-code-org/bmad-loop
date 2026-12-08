@@ -320,8 +320,8 @@ RUN_STATE_TRANSACTIONS = {
     # DW-535: the re-check, snapshot, teardown and `finished` write of an abandon
     ("unitreplay.py", "abandon_replay_run"),
     # a coordinator's adoption of a finished worker's unit: the locked re-check of
-    # the worker's state, the worktree move and the `worker-handoff` row, under
-    # the WORKER run's lock
+    # the worker's state and its in-place worktree, and the `worker-handoff` row,
+    # under the WORKER run's lock
     ("coordinator_io.py", "adopt_worker_unit"),
     # a resumed coordinator republishing a finished worker's missing
     # `worker-outcome.json` from its locked, re-validated state

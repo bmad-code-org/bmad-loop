@@ -4302,7 +4302,8 @@ def worker_held(run_dir: Path) -> bool:
     coordinator still needs: True while the coordinator run is unfinished.
 
     A worker records ``finished`` once its unit is BUILT — true from its own view
-    — but the coordinator integrates from that worktree, so every automatic or
+    — but the coordinator adopts that worktree in place and integrates from it
+    until it lands (`coordinator_io.adopt_worker_unit`), so every automatic or
     explicit reclaim must spare it until the coordinator itself is finished. An
     unreadable coordinator state holds (fail closed), as does a ``worker_of``
     that is not a run id (it cannot name a coordinator this could rule out). A
@@ -4398,8 +4399,8 @@ def reconcile_stale_worktrees(
     crash between merge and teardown). Deliberately finished-ONLY — a stopped run
     is still resumable, so its worktree is left for `resume`/`clean` to handle and
     never stranded out from under the operator. A finished worker run is spared
-    while its coordinator is unfinished (:func:`worker_held`): its BUILT worktree
-    is what the coordinator integrates from.
+    while its coordinator is unfinished (:func:`worker_held`): its BUILT worktree,
+    adopted in place, is what the coordinator integrates from until it lands.
 
     ``(handled, fault)``: ``fault`` joins :func:`list_run_dirs`' (DW-468) — a run
     the listing could not read was not reconciled — with each distinct

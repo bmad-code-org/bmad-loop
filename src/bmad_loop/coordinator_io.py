@@ -10,11 +10,11 @@ The coordinator reads only the worker's ``worker-outcome.json``
 (`workerrun.read_worker_outcome`), its run state and its liveness — never a
 session's prose.
 
-:func:`adopt_worker_unit` takes ownership of a BUILT or DEFERRED worker unit:
-its worktree is ``git worktree move``d under the coordinator's run dir and its
-task is copied, re-homed, into the coordinator's state, where the integration
-lane lands it in dispatch order. The worker's ``state.json`` is never written;
-its journal gets one ``worker-handoff`` pointer.
+:func:`adopt_worker_unit` takes ownership of a BUILT or DEFERRED worker unit
+in place: its worktree stays where the worker built it, under the worker run's
+``worktrees/``, and its task is copied into the coordinator's state, where the
+integration lane lands it in dispatch order. The worker's ``state.json`` is
+never written; its journal gets one ``worker-handoff`` pointer.
 
 :func:`worker_liveness` is the one liveness read of a worker record, shared
 by the coordinator (re-adopting and polling) and ``bmad-loop stop``: a worker
@@ -33,9 +33,14 @@ already dead) both stop each worker run through ``WorkerSpawner.stop``: its
 engine through ``runs.stop_run`` once it published its pid, else the launched
 process itself (`ProcessWorkerSpawner.stop`). A graceful stop never reaches a
 worker: the coordinator drains instead. Cleanup needs no
-code here: a worker run is spared by ``runs.worker_held`` while its coordinator
-is unfinished, and the coordinator's ``candidates/`` and adopted ``worktrees/``
-lie under its own run dir, which ``runs.reconcile_orphan_worktrees`` covers.
+code here: a worker run, and with it every unit worktree the coordinator
+adopted from it, is spared by ``runs.worker_held`` while its coordinator is
+unfinished; the coordinator tears an adopted mount down itself when the unit
+lands, its rmtree fallback confined to that worker's ``worktrees/``
+(`WorktreeFlow.mount_confinement_root`), and once the coordinator finishes the
+worker run's own reclaim covers any mount it kept. The coordinator's
+``candidates/`` lie under its own run dir, which
+``runs.reconcile_orphan_worktrees`` covers.
 """
 
 from __future__ import annotations
@@ -62,11 +67,10 @@ from .workspace import unit_worktrees_dir
 
 class WorkerAdoptionError(Exception):
     """A worker run's unit cannot be adopted by its coordinator; nothing was
-    moved (or, when the worktree could not be moved back, the message names
-    where it is). An I/O fault (``OSError``), a git fault (``verify.GitError``)
-    or an unreadable worker state (any fault of ``load_state``, a schema
-    ``KeyError`` included) met during adoption is raised as this too, once the
-    tree is back, so the coordinator has one refusal to drain on."""
+    changed (adoption never moves the worktree). An I/O fault (``OSError``), a
+    git fault (``verify.GitError``) or an unreadable worker state (any fault of
+    ``load_state``, a schema ``KeyError`` included) met during adoption is
+    raised as this too, so the coordinator has one refusal to drain on."""
 
 
 @dataclass(frozen=True)
@@ -483,24 +487,33 @@ def adopt_worker_unit(
     coordinator, its task must be adoptable
     (`statemachine.check_worker_adoption`: BUILT or DEFERRED) and, when it has
     a worktree, recorded as cut from ``dispatch_base`` (a missing record refuses
-    too). Its worktree is moved to ``<parent_run_dir>/worktrees/<key>``, which
-    must not exist yet; a tree already there with the source gone is a crash
-    retry, already moved, accepted only as the worker's own registered tree
-    on its branch (`_check_moved_mount`). A DEFERRED unit whose tree is gone
-    from both places was torn down by its own worker (``keep_failed = false``):
-    it lands nothing, so it is adopted unmounted (``worktree_path`` cleared, the
-    handoff row's ``worktree`` empty); a BUILT one is refused. The copy goes
-    through the persisted form, its absolute spec spellings re-homed onto the
-    new mount, and carries the coordinator's ``dispatch_seq``/``dispatch_base``.
-    The worker's journal gets ``worker-handoff``. Any failure after the move moves the tree back — a
-    repair write, so a failed move-back raises naming both paths. Raises
-    :class:`WorkerAdoptionError`, an ``OSError``/``ValueError``/``GitError``
-    included (after the move-back); the engine's hard-stop ``RunStopped`` and
-    anything that is not an ``Exception`` propagate as is (after the move-back),
-    so a stop signal landing mid-adoption is a stop, never a refused unit. A
-    worktree whose build initialized a submodule cannot be moved (git refuses
-    it): that refusal names the cause and the remedy (`_submodule_move_hint`)."""
-    moved: tuple[Path, Path, Path] | None = None  # (code root, src, dst)
+    too). The worktree is adopted IN PLACE, under the worker run's
+    ``worktrees/``: nothing is moved (git refuses ``git worktree move`` for a
+    tree whose build initialized a submodule, at every force level). The tree
+    must still be the worker's own (`_check_worker_mount`: not a link, the
+    inode the worker recorded, registered with its code root, and — when no
+    identity was recorded — its branch checked out there); the copy keeps the
+    worker's ``worktree_path`` and ``worktree_identity``, and the worker run is
+    held against reclaim while this coordinator is unfinished
+    (``runs.worker_held``).
+
+    A tree gone from the worker but present at ``<parent_run_dir>/worktrees/<key>``
+    is the legacy shape: an adoption by an earlier binary moved it there, then
+    crashed. It is accepted only as the worker's own registered tree on its
+    branch (`_check_moved_mount`), and the copy's spellings are re-homed onto
+    it. A DEFERRED unit whose tree is gone from both places was torn down by
+    its own worker (``keep_failed = false``): it lands nothing, so it is adopted
+    unmounted (``worktree_path`` cleared, the handoff row's ``worktree``
+    empty); a BUILT one is refused. The copy goes through the persisted form
+    and carries the coordinator's ``dispatch_seq``/``dispatch_base``. The
+    worker's ``state.json`` is never written; its journal gets one
+    ``worker-handoff`` row (`_journal_handoff`; a replayed adoption adds
+    none), so the adoption is an idempotent state copy a crash can retry.
+
+    Raises :class:`WorkerAdoptionError`, an ``OSError``/``ValueError``/
+    ``GitError`` included; the engine's hard-stop ``RunStopped`` and anything
+    that is not an ``Exception`` propagate as is, so a stop signal landing
+    mid-adoption is a stop, never a refused unit."""
     try:
         with state_lock(worker_run_dir):
             try:
@@ -543,6 +556,7 @@ def adopt_worker_unit(
             copy = StoryTask.from_dict(
                 json.loads(json.dumps(task.to_dict(worker.mount_project(task))))
             )
+            # Read only for the legacy shape: an earlier binary moved the tree here.
             dst = unit_worktrees_dir(parent_run_dir) / safe_segment(story_key)
             torn_down = (
                 src is not None
@@ -552,30 +566,10 @@ def adopt_worker_unit(
             )
             if src is not None and not torn_down:
                 if os.path.lexists(src):
-                    if os.path.lexists(dst):
-                        # git would move the tree INSIDE an existing directory
-                        # and succeed, leaving `dst` naming the wrong root.
-                        raise WorkerAdoptionError(
-                            f"cannot move worker run {worker.run_id}'s worktree of "
-                            f"{story_key} to {dst}: that path is already occupied; "
-                            "remove it, then resume"
-                        )
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    # Recorded BEFORE the move: a move that raises can still have
-                    # moved the tree, so the except arm checks `dst`.
-                    moved = (worker.code_root, src, dst)
-                    try:
-                        verify.worktree_move(worker.code_root, src, dst)
-                    except verify.GitError as e:
-                        raise WorkerAdoptionError(
-                            f"cannot move worker run {worker.run_id}'s worktree of "
-                            f"{story_key} into the coordinator run ({e})"
-                            + (
-                                _submodule_move_hint(src)
-                                if _SUBMODULE_MOVE_REFUSAL in str(e)
-                                else ""
-                            )
-                        ) from e
+                    # In place: the copy already carries the worker's path and
+                    # identity, so nothing is re-homed.
+                    _check_worker_mount(worker, task, story_key, src, moved=False)
+                    copy.worktree_path = str(src)
                 elif not dst.is_dir():
                     raise WorkerAdoptionError(
                         f"worker run {worker.run_id}'s worktree of {story_key} is gone "
@@ -583,15 +577,15 @@ def adopt_worker_unit(
                     )
                 else:
                     _check_moved_mount(worker, task, story_key, dst)
-                copy.spec_file = rehomed(copy.spec_file, src, dst)
-                copy.dispatched_spec_file = rehomed(copy.dispatched_spec_file, src, dst)
-                copy.restore_patch = rehomed(copy.restore_patch, src, dst)
-                for record in copy.sessions:
-                    result = record.result_json
-                    if result is not None and isinstance(result.get("spec_file"), str):
-                        result["spec_file"] = rehomed(result["spec_file"], src, dst)
-                copy.worktree_path = str(dst)
-                copy.worktree_identity = root_identity_record(dst)
+                    copy.spec_file = rehomed(copy.spec_file, src, dst)
+                    copy.dispatched_spec_file = rehomed(copy.dispatched_spec_file, src, dst)
+                    copy.restore_patch = rehomed(copy.restore_patch, src, dst)
+                    for record in copy.sessions:
+                        result = record.result_json
+                        if result is not None and isinstance(result.get("spec_file"), str):
+                            result["spec_file"] = rehomed(result["spec_file"], src, dst)
+                    copy.worktree_path = str(dst)
+                    copy.worktree_identity = root_identity_record(dst)
             copy.dispatch_seq = dispatch_seq
             copy.dispatch_base = dispatch_base or copy.dispatch_base
             mount = worker.mount_project(copy)
@@ -602,88 +596,62 @@ def adopt_worker_unit(
                 copy.worktree_path = ""
                 copy.worktree_identity = None
             _journal_handoff(worker_run_dir, worker, parent_run_id, story_key, src, copy)
-    except BaseException as exc:
-        if moved is not None and os.path.lexists(moved[2]):
-            code_root, src_path, dst_path = moved
-            try:
-                verify.worktree_move(code_root, dst_path, src_path)
-            except (verify.GitError, OSError) as restore_exc:
-                raise WorkerAdoptionError(
-                    f"adopting {story_key} failed after its worktree moved "
-                    f"({type(exc).__name__}: {exc}), and moving it back failed too "
-                    f"({restore_exc}): the worktree is at {dst_path}, its original path "
-                    f"was {src_path} — move it back with "
-                    f"`git worktree move {dst_path} {src_path}`"
-                ) from restore_exc
-        if isinstance(exc, (OSError, ValueError, verify.GitError)):
-            raise WorkerAdoptionError(
-                f"adopting {story_key} from worker run dir {worker_run_dir} failed "
-                f"({type(exc).__name__}: {exc})"
-            ) from exc
-        raise
+    except (OSError, ValueError, verify.GitError) as exc:
+        raise WorkerAdoptionError(
+            f"adopting {story_key} from worker run dir {worker_run_dir} failed "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
     return copy
 
 
-# git's refusal to move (or remove) a linked worktree whose submodules were ever
-# initialized: it keys on the worktree's admin `modules/` dir (else a populated
-# gitlink), so a `submodule deinit` alone does not lift it; deinit plus removing
-# that dir does. The failed adoption faults the worker record and a resume
-# retries it, so that is the remedy the hint names: neither landing the branch
-# by hand nor lowering max_parallel clears the record. `_run_git` pins LC_ALL=C.
-_SUBMODULE_MOVE_REFUSAL: Final = "containing submodules cannot be moved"
-
-
-def _submodule_move_hint(src: Path) -> str:
-    return (
-        ": its build initialized a submodule, and git cannot move such a worktree. "
-        f"Deinitialize it (`git -C {src} submodule deinit --all --force`), remove the "
-        f"`modules` directory under `git -C {src} rev-parse --git-dir` (the submodule "
-        "clones: push any commit made in one first), then resume this run; set "
-        "[scm] max_parallel = 1 for later runs whose builds initialize submodules"
-    )
-
-
-def _check_moved_mount(worker: RunState, task: StoryTask, story_key: str, dst: Path) -> None:
-    """Accept ``dst`` as the worker's tree an earlier, crashed adoption already
-    moved (its source gone) only when it still is that tree: not a link, the same
-    inode the worker recorded for its mount (a ``git worktree move`` is a rename,
-    so the inode follows; ``st_dev`` is not compared, it can renumber across a
-    reboot), registered as a worktree of the worker's code root, and the worktree
-    git has the task's ``branch`` checked out at. A plain directory at ``dst``
-    refuses.
+def _check_worker_mount(
+    worker: RunState, task: StoryTask, story_key: str, path: Path, *, moved: bool
+) -> None:
+    """Accept ``path`` as the worker's own tree only when it still is that tree:
+    not a link, the same inode the worker recorded for its mount (``st_dev`` is
+    not compared, it can renumber across a reboot; a ``git worktree move`` is a
+    rename, so the inode follows a legacy move too), registered as a worktree of
+    the worker's code root, and — see below — the worktree git has the task's
+    ``branch`` checked out at. A plain directory refuses.
 
     The branch check is what proves ownership when the worker recorded no
     identity (`platform_util.root_identity_record` answers None on an unpinnable
     or zero-inode mount): registration alone would accept any other worktree of
-    the same repository sitting at ``dst``. It runs when the identity is present
-    too: an inode can be reused once the moved tree is deleted, and fan-out units
-    are always ``branch_per = "story"`` trees attached to their own branch (the
-    lane lands that branch), so the worker's own tree never fails it — one a
-    session detached is refused with the ``checkout`` that re-attaches it."""
-    where = f"worker run {worker.run_id}'s worktree of {story_key} at {dst}"
-    if dst.is_symlink():
-        raise WorkerAdoptionError(f"{where} is a symlink, not the moved worktree")
+    the same repository sitting at ``path``. In place (``moved=False``) it runs
+    only then: the inode already proves the worker's tree, and the lane checks
+    the branch itself when it reopens the unit (`WorktreeFlow.reopen_unit`). For
+    the legacy moved tree (``moved=True``) it always runs: an inode can be
+    reused once the moved tree is deleted, and fan-out units are always
+    ``branch_per = "story"`` trees attached to their own branch (the lane lands
+    that branch), so the worker's own tree never fails it — one a session
+    detached is refused with the ``checkout`` that re-attaches it."""
+    where = f"worker run {worker.run_id}'s worktree of {story_key} at {path}"
+    what = "the moved worktree" if moved else "the worker's worktree"
+    if path.is_symlink():
+        raise WorkerAdoptionError(f"{where} is a symlink, not {what}")
     if task.worktree_identity is not None:
         try:
-            ino = os.lstat(dst).st_ino
+            ino = os.lstat(path).st_ino
         except OSError as e:
             raise WorkerAdoptionError(f"{where} cannot be read ({e})") from e
         if ino != task.worktree_identity[1]:
             raise WorkerAdoptionError(f"{where} is not the tree the worker built (another inode)")
     try:
-        registered = verify.worktree_is_registered(worker.code_root, dst)
+        registered = verify.worktree_is_registered(worker.code_root, path)
     except verify.GitError as e:
         raise WorkerAdoptionError(f"{where}: its git registration cannot be read ({e})") from e
     if not registered:
         raise WorkerAdoptionError(
-            f"{where} is not a registered worktree of {worker.code_root}; if it is the "
-            f"moved tree, run `git worktree repair {dst}`, then resume"
+            f"{where} is not a registered worktree of {worker.code_root}; if it is "
+            f"{what}, run `git worktree repair {path}`, then resume"
         )
+    if not moved and task.worktree_identity is not None:
+        return
     if not task.branch:
         raise WorkerAdoptionError(f"{where}: the worker recorded no branch to prove it")
     try:
         holder = verify.branch_checkout_path(worker.code_root, task.branch)
-        ours = holder is not None and holder.resolve(strict=True) == dst.resolve(strict=True)
+        ours = holder is not None and holder.resolve(strict=True) == path.resolve(strict=True)
     except verify.GitError as e:
         raise WorkerAdoptionError(f"{where}: its branch cannot be read ({e})") from e
     except (OSError, RuntimeError) as e:
@@ -692,8 +660,15 @@ def _check_moved_mount(worker: RunState, task: StoryTask, story_key: str, dst: P
         raise WorkerAdoptionError(
             f"{where} does not have the unit branch {task.branch} checked out "
             f"({f'it is checked out at {holder}' if holder else 'no worktree has it'}); "
-            f"if it is the moved tree, run `git -C {dst} checkout {task.branch}`, then resume"
+            f"if it is {what}, run `git -C {path} checkout {task.branch}`, then resume"
         )
+
+
+def _check_moved_mount(worker: RunState, task: StoryTask, story_key: str, dst: Path) -> None:
+    """Accept ``dst`` as the worker's tree an adoption by an earlier binary
+    already moved there before it crashed (its source gone): the legacy crash
+    retry. Every check of `_check_worker_mount` runs, the branch check always."""
+    _check_worker_mount(worker, task, story_key, dst, moved=True)
 
 
 def republish_worker_outcome(
@@ -745,6 +720,19 @@ def _journal_handoff(
     src: Path | None,
     copy: StoryTask,
 ) -> None:
+    """Journal ``worker-handoff`` in the worker run, once per
+    ``parent_run``/``story_key``: a replayed adoption (the coordinator crashed
+    before saving the copy) finds its row and adds none. A journal that cannot
+    be read appends anyway — a duplicate row is harmless, as nothing in
+    ``src/`` reads it back, while skipping could leave no pointer at all."""
+    entries = runs.journal_entries_or_none(worker_run_dir)
+    if entries is not None and any(
+        e.get("kind") == "worker-handoff"
+        and e.get("parent_run") == parent_run_id
+        and e.get("story_key") == story_key
+        for e in entries
+    ):
+        return
     Journal(worker_run_dir, pin=worker).append(
         "worker-handoff",
         parent_run=parent_run_id,
