@@ -1267,6 +1267,104 @@ def test_cleanup_replay_refuses_a_flag_an_operator_set_after_the_cleanup(project
     assert recoverable()
 
 
+def test_retire_proof_reads_a_foreign_merge_on_any_receipt_path(project, tmp_path):
+    """DW-682: a typed merge refusal's retire writes back EVERY receipt path, so
+    while a merge this run did not start is in progress it asks two things —
+    the cleanup operands are pre-clean or the planned result, and every other
+    receipt path still carries its captured index entry. A merge stages its
+    result or conflict stages on each path it touches; a worktree-only edit on
+    a non-operand is not a merge's and does not refuse.
+    `foreign_merge_in_progress` tells such a merge from this run's own: the
+    run's `--no-ff` leg leaves its own revision in MERGE_HEAD when its abort
+    fails, and an arm whose refusal leaves none passes None, so any MERGE_HEAD
+    is foreign there — the operator's merge of the unit's own commit included.
+
+    Ablation: drop the index comparison and the staged `src.txt` reading stays
+    recoverable; return False from `foreign_merge_in_progress` on a foreign
+    MERGE_HEAD and its True reading fails."""
+    repo = project.project
+    run_dir = repo / ".bmad-loop" / "runs" / "r1"
+    run_dir.mkdir(parents=True)
+    _branch_with(repo, tmp_path, adds={"new.txt": "branch\n"}, modifies={"src.txt": "branch\n"})
+    (repo / "new.txt").write_text("leaked\n")  # untracked collision the cleanup removes
+    pre = verify.rev_parse_head(repo)
+    plan = verify.plan_incoming_collisions(repo, "main", "feat")
+    assert plan.cleaned == ("new.txt",) and plan.untracked == ("new.txt",)
+    snapshots, submodules = verify.capture_integration_state(
+        repo, run_dir, "c" * 32, ("new.txt", "src.txt"), run_dir_identity=_minted(run_dir)
+    )
+    verify.apply_incoming_collision_plan(repo, plan)
+
+    def recoverable():
+        return verify.integration_retire_state_recoverable(
+            repo,
+            run_dir,
+            snapshots,
+            submodules,
+            cleaned=plan.cleaned,
+            untracked=plan.untracked,
+            revision=pre,
+            operation_identity="c" * 32,
+        )
+
+    assert recoverable()
+    (repo / "src.txt").write_text("worktree only\n")
+    assert recoverable()  # not a merge's: the restore's to clear
+    git(repo, "add", "--", "src.txt")
+    assert not recoverable()  # staged on a non-operand receipt path
+    git(repo, "checkout", "HEAD", "--", "src.txt")
+    assert recoverable()
+
+    feat = verify.ref_revision(repo, "refs/heads/feat")
+    assert not verify.foreign_merge_in_progress(repo, feat)
+    git(repo, "merge", "--no-commit", "--no-ff", "feat")
+    assert verify.foreign_merge_in_progress(repo, "0" * 40)
+    assert not verify.foreign_merge_in_progress(repo, feat)  # the run's own
+    assert verify.foreign_merge_in_progress(repo, None)  # a refusal that leaves none
+    assert not recoverable()  # staged operand and non-operand alike
+    git(repo, "merge", "--abort")
+    assert not verify.foreign_merge_in_progress(repo, "0" * 40)
+    assert recoverable()
+
+
+def test_retire_proof_reads_a_foreign_merge_on_a_receipt_gitlink(project, tmp_path):
+    """DW-682: a submodule's receipt entry lives in the receipt's submodule
+    list, not its path snapshots, and the restore resets that checkout — so a
+    merge this run did not start that stages a new gitlink there refuses the
+    retire too.
+
+    Ablation: drop the submodule loop and the staged-gitlink reading stays
+    recoverable."""
+    repo = project.project
+    origin, _checkout, old_submodule = _add_test_submodule(repo, tmp_path)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    snapshots, submodules = verify.capture_integration_state(
+        repo, run_dir, "c" * 32, (), run_dir_identity=_minted(run_dir)
+    )
+    pre = verify.rev_parse_head(repo)
+
+    def recoverable():
+        return verify.integration_retire_state_recoverable(
+            repo,
+            run_dir,
+            snapshots,
+            submodules,
+            cleaned=(),
+            untracked=(),
+            revision=pre,
+            operation_identity="c" * 32,
+        )
+
+    assert recoverable()
+    commit(origin, "payload.txt", "submodule new\n", "advance submodule")
+    new_submodule = verify.rev_parse_head(origin)
+    git(repo, "update-index", "--cacheinfo", f"160000,{new_submodule},module")
+    assert not recoverable()
+    git(repo, "update-index", "--cacheinfo", f"160000,{old_submodule},module")
+    assert recoverable()
+
+
 @pytest.mark.parametrize(
     "path",
     [

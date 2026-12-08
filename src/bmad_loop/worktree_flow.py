@@ -3645,8 +3645,18 @@ class WorktreeFlow:
             return ()
         return artifact_publication.integrated_artifact_repo_paths(task, self.paths)
 
-    def _retire_unmoved_integration_attempt(self, task: StoryTask) -> None:
-        """Restore receipt cleanup, then retire a proven no-ref typed refusal."""
+    def _retire_unmoved_integration_attempt(self, task: StoryTask, *, merged: str | None) -> None:
+        """Restore receipt cleanup, then retire a proven no-ref typed refusal.
+
+        While a merge this run did not start is in progress (MERGE_HEAD names
+        anything but ``merged``, the revision this run merged — None from the
+        arms whose refusal can leave no MERGE_HEAD of its own), the restore runs
+        only behind `verify.integration_retire_state_recoverable`: a foreign
+        merge on a receipt path keeps the receipt live and journaled rather than
+        losing that merge's content and conflict stages. Without that evidence
+        every divergence is this refusal's own residue (a squash conflict's
+        stages and staged adds, a failed abort or rollback, a half-applied
+        file), which the restore clears as before."""
         if not task.dw_ids or task.integration_attempt is None:
             return
         try:
@@ -3664,6 +3674,29 @@ class WorktreeFlow:
             ):
                 raise verify.IntegrationEvidenceError(
                     "typed Git refusal did not prove the target ref remained unchanged"
+                )
+            plan = attempt.get("cleanup_plan") or {}
+            if verify.foreign_merge_in_progress(
+                self.paths.repo_root, merged
+            ) and not verify.integration_retire_state_recoverable(
+                self.paths.repo_root,
+                self.run_dir,
+                attempt["snapshots"],
+                attempt["submodules"],
+                cleaned=plan.get("cleaned", ()),
+                untracked=plan.get("untracked", ()),
+                revision=pre,
+                operation_identity=str(attempt["operation_identity"]),
+            ):
+                # A receipt path no longer reads as the receipt allows while a
+                # merge this run did not start is in progress — most often that
+                # merge's staged result or conflict stages, which the restore
+                # would flatten. Nothing is written: the receipt and its
+                # snapshots stay live, and this run's escalation names the remedy.
+                raise verify.IntegrationEvidenceError(
+                    "a merge this run did not start is in progress and a receipt path "
+                    "no longer matches the receipt; the receipt was kept and nothing "
+                    "was restored"
                 )
             verify.restore_integration_nonref_state(
                 self.paths.repo_root,
@@ -4860,7 +4893,7 @@ class WorktreeFlow:
                 "left untouched — finish (`git commit`) or abort (`git merge --abort`) "
                 f"it there, then {self.escalated_merge_remedy(task)}. {e}"
             )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=None)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.MergePreflightError as e:
@@ -4905,7 +4938,7 @@ class WorktreeFlow:
                     tolerated=tolerated,
                     error=str(e),
                 )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=None)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.MergeHalfAppliedError as e:
@@ -4978,7 +5011,7 @@ class WorktreeFlow:
                 f"required clean/smudge filter that cannot run is the measured cause — "
                 f"and then {self.escalated_merge_remedy(task)}. {e}"
             )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=None)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.MergeResidueUnreadError as e:
@@ -5053,7 +5086,7 @@ class WorktreeFlow:
                     f"names both failures. Then {self.escalated_merge_remedy(task)}. "
                     f"{e}"
                 )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=merge_ref)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.MergeConflictError as e:
@@ -5066,7 +5099,7 @@ class WorktreeFlow:
                 f"(content conflict against the target): resolve it by hand, then "
                 f"{self.escalated_merge_remedy(task)}. {e}"
             )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=merge_ref)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.GitError as e:

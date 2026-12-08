@@ -276,8 +276,9 @@ breaking changes may land in a minor release.
   merge-back, instead of stranding it.
 - Pause instead of writing when the main checkout has a merge this run did not start
   (`merge-target-mid-merge`) or is off the target: merge-back never aborts that merge,
-  and a deferred unit's harvest carry or a resume's replay of a landed unit's writes
-  never commits there.
+  a sweep bundle's refused merge-back never restores its receipt over paths that merge
+  staged, and a deferred unit's harvest carry or a resume's replay of a landed unit's
+  writes never commits there.
 - Name `resolve <run> --adopt-branch`, or `resolve <run>` to re-drive (the only remedy for
   a sweep), when a worktree merge-back escalates, instead of a `resume` that skips the
   escalated story.

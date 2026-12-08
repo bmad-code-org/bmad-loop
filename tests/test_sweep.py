@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import replace
@@ -34175,6 +34176,170 @@ def test_typed_merge_refusal_retires_receipt_before_target_remedy(project, monke
     assert final.integration_attempt is None
     assert final.artifact_publication_complete
     assert not Path(final.worktree_path).exists()
+
+
+def _operator_side_commit(repo, rel, content):
+    """A commit off HEAD~1 holding ``rel`` = ``content``, built with plumbing so
+    the main checkout (dirty ledger and all) never switches branches."""
+    index = repo / ".git" / "operator-side.index"
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+
+    def plumb(*args, stdin=None):
+        return (
+            subprocess.run(
+                ["git", *args], cwd=repo, env=env, input=stdin, capture_output=True, check=True
+            )
+            .stdout.decode()
+            .strip()
+        )
+
+    blob = plumb("hash-object", "-w", "--stdin", stdin=content)
+    plumb("read-tree", "HEAD~1")
+    plumb("update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}")
+    tree = plumb("write-tree")
+    index.unlink()
+    commit = plumb("commit-tree", tree, "-p", "HEAD~1", "-m", "operator side")
+    git(repo, "update-ref", "refs/heads/operator-side", commit)
+
+
+@pytest.mark.parametrize(
+    "kind, touched",
+    [
+        # an incoming path the cleanup never touched: add/add conflict stages
+        ("tracked", "report"),
+        # the cleanup's own operand (a precleaned untracked collision): staged add
+        ("pending-tracked", "report"),
+        # no receipt path at all: the gate passes and the restore still runs
+        ("pending-tracked", "operator-only.txt"),
+    ],
+    ids=("incoming-path-conflict", "cleanup-operand", "unrelated-path"),
+)
+def test_typed_refusal_retire_keeps_a_foreign_merge_on_a_receipt_path(
+    project, monkeypatch, kind, touched
+):
+    """DW-682: an operator `git merge` begun after the receipt was armed — here
+    in the gap before `merge_branch`'s MERGE_HEAD probe, so the real merge
+    raises `MergeForeignStateError` — must keep its content and index stages
+    on a receipt path. The retire's restore wrote every receipt path back
+    unconditionally; now it stands behind `integration_retire_state_recoverable`
+    and the receipt stays live, journaled, when that proof fails.
+
+    Ablation: drop the gate in `_retire_unmoved_integration_attempt` and the
+    two receipt-path rows fail (content and stages flattened, receipt retired);
+    `unrelated-path` stays green either way — it pins that the gate is
+    path-scoped, not a blanket refusal whenever MERGE_HEAD exists: there the
+    restore runs and the receipt is kept by the restore's own completeness
+    reading of the foreign staged path."""
+    effect, destination, accepted = _git_bound_publication_bundle(project, kind)
+    if kind == "pending-tracked":
+        destination.write_bytes(accepted)  # an untracked collision the cleanup removes
+    repo = project.project
+    if touched == "report":
+        touched = destination.relative_to(repo).as_posix()
+    _operator_side_commit(repo, touched, b"operator side\n")
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), effect],
+        policy=isolated_policy(keep_failed=False, merge_strategy="merge"),
+    )
+    merge = verify.merge_branch
+    foreign: dict[str, object] = {}
+
+    def operator_merges_first(*args, **kwargs):
+        proc = subprocess.run(
+            ["git", "merge", "--no-commit", "--no-ff", "operator-side"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert verify.merge_in_progress(repo), proc.stdout + proc.stderr
+        foreign["bytes"] = (repo / touched).read_bytes()
+        foreign["stages"] = git(repo, "ls-files", "--stage", "--", touched)
+        return merge(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "merge_branch", operator_merges_first)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "a merge this run did not start" in summary.paused_reason
+    assert verify.merge_in_progress(repo)
+    assert (repo / touched).read_bytes() == foreign["bytes"]
+    assert git(repo, "ls-files", "--stage", "--", touched) == foreign["stages"]
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    [refusal] = _records(engine, "artifact-publication-refused")
+    assert "typed Git refusal target restoration failed" in refusal["error"]
+    if touched == "operator-only.txt":
+        # the gate passes and the restore runs: the precleaned collision is back;
+        # the receipt is still kept, by the restore's own completeness reading
+        # of the foreign staged path outside every receipt path
+        assert destination.read_bytes() == accepted
+        assert "restoration is incomplete" in refusal["error"]
+        assert "a merge this run did not start" not in refusal["error"]
+        assert task.integration_attempt is not None
+        return
+    if kind == "tracked":
+        assert " 2\t" in foreign["stages"] and " 3\t" in foreign["stages"]
+    assert task.integration_attempt is not None
+    assert task.integration_attempt["phase"] == "cleanup-applied"
+    assert "a merge this run did not start" in refusal["error"]
+
+
+def test_typed_refusal_retire_still_restores_the_runs_own_index_residue(project, monkeypatch):
+    """DW-682's gate reads a receipt path's index only while a merge this run
+    did not start is in progress. The run's own refusal can leave index
+    residue there too — a squash conflict that also adds a file keeps its
+    stages and staged add, since `checkout HEAD --` fails on a path HEAD
+    lacks — and with no foreign MERGE_HEAD the retire restores it and retires
+    the receipt, as before. Here the unit adds `report.bin`, which HEAD lacks,
+    and the synthetic squash leaves it as that staged add (stage 0, the
+    branch's bytes in the worktree).
+
+    Ablation: gate the restore on `integration_retire_state_recoverable`
+    alone and the receipt is kept, journaled as a foreign merge."""
+    effect, destination, _accepted = _git_bound_publication_bundle(project, "pending-tracked")
+    repo = project.project
+    rel = destination.relative_to(repo).as_posix()
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), effect],
+        policy=isolated_policy(keep_failed=False, merge_strategy="squash"),
+    )
+
+    def squash_conflict_residue(*_args, **_kwargs):
+        theirs = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=repo,
+                input=b"theirs\n",
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        subprocess.run(
+            ["git", "update-index", "--index-info"],
+            cwd=repo,
+            input=f"100644 {theirs} 0\t{rel}\n".encode(),
+            check=True,
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"theirs\n")
+        assert " 0\t" in git(repo, "ls-files", "--stage", "--", rel)
+        raise verify.MergeConflictError("synthetic squash conflict, residue left staged")
+
+    monkeypatch.setattr(verify, "merge_branch", squash_conflict_residue)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "content conflict" in summary.paused_reason
+    assert not verify.merge_in_progress(repo)
+    assert not destination.exists()
+    assert git(repo, "ls-files", "--stage", "--", rel) == ""
+    assert load_state(engine.run_dir).tasks["dw-fix"].integration_attempt is None
+    assert not _records(engine, "artifact-publication-refused")
 
 
 def test_same_parent_and_message_impostor_cannot_satisfy_integration_receipt(project, monkeypatch):

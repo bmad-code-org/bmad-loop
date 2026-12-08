@@ -4331,6 +4331,76 @@ def integration_cleanup_state_recoverable(
     return True
 
 
+def foreign_merge_in_progress(repo: Path, merged: str | None) -> bool:
+    """Whether a merge that is not ``merged``'s is mid-flight in ``repo``.
+
+    MERGE_HEAD names the revision a ``--no-ff`` merge brings in; this run's own
+    merge leaves ``merged`` there when its abort fails, and a squash leaves no
+    MERGE_HEAD at all, so anything else is a merge this run did not start.
+    ``merged=None`` says the caller's refusal left no MERGE_HEAD of its own, so
+    any is foreign. A failed reading raises: a caller gating a restore on it
+    must not read "unmeasured" as "no foreign merge".
+    """
+    if not merge_in_progress(repo):
+        return False
+    return merged is None or ref_revision(repo, "MERGE_HEAD") != merged
+
+
+def integration_retire_state_recoverable(
+    repo: Path,
+    run_dir: Path,
+    snapshots: object,
+    submodules: object,
+    *,
+    cleaned: Iterable[str],
+    untracked: Iterable[str],
+    revision: str,
+    operation_identity: str,
+) -> bool:
+    """Prove a merge this run did not start left the receipt's paths alone.
+
+    Asked by a typed merge refusal's retire while such a merge is in progress
+    (`foreign_merge_in_progress`): with MERGE_HEAD standing git refuses this
+    run's own merge before it begins, so a change on a receipt path is that
+    merge's — or, when it began after this run's refusal, cannot be told from
+    it — and the restore must not run over it. The retire writes back EVERY
+    receipt path, not only the cleanup's operands, so it asks two questions.
+    The operands must be pre-clean or the planned result
+    (`integration_cleanup_state_recoverable`). Every other receipt path must
+    still carry its captured index entry, a submodule its captured gitlink: a
+    merge stages its result or its conflict stages on each path it touches,
+    and the restore would flatten both, with the worktree content beside them.
+    """
+    if not integration_cleanup_state_recoverable(
+        repo,
+        run_dir,
+        snapshots,
+        cleaned=cleaned,
+        untracked=untracked,
+        revision=revision,
+        operation_identity=operation_identity,
+    ):
+        return False
+    validated, validated_submodules = validate_integration_state_schema(
+        run_dir, snapshots, submodules, operation_identity
+    )
+    operands = set(preflight_integration_paths(cleaned))
+    for entry in validated:
+        rel = str(entry["path"])
+        if rel in operands:
+            continue
+        if _index_state(repo, rel) != _validated_index_state(entry["index"]):
+            return False
+    for entry in validated_submodules:
+        # the reading the restore pre-validates with, asked of the index's
+        # gitlink rather than the old revision's
+        try:
+            _validated_submodule_checkout(repo, entry, verify_head=False, allow_missing=True)
+        except IntegrationEvidenceError:
+            return False
+    return True
+
+
 def _integrated_submodule_checkout_unchanged(
     repo: Path, rel: str, checkout: Path, *, allowed_heads: set[str], introduced: bool
 ) -> None:
