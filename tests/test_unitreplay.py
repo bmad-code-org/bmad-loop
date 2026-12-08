@@ -170,6 +170,76 @@ def test_failed_mint_leaves_no_lease(project, tmp_path, monkeypatch):
     assert Journal(engine.run_dir).entries() == journal_before
 
 
+def test_failed_mint_keeps_the_lease_while_its_run_dir_survives_the_unwind(
+    project, tmp_path, monkeypatch
+):
+    """A failure after the replay run is published (here: the finished run's
+    hand-off row) unwinds the run dir — but the unwind refuses a run another
+    process has started driving, and that run still works in the lender's tree.
+    So the lease is unlinked only once the run dir is gone: a lease whose run
+    survived keeps the lender held.
+
+    Ablation (performed): unlink the lease before the unwind (the order this
+    replaced) — the surviving run loses its lease and this FAILS."""
+    engine, _marker = _finished_kept_unit(project, tmp_path)
+
+    def broken_handoff(*_args, **_kwargs):
+        raise OSError("journal unwritable")
+
+    monkeypatch.setattr(unitreplay, "_journal_handoff", broken_handoff)
+    monkeypatch.setattr(unitreplay.runsetup, "_unwind_composition", lambda *_a, **_k: None)
+
+    with pytest.raises(OSError, match="journal unwritable"):
+        _mint(project, engine)
+
+    [survivor] = _run_dirs(engine)
+    assert _lease(engine, survivor).is_file()
+    assert runs.lease_borrowers(engine.run_dir) == [survivor.name]
+
+
+@pytest.mark.parametrize("linked", ["lender", "worktrees"])
+def test_leased_mount_root_refuses_a_linked_lender_or_worktrees_dir(tmp_path, linked):
+    """A lender dir or ``worktrees/`` dir that is a symlink (a junction on Windows
+    reads the same through `platform_util.is_link_like`) is no leased root, as in
+    `WorktreeFlow.mount_confinement_root`: the abandon's rmtree fallback resolves
+    its root, so a linked one would confine it to wherever the link points. The
+    same layout with real dirs is still named.
+
+    Ablations (performed), each failing its case: drop the lender
+    ``is_link_like`` check (``lender``); drop the ``worktrees/`` one
+    (``worktrees``)."""
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "20261207-000000-aaaa"
+    lender_name = "20261207-010203-beef"
+
+    def lay_out(root: Path) -> None:
+        (root / "worktrees" / "1-1").mkdir(parents=True, exist_ok=True)
+        (root / runs.MOUNT_LEASES_DIR).mkdir(exist_ok=True)
+        (root / runs.MOUNT_LEASES_DIR / run_dir.name).write_text("{}", encoding="utf-8")
+
+    real = runs_dir / "20261207-020304-cafe"
+    lay_out(real)
+    run_dir.mkdir()
+    assert unitreplay._leased_mount_root(run_dir, real / "worktrees" / "1-1") == (
+        real / "worktrees"
+    )
+    elsewhere = tmp_path / "elsewhere"
+    lay_out(elsewhere)
+    lender = runs_dir / lender_name
+    try:
+        if linked == "lender":
+            lender.symlink_to(elsewhere, target_is_directory=True)
+        else:
+            lender.mkdir()
+            (lender / runs.MOUNT_LEASES_DIR).mkdir()
+            (lender / runs.MOUNT_LEASES_DIR / run_dir.name).write_text("{}", encoding="utf-8")
+            (lender / "worktrees").symlink_to(elsewhere / "worktrees", target_is_directory=True)
+    except OSError as e:
+        pytest.skip(f"cannot create a symlink here: {e}")
+
+    assert unitreplay._leased_mount_root(run_dir, lender / "worktrees" / "1-1") is None
+
+
 @pytest.mark.parametrize("change", ["removed", "replaced"])
 def test_mint_refuses_when_the_mount_vanishes_after_the_lease(
     project, tmp_path, monkeypatch, change
@@ -269,6 +339,50 @@ def test_mint_ignores_a_lease_whose_borrower_is_gone(project, tmp_path, readable
 
     assert _run_dirs(engine) == [replay_dir]
     assert runs.lease_borrowers(engine.run_dir) == [replay_dir.name]
+
+
+@pytest.mark.parametrize("borrower", ["stateless", "unfinished", "finished"])
+def test_mint_checks_a_lease_of_the_same_unit_from_another_source(project, tmp_path, borrower):
+    """A lease of this unit whose source is another run (a chained replay borrowed
+    the same tree through a replay of this run) blocks while its borrower still
+    needs the tree — unfinished, or a stateless dir whose refusal names the
+    by-hand remedy (no run command reaches it) — and not once it has finished.
+
+    Ablation (performed): skip every lease whose ``replay_of`` differs in
+    `_refuse_leased_rival` — the ``stateless`` and ``unfinished`` cases mint and
+    FAIL."""
+    engine, _marker = _finished_kept_unit(project, tmp_path)
+    src = load_state(engine.run_dir).tasks[_KEY].worktree_path
+    chained_of, chained = "20261201-000000-a1a1", "20261201-000001-b2b2"
+    runs.write_mount_lease(
+        engine.run_dir, replay_run=chained, replay_of=chained_of, story_key=_KEY, worktree=src
+    )
+    chained_dir = engine.run_dir.parent / chained
+    chained_dir.mkdir()
+    if borrower != "stateless":
+        save_state(
+            chained_dir,
+            RunState(
+                run_id=chained,
+                project=str(project.project),
+                started_at="2026-12-01T00:00:01",
+                replay_of=chained_of,
+                finished=borrower == "finished",
+                run_dir_identity=root_identity_record(chained_dir),
+            ),
+        )
+
+    if borrower == "finished":
+        replay_dir = _mint(project, engine)
+        assert runs.lease_borrowers(engine.run_dir) == [replay_dir.name]
+        return
+    with pytest.raises(unitreplay.ReplayError, match=f"handed to replay run {chained}") as e:
+        _mint(project, engine)
+    if borrower == "stateless":
+        assert f"remove {chained_dir} by hand" in str(e.value)
+    else:
+        assert f"bmad-loop status {chained}" in str(e.value)
+    assert _run_dirs(engine) == [chained_dir]
 
 
 def test_mint_refuses_a_kept_worktree_outside_a_runs_worktrees_dir(project, tmp_path):

@@ -9865,13 +9865,20 @@ def _resolve_reverify_finished(
     except verify.GitError as e:
         print(f"error: cannot read HEAD of {wt} ({e})", file=sys.stderr)
         return 1
+    # The hold lands on the run that physically holds the tree (the lender), which for
+    # a replay of a replay is the origin, not the run named here.
+    holder = (
+        f"run {wt.parent.parent.name}, which holds that worktree,"
+        if wt.parent.name == "worktrees"
+        else "the run that holds that worktree"
+    )
     print(
         f"replaying {story_key} from finished run {args.run_id} in a NEW replay run — run "
         f"{args.run_id} stays finished. The attempt is branch {task.branch} in its kept "
         f"worktree {wt}, HEAD {head[:12]} above baseline "
         f"{(task.baseline_commit or '')[:12]}, plus any uncommitted changes; the "
-        "replay re-verifies the worktree where it stands, and run "
-        f"{args.run_id} is held from cleanup until the replay run finishes. No dev "
+        f"replay re-verifies the worktree where it stands, and {holder} is held from "
+        "cleanup until the replay run finishes. No dev "
         "session and no resolve agent run: the [verify] commands are replayed, then "
         "review follows policy and "
         f"the unit merges into target branch {target} on a pass",
@@ -11824,7 +11831,27 @@ def cmd_clean(args: argparse.Namespace) -> int:
         # so a lease cannot land between the read and the removal. Released before
         # `delete_run`/`archive_run`, which take the same lock and re-check both.
         try:
-            with state_lock(run_dir, blocking=False):
+            with contextlib.ExitStack() as held:
+                try:
+                    held.enter_context(state_lock(run_dir, blocking=False))
+                except LockUnavailableError:
+                    raise
+                except OSError as e:
+                    # The acquisition alone, never the body: the lock sidecar could
+                    # not be provisioned. A per-run fault, so the runs already
+                    # reclaimed stay reported and `--json` still emits its document.
+                    protected.append(run_dir.name)
+                    worktree_faults.append(
+                        f"{run_dir.name}: cannot take the run's state lock "
+                        f"({type(e).__name__}: {e}) — left untouched"
+                    )
+                    if not args.json:
+                        print(
+                            f"warning: run {run_dir.name}: cannot take the run's state "
+                            f"lock ({type(e).__name__}: {e}) — left untouched",
+                            file=sys.stderr,
+                        )
+                    continue
                 if runs.worker_held(run_dir) or runs.lease_held(run_dir):
                     protected.append(run_dir.name)
                     if not args.json:

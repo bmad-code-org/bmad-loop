@@ -4442,7 +4442,9 @@ def read_mount_leases(lender_dir: Path) -> list[MountLease]:
     return [_read_mount_lease(lender_dir / MOUNT_LEASES_DIR / name) for name in names]
 
 
-def _lease_holds(run_dir: Path, name: str) -> bool:
+def lease_holds(run_dir: Path, name: str) -> bool:
+    """Whether the lease ``run_dir/mount-leases/<name>`` still holds, by
+    :func:`lease_held`'s rules for one borrower. The lease file itself is not read."""
     if not is_valid_run_id(name):
         return True
     borrower = run_dir.parent / name
@@ -4465,16 +4467,40 @@ def lease_borrowers(run_dir: Path) -> list[str]:
         names = sorted(entry.name for entry in os.scandir(run_dir / MOUNT_LEASES_DIR))
     except FileNotFoundError:
         return []
-    return [name for name in names if _lease_holds(run_dir, name)]
+    return [name for name in names if lease_holds(run_dir, name)]
 
 
 def lease_borrowers_text(run_dir: Path) -> str:
     """:func:`lease_borrowers` joined for an operator message, or the listing
-    fault when the leases cannot be listed."""
+    fault when the leases cannot be listed. A borrower dir with no ``state.json``
+    is named with its own remedy (:func:`stateless_borrower_note`)."""
     try:
-        return ", ".join(lease_borrowers(run_dir))
+        names = lease_borrowers(run_dir)
     except OSError as e:
         return f"(cannot list {MOUNT_LEASES_DIR}/: {type(e).__name__}: {e})"
+    return ", ".join(
+        name + (stateless_borrower_note(run_dir.parent / name) if is_valid_run_id(name) else "")
+        for name in names
+    )
+
+
+def stateless_borrower_note(borrower: Path) -> str:
+    """An operator note for a lease borrower dir that holds no ``state.json``, or
+    ``""`` when it holds one (or cannot be probed). Such a dir is a replay mint in
+    flight, or one interrupted between its claim and its state write. No run
+    command reaches it — every run lookup (:func:`resolve_run_dir`) requires
+    ``state.json`` — so the remedy is removing the dir by hand, once no ``resolve``
+    is minting."""
+    try:
+        (borrower / STATE_FILE).lstat()
+    except FileNotFoundError:
+        return (
+            f" (no state.json: a replay mint in flight, or one interrupted — once no "
+            f"`bmad-loop resolve` is running, remove {borrower} by hand to release it)"
+        )
+    except OSError:
+        return ""
+    return ""
 
 
 def lease_held(run_dir: Path) -> bool:
@@ -4490,8 +4516,9 @@ def lease_held(run_dir: Path) -> bool:
       :class:`FileNotFoundError`): a mint that never published, or a deleted
       replay. Any other ``lstat`` ``OSError`` holds;
     - a borrower whose ``state.json`` is missing or unreadable holds: a mint in
-      flight, or a claimed dir a SIGKILL left behind. Its remedy is
-      ``bmad-loop delete <borrower>``, which removes a stateless dir;
+      flight, or a claimed dir a SIGKILL left behind. No run command reaches a
+      stateless dir, so its remedy is removing it by hand
+      (:func:`stateless_borrower_note`, which the refusals print);
     - a finished borrower releases; an unfinished one (running, paused,
       stopped, crashed) holds;
     - a ``mount-leases/`` listing ``OSError`` other than
@@ -4592,8 +4619,9 @@ def reconcile_stale_worktrees(
 
     ``(handled, fault)``: ``fault`` joins :func:`list_run_dirs`' (DW-468) — a run
     the listing could not read was not reconciled — with each distinct
-    :func:`reconcile_orphan_worktrees` fault (DW-470), so the caller says so
-    rather than letting "reclaimed nothing" stand for either."""
+    :func:`reconcile_orphan_worktrees` fault (DW-470) and each run whose state lock
+    could not be provisioned, so the caller says so rather than letting "reclaimed
+    nothing" stand for any of them."""
     handled: list[Path] = []
     run_dirs, fault = list_run_dirs(project)
     faults = [fault] if fault is not None else []
@@ -4601,7 +4629,19 @@ def reconcile_stale_worktrees(
         if not is_finished(run_dir):
             continue
         try:
-            with state_lock(run_dir, blocking=False):
+            with contextlib.ExitStack() as held:
+                try:
+                    held.enter_context(state_lock(run_dir, blocking=False))
+                except LockUnavailableError:
+                    raise
+                except OSError as exc:
+                    # The acquisition alone: the lock sidecar could not be
+                    # provisioned. This run is not reconciled, and the fault says so.
+                    faults.append(
+                        f"run {run_dir.name}: cannot take its state lock "
+                        f"({type(exc).__name__}: {exc}); its worktrees were not reconciled"
+                    )
+                    continue
                 if worker_held(run_dir) or lease_held(run_dir):
                     continue
                 run_handled, run_fault = reconcile_orphan_worktrees(repo, run_dir, dry_run=dry_run)

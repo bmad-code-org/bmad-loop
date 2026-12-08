@@ -27,8 +27,10 @@ resume for `resolve --reverify` to ride (DW-522 re-arms a PAUSED run). The contr
   lender's ``worktrees/`` through the lease (`WorktreeFlow.mount_confinement_root`,
   `_leased_mount_root`).
 * The double-replay guard is the lease scan under the lender's state lock
-  (`_refuse_leased_rival`: a lease for the same unit whose replay run dir exists
-  refuses) plus the journal hand-off (`runs.standalone_replay_refusal` refuses a
+  (`_refuse_leased_rival`: a lease for the same unit from the same source whose
+  replay run dir exists refuses, and so does one from another source — a chained
+  replay of the same tree — while its replay run still needs it) plus the journal
+  hand-off (`runs.standalone_replay_refusal` refuses a
   unit already handed to a published replay run).
 * The finished run is never re-opened: its ``state.json`` is read, never written (it
   stays ``finished``; a lease is a marker file, not state), and its journal gets
@@ -44,8 +46,9 @@ resume for `resolve --reverify` to ride (DW-522 re-arms a PAUSED run). The contr
   can interleave with the lease write (`_lease_mount`). The replay run's own publication
   follows outside the lock, because `journal.state_lock` refuses to nest two runs'
   locks (and `save_state` / `runs.delete_run` take the replay run's). Any failure
-  unlinks the lease this mint wrote and removes the claimed run dir; the worktree
-  is never touched, and nothing persisted in the finished run changes.
+  removes the claimed run dir, then unlinks the lease this mint wrote once that dir
+  is gone (a run dir the unwind refused keeps its lease); the worktree is never
+  touched, and nothing persisted in the finished run changes.
 
 Refused, each with its own message (`runs.standalone_replay_refusal`): an in-place
 (non-worktree) task, a detached `scm.branch_per = "run"` unit, sweep runs,
@@ -70,8 +73,9 @@ lacks) on a ``refs/attempt-preserve-dirty/*-abandon`` ref
 removes the worktree with
 `workspace.discard_worktree` passing no branch — the kept branch always survives;
 for a leased mount its rmtree fallback is confined to the lender's ``worktrees/`` —
-verifies the worktree is gone from disk and from git's list (a repair write: a
-leftover raises and the run stays paused), journals ``replay-abandoned``, then saves
+verifies the worktree is gone from disk and from git's list, and that no worktree
+under the lender still holds the unit (a tree moved there by hand; a repair write:
+a leftover raises and the run stays paused), journals ``replay-abandoned``, then saves
 the run ``finished`` with its pause cleared, which releases its mount lease. The
 task stays ESCALATED with its ``branch`` and ``worktree_path`` as the record. A
 worktree already gone (an earlier abandon crashed after the teardown) skips straight
@@ -92,7 +96,12 @@ from . import runs, runsetup, verify, worksource
 from .bmadconfig import ProjectPaths
 from .journal import Journal, load_state, save_state, state_lock
 from .model import Phase, RunState, StoryTask
-from .platform_util import comparable_path, pinned_root_identity, root_identity_record
+from .platform_util import (
+    comparable_path,
+    is_link_like,
+    pinned_root_identity,
+    root_identity_record,
+)
 from .policy import Policy
 from .workspace import (
     WORKTREE_DIRNAME,
@@ -104,8 +113,8 @@ from .workspace import (
 
 class ReplayError(Exception):
     """The replay run could not be minted. The kept worktree was never moved, the
-    claimed run dir is removed, and the mount lease this mint wrote is unlinked (a
-    lease whose unlink failed names an absent run dir, which releases it)."""
+    claimed run dir is removed, and the mount lease this mint wrote is unlinked once
+    it is (a lease whose unlink failed names an absent run dir, which releases it)."""
 
 
 def mint_replay_run(
@@ -196,16 +205,32 @@ def mint_replay_run(
         _publish_replay_run(new_dir, state, story_key, src=src, project=project)
         _journal_handoff(finished_run_dir, finished, story_key, replay_run=run_id, src=src, dst=src)
     except BaseException:
-        if lent.lease is not None:
-            # Best effort: the unwind below removes the borrower dir, and a lease
-            # whose borrower dir is absent releases (`runs.lease_held`) and no longer
-            # blocks a later mint (`_refuse_leased_rival`) — a leftover is inert.
-            with contextlib.suppress(OSError):
-                lent.lease.unlink()
         if lent.claim is not None and lent.new_dir is not None:
             runsetup._unwind_composition(project, lent.new_dir, None, lent.claim)
+        if lent.lease is not None and not _present(lent.new_dir):
+            # Only once the borrower dir is gone: the unwind refuses to remove a run
+            # another process has started driving, and the lease still holds the
+            # lender's tree for that run. A lease whose borrower dir is absent
+            # releases (`runs.lease_held`) and no longer blocks a later mint
+            # (`_refuse_leased_rival`), so a failed unlink leaves it inert.
+            with contextlib.suppress(OSError):
+                lent.lease.unlink()
         raise
     return new_dir
+
+
+def _present(path: Path | None) -> bool:
+    """Whether ``path`` may still exist: False only when it is None or its
+    ``lstat`` says it is absent. A probe fault reads as present (fail closed)."""
+    if path is None:
+        return False
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 @dataclass
@@ -290,7 +315,15 @@ def _refuse_leased_rival(lender: Path, replay_of: str, story_key: str) -> None:
     A lease blocks while its borrower dir exists or its existence cannot be probed;
     an absent borrower (an unwound or deleted mint) does not block. An unreadable
     lease cannot be ruled out as a rival, so it blocks too unless its borrower is
-    absent, and an unlistable ``mount-leases/`` refuses (fail closed)."""
+    absent, and an unlistable ``mount-leases/`` refuses (fail closed).
+
+    A lease of the same unit from ANOTHER source is the same physical tree too (a
+    lender holds one kept tree per story): a chained replay borrowed it through a
+    replay of this run. That one blocks while its borrower still needs the tree
+    (`runs.lease_held`'s rules: unfinished, stateless or unreadable), so a chained
+    replay is still admitted once the replay it chains from has finished, and a
+    replay of the origin cannot share the tree with a live chained replay even when
+    the hand-off journal that would name it is gone or unreadable."""
     try:
         leases = runs.read_mount_leases(lender)
     except OSError as e:
@@ -299,7 +332,13 @@ def _refuse_leased_rival(lender: Path, replay_of: str, story_key: str) -> None:
             f"replay of story {story_key} ({type(e).__name__}: {e}); not replaying"
         ) from e
     for lease in leases:
-        if lease.readable and (lease.replay_of != replay_of or lease.story_key != story_key):
+        if lease.readable and lease.story_key != story_key:
+            continue
+        if (
+            lease.readable
+            and lease.replay_of != replay_of
+            and not runs.lease_holds(lender, lease.replay_run)
+        ):
             continue
         borrower = lender.parent / lease.replay_run
         if runs.is_valid_run_id(lease.replay_run):
@@ -316,9 +355,12 @@ def _refuse_leased_rival(lender: Path, replay_of: str, story_key: str) -> None:
                 f"of story {story_key}; not replaying — inspect it, and remove it if "
                 "the replay run it names is gone"
             )
+        note = (
+            runs.stateless_borrower_note(borrower) if runs.is_valid_run_id(lease.replay_run) else ""
+        )
         raise ReplayError(
             f"story {story_key}'s kept unit was already handed to replay run "
-            f"{lease.replay_run}; see `bmad-loop status {lease.replay_run}`"
+            f"{lease.replay_run}" + (note or f"; see `bmad-loop status {lease.replay_run}`")
         )
 
 
@@ -517,7 +559,8 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
 
     Order: re-check → registered and owned (`_foreign_worktree_refusal`) →
     snapshot → journal the snapshot → teardown → verify gone, with no worktree left
-    under the run dir → journal → save state. The snapshot row is written BEFORE the teardown so the ref
+    under the run dir and none holding the unit under its lender → journal → save
+    state. The snapshot row is written BEFORE the teardown so the ref
     is durably on record while the worktree that held the work still stands. A crash
     or fault after the teardown leaves a paused run with no worktree; re-running
     abandon completes it, reporting the newest snapshot row's ref (after a crash
@@ -596,6 +639,7 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
                 ref_pruned = ref is not None and not verify.ref_exists_checked(repo_root, ref)
             _verify_worktree_gone(repo_root, wt)
             _refuse_worktrees_left_under_run(repo_root, run_dir, wt)
+            _refuse_unit_left_in_lender(repo_root, run_dir, wt, task)
             # Checked, not `branch_exists`: an unreadable answer must not be journaled
             # as `branch_kept: false` and printed as a deleted recovery branch.
             branch_kept = verify.branch_exists_checked(repo_root, task.branch)
@@ -659,13 +703,18 @@ def _leased_mount_root(run_dir: Path, wt: Path) -> Path | None:
     run at ``run_dir``: ``wt`` sits directly in ``<lender>/worktrees/``, the lender
     is another run dir beside ``run_dir`` with a valid run id, and it holds the
     lease file ``mount-leases/<run_dir.name>`` (`runs.write_mount_lease`).
-    Otherwise None. An unreadable lease dir reads as no lease, which refuses."""
+    Otherwise None. An unreadable lease dir reads as no lease, which refuses. So
+    does a lender or ``worktrees/`` dir that is a symlink or a Windows junction, as
+    in `WorktreeFlow.mount_confinement_root`: the rmtree confinement resolves its
+    root, so a linked root would confine the fallback to wherever the link points."""
     lender = wt.parent.parent
     if (
         wt.parent.name != WORKTREE_DIRNAME
         or lender.name == run_dir.name
         or not runs.is_valid_run_id(lender.name)
         or comparable_path(lender.parent) != comparable_path(run_dir.parent)
+        or is_link_like(lender)
+        or is_link_like(wt.parent)
     ):
         return None
     return wt.parent if (lender / runs.MOUNT_LEASES_DIR / run_dir.name).is_file() else None
@@ -720,6 +769,56 @@ def _verify_worktree_gone(repo_root: Path, wt: Path) -> None:
             f"the kept worktree {wt} is still registered with git after its removal; "
             f"the run is still paused — if it is locked, `git worktree unlock {wt}` "
             "first; then `git worktree prune` and re-run abandon"
+        )
+
+
+def _refuse_unit_left_in_lender(repo_root: Path, run_dir: Path, wt: Path, task: StoryTask) -> None:
+    """Raise AbandonError while this unit's tree is still registered somewhere under
+    the run that lends it: the guard for an in-place replay's tree moved by hand
+    within its lender. The recorded path is then absent and reads as already gone,
+    but finishing the replay run releases the lease, and the lender's next reclaim
+    (`clean`, a `run`/`sweep` start, `delete`) would destroy the moved tree
+    unsnapshotted.
+
+    Only this unit's tree is matched, as the lender keeps other units' trees: the
+    worktree with ``task.branch`` checked out, or one whose root holds the inode the
+    mint recorded (``task.worktree_identity``; a move within the lender is a rename,
+    which keeps it, and a finished lender never creates a tree that could reuse it).
+    A no-op for a mount no lender leases to this run (`_leased_mount_root`) — a
+    legacy moved replay is `_refuse_worktrees_left_under_run`'s — and once the tree
+    is removed, so a retry after an earlier abandon's teardown still completes."""
+    root = _leased_mount_root(run_dir, wt)
+    if root is None:
+        return
+    lender = comparable_path(root.parent)
+    inside = lender.rstrip(os.sep) + os.sep
+    try:
+        checked_out = verify.branch_checkout_path(repo_root, task.branch)
+        listed = verify.worktree_list(repo_root)
+    except verify.GitError as e:
+        raise AbandonError(
+            f"cannot list the worktrees of {repo_root} to confirm this unit is not "
+            f"left under run {root.parent.name} ({e}); the run is still paused — re-run "
+            "abandon"
+        ) from e
+    left: list[str] = []
+    for path in [*([checked_out] if checked_out is not None else []), *listed]:
+        if not comparable_path(path).startswith(inside) or str(path) in left:
+            continue
+        if path == checked_out:
+            left.append(str(path))
+            continue
+        if task.worktree_identity is None:
+            continue
+        info = pinned_root_identity(path)
+        if info is not None and info.st_ino == task.worktree_identity[1]:
+            left.append(str(path))
+    if left:
+        raise AbandonError(
+            f"worktree {', '.join(left)} under run {root.parent.name} still holds this "
+            f"unit (branch {task.branch}) — the kept unit may have been moved there; the "
+            f"run is still paused — move it back to {wt} with `git worktree move` (or "
+            "remove it), then re-run abandon"
         )
 
 

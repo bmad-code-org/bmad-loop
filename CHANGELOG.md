@@ -264,8 +264,8 @@ breaking changes may land in a minor release.
 ### Fixed
 
 - Replay a finished run's kept unit (`resolve <run> --reverify --story`) in place when its
-  build initialized a submodule, instead of failing on `git worktree move`; the finished
-  run is held from cleanup until the replay finishes.
+  build initialized a submodule, instead of failing on `git worktree move`; the run that
+  holds the kept worktree is held from cleanup until the replay finishes.
 - Serialize worktree merge-back across concurrent runs on one repository with a lock in
   the git common dir; a run that waits longer than `[scm] integration_lock_timeout_min`
   (default 30) pauses naming the other run; a hard `stop` during the wait stops it.

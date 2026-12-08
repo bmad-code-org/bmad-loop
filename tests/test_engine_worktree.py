@@ -13947,6 +13947,67 @@ def test_chained_replay_leases_the_physical_holder(project, tmp_path, monkeypatc
     assert handoff["kind"] == "unit-replay-handoff" and handoff["replay_run"] == r2.name
 
 
+def test_replay_of_the_origin_refuses_a_live_chained_replay_of_the_same_tree(
+    project, tmp_path, monkeypatch
+):
+    """O lends its tree to R1, R1 re-defers and R2 replays R1 — R2's lease in O
+    names R1 as its source. With R1 deleted and O's hand-off row gone (the journal
+    scan skips an unreadable journal), a replay of O passes the same-source scan,
+    so the lease scan also refuses any lease of the same unit whose borrower still
+    needs the tree, and mints nothing.
+
+    Ablation (performed): skip every lease whose ``replay_of`` differs in
+    `_refuse_leased_rival` — the second replay is minted over R2's tree and
+    `pytest.raises` FAILS."""
+    from bmad_loop import unitreplay
+
+    engine, r1 = _re_deferred_replay(project, tmp_path, monkeypatch)
+    r2 = _mint_from(project, engine, r1)
+    shutil.rmtree(r1)
+    journal = engine.run_dir / "journal.jsonl"
+    rows = journal.read_text(encoding="utf-8").splitlines(keepends=True)
+    journal.write_text(
+        "".join(r for r in rows if json.loads(r).get("kind") != "unit-replay-handoff"),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(unitreplay.ReplayError, match=f"handed to replay run {r2.name}"):
+        _mint_from(project, engine, engine.run_dir)
+
+    assert _replay_dirs(engine) == [r2]
+    assert runs.lease_borrowers(engine.run_dir) == [r2.name]
+
+
+def test_chained_replay_notice_names_the_run_that_holds_the_tree(
+    project, tmp_path, monkeypatch, capsys
+):
+    """`resolve <R1> --reverify` for a replay of a replay holds O — the run whose
+    ``worktrees/`` holds the tree — not R1, so its notice names O as the run
+    cleanup spares."""
+    from bmad_loop import cli
+
+    engine, r1 = _re_deferred_replay(project, tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    rc = cli.main(
+        [
+            "resolve",
+            "--project",
+            str(project.project),
+            r1.name,
+            "--reverify",
+            "--story",
+            "1-1-a",
+            "--no-resume",
+        ]
+    )
+
+    assert rc == 0, capsys.readouterr().err
+    err = " ".join(capsys.readouterr().err.split())
+    assert f"run {engine.run_dir.name}, which holds that worktree, is held from cleanup" in err
+    assert f"run {r1.name} is held from cleanup" not in err
+
+
 @pytest.mark.parametrize("chained", [False, True], ids=["direct", "chained"])
 def test_replay_lease_is_written_under_the_holders_lock(project, tmp_path, monkeypatch, chained):
     """Every lease-gated removal (delete, archive, the reclaim, `clean`) reads the
@@ -15224,6 +15285,41 @@ def test_abandon_refuses_while_the_moved_kept_unit_is_registered_under_the_run(
     assert (moved / "extra-notes.txt").is_file()
     assert _state_bytes(replay_dir) == before
     assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
+
+
+@pytest.mark.parametrize("head", ["branch", "detached"])
+def test_abandon_refuses_while_the_kept_unit_is_moved_within_its_lender(
+    project, tmp_path, monkeypatch, capsys, head
+):
+    """An in-place replay's tree, moved by hand to another path under the lender's
+    ``worktrees/``: the recorded path is gone, which reads as already torn down,
+    but finishing would release the lease and leave the moved tree — uncommitted
+    work and all — to the lender's next reclaim. Abandon refuses while a worktree
+    under the lender holds this unit: its branch checked out, or (detached) the
+    inode the mint recorded. The tree, the run and the lease stay as they were.
+
+    Ablations (performed): drop the `_refuse_unit_left_in_lender` call (both cases
+    FAIL, the run recorded finished with no snapshot); drop its inode match (the
+    ``detached`` case FAILS)."""
+    engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    unit = Path(load_state(replay_dir).tasks["1-1-a"].worktree_path)
+    assert unit.parent == engine.run_dir / "worktrees"
+    moved = unit.parent / "moved-by-hand"
+    git(project.project, "worktree", "move", str(unit), str(moved))
+    if head == "detached":
+        git(moved, "checkout", "-q", "--detach")
+    (moved / "extra-notes.txt").write_text("unsaved operator notes\n", encoding="utf-8")
+    before = _state_bytes(replay_dir)
+    capsys.readouterr()
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    err = capsys.readouterr().err
+    assert str(moved) in err and "git worktree move" in err
+    assert (moved / "extra-notes.txt").is_file()
+    assert _state_bytes(replay_dir) == before
+    assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
+    assert runs.lease_borrowers(engine.run_dir) == [replay_dir.name]
 
 
 # --------------------------------------------- tickets: the dirty-initiative gate

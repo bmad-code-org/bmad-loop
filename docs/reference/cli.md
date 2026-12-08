@@ -632,7 +632,7 @@ The `--dry-run` plan and the outcome share this shape.
 | `unverifiable_pid`                            | list[str]   | touched runs whose engine liveness could not be proven                     |
 | `state_dirs_swept`                            | int         | orphaned out-of-tree state directories reclaimed                           |
 | `listing_fault`, `state_dir_fault`            | str \| null | what could not be read                                                     |
-| `worktree_faults`                             | list[str]   | `"<run id>: <fault>"` per run whose worktree teardown was incomplete       |
+| `worktree_faults`                             | list[str]   | `"<run id>: <fault>"` per run whose teardown was incomplete or skipped     |
 
 ## Exit codes
 
