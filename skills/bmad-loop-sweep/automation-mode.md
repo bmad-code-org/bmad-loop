@@ -19,7 +19,8 @@ field-by-field, and will kill this session after your final turn.
       {
         "name": "<kebab-case-name>",
         "dw_ids": ["DW-3"],
-        "intent": "<2-6 sentences: the one cohesive goal>"
+        "intent": "<2-6 sentences: the one cohesive goal>",
+        "after": ["<earlier bundle name>"]
       }
     ],
     "blocked": [{ "id": "DW-4", "blocker": "<named story/epic that must land first>" }],
@@ -65,6 +66,10 @@ field-by-field, and will kill this session after your final turn.
     non-empty `intent`. An otherwise-valid overlong bundle name or decision
     option `bundle_name` is truncated to 40 characters and journaled before
     validation; post-truncation name collisions still fail validation.
+  - `after` (optional) lists names of bundles listed EARLIER in `bundles`; a
+    non-list, an unknown or later name, the bundle's own name, or a duplicate
+    fails validation. A bundle whose `after` bundle does not land this run is
+    skipped and its ids stay open.
   - Every `already_resolved` entry needs non-empty `evidence`; every
     `blocked` a `blocker`; every `skip` a `reason`.
   - Decisions: >= 2 options with unique keys, `effect` one of

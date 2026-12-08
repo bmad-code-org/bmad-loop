@@ -297,23 +297,38 @@ def _normalize_bundle_names(rj: dict[str, Any] | None) -> tuple[_BundleNameRepai
 
     repairs: list[_BundleNameRepair] = []
 
-    def normalize(container: dict[str, Any], key: str, field: str) -> None:
-        raw = container.get(key)
+    def truncated(raw: Any, field: str) -> str | None:
         if not isinstance(raw, str) or len(raw) <= _BUNDLE_NAME_MAX_LENGTH:
-            return
+            return None
         if raw[0] not in _BUNDLE_NAME_INITIAL_CHARS or any(
             char not in _BUNDLE_NAME_SAFE_CHARS for char in raw[1:]
         ):
-            return
+            return None
         normalized = raw[:_BUNDLE_NAME_MAX_LENGTH]
-        container[key] = normalized
         repairs.append(_BundleNameRepair(field, raw, normalized))
+        return normalized
+
+    def normalize(container: dict[str, Any], key: str, field: str) -> None:
+        normalized = truncated(container.get(key), field)
+        if normalized is not None:
+            container[key] = normalized
 
     bundles = rj.get("bundles", [])
     if isinstance(bundles, list):
         for bundle_index, bundle in enumerate(bundles):
-            if isinstance(bundle, dict):
-                normalize(bundle, "name", f"bundles[{bundle_index}].name")
+            if not isinstance(bundle, dict):
+                continue
+            normalize(bundle, "name", f"bundles[{bundle_index}].name")
+            # An `after` member names a bundle, so it truncates exactly as that
+            # name does: otherwise a reference to an overlong name would no
+            # longer match the (truncated) name it points at.
+            after: Any = bundle.get("after", [])
+            if isinstance(after, list):
+                members: list[Any] = after
+                for after_index, member in enumerate(members):
+                    normalized = truncated(member, f"bundles[{bundle_index}].after[{after_index}]")
+                    if normalized is not None:
+                        members[after_index] = normalized
 
     decisions = rj.get("decisions", [])
     if isinstance(decisions, list):
@@ -348,6 +363,9 @@ class Bundle:
     dw_ids: tuple[str, ...]
     intent: str
     decision_note: str = ""  # human-decision context appended to the intent file
+    # Names of EARLIER bundles in the same plan this one builds on; it runs only
+    # once every one of them has landed (DONE) this run.
+    after: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -798,11 +816,15 @@ def validate_triage(
                 errors.append(f"bundle name {name!r} is not a legal path segment")
             if name in names:
                 errors.append(f"duplicate bundle name {name!r}")
-            # Only a string name is registered, so a type-failed bundle is invisible
-            # to the option loop's `bundle_name in names` duplicate check. That gap
-            # is covered by the refusal: its type error is already in `errors`, and a
-            # non-empty `errors` returns `(None, errors)` before any duplicate could
-            # matter.
+        # Snapshot BEFORE registering this bundle: `after` may name only bundles
+        # listed earlier, which also rules out cycles by construction.
+        earlier = frozenset(names)
+        # Only a string name is registered, so a type-failed bundle is invisible
+        # to the option loop's `bundle_name in names` duplicate check. That gap
+        # is covered by the refusal: its type error is already in `errors`, and a
+        # non-empty `errors` returns `(None, errors)` before any duplicate could
+        # matter.
+        if name is not None:
             names.add(name)
         raw_dw_ids = _plan_list(item, "dw_ids", where, errors)
         # MEMBERS keep their `str(...)` treatment (DW-148 drew that line); only
@@ -829,7 +851,27 @@ def validate_triage(
             intent = intent.strip()
             if not intent:
                 errors.append(f"bundle {label} has no intent")
-        bundles.append(Bundle(name or "", tuple(dw_ids), intent or ""))
+        after: list[str] = []
+        for after_index, ref in enumerate(_plan_list(item, "after", where, errors) or []):
+            # Each check `continue`s, so one bad member reports one error. The
+            # non-string message names the type only, never the value.
+            if not isinstance(ref, str):
+                errors.append(f"{where} after[{after_index}] not a string: {type(ref).__name__}")
+                continue
+            if name is not None and ref == name:
+                errors.append(f"bundle {label} cannot be after itself")
+                continue
+            if ref in after:
+                errors.append(f"bundle {label} names {ref!r} in after twice")
+                continue
+            if ref not in earlier:
+                errors.append(
+                    f"bundle {label} after names {ref!r}, which is not an earlier bundle"
+                    " in this plan"
+                )
+                continue
+            after.append(ref)
+        bundles.append(Bundle(name or "", tuple(dw_ids), intent or "", after=tuple(after)))
 
     blocked = []
     for blocked_index, raw_blocked in enumerate(_plan_list(rj, "blocked", "", errors) or []):
@@ -2911,6 +2953,9 @@ class SweepEngine(Engine):
                     reason="ledger-unreadable",
                 )
         else:
+            # Plan names of bundles that reached DONE this cycle: what a later
+            # bundle's `after` is checked against.
+            landed: set[str] = set()
             for bundle in bundles:
                 # Item boundary: a request during bundle N lets N finish through
                 # commit; bundle N+1 never starts. A request landing during triage
@@ -2919,9 +2964,11 @@ class SweepEngine(Engine):
                 # persisted, triage.json is cached, closes are idempotent, and
                 # terminal tasks are skipped on re-drive.
                 self._check_stop_request()
-                key = self._run_bundle(bundle, cycle)
+                key = self._run_bundle(bundle, cycle, landed=frozenset(landed))
                 if key is not None:
                     graded_keys.append(key)
+                    if self.state.tasks[key].phase == Phase.DONE:
+                        landed.add(bundle.name)
         # Grade the key each bundle was actually resolved to — the one it ran
         # under, or the terminal one it was skipped as already-finished at,
         # which counts here exactly as it always has. What is never used is a
@@ -3401,10 +3448,18 @@ class SweepEngine(Engine):
         task.defer_reason = None
         _rearm_generation(task)
 
-    def _run_bundle(self, bundle: Bundle, cycle: int) -> str | None:
+    def _run_bundle(self, bundle: Bundle, cycle: int, *, landed: frozenset[str]) -> str | None:
         """Run one bundle; returns the task key it ran under, or None when no key
-        was available (see `_bundle_name_for`). `_cycle` grades progress on the
-        returned keys, so it must never be re-derived from `bundle.name`."""
+        was available (see `_bundle_name_for`) or a prerequisite did not land.
+        `_cycle` grades progress on the returned keys, so it must never be
+        re-derived from `bundle.name`.
+
+        `landed` holds the plan names of this cycle's bundles that reached DONE.
+        A bundle whose `after` names one outside it is skipped: it journals
+        `sweep-bundle-prerequisite-unmet`, creates no task and starts nothing, so
+        its ids stay open for a later cycle or run. The gate sits BELOW the
+        settled early return, so a dependent that already finished in a previous
+        resume still reports its key."""
         resolved = self._bundle_name_for(bundle, cycle)
         if resolved is None:
             return None
@@ -3413,6 +3468,15 @@ class SweepEngine(Engine):
         task = self.state.tasks.get(key)
         if task is not None and task.settled:
             return key  # finished (or adjudicated) in a previous resume cycle
+        unmet = tuple(ref for ref in bundle.after if ref not in landed)
+        if unmet:
+            self.journal.append(
+                "sweep-bundle-prerequisite-unmet",
+                name=bundle.name,
+                dw_ids=list(bundle.dw_ids),
+                after=list(unmet),
+            )
+            return None
         if attempt > 1:
             # Below the skip deliberately: the ordinary second-resume shape has
             # the deduped key ALREADY terminal and agreeing, and journaling the

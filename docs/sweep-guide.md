@@ -18,6 +18,8 @@ bmad-loop sweep [--only DW-1,DW-3 | --min-severity LEVEL] [--no-prompt] [--decis
               commands → review (per [review] trigger) → commit
 ```
 
+Triage may mark a bundle as building on earlier ones by naming them in its `after` list; such a bundle runs only after every bundle it names has landed, and is otherwise skipped (journaled `sweep-bundle-prerequisite-unmet`) with its entries left open.
+
 ## Running a sweep
 
 1. Commit or stash everything in the code repo. A sweep refuses a dirty worktree: `git worktree is not clean — commit or stash first`.
@@ -239,6 +241,7 @@ An empty ledger is publishable. A store that is not valid JSON is still publisha
 | `sweep-ledger-commit-withheld`      | blocked because the ledger is in doubt (`reason: ledger-in-doubt`)                                                        |
 | `sweep-bundles-withheld`            | bundles not dispatched (this cycle's, or in-flight ones on resume) because the ledger is in doubt                         |
 | `sweep-bundle-skipped`              | a bundle skipped whole (`entry-not-open`, `failed-or-escalated-earlier`, `human-chose-keep-open`)                         |
+| `sweep-bundle-prerequisite-unmet`   | a bundle skipped because a bundle named in its `after` did not land this run (`name`, `dw_ids`, `after`)                  |
 | `sweep-decision-effect-unavailable` | an answer's ledger effect did not land                                                                                    |
 | `sweep-decision-effect-reapplied`   | a stored `close` the ledger had not taken was applied again                                                               |
 | `sweep-repeat-done`                 | a repeat run stopped (`stop_cause`)                                                                                       |

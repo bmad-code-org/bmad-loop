@@ -45,3 +45,27 @@ def test_sweep_automation_mode_scopes_validation_to_the_triage_universe(skill_ro
     assert "an open entry outside the `--only` selection counts as invented" in rules
     assert "`open_ids` must list exactly the ledger's `status: open` entries" not in automation_md
     assert "Every open id appears in exactly ONE of" not in automation_md
+
+
+def test_sweep_skill_states_after_contract(skill_root):
+    """The triage `after` field: its validation rule in automation-mode.md, and the
+    grouping guidance that keeps same-file entries in one bundle rather than two
+    bundles joined by `after`.
+
+    ABLATION: delete the `after` validation bullet from automation-mode.md and this
+    fails its first assertion."""
+    skill_md = " ".join(skill_root.joinpath("SKILL.md").read_text(encoding="utf-8").split())
+    automation_md = " ".join(
+        skill_root.joinpath("automation-mode.md").read_text(encoding="utf-8").split()
+    )
+
+    assert (
+        "`after` (optional) lists names of bundles listed EARLIER in `bundles`; a non-list, "
+        "an unknown or later name, the bundle's own name, or a duplicate fails validation."
+    ) in automation_md
+    assert (
+        "A bundle whose `after` bundle does not land this run is skipped and its ids stay open."
+    ) in automation_md
+    assert '"after": ["<earlier bundle name>"]' in automation_md
+    assert "ONE bundle, never two bundles joined by `after`" in skill_md
+    assert "Independent bundles omit `after`" in skill_md

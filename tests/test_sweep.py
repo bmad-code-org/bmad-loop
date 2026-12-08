@@ -402,6 +402,64 @@ def test_validate_triage_bad_fields():
     assert "recommendation" in joined
 
 
+def _after_plan(after_a=None, after_b=None):
+    """Two bundles `fa` then `fb`; an `after` value is set on a bundle only when given
+    (a sentinel-free `...` stands for "absent")."""
+    a = {"name": "fa", "dw_ids": ["DW-1"], "intent": "first"}
+    b = {"name": "fb", "dw_ids": ["DW-2"], "intent": "second"}
+    if after_a is not ...:
+        a["after"] = after_a
+    if after_b is not ...:
+        b["after"] = after_b
+    return triage_result(["DW-1", "DW-2"], bundles=[a, b])
+
+
+def test_validate_triage_accepts_after_naming_an_earlier_bundle():
+    rj = _after_plan(after_a=..., after_b=["fa"])
+
+    plan, errors = validate_triage(rj, {"DW-1", "DW-2"})
+
+    assert errors == []
+    assert plan is not None
+    assert [(b.name, b.after) for b in plan.bundles] == [("fa", ()), ("fb", ("fa",))]
+    # `triage.json` is re-validated on every reload with `expected_open_ids=None`
+    # (`_ensure_triage`), so the field round-trips through the cached document.
+    cached, cached_errors = validate_triage(json.loads(json.dumps(rj)), None)
+    assert cached_errors == []
+    assert cached is not None and cached.bundles[1].after == ("fa",)
+
+
+@pytest.mark.parametrize(
+    ("after_a", "after_b", "expected"),
+    [
+        (..., "fa", "bundles[1]: after not a list: str"),
+        (..., None, "bundles[1]: after not a list: NoneType"),
+        (..., [7], "bundles[1] after[0] not a string: int"),
+        (
+            ...,
+            ["zzz"],
+            "bundle 'fb' after names 'zzz', which is not an earlier bundle in this plan",
+        ),
+        (..., ["fb"], "bundle 'fb' cannot be after itself"),
+        (["fb"], ..., "bundle 'fa' after names 'fb', which is not an earlier bundle in this plan"),
+        (..., ["fa", "fa"], "bundle 'fb' names 'fa' in after twice"),
+    ],
+    ids=["string", "null", "non-string-member", "unknown", "self", "later", "duplicate"],
+)
+def test_validate_triage_refuses_malformed_after(after_a, after_b, expected):
+    """Each malformed `after` refuses the plan with exactly its own error. The exact
+    message is load-bearing: an unguarded self or non-string member would still be
+    refused, by the "not an earlier bundle" check, under a different message.
+
+    ABLATION: delete each check in `validate_triage`'s `after` loop in turn (the
+    `_plan_list` shape check, non-string, self, duplicate, earlier); the matching
+    row fails, either on the message or because the plan validates."""
+    plan, errors = validate_triage(_after_plan(after_a, after_b), {"DW-1", "DW-2"})
+
+    assert plan is None
+    assert errors == [expected]
+
+
 # --------------------------------- trailing newline in an identifier (#330)
 #
 # The other axis from the free-text block below. A bundle name and a bundle key
@@ -1114,6 +1172,33 @@ def test_validate_triage_truncates_overlong_bundle_name():
     assert plan is not None
     assert plan.bundles[0].name == _NORMALIZED_BUNDLE_NAME
     assert rj["bundles"][0]["name"] == _NORMALIZED_BUNDLE_NAME
+
+
+def test_validate_triage_truncates_after_alongside_overlong_bundle_name():
+    """An `after` reference to an overlong bundle name truncates the same way the
+    name does, so the reference still names its (truncated) bundle.
+
+    ABLATION: drop the `after` loop in `_normalize_bundle_names` and the reference
+    names no earlier bundle, so validation fails."""
+    rj = triage_result(
+        ["DW-1", "DW-2"],
+        bundles=[
+            {"name": _OVERLONG_BUNDLE_NAME, "dw_ids": ["DW-1"], "intent": "fix it"},
+            {
+                "name": "fb",
+                "dw_ids": ["DW-2"],
+                "intent": "then this",
+                "after": [_OVERLONG_BUNDLE_NAME],
+            },
+        ],
+    )
+
+    plan, errors = validate_triage(rj, {"DW-1", "DW-2"})
+
+    assert errors == []
+    assert plan is not None
+    assert plan.bundles[1].after == (_NORMALIZED_BUNDLE_NAME,)
+    assert rj["bundles"][1]["after"] == [_NORMALIZED_BUNDLE_NAME]
 
 
 def test_validate_triage_truncates_overlong_decision_bundle_name():
@@ -4109,6 +4194,61 @@ def test_sweep_happy_path(project):
     intent_path = re.findall(r"`([^`]*)`", dev_spec.prompt)[0]
     intent = Path(intent_path).read_text(encoding="utf-8")
     assert "fix both" in intent and "DW-2" in intent and "### DW-3" in intent
+
+
+def _unmet_rows(engine):
+    return [e for e in engine.journal.entries() if e["kind"] == "sweep-bundle-prerequisite-unmet"]
+
+
+def test_bundle_after_a_deferred_prerequisite_is_skipped_ids_open(project):
+    """`fb` names `fa` in `after`; `fa`'s dev session fails, so `fa` never lands and
+    `fb` is skipped with no task, no session and its entry still open.
+
+    ABLATION: drop the `unmet` gate in `_run_bundle`; `fb` dispatches a dev session
+    and the scripted adapter runs out."""
+    write_ledger(project, {"DW-1": "open", "DW-2": "open"})
+    plan = _after_plan(after_a=..., after_b=["fa"])
+    # Two failed dev attempts: the first is retried, the second defers `fa`.
+    engine, adapter = make_sweep(
+        project, [triage_effect(plan), failed_session_effect(), failed_session_effect()]
+    )
+
+    summary = engine.run()
+
+    assert not summary.crashed
+
+    assert engine.state.tasks["dw-fa"].phase == Phase.DEFERRED
+    assert "dw-fb" not in engine.state.tasks
+    rows = _unmet_rows(engine)
+    assert len(rows) == 1
+    assert (rows[0]["name"], rows[0]["dw_ids"], rows[0]["after"]) == ("fb", ["DW-2"], ["fa"])
+    assert len(adapter.sessions) == 3  # triage + fa's two dev attempts; fb never dispatched
+    assert ledger_entries(project)["DW-2"].status == "open"
+
+
+def test_bundle_after_a_landed_prerequisite_runs(project):
+    write_ledger(project, {"DW-1": "open", "DW-2": "open"})
+    plan = _after_plan(after_a=..., after_b=["fa"])
+    engine, _ = make_sweep(
+        project,
+        [
+            triage_effect(plan),
+            bundle_dev_effect(project, "fa", ["DW-1"]),
+            bundle_review_effect(project, "fa"),
+            bundle_dev_effect(project, "fb", ["DW-2"]),
+            bundle_review_effect(project, "fb"),
+        ],
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused
+    assert engine.state.tasks["dw-fa"].phase == Phase.DONE
+    assert engine.state.tasks["dw-fb"].phase == Phase.DONE
+    assert _unmet_rows(engine) == []
+    entries = ledger_entries(project)
+    assert entries["DW-1"].status.startswith("done")
+    assert entries["DW-2"].status.startswith("done")
 
 
 def test_write_intent_neutralizes_surrogates_and_keeps_the_markdown(project):
@@ -28600,13 +28740,36 @@ def test_run_bundle_skips_terminal_task_whose_dw_ids_agree(project, monkeypatch,
     _bundle_task(engine, "dw-fix", persisted)
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="i"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="i"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix"
     assert list(engine.state.tasks) == ["dw-fix"]  # no second task minted
     assert not dispatched and not adapter.sessions
     kinds = {e["kind"] for e in engine.journal.entries()}
     assert "bundle-start" not in kinds and "sweep-bundle-key-deduped" not in kinds
+
+
+def test_settled_dependent_keeps_its_key_on_resume(project, monkeypatch):
+    """A dependent that already settled in an earlier pass reports its key whatever
+    `landed` holds, so `_cycle` keeps grading the work it did: only a bundle that
+    would START waits on its `after` names.
+
+    ABLATION: move the `unmet` gate above the `task.settled` early return in
+    `_run_bundle`; the call returns None and journals an unmet row."""
+    write_ledger(project, {"DW-1": "done 2026-06-11", "DW-2": "done 2026-06-11"})
+    engine, adapter = make_sweep(project, [])
+    _bundle_task(engine, "dw-fb", ["DW-2"])
+    dispatched = _stub_run_story(engine, monkeypatch)
+
+    key = engine._run_bundle(
+        Bundle(name="fb", dw_ids=("DW-2",), intent="i", after=("fa",)), 1, landed=frozenset()
+    )
+
+    assert key == "dw-fb"
+    assert not dispatched and not adapter.sessions
+    assert _unmet_rows(engine) == []
 
 
 def test_run_bundle_dedupes_when_a_terminal_task_holds_the_key_for_other_ids(project, monkeypatch):
@@ -28617,7 +28780,9 @@ def test_run_bundle_dedupes_when_a_terminal_task_holds_the_key_for_other_ids(pro
     _bundle_task(engine, "dw-fix", ["DW-1"])
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix-2"
     assert dispatched == [engine.state.tasks["dw-fix-2"]]
@@ -28653,7 +28818,9 @@ def test_run_bundle_skips_a_deduped_key_without_re_announcing_the_rename(project
     _bundle_task(engine, "dw-fix-2", ["DW-2"])
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix-2"
     assert not dispatched and not adapter.sessions
@@ -28669,7 +28836,9 @@ def test_run_bundle_dedupe_keeps_the_cycle_n_key_and_dirname_shape(project, monk
     _bundle_task(engine, "dw3-fix", ["DW-1"])
     _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 3)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 3, landed=frozenset()
+    )
 
     assert key == "dw3-fix-2"
     intent = engine.run_dir / "bundles" / "c3-fix-2" / "intent.md"
@@ -28688,7 +28857,9 @@ def test_run_bundle_leaves_a_non_terminal_task_to_the_inflight_recovery(project,
     _bundle_task(engine, "dw-fix", ["DW-1"], phase=Phase.DEV_RUNNING)
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and "dw-fix-2" not in engine.state.tasks
     assert dispatched == [engine.state.tasks["dw-fix"]]
@@ -28719,7 +28890,9 @@ def test_run_bundle_adopts_the_bundle_dw_ids_onto_a_reset_inflight_task(project,
 
     monkeypatch.setattr(engine, "_write_intent", assert_adopted_before_write)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     task = engine.state.tasks["dw-fix"]
     assert key == "dw-fix" and list(engine.state.tasks) == ["dw-fix"]
@@ -28759,7 +28932,9 @@ def test_run_bundle_adopts_silently_when_the_reset_task_already_agrees(
     _bundle_task(engine, "dw-fix", persisted, phase=Phase.DEV_RUNNING)
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="again"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="again"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and dispatched == [engine.state.tasks["dw-fix"]]
     # the bundle's OWN order, so the task agrees with the document written beside it
@@ -28789,7 +28964,9 @@ def test_run_bundle_adopts_onto_a_reset_task_with_no_persisted_dw_ids(project, m
     _bundle_task(engine, "dw-fix", [], phase=Phase.DEV_RUNNING)
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and dispatched == [engine.state.tasks["dw-fix"]]
     assert engine.state.tasks["dw-fix"].dw_ids == ["DW-2"]
@@ -28816,7 +28993,9 @@ def test_run_bundle_adopts_nothing_when_recovery_finished_the_bundle(project, mo
     finalized: list[str] = []
     monkeypatch.setattr(engine, "_finalize_commit_phase", lambda t: finalized.append(t.story_key))
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and finalized == ["dw-fix"] and not dispatched
     assert task.dw_ids == ["DW-1"]  # the ids it ran under, untouched
@@ -28880,7 +29059,9 @@ def test_run_bundle_clears_superseded_bundle_state_on_divergent_adoption(
     generation = task.generation
     dispatched = _stub_run_story(engine, monkeypatch)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset()
+    )
 
     assert key == "dw-fix" and dispatched == [task]
     assert task.dw_ids == ["DW-2"]
@@ -28941,7 +29122,9 @@ def test_bundle_retry_prompt_never_offers_a_superseded_bundles_parked_work(
     assert f"preserved at `{ref}`" in engine._generic_bundle_prompt(task, None)
     _stub_run_story(engine, monkeypatch)
 
-    engine._run_bundle(Bundle(name="fix", dw_ids=tuple(adopted), intent="next"), 1)
+    engine._run_bundle(
+        Bundle(name="fix", dw_ids=tuple(adopted), intent="next"), 1, landed=frozenset()
+    )
 
     prompt = engine._generic_bundle_prompt(task, None)
     assert task.preserve_ref == ref  # the ref itself is never cleared...
@@ -28980,7 +29163,9 @@ def test_run_bundle_keeps_bundle_state_when_the_reset_task_already_agrees(
     generation = task.generation
     _stub_run_story(engine, monkeypatch)
 
-    engine._run_bundle(Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="again"), 1)
+    engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-1", "DW-2"), intent="again"), 1, landed=frozenset()
+    )
 
     assert task.bundle_closes_intended == ["DW-1", "DW-2"]
     assert task.spec_file == "spec-dw-1-dw-2.md"
@@ -29010,7 +29195,7 @@ def test_run_bundle_clears_nothing_when_recovery_finished_the_bundle(project, mo
     dispatched = _stub_run_story(engine, monkeypatch)
     monkeypatch.setattr(engine, "_finalize_commit_phase", lambda t: None)
 
-    engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1)
+    engine._run_bundle(Bundle(name="fix", dw_ids=("DW-2",), intent="second"), 1, landed=frozenset())
 
     assert not dispatched
     assert task.bundle_closes_intended == ["DW-1"]
@@ -29239,7 +29424,9 @@ def test_run_bundle_refuses_when_every_candidate_key_is_taken(project, monkeypat
     dispatched = _stub_run_story(engine, monkeypatch)
     before = set(engine.state.tasks)
 
-    key = engine._run_bundle(Bundle(name="fix", dw_ids=("DW-9",), intent="ninth"), 1)
+    key = engine._run_bundle(
+        Bundle(name="fix", dw_ids=("DW-9",), intent="ninth"), 1, landed=frozenset()
+    )
 
     assert key is None and not dispatched
     assert set(engine.state.tasks) == before  # no task minted

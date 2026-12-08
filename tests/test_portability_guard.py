@@ -692,6 +692,9 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # `diagnostics._JOURNAL_KIND_ALIAS_FIELDS`; `file` collapses to presence under
     # `diagnostics._JOURNAL_KIND_SCHEMAS`.
     "initiative-mark": frozenset({"before", "after", "outcome"}),
+    # sweep.py `_run_bundle`: the triage-plan bundle names a skipped dependent
+    # waited on, the same kind of value as its benign `name`.
+    "sweep-bundle-prerequisite-unmet": frozenset({"after"}),
     # cli.py, the initiative chain: closed pass-over tokens (`no-folder`,
     # `drained`), a closed chain-end token, closed prerequisite-status tokens, and
     # the previous run's id. The slugs are aliased or keylisted by `diagnostics`'
@@ -2236,6 +2239,7 @@ JOURNAL_KINDS = frozenset(
         "sweep-bundle-reclosed",
         "sweep-bundle-reopen-failed",
         "sweep-bundle-reopened",
+        "sweep-bundle-prerequisite-unmet",
         "sweep-bundle-skipped",
         "sweep-bundles-truncated",
         # DW-194/202/210: decision-effect doubt withheld this cycle's bundles.
