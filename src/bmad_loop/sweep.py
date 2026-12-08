@@ -7815,6 +7815,20 @@ class SweepEngine(Engine):
         Appends stay outside the guarded Git operations so a journal write fault
         cannot be misreported as a publication failure.
 
+        Under worktree isolation the commit call alone (`commit_paths`, or the
+        migration's `commit_path_bound`) runs inside
+        `Engine._main_checkout_commit_guard`, the cross-run integration lock
+        (DW-658), so a publish never interleaves with another run's merge-back; a
+        lock that cannot be taken pauses the run (`RunPaused` passes the
+        `GitError` arm untouched) and a clean publish takes no lock. A dirty
+        ledger-family publish (outside the migration branch) latches
+        `sweep_ledger_commit_owed` (`_owe_ledger_commit`) before it enters the
+        guard: the boundary and stranded-close publishers latch nothing of their
+        own, so without it a lock pause would leave the ledger dirty with no
+        resume settle; the success arm below clears the latch. The migration
+        branch keeps its own idempotent committing tail, and a store-family prune
+        is not latched (the on-disk record is what matters, re-dropping is cheap).
+
         `file` is the LEXICAL basename (`path.name`), never `target.name`, and
         that distinction is what makes it declarable (DW-192). The degrade row's
         other identifying field is `repo`, which — like `message` and `error`
@@ -7902,7 +7916,15 @@ class SweepEngine(Engine):
                     clean = verify.path_clean(root, target.name)
                     if not clean:
                         attempted = True
-                        sha = verify.commit_paths(root, message, [target])
+                        # DW-658: the integration lock (under isolation) around
+                        # the commit alone — a clean publish above takes none.
+                        # Latch the debt first, so a lock pause leaves a debt
+                        # `_loop`'s top settle republishes on resume; the
+                        # success arm below clears it.
+                        if family == "ledger" and self._isolated:
+                            self._owe_ledger_commit()
+                        with self._main_checkout_commit_guard():
+                            sha = verify.commit_paths(root, message, [target])
                 else:
                     if accepted_baseline_text is None:
                         raise RuntimeError(
@@ -7920,15 +7942,16 @@ class SweepEngine(Engine):
                     # read beside: it is what lets the publisher tell a ledger
                     # that was never tracked from one a rival commit deleted
                     # after the baseline was taken.
-                    sha = verify.commit_path_bound(
-                        root,
-                        message,
-                        target,
-                        accepted_text=accepted_text,
-                        baseline_text=accepted_baseline_text,
-                        baseline_commit=accepted_baseline_commit,
-                        live_path=path,
-                    )
+                    with self._main_checkout_commit_guard():
+                        sha = verify.commit_path_bound(
+                            root,
+                            message,
+                            target,
+                            accepted_text=accepted_text,
+                            baseline_text=accepted_baseline_text,
+                            baseline_commit=accepted_baseline_commit,
+                            live_path=path,
+                        )
         except verify.GitError as e:
             # DW-336: the LEDGER family degrades only on git's typed "no
             # repository here" answer or in the migration branch (whose

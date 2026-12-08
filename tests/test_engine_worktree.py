@@ -36,6 +36,7 @@ from conftest import (
     fault_read_text,
     git,
     grant_plugin,
+    hold_integration_lock,
     ignore_before_commit,
     install_bmad_config,
     install_build_auto_skill,
@@ -51,7 +52,6 @@ from conftest import (
 
 from bmad_loop import (
     deferredwork,
-    integrationlock,
     platform_util,
     runs,
     sprintstatus,
@@ -5537,14 +5537,6 @@ def test_configured_target_branch_created_and_checked_out(project):
     assert "change for 1-1-a" in (project.project / "src.txt").read_text()
 
 
-def _hold_integration_lock(project):
-    """Another run's integration, as the OS lock sees it: a raw in-process hold on
-    the integration lock file. It conflicts with the engine's non-blocking acquire
-    on both flock and msvcrt (two descriptors), and bypasses the lock's per-thread
-    re-entrancy map, which only tracks `integration_lock` holds."""
-    return platform_util.file_lock(integrationlock.lock_path(project.project))
-
-
 def test_integration_waits_for_another_runs_lock_then_pauses_and_resume_merges(
     project, monkeypatch
 ):
@@ -5560,7 +5552,7 @@ def test_integration_waits_for_another_runs_lock_then_pauses_and_resume_merges(
     engine, _ = make_engine(project, [wt_dev_effect(project, "1-1-a", followup_review=False)])
     monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     task = engine.state.tasks["1-1-a"]
@@ -5645,7 +5637,7 @@ def test_configured_target_checkout_waits_for_the_integration_lock(project, monk
     )
     monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     assert summary.paused and not summary.crashed
@@ -5690,7 +5682,7 @@ def test_hard_stop_while_waiting_for_the_integration_lock_stops_the_run(project,
         engine._worktree_flow, "_integration_lock_timeout_s", stop_lands_as_the_wait_begins
     )
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     assert lodged == ["hard"]  # premise: the only wait was the merge-back's
@@ -5907,7 +5899,7 @@ def test_isolated_defer_without_a_harvest_never_waits_on_the_integration_lock(pr
     )
     monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     assert summary.deferred == 1 and not summary.paused and not summary.crashed
@@ -5951,7 +5943,7 @@ def test_no_payload_unit_paused_before_its_merge_lands_on_resume(project, monkey
     )
     monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     assert summary.paused and not summary.crashed

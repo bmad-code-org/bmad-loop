@@ -42,6 +42,7 @@ from conftest import (
     generic_dev_effect,
     git,
     grant_plugin,
+    hold_integration_lock,
     install_bmad_config,
     nested_repo_root_paths,
     plant_root_markers,
@@ -27030,13 +27031,13 @@ def test_auto_retro_already_done_is_skipped_silently(project, monkeypatch):
     assert not any("retrospective" in title for title, _m in sent)
 
 
-def _boundary_engine(project, script=(), **kwargs):
+def _boundary_engine(project, script=(), *, policy=AUTO_RETRO, **kwargs):
     """An engine poised at epic 1's boundary: board seeded and committed, so the
     tree is clean unless the test dirties it."""
     _two_epic_sprint(project)
     _commit_all(project)
     retro = MockAdapter(list(script))
-    engine, _ = make_engine(project, [], policy=AUTO_RETRO, retro_adapter=retro, **kwargs)
+    engine, _ = make_engine(project, [], policy=policy, retro_adapter=retro, **kwargs)
     return engine, retro
 
 
@@ -27390,6 +27391,210 @@ def test_auto_retro_commit_failure_degrades_then_pauses(project, monkeypatch):
     kinds = _kinds(engine)
     assert kinds.index("retro-auto-finished") < kinds.index("retro-auto-uncommitted")
     assert kinds.index("retro-auto-uncommitted") < kinds.index("retro-auto-dirty")
+
+
+AUTO_RETRO_ISOLATED = Policy(
+    gates=GatesPolicy(mode="none", retrospective="auto"),
+    notify=QUIET,
+    scm=ScmPolicy(isolation="worktree"),
+)
+
+
+def _retro_lock_engine(project, monkeypatch, policy):
+    """`_boundary_engine` under `policy`, with a sub-second integration-lock wait."""
+    engine, retro = _boundary_engine(project, [retro_effect(project)], policy=policy)
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+    return engine, retro
+
+
+def test_isolated_auto_retro_commit_lands_with_the_lock_free(project, monkeypatch):
+    """R1 (DW-658): uncontended, an isolated run's retro commit lands exactly as a
+    non-isolated one does — the board and the doc in one `chore(retro)` commit, a
+    clean tree, no wait row. (That the commit is locked at all is R2's proof.)"""
+    engine, _ = _retro_lock_engine(project, monkeypatch, AUTO_RETRO_ISOLATED)
+
+    engine._maybe_auto_retro(1)
+
+    rel_doc = (project.implementation_artifacts / RETRO_DOC).relative_to(project.project)
+    rel_board = project.sprint_status.relative_to(project.project)
+    assert _commit_of(project, "chore(retro): epic 1 retrospective") == sorted(
+        [rel_doc.as_posix(), rel_board.as_posix()]
+    )
+    assert worktree_clean(project.project)
+    kinds = _kinds(engine)
+    assert "integration-lock-wait" not in kinds and "retro-auto-dirty" not in kinds
+
+
+def test_isolated_auto_retro_commit_waits_for_another_runs_integration(project, monkeypatch):
+    """R2 (DW-658): while another run holds the integration lock past the timeout,
+    an isolated run's retro commit pauses naming that run's integration — the
+    guard's own pause, past `_settle_retro_tree`'s `GitError` arms — and the retro
+    doc stays uncommitted.
+
+    Ablation: drop the `_main_checkout_commit_guard()` wrap around
+    `_settle_retro_tree`'s `commit_paths` and this reddens — the commit lands and
+    nothing pauses."""
+    engine, _ = _retro_lock_engine(project, monkeypatch, AUTO_RETRO_ISOLATED)
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project), pytest.raises(RunPaused) as exc:
+        engine._maybe_auto_retro(1)
+
+    assert exc.value.stage == PAUSE_ESCALATION
+    assert "another run is integrating" in exc.value.reason
+    assert rev_parse_head(project.project) == head
+    rel_doc = (project.implementation_artifacts / RETRO_DOC).relative_to(project.project)
+    assert rel_doc.as_posix() in verify.dirty_paths(project.project)
+    assert len([k for k in _kinds(engine) if k == "integration-lock-timeout"]) == 1
+    assert "retro-auto-uncommitted" not in _kinds(engine)
+
+
+def test_isolated_auto_retro_resume_after_the_lock_pause_commits_the_retro(project, monkeypatch):
+    """R2, continued (DW-658): the resume after a lock pause finds the board
+    already `done`, so `_maybe_auto_retro` takes `already-done` — and, isolated,
+    re-settles the retro the pause left uncommitted: no second session, one
+    `chore(retro)` commit of the board and the doc, a clean tree.
+
+    Ablation: drop the `_resettle_owed_retro` call in the `already-done` arm and
+    this reddens — the retro files stay dirty past the boundary."""
+    engine, retro = _retro_lock_engine(project, monkeypatch, AUTO_RETRO_ISOLATED)
+    with hold_integration_lock(project), pytest.raises(RunPaused):
+        engine._maybe_auto_retro(1)
+
+    engine._maybe_auto_retro(1)  # the resume, the lock released
+
+    assert len(retro.sessions) == 1
+    assert _only(engine, "retro-auto-skipped")["reason"] == "already-done"
+    rel_doc = (project.implementation_artifacts / RETRO_DOC).relative_to(project.project)
+    rel_board = project.sprint_status.relative_to(project.project)
+    assert _commit_of(project, "chore(retro): epic 1 retrospective") == sorted(
+        [rel_doc.as_posix(), rel_board.as_posix()]
+    )
+    assert worktree_clean(project.project)
+
+
+def _owed_run_end_retro(project, monkeypatch, policy):
+    """An engine at run end whose epic 1 is complete and whose retro succeeded but
+    was never committed — the state a lock pause at the retro commit leaves: the
+    board reads `epic-1-retrospective: done` and the doc sits on disk, both dirty."""
+    write_sprint(
+        project,
+        {"epic-1": "done", "1-1-a": "done", "epic-1-retrospective": "optional"},
+    )
+    _commit_all(project)
+    retro = MockAdapter([])
+    engine, _ = make_engine(project, [], policy=policy, retro_adapter=retro)
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+    engine.state.current_epic = 1
+    (project.implementation_artifacts / RETRO_DOC).write_text("# retro\n")
+    set_sprint(project, "epic-1-retrospective", "done")
+    return engine, retro
+
+
+def test_isolated_run_end_resume_commits_an_owed_retro(project, monkeypatch):
+    """The run-end arm (DW-658): a resume whose run-end gate finds the retro
+    already done commits, under isolation, the retro files a lock pause left
+    dirty — no session, one `chore(retro)` commit, a clean tree.
+
+    Ablation: drop the `_resettle_owed_retro` call in `_run_end_retrospective`'s
+    `retro_done` arm and this reddens — nothing is committed."""
+    engine, retro = _owed_run_end_retro(project, monkeypatch, AUTO_RETRO_ISOLATED)
+
+    engine._run_end_retrospective()
+
+    assert retro.sessions == []
+    assert _only(engine, "retro-run-end-skipped")["reason"] == "already-done"
+    rel_doc = (project.implementation_artifacts / RETRO_DOC).relative_to(project.project)
+    rel_board = project.sprint_status.relative_to(project.project)
+    assert _commit_of(project, "chore(retro): epic 1 retrospective") == sorted(
+        [rel_doc.as_posix(), rel_board.as_posix()]
+    )
+    assert worktree_clean(project.project)
+
+
+def test_non_isolated_already_done_retro_is_not_resettled(project, monkeypatch):
+    """A non-isolated run keeps today's `already-done` behavior (DW-658): it never
+    took the lock, so it never owes a re-settle, and dirty retro files found at
+    the gate stay dirty — nothing is committed, nothing pauses.
+
+    Ablation: drop `_resettle_owed_retro`'s isolation gate and this reddens — the
+    files are committed."""
+    engine, _ = _owed_run_end_retro(project, monkeypatch, AUTO_RETRO)
+    head = rev_parse_head(project.project)
+
+    engine._run_end_retrospective()
+    engine._maybe_auto_retro(1)
+
+    assert rev_parse_head(project.project) == head
+    rel_doc = (project.implementation_artifacts / RETRO_DOC).relative_to(project.project)
+    assert rel_doc.as_posix() in verify.dirty_paths(project.project)
+
+
+def test_isolated_already_done_retro_leaves_an_operator_board_edit(project, monkeypatch):
+    """An isolated resume owes a retro commit only for a dirty retro DOC (DW-658):
+    with the retro committed and only the board dirty (an operator's edit), both
+    `already-done` arms commit nothing and pause on nothing.
+
+    Ablation: decide "owed" from `retro_commit_paths(docs)` (board included) in
+    `_resettle_owed_retro` and this reddens — the board edit is committed as
+    `chore(retro)`."""
+    engine, _ = _owed_run_end_retro(project, monkeypatch, AUTO_RETRO_ISOLATED)
+    _commit_all(project)
+    with project.sprint_status.open("a", encoding="utf-8") as fh:
+        fh.write("# operator note\n")
+    head = rev_parse_head(project.project)
+
+    engine._maybe_auto_retro(1)
+    engine._run_end_retrospective()
+
+    assert rev_parse_head(project.project) == head
+    rel_board = project.sprint_status.relative_to(project.project)
+    assert rel_board.as_posix() in verify.dirty_paths(project.project)
+
+
+def test_isolated_retro_with_nothing_to_commit_takes_no_lock(project, monkeypatch):
+    """AC3 for the retro (DW-658): with nothing to commit the retro never waits on
+    a held integration lock — a failed session that wrote nothing, and an
+    `already-done` resume over a clean tree, both return without a pause or a
+    wait row.
+
+    Ablation: hoist `_main_checkout_commit_guard()` in `_settle_retro_tree` to wrap
+    its whole body and this reddens — the failed session's settle pauses on the
+    held lock."""
+    engine, _ = _boundary_engine(
+        project,
+        [retro_effect(project, status="failed", board=False, doc=False)],
+        policy=AUTO_RETRO_ISOLATED,
+    )
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project):
+        engine._maybe_auto_retro(1)  # the failed session: nothing to commit
+        set_sprint(project, "epic-1-retrospective", "done")
+        _commit_all(project)
+        engine._maybe_auto_retro(1)  # already-done over a clean tree
+
+    assert "retro-auto-failed" in _kinds(engine)
+    assert _only(engine, "retro-auto-skipped")["reason"] == "already-done"
+    assert git(project.project, "rev-parse", "HEAD~1") == head
+    assert "integration-lock-wait" not in _kinds(engine)
+
+
+def test_non_isolated_auto_retro_commit_ignores_the_integration_lock(project, monkeypatch):
+    """R3 (DW-658): a non-isolated run takes no integration lock for its retro
+    commit — it lands while another process holds the lock, with no wait row.
+
+    Ablation: make `_main_checkout_commit_guard` take the guard unconditionally and
+    this reddens — the commit pauses on the held lock."""
+    engine, _ = _retro_lock_engine(project, monkeypatch, AUTO_RETRO)
+
+    with hold_integration_lock(project):
+        engine._maybe_auto_retro(1)
+
+    assert "chore(retro): epic 1 retrospective" in git(project.project, "log", "--format=%s")
+    assert worktree_clean(project.project)
+    assert "integration-lock-wait" not in _kinds(engine)
 
 
 def test_auto_retro_unreadable_tree_after_session_pauses(project, monkeypatch):

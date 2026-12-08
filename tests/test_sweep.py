@@ -33,6 +33,7 @@ from conftest import (
     fault_metadata_probe,
     fault_read_text,
     git,
+    hold_integration_lock,
     ignore_before_commit,
     install_bmad_config,
     install_build_auto_skill,
@@ -10776,6 +10777,150 @@ def test_a_publication_that_becomes_clean_announces_no_commit(project, monkeypat
     [clean] = _records(engine, "sweep-ledger-commit-clean")
     assert clean["file"] == "deferred-work.md"
     assert git(project.project, "rev-parse", "HEAD") == head
+
+
+def _lock_sweep(project, monkeypatch, isolation: Literal["none", "worktree"]):
+    """A sweep engine under `isolation` with a sub-second integration-lock wait."""
+    engine, _ = make_sweep(
+        project,
+        [],
+        policy=Policy(
+            gates=GatesPolicy(mode="none"),
+            notify=QUIET,
+            scm=ScmPolicy(isolation=isolation, rollback_on_failure=True),
+        ),
+    )
+    engine.run_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+    return engine
+
+
+def _dirty_the_ledger(project) -> None:
+    ledger = project.deferred_work
+    ledger.write_text(
+        ledger.read_text(encoding="utf-8") + "\n<!-- unpublished -->\n", encoding="utf-8"
+    )
+
+
+def test_an_isolated_ledger_publish_waits_for_another_runs_integration(project, monkeypatch):
+    """S1 (DW-658): under worktree isolation the ledger commit lands in the main
+    checkout other runs merge back into, so it takes the integration lock. Held
+    elsewhere past the timeout, the run pauses naming that integration — the
+    guard's `RunPaused` passes `_commit_ledger`'s `GitError` arm untouched — with
+    HEAD unchanged and the ledger still dirty. The debt is latched and persisted
+    before the guard, so `_loop`'s top settle republishes the ledger on resume.
+
+    Ablation: drop the `_main_checkout_commit_guard()` wrap around
+    `_commit_ledger`'s `commit_paths` and this reddens — the publish commits.
+    Drop the isolated `_owe_ledger_commit()` latch ahead of it and the
+    `sweep_ledger_commit_owed` assertion reddens."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    _dirty_the_ledger(project)
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project), pytest.raises(RunPaused) as exc:
+        engine._commit_ledger("chore(sweep): publish", path=project.deferred_work, family="ledger")
+
+    assert exc.value.stage == PAUSE_ESCALATION
+    assert "another run is integrating" in exc.value.reason
+    assert rev_parse_head(project.project) == head
+    ledger_rel = project.deferred_work.relative_to(project.project).as_posix()
+    assert ledger_rel in verify.dirty_paths(project.project)
+    assert len(_records(engine, "integration-lock-timeout")) == 1
+    assert _records(engine, "sweep-ledger-commit") == []
+    assert _records(engine, "sweep-ledger-commit-unavailable") == []
+    assert load_state(engine.run_dir).sweep_ledger_commit_owed is True
+
+
+def test_an_isolated_ledger_publish_lands_and_clears_its_latch(project, monkeypatch):
+    """S1's control (DW-658): uncontended, an isolated dirty publish commits as
+    a non-isolated one does, and the debt it latched ahead of the guard is
+    cleared by the success arm — no false debt outlives a landed publish.
+
+    Ablation: drop the success arm's debt clear and this reddens on the latch."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    _dirty_the_ledger(project)
+
+    outcome = engine._commit_ledger(
+        "chore(sweep): publish", path=project.deferred_work, family="ledger"
+    )
+
+    assert outcome == "committed"
+    [commit] = _records(engine, "sweep-ledger-commit")
+    assert commit["commit"] == rev_parse_head(project.project)
+    assert load_state(engine.run_dir).sweep_ledger_commit_owed is False
+
+
+def test_an_isolated_migration_publish_waits_for_another_runs_integration(project, monkeypatch):
+    """S1, migration branch (DW-658): `commit_path_bound` takes the same lock as
+    `commit_paths`; held elsewhere past the timeout the run pauses with HEAD
+    unchanged — not the branch's `unavailable` degrade.
+
+    Ablation: drop the `_main_checkout_commit_guard()` wrap around
+    `_commit_ledger`'s `commit_path_bound` and this reddens — the rewrite commits."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    baseline = project.deferred_work.read_text(encoding="utf-8")
+    _dirty_the_ledger(project)
+    accepted = project.deferred_work.read_text(encoding="utf-8")
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project), pytest.raises(RunPaused) as exc:
+        engine._commit_ledger(
+            "chore(sweep): migrate",
+            path=project.deferred_work,
+            family="ledger",
+            accepted_text=accepted,
+            accepted_baseline_text=baseline,
+            accepted_baseline_commit=head,
+        )
+
+    assert "another run is integrating" in exc.value.reason
+    assert rev_parse_head(project.project) == head
+    assert _records(engine, "sweep-ledger-commit-unavailable") == []
+
+
+def test_an_isolated_clean_ledger_publish_takes_no_lock(project, monkeypatch):
+    """S2 (DW-658): a publish with nothing to commit never waits on the
+    integration lock — the lock wraps the commit alone, after `path_clean`.
+
+    Ablation: hoist the guard above `path_clean` and this reddens — the clean
+    publish pauses on the held lock."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project):
+        outcome = engine._commit_ledger(
+            "chore(sweep): publish", path=project.deferred_work, family="ledger"
+        )
+
+    assert outcome == "clean"
+    assert rev_parse_head(project.project) == head
+    assert _records(engine, "integration-lock-wait") == []
+
+
+def test_a_non_isolated_ledger_publish_ignores_the_integration_lock(project, monkeypatch):
+    """S3 (DW-658): a non-isolated sweep takes no integration lock — its dirty
+    ledger commits while another process holds the lock, with no wait row.
+
+    Ablation: make `_main_checkout_commit_guard` take the guard unconditionally
+    and this reddens — the publish pauses on the held lock."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "none")
+    _dirty_the_ledger(project)
+
+    with hold_integration_lock(project):
+        outcome = engine._commit_ledger(
+            "chore(sweep): publish", path=project.deferred_work, family="ledger"
+        )
+
+    assert outcome == "committed"
+    [commit] = _records(engine, "sweep-ledger-commit")
+    assert commit["commit"] == rev_parse_head(project.project)
+    assert _records(engine, "integration-lock-wait") == []
 
 
 @pytest.mark.parametrize(

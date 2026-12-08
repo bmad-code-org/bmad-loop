@@ -2012,7 +2012,10 @@ class WorktreeFlow:
         (`integrationlock.integration_lock`) for the body.
 
         Wraps every main-checkout write of the merge-back so two runs over one
-        repository never interleave them. Re-entrant on one thread, so an outer
+        repository never interleave them, and — task-less, through
+        `Engine._main_checkout_commit_guard` — an isolated run's epic auto-retro
+        commit and its sweep ledger and pre-answer-store publishes, which write
+        the same checkout. Re-entrant on one thread, so an outer
         wrap (the engine's replay pass) may contain an inner one
         (`integrate_unit`). The body must never dispatch a coding-CLI session or
         wait on the operator: the lock spans git subprocesses and the merge's

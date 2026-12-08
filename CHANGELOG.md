@@ -268,7 +268,9 @@ breaking changes may land in a minor release.
   holds the kept worktree is held from cleanup until the replay finishes.
 - Serialize worktree merge-back across concurrent runs on one repository with a lock in
   the git common dir; a run that waits longer than `[scm] integration_lock_timeout_min`
-  (default 30) pauses naming the other run; a hard `stop` during the wait stops it.
+  (default 30) pauses naming the other run; a hard `stop` during the wait stops it. An
+  isolated run's epic retrospective commits and sweep ledger and pre-answer-store commits
+  take the same lock.
 - Merge back, on resume, a worktree unit whose run crashed between its commit and its
   merge-back, instead of stranding it.
 - Pause instead of writing when the main checkout has a merge this run did not start

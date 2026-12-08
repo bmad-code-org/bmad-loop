@@ -1762,6 +1762,27 @@ class Engine:
     def _isolated(self) -> bool:
         return self._worktree_flow.isolated
 
+    def _main_checkout_commit_guard(self) -> contextlib.AbstractContextManager[None]:
+        """The cross-run integration lock for a run-level commit into the main
+        checkout (DW-658): the epic auto-retro commit and the sweep's ledger and
+        pre-answer-store publishes.
+
+        Under worktree isolation the main checkout belongs to the shared merge-back,
+        so such a commit takes `WorktreeFlow.integration_guard` (task-less, like
+        `ensure_target_branch`) and can never interleave with another run's
+        integration. Wrap the git commit call ALONE: the lock must span only git
+        subprocesses, never a coding-CLI session or an operator wait, and a clean
+        (no-op) publish takes no lock at all. An acquisition failure surfaces as
+        the guard's own pause/stop (`RunPaused`), which no site's `except
+        verify.GitError` arm catches; a body `GitError` keeps its site's handling.
+
+        A non-isolated run takes nothing: its sessions already write the main
+        checkout unlocked, and the guard's "nothing was merged" pause would
+        misdescribe it."""
+        if not self._isolated:
+            return contextlib.nullcontext()
+        return self._worktree_flow.integration_guard(None)
+
     def _mount_root_identity(self, task: StoryTask, root: Path) -> os.stat_result | None:
         """The ``root_identity`` a mount writer pins ``root`` with (DW-445) — take it
         fresh at each write, beside the ``confine_root`` it pins, and pass the SAME
@@ -13218,13 +13239,18 @@ class Engine:
         On success, commit exactly the dirty members of {sprint-status, the retro
         docs} — the retro's own output, nothing the session happened to touch
         besides. A commit ``GitError`` degrades to ``retro-auto-uncommitted`` (the
-        paths then stay dirty and the check below pauses on them). Then, success or
-        not, ANY dirty path left pauses the run at the epic boundary without
-        advancing ``state.current_epic``: the next story's rollback resets to its
-        baseline, so an uncommitted retro doc would be destroyed or swept into that
-        story's commit, and an LLM session's stray write must not enter history
-        silently. Resume re-enters this boundary; ``already-done`` keeps a
-        succeeded retro from running twice. ``epic_ref`` names a slug-keyed epic
+        paths then stay dirty and the check below pauses on them). Under worktree
+        isolation the commit alone holds the cross-run integration lock
+        (:meth:`_main_checkout_commit_guard`, DW-658); a lock that cannot be taken
+        pauses through the guard, past both ``GitError`` arms, with the retro's
+        files left uncommitted. Then, success or not, ANY dirty path left pauses
+        the run at the epic boundary without advancing ``state.current_epic``: the
+        next story's rollback resets to its baseline, so an uncommitted retro doc
+        would be destroyed or swept into that story's commit, and an LLM session's
+        stray write must not enter history silently. Resume re-enters this
+        boundary; ``already-done`` keeps a succeeded retro from running twice, and
+        under isolation re-settles a retro commit the lock pause left owed
+        (:meth:`_resettle_owed_retro`). ``epic_ref`` names a slug-keyed epic
         (tickets mode, ``epic`` 0) on every row, the commit and the pause."""
         repo = self.paths.repo_root
         label = f"epic {epic}" if epic_ref is None else epic_ref
@@ -13237,11 +13263,14 @@ class Engine:
                 to_commit = sorted(rel for rel in dirty if rel in wanted)
                 if to_commit:
                     try:
-                        verify.commit_paths(
-                            repo,
-                            f"chore(retro): {label} retrospective",
-                            [repo / rel for rel in to_commit],
-                        )
+                        # DW-658: under isolation the main checkout is shared with
+                        # other runs' merge-back — lock the commit alone.
+                        with self._main_checkout_commit_guard():
+                            verify.commit_paths(
+                                repo,
+                                f"chore(retro): {label} retrospective",
+                                [repo / rel for rel in to_commit],
+                            )
                     except verify.GitError as e:
                         self.journal.append(
                             "retro-auto-uncommitted", epic=epic, error=str(e), **ref
@@ -13269,6 +13298,37 @@ class Engine:
             f"{shown}; commit or clean them, then `bmad-loop resume {self.state.run_id}`",
             PAUSE_EPIC_BOUNDARY,
         )
+
+    def _resettle_owed_retro(self, epic: int) -> None:
+        """On a resume that finds ``epic``'s retro already done, commit the retro's
+        own files when they are still dirty — the retro commit an
+        ``integration-lock-timeout`` pause interrupted (DW-658).
+
+        Isolated runs only: only they take the lock at :meth:`_settle_retro_tree`'s
+        commit, so only they can pause between a succeeded retro and its commit;
+        a non-isolated run keeps today's behavior. The board already reads done
+        on that resume, so :meth:`_maybe_auto_retro`'s ``already-done`` arm and
+        :meth:`_run_end_retrospective`'s ``retro_done`` arm would otherwise carry
+        the uncommitted retro past the boundary. Settles only when the source's
+        artifact checks pass and a retro DOC is dirty, as tickets mode's
+        ``_retro_doc_uncommitted`` decides it; a git fault on that read counts as
+        dirty (the settle re-reads the tree and pauses on it). A dirty board alone
+        is not owed — an operator's board edit is not the retro's to commit — but
+        the settle commits the board beside an owed doc and, as at any boundary
+        settle, pauses on whatever else it finds dirty. Called under
+        ``gates.retrospective = "auto"`` only."""
+        if not self._isolated:
+            return
+        errors, docs = self.source.retro_artifact_errors(epic)
+        if errors:
+            return
+        wanted = {rel for p in docs if (rel := self._repo_relpath(p)) is not None}
+        try:
+            owed = any(rel in wanted for rel in verify.dirty_paths(self.paths.repo_root))
+        except verify.GitError:
+            owed = True
+        if owed:
+            self._settle_retro_tree(epic, True, docs)
 
     def _maybe_auto_retro(self, epic: int) -> None:
         """Run the headless ``/bmad-retrospective -H <epic>`` session when
@@ -13305,6 +13365,7 @@ class Engine:
             return
         if retro_done:
             self._skip_auto_retro(epic, "already-done")
+            self._resettle_owed_retro(epic)
             return
         if graceful_stop_requested(self.run_dir):
             self._skip_auto_retro(epic, "stop-requested")
@@ -13448,6 +13509,8 @@ class Engine:
             return
         if progress.retro_done:
             self.journal.append("retro-run-end-skipped", epic=epic, reason="already-done")
+            if self.policy.gates.retrospective == "auto":
+                self._resettle_owed_retro(epic)
             return
         self.journal.append("retro-run-end", epic=epic)
         self._maybe_auto_retro(epic)
