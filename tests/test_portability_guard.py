@@ -1939,6 +1939,9 @@ JOURNAL_KINDS = frozenset(
         # a resume that lowered max_parallel to 1 over parallel units not yet
         # landed: the coordinator settles them first (`count` benign).
         "coordinator-settling",
+        # sweep.py `_note_coordinator_unavailable`: a sweep whose policy asks for
+        # parallel bundles it cannot coordinate (the closed `reason` token).
+        "coordinator-unavailable",
         "resume-ledger-carry",
         "resume-review",
         "resume-unit-merge",

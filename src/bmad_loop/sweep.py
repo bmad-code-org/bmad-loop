@@ -20,6 +20,7 @@ import stat
 import time
 import unicodedata
 import uuid
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NoReturn, TypeVar, assert_never
@@ -28,6 +29,9 @@ from . import deferredwork, gates, sprintstatus, ticketstore, verify
 from .adapters.generic import _result_path, load_result_document, parse_result_document
 from .bmadconfig import ProjectPaths
 from .codex_trust import DAEMON_ENV_HINT
+from .coordinator import HOLD_LEDGER_IN_CHECKOUT, HOLD_PREREQUISITE_PENDING, free_slot
+from .coordinator_flow import CoordinatorFlowMixin
+from .coordinator_io import WorkerSpawner
 from .engine import (
     Engine,
     RunPaused,
@@ -1636,10 +1640,16 @@ if TYPE_CHECKING:
     _conforms: type[WorkSource] = NoBoardWorkSource
 
 
-class SweepEngine(Engine):
+class SweepEngine(CoordinatorFlowMixin, Engine):
     """Engine variant whose loop processes the deferred-work ledger instead
     of sprint-status. Bundles reuse the inherited story pipeline through the
-    override seams; the triage session has its own phase pair."""
+    override seams; the triage session has its own phase pair.
+
+    A v7 sweep under ``[scm] max_parallel > 1`` fans a cycle's bundles out to
+    worker runs through the coordinator (:class:`CoordinatorFlowMixin`,
+    `_coordinate_bundles`): admission honors ``after``, serializes when the
+    code repository tracks the ledger, and the lane lands bundles in dispatch
+    order. Every other sweep runs its bundles one after another."""
 
     def __init__(
         self,
@@ -1653,6 +1663,10 @@ class SweepEngine(Engine):
         only_ids: tuple[str, ...] | None = None,
         min_severity: str | None = None,
         prompter: DecisionPrompter | None = None,
+        worker_spawner: WorkerSpawner | None = None,
+        coordinator_sleep: Callable[[float], None] = time.sleep,
+        digest_probe: Callable[[], str] | None = None,
+        grants_probe: Callable[[], str] | None = None,
         **kwargs: Any,
     ):
         # v7: a ticket store no checkout carries is shared, as in a tickets run
@@ -1786,6 +1800,24 @@ class SweepEngine(Engine):
         # can contaminate it.
         self._ledger_doubt_inherited = self.state.sweep_ledger_in_doubt
         self.state.run_type = "sweep"
+        self._init_coordinator(
+            worker_spawner=worker_spawner,
+            coordinator_sleep=coordinator_sleep,
+            digest_probe=digest_probe,
+            grants_probe=grants_probe,
+        )
+        # One coordinated cycle's admission state (`_coordinate_bundles`): the
+        # bundles not yet admitted, in plan order; each plan name's resolved
+        # (name, attempt); the keys `_cycle` grades; the plan names skipped,
+        # withheld or unnamed this cycle (an `after` naming one is unmet); and the
+        # prepared task each dispatch registers (`_dispatch_placeholder`).
+        self._bundle_cycle = 0
+        self._bundle_queue: deque[Bundle] = deque()
+        self._bundle_names: dict[str, tuple[str, int]] = {}
+        self._bundle_graded: list[str] = []
+        self._bundle_skipped: set[str] = set()
+        self._bundle_prepared: dict[str, StoryTask] = {}
+        self._coordinator_unavailable_noted = False
 
     def _ledger_unfit_to_publish(self) -> bool:
         """This cycle's verdict from BOTH phases that can raise it (DW-216/217/220),
@@ -2175,6 +2207,7 @@ class SweepEngine(Engine):
         if self.state.worker_of:
             self._bundle_worker_loop()
             return
+        self._note_coordinator_unavailable()
         ledger = self.workspace.paths.deferred_work
         cycle = max(1, self.state.sweep_cycle)
         # A regeneration refusal (DW-243/252) PAUSES from `_ensure_bundle_intent`
@@ -3082,6 +3115,8 @@ class SweepEngine(Engine):
                     bundles_not_run=len(bundles),
                     reason="ledger-unreadable",
                 )
+        elif self._coordinating:
+            graded_keys = self._coordinate_bundles(bundles, cycle)
         else:
             # Plan names of bundles that reached DONE this cycle: what a later
             # bundle's `after` is checked against.
@@ -3590,15 +3625,245 @@ class SweepEngine(Engine):
         its ids stay open for a later cycle or run. The gate sits BELOW the
         settled early return, so a dependent that already finished in a previous
         resume still reports its key."""
-        resolved = self._bundle_name_for(bundle, cycle)
+        prepared = self._prepare_bundle_task(bundle, cycle, landed=landed)
+        if prepared is None:
+            return None
+        key, task = prepared
+        if task is None:
+            return key
+        # Stamped before the drive, as `Engine._loop` stamps a story, so a host
+        # lost between the BUILT save and `_land_driven_unit` leaves the order
+        # (and the queue entry the run-end drain retires) on disk.
+        self._record_dispatch(task)
+        self._save()
+        self._emit("pre_bundle", task)
+        self._run_story(task)
+        self._emit("post_bundle", task)
+        return key
+
+    # ------------------------------------------------------- coordinated cycle
+
+    def _coordination_unavailable_reason(self) -> str | None:
+        """Why this sweep may not fan bundles out to worker runs, or None when it
+        may: only a top-level v7 sweep coordinates. A v6 sweep has no worker run
+        to hand a bundle to; a nested auto-sweep runs inside its parent's
+        process, whose stop reaches only the parent's own workers; a chained
+        child's sweep and a replay stay sequential, as their story runs do."""
+        if not self.state.store_topology:
+            return "v6-sweep"
+        if self._is_nested:
+            return "nested-sweep"
+        if self.state.parent_initiative:
+            return "chained-sweep"
+        if self.state.replay_of:
+            return "replay"
+        return None
+
+    def _coordination_eligible(self) -> bool:
+        return self._coordination_unavailable_reason() is None
+
+    def _note_coordinator_unavailable(self) -> None:
+        """Journal `coordinator-unavailable` once per process when the policy
+        asks for parallel bundles (``max_parallel > 1``) that this sweep cannot
+        run, naming why (`_coordination_unavailable_reason`); its bundles then
+        run one after another."""
+        if self._coordinator_unavailable_noted or self.policy.scm.max_parallel <= 1:
+            return
+        reason = self._coordination_unavailable_reason()
+        if reason is None:
+            return
+        self._coordinator_unavailable_noted = True
+        self.journal.append("coordinator-unavailable", reason=reason)
+
+    def _coordinate_bundles(self, bundles: list[Bundle], cycle: int) -> list[str]:
+        """Run one cycle's bundles through the worker coordinator and return the
+        keys `_cycle` grades, once nothing is in flight or queued for landing.
+
+        Each bundle's name is resolved once (`_bundle_name_for`; one with no key
+        left is skipped), then `_coordinate` admits them (`_admit`), polls the
+        worker runs and lands their bundles in dispatch order. When it hands
+        back to the sequential loop (`_settling`: ``max_parallel`` was lowered
+        to 1), the bundles still queued run one after another through
+        `_run_bundle`, their ``after`` checked against the bundles that landed."""
+        self._bundle_cycle = cycle
+        self._bundle_queue = deque()
+        self._bundle_names = {}
+        self._bundle_graded = []
+        self._bundle_skipped = set()
+        self._bundle_prepared = {}
+        for bundle in bundles:
+            resolved = self._bundle_name_for(bundle, cycle)
+            if resolved is None:
+                self._bundle_skipped.add(bundle.name)
+                continue
+            self._bundle_names[bundle.name] = resolved
+            self._bundle_queue.append(bundle)
+        if self._coordinate():
+            landed = {
+                name
+                for name, (resolved_name, _attempt) in self._bundle_names.items()
+                if (task := self.state.tasks.get(self._bundle_key(resolved_name, cycle)))
+                is not None
+                and task.phase == Phase.DONE
+            }
+            while self._bundle_queue:
+                bundle = self._bundle_queue.popleft()
+                self._check_stop_request()
+                key = self._run_bundle(bundle, cycle, landed=frozenset(landed))
+                if key is not None:
+                    self._grade_bundle(key)
+                    if self.state.tasks[key].phase == Phase.DONE:
+                        landed.add(bundle.name)
+        return list(self._bundle_graded)
+
+    def _grade_bundle(self, key: str) -> None:
+        if key not in self._bundle_graded:
+            self._bundle_graded.append(key)
+
+    def _bundle_prerequisites(self, bundle: Bundle) -> tuple[str, ...] | None:
+        """The ``after`` names of ``bundle`` that did not land and never will
+        this cycle (deferred, escalated, skipped, withheld or unnamed), ``()``
+        when every prerequisite landed (DONE), or None while one is still
+        queued, building or waiting in the lane."""
+        unmet: list[str] = []
+        pending = False
+        for ref in bundle.after:
+            resolved = self._bundle_names.get(ref)
+            if resolved is None or ref in self._bundle_skipped:
+                unmet.append(ref)
+                continue
+            task = self.state.tasks.get(self._bundle_key(resolved[0], self._bundle_cycle))
+            if task is None or not task.terminal:
+                pending = True
+            elif task.phase != Phase.DONE:
+                unmet.append(ref)
+        if unmet:
+            return tuple(unmet)
+        return None if pending else ()
+
+    def _ledger_in_checkout(self) -> bool:
+        """Whether the code repository's checkouts carry the ledger (T1): each
+        worktree then writes its own copy, and a bundle's close lands with it."""
+        return self._isolated and not self.paths.in_shared_store(self.paths.deferred_work)
+
+    def _admit(self) -> bool:
+        """One admission round over the cycle's queued bundles, in plan order;
+        True once the queue is empty and nothing is pending.
+
+        A ledger the run holds in doubt withholds every queued bundle
+        (`sweep-bundles-withheld`). Otherwise each bundle is walked in turn: one
+        whose task already settled, or that a worker run already holds, is
+        graded and dropped; one whose ``after`` prerequisite did not land is
+        skipped with its ids open (`sweep-bundle-prerequisite-unmet`, which in
+        turn skips its own dependents); one whose prerequisite is still pending
+        waits (`admission-held`, ``prerequisite-pending``). When the code
+        repository tracks the ledger, a bundle is admitted only with nothing
+        pending (``ledger-in-checkout``). An admitted bundle needs a free slot,
+        and every dispatch after the first in a round re-probes the config
+        digest (a drift starts the ``policy-drift`` drain); its task is prepared
+        (`_prepare_bundle_task`) and dispatched to a worker run, which stamps its
+        dispatch order: the lane lands bundles in admission order."""
+        cycle = self._bundle_cycle
+        if self._bundle_queue and self._ledger_unfit_to_publish():
+            withheld = list(self._bundle_queue)
+            self._bundle_queue.clear()
+            self._bundle_skipped.update(bundle.name for bundle in withheld)
+            self.journal.append(
+                "sweep-bundles-withheld",
+                cycle=cycle,
+                bundles_not_run=len(withheld),
+                reason="ledger-unreadable",
+            )
+        max_parallel = self.policy.scm.max_parallel
+        dispatched = 0
+        for bundle in list(self._bundle_queue):
+            name, attempt = self._bundle_names[bundle.name]
+            key = self._bundle_key(name, cycle)
+            task = self.state.tasks.get(key)
+            if (task is not None and task.settled) or key in self.state.workers:
+                self._bundle_queue.remove(bundle)
+                self._grade_bundle(key)
+                continue
+            prerequisites = self._bundle_prerequisites(bundle)
+            if prerequisites is None:
+                self._note_hold(key, HOLD_PREREQUISITE_PENDING)
+                continue
+            if prerequisites:
+                self._bundle_queue.remove(bundle)
+                self._bundle_skipped.add(bundle.name)
+                self.journal.append(
+                    "sweep-bundle-prerequisite-unmet",
+                    name=bundle.name,
+                    dw_ids=list(bundle.dw_ids),
+                    after=list(prerequisites),
+                )
+                continue
+            if self._ledger_in_checkout() and self._pending_work():
+                self._note_hold(key, HOLD_LEDGER_IN_CHECKOUT)
+                break
+            if (
+                len(self.state.in_flight_keys()) >= max_parallel
+                or free_slot(self._worker_records(), max_parallel) is None
+            ):
+                break
+            # As `TicketsEngine._admit`: a spawn in this round can drift the
+            # config, so every later dispatch probes again, and a drift records
+            # its drain here, ahead of any stop request lodged meanwhile.
+            if dispatched and self._config_drifted():
+                self._start_policy_drift_drain()
+                break
+            self._bundle_queue.remove(bundle)
+            prepared = self._prepare_bundle_task(
+                bundle, cycle, landed=None, resolved=(name, attempt), for_worker=True
+            )
+            if prepared is None:
+                self._bundle_skipped.add(bundle.name)
+                continue
+            key, task = prepared
+            self._grade_bundle(key)
+            if task is None:
+                continue
+            self._bundle_prepared[key] = task
+            self._dispatch_worker(key)
+            dispatched += 1
+        return not self._bundle_queue and not self._pending_work()
+
+    def _dispatch_placeholder(self, key: str) -> StoryTask:
+        """The bundle task `_admit` prepared: its ids and the intent document
+        its worker run binds (`_bind_worker_unit`)."""
+        return self._bundle_prepared.pop(key)
+
+    def _prepare_bundle_task(
+        self,
+        bundle: Bundle,
+        cycle: int,
+        *,
+        landed: frozenset[str] | None,
+        resolved: tuple[str, int] | None = None,
+        for_worker: bool = False,
+    ) -> tuple[str, StoryTask | None] | None:
+        """Everything `_run_bundle` does before a bundle's dispatch: resolve its
+        name (``resolved``, when the caller already holds `_bundle_name_for`'s
+        answer), skip a settled task, gate on ``after``, journal a deduped key,
+        then create the task or adopt the persisted one, and write its intent.
+
+        Returns None when no key is available or a prerequisite did not land;
+        ``(key, None)`` when the bundle needs nothing more (settled already, or
+        driven terminal by `_recover_inflight_bundle`); else ``(key, task)``, the
+        task ready to dispatch, with its ``bundle_file`` written and nothing
+        saved. ``landed`` None skips the ``after`` gate: the coordinator gates
+        admission itself (`_admit`). ``for_worker`` leaves a new task's work
+        clock closed, since the worker run that builds it owns that clock."""
+        if resolved is None:
+            resolved = self._bundle_name_for(bundle, cycle)
         if resolved is None:
             return None
         name, attempt = resolved
         key = self._bundle_key(name, cycle)
         task = self.state.tasks.get(key)
         if task is not None and task.settled:
-            return key  # finished (or adjudicated) in a previous resume cycle
-        unmet = tuple(ref for ref in bundle.after if ref not in landed)
+            return key, None  # finished (or adjudicated) in a previous resume cycle
+        unmet = () if landed is None else tuple(ref for ref in bundle.after if ref not in landed)
         if unmet:
             self.journal.append(
                 "sweep-bundle-prerequisite-unmet",
@@ -3626,10 +3891,11 @@ class SweepEngine(Engine):
             self.state.tasks[key] = task
             # A new bundle is a fresh start of its work (persisted by the save
             # below, before any session).
-            self._work_clock_open(task, restart=True)
+            if not for_worker:
+                self._work_clock_open(task, restart=True)
             self.journal.append("bundle-start", story_key=key, dw_ids=list(bundle.dw_ids))
         elif self._recover_inflight_bundle(task):
-            return key
+            return key, None
         else:
             # DW-144 (+DW-162, DW-163, DW-165). Recovery reset the task to
             # PENDING and handed the dispatch back to us — and the intent written
@@ -3665,15 +3931,7 @@ class SweepEngine(Engine):
         # name `_ensure_bundle_intent` recovers back out of the story key.
         written = bundle if name == bundle.name else replace(bundle, name=name)
         task.bundle_file = str(self._write_intent(written, dirname))
-        # Stamped before the drive, as `Engine._loop` stamps a story, so a host
-        # lost between the BUILT save and `_land_driven_unit` leaves the order
-        # (and the queue entry the run-end drain retires) on disk.
-        self._record_dispatch(task)
-        self._save()
-        self._emit("pre_bundle", task)
-        self._run_story(task)
-        self._emit("post_bundle", task)
-        return key
+        return key, task
 
     def _recover_inflight_bundle(self, task: StoryTask) -> bool:
         """Recover a bundle task interrupted mid-flight (or re-armed after a
