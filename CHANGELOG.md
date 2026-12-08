@@ -19,6 +19,9 @@ breaking changes may land in a minor release.
   lowered to 1 lands the workers' tickets, then builds the rest one at a time. Worker
   sessions, `[verify]` commands, probes and plugin hooks get `BMAD_LOOP_SLOT` /
   `BMAD_LOOP_SLOTS`, and run only the plugin grants the run was launched or resumed with.
+- Answer a parallel run's usage-limit `worker-drain` pause in one gesture:
+  `bmad-loop resolve <run-id>` on the parent re-arms every usage-limited worker run through
+  its own resolve, then resumes the parent; the pause reason names it.
 - Show parallel workers: `status --json` `max_parallel`, `in_flight`, `draining`,
   `worker_of`, `worker_slot` and a per-task `worker`; `list` nests worker runs under their
   run; `attach --story KEY`; the TUI lists every live agent and follows a worker's log.

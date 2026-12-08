@@ -295,6 +295,9 @@ RUN_STATE_TRANSACTIONS = {
     # the epic-close resolve: its verify journal row, then the locked re-check of
     # the epic-boundary pause before the resume
     ("cli.py", "_resolve_epic_close"),
+    # the usage-limit worker-drain resolve: the locked re-check of the parent's
+    # pause and liveness before its first worker re-arm (never held across one)
+    ("cli.py", "_resolve_worker_drain"),
     # #925: a refused TUI-launched child's journal row, under the hold cleanup
     # removes the run in, so the append never recreates a removed run dir
     ("cli.py", "_journal_unaccepted_launch"),

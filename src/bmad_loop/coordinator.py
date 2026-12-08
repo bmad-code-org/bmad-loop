@@ -39,7 +39,11 @@ into. A pause the lane raises is recorded on the drain apart from its cause
 (:class:`LanePause`, the first one kept): it freezes the lane until the resume
 and is the pause the drain settles into, with any blocking worker run still
 named in its reason; :func:`drain_usage_facts` gives a settled pause usage-limit
-facts only when it is itself a usage-limit pause.
+facts only when it is itself a usage-limit pause. A usage-limit drain with no
+lane pause (:func:`is_usage_limit_drain`) is answered in one gesture:
+``bmad-loop resolve <parent>`` re-arms each usage-limited worker run
+(:func:`usage_limited_workers`) through that worker's own resolve, then resumes
+the parent.
 """
 
 from __future__ import annotations
@@ -388,7 +392,9 @@ def _remedy(r: WorkerRecord, parent_run_id: str) -> str:
 
     A paused worker's remedy follows its own pause stage: an escalation (a
     usage limit included: a session's usage-limit pause escalates) stays in
-    its own run (``bmad-loop resolve <run>``); an approval stage
+    its own run (``bmad-loop resolve <run>``; on a usage-limit drain
+    ``bmad-loop resolve <parent>`` re-arms every usage-limited one at once, as
+    :func:`drain_pause`'s tail says); an approval stage
     (:data:`APPROVAL_STAGES`) is approved only by the operator resuming that
     worker run (``bmad-loop resume <run>``) after reviewing the plan, before the
     parent resume adopts it; any other pause (an environment fault, a story
@@ -415,8 +421,11 @@ def drain_pause(
     paused, dead, stopped or faulted worker run in dispatch order with its remedy
     (`_remedy`) — then the built units still waiting behind them — and ends with
     ``bmad-loop resume <parent>``. A usage-limit drain's reason starts with
-    :data:`~bmad_loop.escalation.USAGE_LIMIT_REASON_PREFIX`; a policy drift's
-    leads with its cause. ``story_key`` is the trigger unit, else the first
+    :data:`~bmad_loop.escalation.USAGE_LIMIT_REASON_PREFIX`, and with no lane
+    pause and a usage-limited worker run (:func:`usage_limited_workers`) its tail
+    also names the one-gesture remedy, ``bmad-loop resolve <parent>``, which
+    re-arms every usage-limited worker run and resumes; a policy drift's leads
+    with its cause. ``story_key`` is the trigger unit, else the first
     blocking worker's, else "".
 
     A lane pause (``drain.lane``) is the pause raised: its stage, key and reason
@@ -445,6 +454,11 @@ def drain_pause(
         tail = f"restore them, then bmad-loop resume {parent_run_id}"
     else:
         tail = f"then bmad-loop resume {parent_run_id}"
+    if is_usage_limit_drain(drain) and usage_limited_workers(workers):
+        tail += (
+            f", or bmad-loop resolve {parent_run_id} to re-arm every usage-limited "
+            "worker run and resume"
+        )
     body = "; ".join(parts) if parts else "worker runs drained"
     worker_reason = f"{lead}{body}; {tail}"
     lane = drain.lane
@@ -454,6 +468,39 @@ def drain_pause(
         return lane.reason, lane.stage, lane.story_key
     key = drain.trigger_unit or (blocking[0].story_key if blocking else "")
     return worker_reason, PAUSE_WORKER_DRAIN, key
+
+
+def is_usage_limit_drain(drain: Drain) -> bool:
+    """Whether ``drain`` is the run-wide usage-limit drain with no lane pause:
+    the one ``worker-drain`` pause ``bmad-loop resolve <parent>`` answers by
+    re-arming every usage-limited worker run (:func:`usage_limited_workers`).
+    A lane pause is the pause raised (:func:`drain_pause`), so it keeps its own
+    remedy."""
+    return drain.reason == "usage-limit" and drain.lane is None
+
+
+def usage_limit_drain(raw_draining: Mapping[str, Any] | None) -> bool:
+    """:func:`is_usage_limit_drain` over a persisted ``RunState.draining``
+    (rehydrated by :meth:`Drain.from_dict`); None — no drain — is not one."""
+    return raw_draining is not None and is_usage_limit_drain(Drain.from_dict(raw_draining))
+
+
+def is_usage_limited(r: WorkerRecord) -> bool:
+    """Whether ``r`` is a worker run paused by a usage limit: ``paused`` at the
+    escalation stage with a detail starting with
+    :data:`~bmad_loop.escalation.USAGE_LIMIT_REASON_PREFIX` — the classification
+    the coordinator's poll and re-adoption start a usage-limit drain on."""
+    return (
+        r.state == "paused"
+        and r.pause_stage == PAUSE_ESCALATION
+        and r.detail.startswith(USAGE_LIMIT_REASON_PREFIX)
+    )
+
+
+def usage_limited_workers(workers: Mapping[str, WorkerRecord]) -> list[WorkerRecord]:
+    """The usage-limited worker runs (:func:`is_usage_limited`) in dispatch
+    order: what ``bmad-loop resolve <parent>`` re-arms on a usage-limit drain."""
+    return [r for r in _dispatch_order(workers) if is_usage_limited(r)]
 
 
 def drain_usage_facts(drain: Drain) -> tuple[str | None, str | None] | None:
