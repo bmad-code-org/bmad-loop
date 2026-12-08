@@ -19,6 +19,8 @@ breaking changes may land in a minor release.
   lowered to 1 lands the workers' tickets, then builds the rest one at a time. Worker
   sessions, `[verify]` commands, probes and plugin hooks get `BMAD_LOOP_SLOT` /
   `BMAD_LOOP_SLOTS`, and run only the plugin grants the run was launched or resumed with.
+  The parent's candidate `[verify]` commands and probes get a reserved slot past every
+  worker's.
 - Answer a parallel run's usage-limit `worker-drain` pause in one gesture:
   `bmad-loop resolve <run-id>` on the parent re-arms every usage-limited worker run through
   its own resolve, then resumes the parent; the pause reason names it.

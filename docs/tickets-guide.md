@@ -142,7 +142,7 @@ The `worker-drain` pause reason names each blocking worker run and its remedy. R
 
 **Lowering `max_parallel`.** A stopped or drained parallel run resumed with `max_parallel = 1` first lands the tickets its worker runs still hold: it re-adopts or resumes those workers, admits no new one, lands their tickets in dispatch order, then builds the remaining tickets one at a time. Resuming such a run under an `[scm]` config that cannot land them exits 1, naming the tickets and the settings to restore: landing them needs `isolation = "worktree"`, `branch_per = "story"` and a `merge` or `squash` `merge_strategy`.
 
-**Slots.** Each worker's sessions and the commands it runs (`[verify]`, `[environment]` probes, declarative plugin hooks) get `BMAD_LOOP_SLOT` (1-based, at most `BMAD_LOOP_SLOTS`) and `BMAD_LOOP_SLOTS` (`max_parallel`, or the highest slot a leftover worker holds after `max_parallel` was lowered). Use them to give each worker its own port or database. The candidate `[verify]` runs in the parent run, which has no slot.
+**Slots.** Each worker's sessions and the commands it runs (`[verify]`, `[environment]` probes, declarative plugin hooks) get `BMAD_LOOP_SLOT` (1-based, at most `BMAD_LOOP_SLOTS`) and `BMAD_LOOP_SLOTS` (`max_parallel`, or the highest slot a leftover worker holds after `max_parallel` was lowered). Use them to give each worker its own port or database. The candidate `[verify]` runs in the parent run under a reserved slot one past every worker's: its commands and probes get `BMAD_LOOP_SLOT` and `BMAD_LOOP_SLOTS` both set to the workers' slot count plus one. Partition by `BMAD_LOOP_SLOT` as an index, not as a share of `BMAD_LOOP_SLOTS`: the candidate pass's slot count is one more than the workers'.
 
 ## Pauses and how to clear them
 

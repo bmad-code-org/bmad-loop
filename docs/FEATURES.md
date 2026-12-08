@@ -334,7 +334,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - Landing follows dispatch order, never completion order: a finished ticket waits behind an earlier one still building.
   - Each ticket lands through the candidate integration of [Worktree isolation](#worktree-isolation), one at a time under the repository's shared integration lock; a conflict or a failing candidate `[verify]` keeps the branch and the candidate and escalates.
   - A worker that pauses, dies or faults, a policy or profile change, or a graceful stop drains: nothing new is admitted, running tickets finish and land, then the run pauses (`worker-drain`, or the stage of a landing pause raised meanwhile) or stops. A hard stop stops every worker run.
-  - A worker run's sessions and the commands it runs (`[verify]`, `[environment]` probes, declarative plugin hooks) get `BMAD_LOOP_SLOT` (1-based) and `BMAD_LOOP_SLOTS`.
+  - A worker run's sessions and the commands it runs (`[verify]`, `[environment]` probes, declarative plugin hooks) get `BMAD_LOOP_SLOT` (1-based) and `BMAD_LOOP_SLOTS`; the parent's candidate `[verify]` gets a reserved slot one past every worker's.
   - `max_parallel = 1` (the default) builds one ticket at a time.
   - Sweeps run one bundle at a time, whatever `max_parallel` says.
 - **Config:** `[scm] max_parallel`, `[scm] verify_candidate`, `[scm] integration_lock_timeout_min`; `bmad-loop attach <run-id> --story KEY`

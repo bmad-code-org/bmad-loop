@@ -42,9 +42,12 @@ PROCESS_HOST = "BMAD_LOOP_PROCESS_HOST"
 #: under (see :func:`runs.state_root`), replacing the whole platform cascade.
 STATE_DIR = "BMAD_LOOP_STATE_DIR"
 #: A parallel fan-out worker run's 1-based slot, set by its coordinator on the
-#: worker process env and exported to every session the worker starts.
+#: worker process env and exported to every session the worker starts. The
+#: coordinator's own candidate ``[verify]`` pass gets a reserved slot one past
+#: every worker's (`TicketsEngine._candidate_verify_env`).
 SLOT = "BMAD_LOOP_SLOT"
-#: The coordinator's slot count, paired with :data:`SLOT`.
+#: The coordinator's slot count, paired with :data:`SLOT` (the reserved
+#: candidate-pass pair carries its own slot as its count).
 SLOTS = "BMAD_LOOP_SLOTS"
 
 

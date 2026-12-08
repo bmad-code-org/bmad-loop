@@ -35,7 +35,7 @@ from conftest import FakeTicketTree, V7Layout, git, ticket_row
 from test_coordinator_io import _add_submodule
 from test_tickets_engine import _builds, _gate_ledger, _MountTree, _policy, _v6_keys
 
-from bmad_loop import cli, coordinator_io, runs
+from bmad_loop import childrun, cli, coordinator_io, runs
 from bmad_loop import tickets_engine as tickets_engine_mod
 from bmad_loop import verify, workerrun
 from bmad_loop.adapters.mock import MockAdapter
@@ -68,7 +68,7 @@ from bmad_loop.model import (
     VerifyOutcome,
 )
 from bmad_loop.platform_util import root_identity_record, safe_segment
-from bmad_loop.policy import Policy, ScmPolicy, VerifyPolicy
+from bmad_loop.policy import EnvironmentPolicy, Policy, ScmPolicy, VerifyPolicy
 from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.tickets_engine import TicketsEngine
 from bmad_loop.tickettree import TicketsCrashed, TicketsV6KeyUnreadable
@@ -604,6 +604,103 @@ def test_coordinator_integrates_in_dispatch_order_when_completion_is_inverted(pr
     assert state.tasks["1.1"].phase == state.tasks["1.2"].phase == Phase.DONE
     assert state.tasks["1.1"].dispatch_seq == 1 and state.tasks["1.2"].dispatch_seq == 2
     assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.2"]
+
+
+def test_candidate_verify_runs_in_a_reserved_slot_past_every_worker(
+    project_v7, tmp_path, monkeypatch
+):
+    """The coordinator's candidate `[verify]` pass, probes included, gets a slot
+    pair of its own, one past every worker's (`max_parallel` 2 → `3 3`), so a
+    suite partitioning ports by slot never shares one with a worker still
+    verifying. Outside the pass the coordinator's own env is back in force.
+    Ablation (performed): drop the `install_env_overlay` call from
+    `Engine._verify_integration_candidate` and both commands record the process
+    env's `- -` — this FAILS; drop its `reset_env_overlay` and the command run
+    after the run records `3 3` — this FAILS."""
+    record = tmp_path / "slot.txt"
+    script = tmp_path / "slot.py"
+    script.write_text(
+        "import os, sys\n"
+        "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
+        "    f.write(sys.argv[2] + ' ' + os.environ.get('BMAD_LOOP_SLOT', '-') + ' '"
+        " + os.environ.get('BMAD_LOOP_SLOTS', '-') + '\\n')\n",
+        encoding="utf-8",
+    )
+
+    def command(tag: str) -> str:
+        return f'"{sys.executable}" "{script}" "{record}" {tag}'
+
+    policy = dataclasses.replace(
+        _policy(),
+        scm=dataclasses.replace(_scm(2), verify_candidate="always"),
+        verify=VerifyPolicy(commands=(command("verify"),)),
+        environment=EnvironmentPolicy(probes=(command("probe"),)),
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_coord_policy", lambda max_parallel=2: policy)
+    monkeypatch.delenv("BMAD_LOOP_SLOT", raising=False)
+    monkeypatch.delenv("BMAD_LOOP_SLOTS", raising=False)
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.1")
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [e["verify"] for e in _kinds(engine, "candidate-verify")] == ["ran", "ran"]
+    lines = record.read_text(encoding="utf-8").splitlines()
+    assert lines == ["probe 3 3", "verify 3 3"] * 2
+    after = childrun.run_child(command("after"), cwd=tmp_path, timeout=30)
+    assert after.returncode == 0
+    assert record.read_text(encoding="utf-8").splitlines()[-1] == "after - -"
+
+
+def test_serial_candidate_verify_carries_no_slot(project_v7, tmp_path, monkeypatch):
+    """At `max_parallel` 1 the run does not coordinate, and its candidate pass
+    runs on the process env: no reserved slot.
+    Ablation (performed): return the reserved pair from
+    `TicketsEngine._candidate_verify_env` regardless of `_coordinating` and the
+    command records `2 2` — this FAILS."""
+    record = tmp_path / "slot.txt"
+    script = tmp_path / "slot.py"
+    script.write_text(
+        "import os, sys\n"
+        "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
+        "    f.write(os.environ.get('BMAD_LOOP_SLOT', '-') + ' '"
+        " + os.environ.get('BMAD_LOOP_SLOTS', '-') + '\\n')\n",
+        encoding="utf-8",
+    )
+    command = f'"{sys.executable}" "{script}" "{record}"'
+    policy = dataclasses.replace(
+        _policy(),
+        scm=dataclasses.replace(_scm(1), verify_candidate="always"),
+        verify=VerifyPolicy(commands=(command,)),
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_coord_policy", lambda max_parallel=2: policy)
+    monkeypatch.delenv("BMAD_LOOP_SLOT", raising=False)
+    monkeypatch.delenv("BMAD_LOOP_SLOTS", raising=False)
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=FakeWorkerSpawner(),
+        clock=TickClock(),
+        max_parallel=1,
+        script=[_builds(project_v7, tree, plan)],
+    )
+    assert engine._coordinating is False
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [e["verify"] for e in _kinds(engine, "candidate-verify")] == ["ran"]
+    assert record.read_text(encoding="utf-8").splitlines()[-1] == "- -"
 
 
 def test_coordinator_holds_another_epic_while_units_are_pending(project_v7):

@@ -143,7 +143,17 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, NoReturn, Protocol
 
-from . import deferredwork, gates, runs, skill_locate, ticketlayout, ticketstore, verify, workerrun
+from . import (
+    deferredwork,
+    envvars,
+    gates,
+    runs,
+    skill_locate,
+    ticketlayout,
+    ticketstore,
+    verify,
+    workerrun,
+)
 from .adapters.base import SessionResult, SpecSnapshot
 from .checkpoints import CheckpointFlags, CheckpointFlowMixin
 from .coordinator import (
@@ -1192,6 +1202,17 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
         re-dispatched worker's slot never exceeds its slot count."""
         held = [r.slot for r in self._worker_records().values() if r.state != "integrated"]
         return max([self.policy.scm.max_parallel, *held])
+
+    def _candidate_verify_env(self) -> dict[str, str]:
+        """A coordinating run's candidate ``[verify]`` pass gets a slot of its
+        own, one past every worker's (`_worker_slots` + 1, as both
+        ``BMAD_LOOP_SLOT`` and ``BMAD_LOOP_SLOTS``, so the pair stays 1-based and
+        in range), so a suite that partitions ports or databases by slot never
+        lands on a worker still verifying. A serial run's pass gets none."""
+        if not self._coordinating:
+            return {}
+        reserved = self._worker_slots() + 1
+        return envvars.slot_env(reserved, reserved)
 
     def _admission_wanted(self, records: Mapping[str, WorkerRecord]) -> bool:
         """Whether this tick would try to admit: nothing pending, or a slot free."""

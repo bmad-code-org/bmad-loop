@@ -7829,20 +7829,36 @@ class Engine:
         hard stop that cut the pass short raises ``RunStopped`` before anything
         decides on it. Deterministic subprocesses only, never a session. It mints
         and voids no verify-reuse token and emits no ``post_dev_verify``: the
-        candidate is integration scaffolding, not a dev or review pass."""
-        if verify.preflight_required(self.policy):
-            probe = self._run_environment_probes(task, site="verify:candidate", root=cwd)
-            if not probe.ok:
-                return verify.environment_preflight_outcome(probe)
-        results = tuple(verify.run_verify_commands(self.policy, cwd))
-        self._journal_verify_command_results(task, "candidate", results)
-        self._stop_if_verify_interrupted(results)
-        return verify.verify_command_results_outcome(
-            list(results),
-            cwd,
-            env_fault_rc=self.policy.verify.env_fault_rc,
-            command_timeout_min=self.policy.verify.command_timeout_min,
-        )
+        candidate is integration scaffolding, not a dev or review pass.
+
+        Every command of the pass, probes included, sees
+        :meth:`_candidate_verify_env` on top of its env, for this pass only."""
+        overlay = self._candidate_verify_env()
+        env_token = install_env_overlay(overlay) if overlay else None
+        try:
+            if verify.preflight_required(self.policy):
+                probe = self._run_environment_probes(task, site="verify:candidate", root=cwd)
+                if not probe.ok:
+                    return verify.environment_preflight_outcome(probe)
+            results = tuple(verify.run_verify_commands(self.policy, cwd))
+            self._journal_verify_command_results(task, "candidate", results)
+            self._stop_if_verify_interrupted(results)
+            return verify.verify_command_results_outcome(
+                list(results),
+                cwd,
+                env_fault_rc=self.policy.verify.env_fault_rc,
+                command_timeout_min=self.policy.verify.command_timeout_min,
+            )
+        finally:
+            if env_token is not None:
+                reset_env_overlay(env_token)
+
+    def _candidate_verify_env(self) -> dict[str, str]:
+        """Env entries the candidate ``[verify]`` pass's commands get
+        (:meth:`_verify_integration_candidate`). Base: ``{}`` — a serial run's
+        candidate pass runs on the process env; `TicketsEngine` reserves a slot
+        pair for a coordinating run's."""
+        return {}
 
     def _verify_reuse_supported(self) -> bool:
         """Whether this mode's skip-review gates may reuse a green pass
