@@ -463,7 +463,7 @@ key = "verify_candidate"
 kind = "select"
 options_ref = "VERIFY_CANDIDATE_MODES"
 default_ref = "ScmPolicy.verify_candidate"
-description = "worktree mode: re-run [verify] on the candidate a unit is composed into on the latest target — if-moved (unless the target is still the unit's base and the composed tree equals the unit's commit), always, or never"
+description = "worktree mode: re-run [verify] on the candidate a unit is composed into on the latest target — if-moved (unless the target is still the unit's base and the composed tree equals the unit's commit), always, or never · a sweep bundle is composed into a pre-check candidate only when the target moved since its dispatch (always: every bundle; never: composed, not verified), then merges directly"
 [[section.field]]
 key = "integration_lock_timeout_min"
 kind = "int"
@@ -532,7 +532,7 @@ description = "composing units that touch the same files"
 key = "shared_append"
 kind = "lines"
 label = "shared append-only files"
-description = "worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · sweep bundles merge directly and are not covered"
+description = "worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · a sweep bundle is covered when the target moved since its dispatch, as its pre-check candidate and direct merge both use it"
 
 [[section]]
 name = "cleanup"

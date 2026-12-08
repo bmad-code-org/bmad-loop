@@ -34013,7 +34013,10 @@ def test_a_target_that_already_holds_the_source_is_no_completion_while_the_sourc
     replayed: list[str] = []
 
     def merge_spy(*args, **kwargs):
-        replayed.append("merge")
+        # Main-checkout merges only: the moved target also composes a
+        # throwaway pre-check candidate, which merges in its own worktree.
+        if Path(args[0]).resolve() == project.repo_root.resolve():
+            replayed.append("merge")
         return merge(*args, **kwargs)
 
     monkeypatch.setattr(verify, "merge_branch", merge_spy)
@@ -34205,7 +34208,10 @@ def test_a_forged_reflog_transition_does_not_stand_for_a_retired_receipts_comple
     replayed: list[str] = []
 
     def merge_spy(*args, **kwargs):
-        replayed.append("merge")
+        # Main-checkout merges only: the moved target also composes a
+        # throwaway pre-check candidate, which merges in its own worktree.
+        if Path(args[0]).resolve() == project.repo_root.resolve():
+            replayed.append("merge")
         return merge(*args, **kwargs)
 
     validate = artifact_publication.validate_integrated
@@ -35412,7 +35418,10 @@ def test_isolated_publication_crash_replays_frozen_bytes_before_sweep(
     merged_again: list[str] = []
 
     def merge_spy(*args, **kwargs):
-        merged_again.append("merge")
+        # Main-checkout merges only: the moved target also composes a
+        # throwaway pre-check candidate, which merges in its own worktree.
+        if Path(args[0]).resolve() == project.repo_root.resolve():
+            merged_again.append("merge")
         return merge(*args, **kwargs)
 
     # the receipt was retired with its row and the reflog transition under
@@ -42151,3 +42160,329 @@ def test_sweep_stranded_bundle_clock_closed(project, wall):
     engine._warn_stranded_bundles()
 
     assert _clock_of(task) == (20.0, 20.0, None)
+
+
+# --- receipt pre-check: a bundle whose target moved is composed and verified first
+
+
+def _diverge_bundle_after_open(project, monkeypatch, name="operator.txt", content="op\n"):
+    """Commit to the target right after the bundle's worktree is cut, so its
+    dispatch base is stale by landing time: the shape a fanned-out sweep's later
+    bundles see, reproduced at max_parallel=1. ``name`` is appended to when it
+    exists already (``src.txt``), so the bundle's own append then conflicts."""
+    import bmad_loop.engine as eng
+
+    real_open = eng.open_unit_workspace
+    diverged: list[str] = []
+
+    def diverging_open(*a, **k):
+        unit = real_open(*a, **k)
+        path = project.project / name
+        before = path.read_text(encoding="utf-8") if path.exists() else ""
+        path.write_text(before + content, encoding="utf-8")
+        git(project.project, "add", "--", name)
+        git(project.project, "commit", "-q", "-m", f"operator commits {name}")
+        diverged.append(verify.rev_parse_head(project.project))
+        return unit
+
+    monkeypatch.setattr(eng, "open_unit_workspace", diverging_open)
+    return diverged
+
+
+def _spy_bundle_candidate_verify(engine, monkeypatch, *, candidate_cmd: str | None = None):
+    """Record every `[verify]` pass's resolved cwd; with ``candidate_cmd`` a pass
+    inside a candidate worktree runs that command instead."""
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    ran: list[Path] = []
+    real_run = verify.run_verify_commands
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+
+    def counting_run(policy, cwd):
+        where = Path(cwd).resolve()
+        ran.append(where)
+        if candidate_cmd is not None and where.is_relative_to(candidates):
+            policy = replace(policy, verify=replace(policy.verify, commands=(candidate_cmd,)))
+        return real_run(policy, cwd)
+
+    monkeypatch.setattr(verify, "run_verify_commands", counting_run)
+    return ran
+
+
+def _precheck_policy(*, shared_append: tuple[str, ...] = (), **scm) -> Policy:
+    from bmad_loop.policy import ParallelPolicy
+
+    scm.setdefault("merge_strategy", "merge")
+    return replace(
+        isolated_policy(**scm),
+        verify=VerifyPolicy(commands=(_OK,)),
+        parallel=ParallelPolicy(shared_append=shared_append),
+    )
+
+
+def _candidates_left(engine) -> list[Path]:
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    root = candidate_worktrees_dir(engine.run_dir)
+    return sorted(root.iterdir()) if root.is_dir() else []
+
+
+def _spy_merge_calls(monkeypatch) -> list[dict]:
+    calls: list[dict] = []
+    real_merge = verify.merge_branch
+
+    def spy(repo, *a, **k):
+        calls.append({"repo": Path(repo).resolve(), **k})
+        return real_merge(repo, *a, **k)
+
+    monkeypatch.setattr(verify, "merge_branch", spy)
+    return calls
+
+
+def test_unmoved_bundle_runs_no_precheck_and_merge_call_unchanged(project, monkeypatch):
+    """Every sequential sweep lands on an unmoved target: no pre-check is owed, so
+    nothing is composed and the direct merge is called exactly as before — one
+    call, on the main checkout, with no ``config`` kwarg even though
+    ``shared_append`` is set.
+
+    Ablation: force `_receipt_precheck`'s ``owed`` to True and a
+    `candidate-composed` row and a second merge call appear (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(shared_append=("src.txt",)),
+    )
+    calls = _spy_merge_calls(monkeypatch)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed
+    assert engine.state.tasks["dw-fix"].phase == Phase.DONE
+    assert len(calls) == 1
+    assert calls[0]["repo"] == project.project.resolve()
+    assert "config" not in calls[0]
+    assert not [k for k in journal_kinds(engine) if k.startswith("candidate-")]
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    assert not candidate_worktrees_dir(engine.run_dir).exists()
+
+
+def test_moved_target_bundle_prechecks_then_lands_with_receipt(project, monkeypatch):
+    """A bundle whose target moved since dispatch is composed onto the new head and
+    verified there before its receipt is armed, then lands through the unchanged
+    receipt-bound direct merge. The pre-check persists nothing and its candidate
+    is discarded once the merge is validated.
+
+    Ablation: remove the `_receipt_precheck` call site in `merge_local` and no
+    `candidate-composed` / `candidate-verify` rows appear (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    diverged = _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    ran = _spy_bundle_candidate_verify(engine, monkeypatch)
+    composed_trees: list[str] = []
+    real_append = engine.journal.append
+
+    def capture(kind, **fields):
+        if kind == "candidate-composed":
+            composed_trees.append(verify.revision_tree_oid(project.project, fields["candidate"]))
+        return real_append(kind, **fields)
+
+    monkeypatch.setattr(engine.journal, "append", capture)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed
+    task = engine.state.tasks["dw-fix"]
+    assert task.phase == Phase.DONE
+    assert task.integration_candidate is None and task.integration_attempt is None
+    kinds = [
+        k
+        for k in journal_kinds(engine)
+        if k in {"candidate-composed", "candidate-verify", "unit-merge-started", "unit-merged"}
+    ]
+    assert kinds == ["candidate-composed", "candidate-verify", "unit-merge-started", "unit-merged"]
+    [row] = _records(engine, "candidate-verify")
+    assert (row["verify"], row["verify_ok"], row["cause"]) == ("ran", True, "moved")
+    assert row["target_before"] == diverged[0]
+    [merged] = _records(engine, "unit-merged")
+    assert merged["operation_id"]
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    assert [p for p in ran if p.is_relative_to(candidates)]
+    head = verify.rev_parse_head(project.project)
+    assert composed_trees == [verify.revision_tree_oid(project.project, head)]
+    assert _candidates_left(engine) == []
+
+
+def test_moved_target_precheck_failure_escalates_before_any_receipt(project, monkeypatch):
+    """A pre-check candidate failing ``[verify]`` escalates with the target at the
+    operator's commit and NO receipt: nothing was armed, nothing was merged, and
+    no reflog row of this run's integration exists. The reason offers only the
+    re-arm, since sweeps refuse ``--adopt-branch``.
+
+    Ablation: move the pre-check call after the first `_arm_integration_attempt`
+    and a `unit-merge-started` row / a persisted receipt appear (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    diverged = _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    _spy_bundle_candidate_verify(engine, monkeypatch, candidate_cmd="exit 1")
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    assert task.phase == Phase.ESCALATED
+    assert task.integration_attempt is None and task.integration_candidate is None
+    assert verify.rev_parse_head(project.project) == diverged[0]
+    kinds = journal_kinds(engine)
+    assert "unit-merge-started" not in kinds and "unit-merged" not in kinds
+    [row] = _records(engine, "candidate-verify")
+    assert (row["verify"], row["verify_ok"]) == ("ran", False)
+    branch = verify.current_branch(project.project)
+    reflog = git(project.project, "reflog", "show", "--format=%gs", f"refs/heads/{branch}")
+    assert "bmad-loop-integrate:" not in reflog
+    reason = engine.state.paused_reason or ""
+    assert "failed [verify]" in reason
+    assert "--adopt-branch" not in reason
+    assert f"bmad-loop resolve {engine.state.run_id}" in reason
+
+
+def test_moved_target_precheck_under_never_composes_without_verify(project, monkeypatch):
+    """``verify_candidate = "never"`` still composes the pre-check on a moved
+    target (the union merge and the tree assertion keep applying) and journals
+    the verify step as skipped/never; the bundle then lands."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(verify_candidate="never"),
+    )
+    ran = _spy_bundle_candidate_verify(engine, monkeypatch)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed
+    assert engine.state.tasks["dw-fix"].phase == Phase.DONE
+    assert len(_records(engine, "candidate-composed")) == 1
+    [row] = _records(engine, "candidate-verify")
+    assert (row["verify"], row["verify_ok"], row["cause"]) == ("skipped", None, "never")
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    assert not [p for p in ran if p.is_relative_to(candidates)]
+    assert "unit-merged" in journal_kinds(engine)
+
+
+@pytest.mark.parametrize("strategy", ["merge", "squash"])
+def test_moved_target_shared_append_unions_on_direct_merge(project, monkeypatch, strategy):
+    """A ``shared_append`` file both the operator and the bundle appended to
+    composes with git's union driver on the pre-check candidate AND on the
+    receipt-bound direct merge: the target's line, then the bundle's.
+
+    Ablation: drop the direct merge's ``config`` kwarg and the direct merge
+    conflicts on ``src.txt`` and escalates (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch, "src.txt", "target line\n")
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(shared_append=("src.txt",), merge_strategy=strategy),
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed
+    assert engine.state.tasks["dw-fix"].phase == Phase.DONE
+    lines = (project.project / "src.txt").read_text(encoding="utf-8").splitlines()
+    assert lines[-2:] == ["target line", "change for dw-fix"]
+    assert _candidates_left(engine) == []
+
+
+def test_precheck_tree_mismatch_restores_target_and_pauses(project, monkeypatch):
+    """A receipt-bound merge whose landed tree differs from the verified pre-check
+    candidate's is restored through the receipt and PAUSES — never escalates, as a
+    resolve re-arm would clear the receipt that is the restore authority. Forced
+    here by a merge spy that adds a file only inside the candidate.
+
+    Ablation: delete the tree assertion in `merge_local` and the bundle lands
+    with the unverified tree (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    diverged = _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    real_merge = verify.merge_branch
+
+    def candidate_only_extra(repo, *a, **k):
+        out = real_merge(repo, *a, **k)
+        if Path(repo).resolve().is_relative_to(candidates):
+            (Path(repo) / "candidate-only.txt").write_text("x\n", encoding="utf-8")
+            git(Path(repo), "add", "--", "candidate-only.txt")
+            git(Path(repo), "commit", "-q", "-m", "candidate-only")
+        return out
+
+    monkeypatch.setattr(verify, "merge_branch", candidate_only_extra)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    assert task.phase != Phase.ESCALATED and task.phase != Phase.DONE
+    assert task.integration_attempt is not None
+    assert task.integration_attempt["outcome"] == "refused-restored"
+    assert verify.rev_parse_head(project.project) == diverged[0]
+    [row] = _records(engine, "candidate-precheck-mismatch")
+    assert row["story_key"] == "dw-fix" and row["head"] != row["candidate"]
+    assert "unit-merged" not in journal_kinds(engine)
+    assert "pre-check candidate" in (engine.state.paused_reason or "")
+
+
+def test_host_loss_after_precheck_reprechecks_on_resume(project, monkeypatch):
+    """A host lost after the pre-check but before git ran leaves no pre-check
+    state to trust: the resume composes and verifies a fresh pre-check, then
+    lands."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    real_merge = verify.merge_branch
+
+    def host_loss_before_git(repo, *a, **k):
+        if not Path(repo).resolve().is_relative_to(candidates):
+            raise RuntimeError("host lost before git")
+        return real_merge(repo, *a, **k)
+
+    monkeypatch.setattr(verify, "merge_branch", host_loss_before_git)
+    assert engine.run().crashed
+    monkeypatch.setattr(verify, "merge_branch", real_merge)
+    resumed, adapter = resume_sweep(project, engine, [])
+
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert resumed.state.tasks["dw-fix"].phase == Phase.DONE
+    assert len(_records(resumed, "candidate-composed")) == 2
+    assert "unit-merged" in journal_kinds(resumed)

@@ -317,6 +317,9 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
         "target_before": "commit",
         "candidate": "commit",
     },
+    # A receipt-bound merge whose tree differs from its pre-check candidate
+    # (`head`, the merged revision, is routed by name).
+    "candidate-precheck-mismatch": {"target": "branch", "candidate": "commit"},
     "target-moved": {"target": "branch", "expected": "commit"},
     "candidate-verify": {
         "target_before": "commit",

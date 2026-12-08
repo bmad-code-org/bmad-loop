@@ -2639,9 +2639,11 @@ JOURNAL_KINDS = frozenset(
         "accepted-spec-delivery-unreachable",
         "accepted-spec-write-unreachable",
         # candidate integration: the composed candidate, the target's advance to
-        # it, and a target head that moved under a unit being integrated.
+        # it, a target head that moved under a unit being integrated, and a
+        # receipt-bound merge whose tree differs from its verified pre-check.
         "candidate-advanced",
         "candidate-composed",
+        "candidate-precheck-mismatch",
         "candidate-verify",
         "target-moved",
         # `[parallel] shared_append`: a listed path a repository attributes source
