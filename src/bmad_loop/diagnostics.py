@@ -502,9 +502,10 @@ _JOURNAL_DROP_FIELDS = frozenset(
         # folders and the ticket's title slug. Presence-only for `path`'s reason;
         # `ticket-mark` correlates through its `ref`.
         "plan",
-        # The kept worktree's path BEFORE the DW-525 replay moved it into the replay
-        # run (`unit-replay-start`, `unit-replay-handoff`): a host path embedding the
-        # finished run dir and the story slug, presence-only for `path`'s reason —
+        # The kept worktree's path as a replay or an adoption takes the unit over
+        # (`unit-replay-start`, `unit-replay-handoff`, `worker-handoff`; in place it
+        # names the same tree as `worktree`): a host path embedding the lending run
+        # dir and the story slug, presence-only for `path`'s reason —
         # `story_key` already correlates the record.
         "from_worktree",
         # `pinned-config-edit-refused`'s (DW-368) per-file descriptions of a story's

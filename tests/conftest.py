@@ -820,6 +820,22 @@ def git(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
+def submodule_source(path: Path, filename: str, content: str) -> Path:
+    """Create ``path`` as a one-commit repository tracking ``filename``: the source a
+    test's ``git submodule add`` clones from. It is not a sandbox. The project under
+    test still comes from a sandbox fixture, and the source sits outside that project
+    (``tmp_path`` or beside the sandbox). Built per test because the clone reads it.
+    Commit identity and signing are pinned on the command line, so the repository
+    carries no config."""
+    path.mkdir()
+    git(path, "init", "-q")
+    (path / filename).write_text(content, encoding="utf-8")
+    ident = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
+    git(path, "add", filename)
+    git(path, *ident, "commit", "-q", "-m", "submodule source")
+    return path
+
+
 def remove_tree(path: Path) -> None:
     """``shutil.rmtree`` that also removes a tree holding READ-ONLY files.
 

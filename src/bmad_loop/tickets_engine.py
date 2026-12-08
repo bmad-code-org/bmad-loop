@@ -1293,6 +1293,14 @@ class TicketsEngine(CheckpointFlowMixin, Engine):
                         story_key=key,
                         dispatch_seq=record.dispatch_seq,
                         dispatch_base=record.dispatch_base,
+                        on_degrade=lambda reason, key=key, run_id=record.run_id: (
+                            self.journal.append(
+                                "worker-handoff-dedupe-unread",
+                                story_key=key,
+                                run_id=run_id,
+                                reason=reason,
+                            )
+                        ),
                     )
                 except WorkerAdoptionError as e:
                     self._fault_worker(record, f"its unit cannot be adopted ({e})")

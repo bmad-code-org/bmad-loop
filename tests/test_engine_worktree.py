@@ -9434,6 +9434,102 @@ def test_close_refuses_rmtree_outside_run_worktrees_dir(project, tmp_path):
     assert len(reports) == 1 and "rmtree refused" in reports[0]
 
 
+_LENDER_RUN_ID = "20261207-010203-beef"
+
+
+def _open_lent_units(project, keys):
+    """Mount real unit worktrees under a sibling WORKER run's ``worktrees/`` — the
+    in-place mount a coordinator adopts — and return (units, parent run dir,
+    lender worktrees dir). The parent is a different run of the same runs dir."""
+    from bmad_loop.workspace import open_unit_workspace, unit_worktrees_dir
+
+    commit_sprint(project, {key: "ready-for-dev" for key in keys})
+    lender = runs.run_dir_for(project.project, _LENDER_RUN_ID)
+    units = [
+        open_unit_workspace(project.project, project, _LENDER_RUN_ID, key, "main", "story", lender)
+        for key in keys
+    ]
+    return units, runs.run_dir_for(project.project, "test-run"), unit_worktrees_dir(lender)
+
+
+def _always_fail_worktree_remove(monkeypatch):
+    def always_fail(*a, **k):
+        raise verify.GitError("worktree remove boom")
+
+    monkeypatch.setattr(verify, "worktree_remove", always_fail)
+
+
+def test_close_unit_workspace_rmtree_fallback_reaches_a_lent_mount(project, monkeypatch):
+    """A coordinator tears down a unit it adopted IN PLACE: the mount lies under
+    the lending worker run's ``worktrees/``, not its own. With both `git worktree
+    remove` attempts failing, the rmtree fallback confined to ``root`` (the
+    lender's worktrees dir, `WorktreeFlow.mount_confinement_root`) reclaims the
+    mount; with ``root`` omitted the same fallback stays confined to the
+    parent's own ``worktrees/`` and refuses.
+
+    Ablation (performed): drop the ``root=root`` pass-through to
+    `_rmtree_confined` in `close_unit_workspace` and the first close refuses the
+    rmtree (the mount survives, the report names "rmtree refused"). Ablation
+    (performed): drop the ``relative_to(root)`` confinement in `_rmtree_confined`
+    and the root-less companion close deletes the mount it must refuse."""
+    from bmad_loop.workspace import close_unit_workspace
+
+    (lent, kept), parent_dir, lender_worktrees = _open_lent_units(project, ["1-1-a", "1-1-b"])
+    assert lent.path.parent == lender_worktrees  # really mounted under the lender
+    _always_fail_worktree_remove(monkeypatch)
+
+    reports: list[str] = []
+    close_unit_workspace(
+        lent,
+        success=True,
+        keep_failed=False,
+        run_dir=parent_dir,
+        unit_key="1-1-a",
+        root=lender_worktrees,
+        on_teardown_degraded=reports.append,
+    )
+    assert not lent.path.exists()  # the confined rmtree reached the lent mount
+    assert len(reports) == 1 and "fell back to rmtree+prune" in reports[0]
+    assert "rmtree refused" not in reports[0]
+
+    # companion: no root -> confined to the parent's own worktrees/, refused
+    reports.clear()
+    close_unit_workspace(
+        kept,
+        success=True,
+        keep_failed=False,
+        run_dir=parent_dir,
+        unit_key="1-1-b",
+        delete_branch=False,
+        on_teardown_degraded=reports.append,
+    )
+    assert kept.path.is_dir()
+    assert len(reports) == 1 and "rmtree refused" in reports[0]
+    assert "this run's worktrees dir" in reports[0]
+
+
+def test_discard_worktree_rmtree_fallback_reaches_a_lent_mount(project, monkeypatch):
+    """The resume-restart discard twin of the close test above: ``root`` lets the
+    rmtree fallback reclaim a mount adopted in place under a worker run's
+    ``worktrees/``; without it the fallback stays confined to the parent's own
+    ``worktrees/`` and spares the mount.
+
+    Ablation (performed): drop the ``root=root`` pass-through to
+    `_rmtree_confined` in `discard_worktree` and the lent mount survives; drop
+    the ``relative_to(root)`` confinement in `_rmtree_confined` and the root-less
+    discard deletes the mount it must spare."""
+    from bmad_loop.workspace import discard_worktree
+
+    (lent, kept), parent_dir, lender_worktrees = _open_lent_units(project, ["1-1-a", "1-1-b"])
+    _always_fail_worktree_remove(monkeypatch)
+
+    discard_worktree(project.project, str(lent.path), "", run_dir=parent_dir, root=lender_worktrees)
+    assert not lent.path.exists()
+
+    discard_worktree(project.project, str(kept.path), "", run_dir=parent_dir)
+    assert kept.path.is_dir()  # confined to the parent's own worktrees/: spared
+
+
 def test_engine_run_completes_when_worktree_remove_always_fails(project, monkeypatch):
     """gh-139 end-to-end: with `git worktree remove` failing on every call, a
     worktree-isolation run still merges the unit to the target and reaches
@@ -13306,7 +13402,8 @@ def test_resolve_finished_run_replays_the_kept_unit_in_a_new_run(
     in a NEW replay run that merges the unit into the target branch and finishes —
     no dev session — while the finished run's state.json stays byte-identical and its
     journal gains only the `unit-replay-handoff` pointer. A second replay of the same
-    unit refuses: the move took the worktree (the double-replay guard)."""
+    unit refuses: its journal hand-off names the replay run (the double-replay
+    guard; the locked lease scan covers the window before that row lands)."""
     engine, marker = _finished_kept_unit(project, tmp_path)
     finished_before = _state_bytes(engine.run_dir)
     unit = Path(engine.state.tasks["1-1-a"].worktree_path)
@@ -13327,7 +13424,8 @@ def test_resolve_finished_run_replays_the_kept_unit_in_a_new_run(
     assert "change for 1-1-a" in (project.project / "src.txt").read_text()
     assert sprintstatus.story_status(project.sprint_status, "1-1-a") == "done"
     assert all(adapter.sessions == [] for adapter in built)
-    assert not unit.exists()  # moved out of the finished run, then torn down at merge
+    assert not unit.exists()  # replayed in place, then torn down in the origin at merge
+    assert not runs.lease_held(engine.run_dir)  # the replay finished: released
     replay_rows = Journal(replay_dir).entries()
     assert replay_rows[0]["kind"] == "unit-replay-start"
     assert replay_rows[0]["replay_of"] == engine.run_dir.name
@@ -13359,7 +13457,7 @@ def test_resolve_finished_run_refuses_a_replay_under_parallel_tickets_before_min
     lowering max_parallel and replaying again still works.
 
     Ablation (performed): drop the `_reject_parallel_source` preflight from
-    `cli._resolve_reverify_finished` — a replay run is minted with the moved
+    `cli._resolve_reverify_finished` — a replay run is minted borrowing the kept
     worktree, its resume then refuses, and this FAILS."""
     engine, marker = _finished_kept_unit(project, tmp_path)
     policy_file = project.project / ".bmad-loop" / "policy.toml"
@@ -13424,14 +13522,16 @@ def test_resolve_finished_run_replays_the_kept_unit_of_a_moved_project(
 ):
     """A finished run is never re-stamped, so after a project rename its records name
     the launch-time tree. The replay locates the kept worktree and the project-owned
-    code root on the live project: it mints, moves the real worktree into the replay
-    run and merges — not refused as a changed `repo_root`, nor sent to `git worktree
-    move` a path that no longer exists.
+    code root on the live project: it mints, borrows the real worktree in place and
+    merges — not refused as a changed `repo_root`, nor leasing a path that no longer
+    exists. The task's absolute spellings into the launch-time tree are re-homed onto
+    the live one.
 
     Ablation, each rebase alone: the `code_root=` passed to `_reverify_root_refusal`
     (refused as a changed `repo_root`); `live_project=` passed to
     `_mounted_reverify_refusal` (refused as "gone"); the CLI's `wt` (HEAD unreadable);
-    `src` or `code_root` in `mint_replay_run` (the move fails); and re-homing from the
+    `src` or `code_root` in `mint_replay_run` (no lender, or the re-proof fails); and
+    re-homing from the
     live `src` instead of `recorded_src` (the replay re-defers on a spec path it
     cannot find)."""
     engine, marker = _finished_kept_unit(project, tmp_path)
@@ -13452,6 +13552,7 @@ def test_resolve_finished_run_replays_the_kept_unit_of_a_moved_project(
     assert not unit.exists()
     start = Journal(replay_dir).entries()[0]
     assert start["kind"] == "unit-replay-start" and start["from_worktree"] == str(unit)
+    assert start["worktree"] == str(unit)  # in place, on the live project
     handoff = Journal(engine.run_dir).entries()[-1]
     assert handoff["kind"] == "unit-replay-handoff" and handoff["from_worktree"] == str(unit)
 
@@ -13459,7 +13560,7 @@ def test_resolve_finished_run_replays_the_kept_unit_of_a_moved_project(
 def test_resolve_finished_run_no_resume_leaves_the_replay_resumable(
     project, tmp_path, monkeypatch, capsys
 ):
-    """`--no-resume` mints the replay run — worktree moved under it, task latched —
+    """`--no-resume` mints the replay run — worktree borrowed in place, task latched —
     and leaves it neither paused nor finished, naming the resume gesture; the
     finished run is untouched apart from its handoff pointer."""
     engine, _marker = _finished_kept_unit(project, tmp_path)
@@ -13475,8 +13576,8 @@ def test_resolve_finished_run_no_resume_leaves_the_replay_resumable(
     assert not replay.finished and not replay.paused
     a = replay.tasks["1-1-a"]
     assert a.phase == Phase.DEV_VERIFY and a.reverify_from == "deferred"
-    assert Path(a.worktree_path).parent == replay_dir / "worktrees"
-    assert Path(a.worktree_path).is_dir() and not old_unit.exists()
+    assert Path(a.worktree_path) == old_unit and old_unit.is_dir()
+    assert runs.lease_borrowers(engine.run_dir) == [replay_dir.name]
     assert current_branch(Path(a.worktree_path)) == a.branch
     assert _state_bytes(engine.run_dir) == finished_before
 
@@ -13539,8 +13640,9 @@ def _mint_replay_then_resume(project, engine, marker, monkeypatch, board_edit) -
 
 
 def _assert_replay_merge_refused(project, replay_dir) -> dict:
-    """The replay run paused on 1-1-a escalated, its branch and worktree kept under
-    the replay run and its change kept off the target. Returns the refusal row."""
+    """The replay run paused on 1-1-a escalated, its branch kept and its worktree kept
+    in place in the origin run, its change kept off the target. Returns the refusal
+    row."""
     replay = load_state(replay_dir)
     a = replay.tasks["1-1-a"]
     assert not replay.finished and replay.paused_stage == PAUSE_ESCALATION
@@ -13735,12 +13837,12 @@ def test_replay_run_still_merges_a_story_not_done_on_the_board(project, tmp_path
     assert "unit-merged" in kinds and "replay-merge-refused" not in kinds
 
 
-def test_resolve_finished_run_replay_re_defers_and_keeps_the_unit_under_the_replay(
+def test_resolve_finished_run_replay_re_defers_and_keeps_the_unit_in_the_origin(
     project, tmp_path, monkeypatch
 ):
     """A replay before the environment is back re-defers the unit; the replay run
-    finishes with the unit DEFERRED and its worktree kept under the REPLAY run, so the
-    replay run itself is replayable in turn."""
+    finishes with the unit DEFERRED and its worktree kept in place in the ORIGIN run
+    (which lent it), so the replay run itself is replayable in turn."""
     engine, _marker = _finished_kept_unit(project, tmp_path)
     _mock_adapters(monkeypatch)
 
@@ -13751,7 +13853,9 @@ def test_resolve_finished_run_replay_re_defers_and_keeps_the_unit_under_the_repl
     a = replay.tasks["1-1-a"]
     assert replay.finished and a.phase == Phase.DEFERRED
     assert Path(a.worktree_path).is_dir()
-    assert Path(a.worktree_path).parent == replay_dir / "worktrees"
+    assert Path(a.worktree_path).parent == engine.run_dir / "worktrees"
+    assert (engine.run_dir / runs.MOUNT_LEASES_DIR / replay_dir.name).is_file()
+    assert not runs.lease_held(engine.run_dir)  # the replay finished: released
     assert "change for 1-1-a" not in (project.project / "src.txt").read_text()
     assert (
         runs.standalone_replay_refusal(
@@ -13767,7 +13871,8 @@ def test_resolve_finished_run_replay_that_escalates_leaves_the_replay_run_paused
     """A replay whose verify fails on a resolved re-drive re-escalates rather than
     re-defers (`escalation.decide_reverify`): the REPLAY run ends paused at that
     escalation, resumable by the ordinary `resolve`, with the unit's worktree kept
-    under it — and the finished run stays finished, its state.json untouched."""
+    in place in the finished run, which the replay's lease holds — and the finished
+    run stays finished, its state.json untouched."""
     engine, _marker = _finished_kept_unit(project, tmp_path)
     finished = load_state(engine.run_dir)
     finished.tasks["1-1-a"].resolved_redrive = True
@@ -13783,9 +13888,201 @@ def test_resolve_finished_run_replay_that_escalates_leaves_the_replay_run_paused
     assert not replay.finished and replay.paused_stage == PAUSE_ESCALATION
     assert replay.paused_story_key == "1-1-a" and a.phase == Phase.ESCALATED
     assert Path(a.worktree_path).is_dir()
-    assert Path(a.worktree_path).parent == replay_dir / "worktrees"
+    assert Path(a.worktree_path).parent == engine.run_dir / "worktrees"
+    assert runs.lease_borrowers(engine.run_dir) == [replay_dir.name]
+    assert not runs.reclaimable(engine.run_dir)
     assert _state_bytes(engine.run_dir) == finished_before
     assert load_state(engine.run_dir).finished
+
+
+def _re_deferred_replay(project, tmp_path, monkeypatch):
+    """A finished origin run O and a finished replay run R1 of its kept unit that
+    re-deferred (the environment is still down), the tree kept in place in O.
+    R1's engine ran in this process, so liveness reads dead. Returns (origin
+    engine, R1's dir)."""
+    engine, _marker = _finished_kept_unit(project, tmp_path)
+    _mock_adapters(monkeypatch)
+    assert _resolve_finished(project, engine, "--story", "1-1-a", "--resume") == 0
+    [r1] = _replay_dirs(engine)
+    assert load_state(r1).finished and load_state(r1).tasks["1-1-a"].phase == Phase.DEFERRED
+    monkeypatch.setattr(runs, "engine_liveness", lambda _run_dir: "dead")
+    return engine, r1
+
+
+def _mint_from(project, engine, run_dir: Path) -> Path:
+    from bmad_loop import unitreplay
+
+    return unitreplay.mint_replay_run(
+        project=project.project,
+        paths=project,
+        policy=engine.policy,
+        finished_run_dir=run_dir,
+        story_key="1-1-a",
+        expected_generation=load_state(run_dir).tasks["1-1-a"].generation,
+        trusted_config_digest="pin",
+    )
+
+
+def test_chained_replay_leases_the_physical_holder(project, tmp_path, monkeypatch):
+    """A replay of a replay (O → R1 → R2) borrows the tree O still physically
+    holds: R2's lease is written into O — found from the mount path, not from
+    `replay_of` — so O stays held while R2 is unfinished, though R1 has finished.
+
+    Ablation (performed): lease into ``finished_run_dir`` (R1) — O holds no lease
+    for R2, is reclaimable under it, and this FAILS."""
+    engine, r1 = _re_deferred_replay(project, tmp_path, monkeypatch)
+    unit = Path(load_state(r1).tasks["1-1-a"].worktree_path)
+    assert unit.parent == engine.run_dir / "worktrees"
+    assert not runs.lease_held(engine.run_dir)  # R1 finished: its lease released
+
+    r2 = _mint_from(project, engine, r1)
+
+    assert load_state(r2).replay_of == r1.name
+    assert load_state(r2).tasks["1-1-a"].worktree_path == str(unit)
+    assert (engine.run_dir / runs.MOUNT_LEASES_DIR / r2.name).is_file()
+    assert not (r1 / runs.MOUNT_LEASES_DIR).exists()
+    assert runs.lease_borrowers(engine.run_dir) == [r2.name]
+    assert not runs.reclaimable(engine.run_dir)
+    handoff = Journal(r1).entries()[-1]
+    assert handoff["kind"] == "unit-replay-handoff" and handoff["replay_run"] == r2.name
+
+
+def test_replay_of_the_origin_refuses_a_live_chained_replay_of_the_same_tree(
+    project, tmp_path, monkeypatch
+):
+    """O lends its tree to R1, R1 re-defers and R2 replays R1 — R2's lease in O
+    names R1 as its source. With R1 deleted and O's hand-off row gone (the journal
+    scan skips an unreadable journal), a replay of O passes the same-source scan,
+    so the lease scan also refuses any lease of the same unit whose borrower still
+    needs the tree, and mints nothing.
+
+    Ablation (performed): skip every lease whose ``replay_of`` differs in
+    `_refuse_leased_rival` — the second replay is minted over R2's tree and
+    `pytest.raises` FAILS."""
+    from bmad_loop import unitreplay
+
+    engine, r1 = _re_deferred_replay(project, tmp_path, monkeypatch)
+    r2 = _mint_from(project, engine, r1)
+    shutil.rmtree(r1)
+    journal = engine.run_dir / "journal.jsonl"
+    rows = journal.read_text(encoding="utf-8").splitlines(keepends=True)
+    journal.write_text(
+        "".join(r for r in rows if json.loads(r).get("kind") != "unit-replay-handoff"),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(unitreplay.ReplayError, match=f"handed to replay run {r2.name}"):
+        _mint_from(project, engine, engine.run_dir)
+
+    assert _replay_dirs(engine) == [r2]
+    assert runs.lease_borrowers(engine.run_dir) == [r2.name]
+
+
+def test_chained_replay_notice_names_the_run_that_holds_the_tree(
+    project, tmp_path, monkeypatch, capsys
+):
+    """`resolve <R1> --reverify` for a replay of a replay holds O — the run whose
+    ``worktrees/`` holds the tree — not R1, so its notice names O as the run
+    cleanup spares."""
+    from bmad_loop import cli
+
+    engine, r1 = _re_deferred_replay(project, tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    rc = cli.main(
+        [
+            "resolve",
+            "--project",
+            str(project.project),
+            r1.name,
+            "--reverify",
+            "--story",
+            "1-1-a",
+            "--no-resume",
+        ]
+    )
+
+    assert rc == 0, capsys.readouterr().err
+    err = " ".join(capsys.readouterr().err.split())
+    assert f"run {engine.run_dir.name}, which holds that worktree, is held from cleanup" in err
+    assert f"run {r1.name} is held from cleanup" not in err
+
+
+@pytest.mark.parametrize("chained", [False, True], ids=["direct", "chained"])
+def test_replay_lease_is_written_under_the_holders_lock(project, tmp_path, monkeypatch, chained):
+    """Every lease-gated removal (delete, archive, the reclaim, `clean`) reads the
+    lease under the holder's state lock, so the mint writes the lease and re-proves
+    the mount under that lock too — the origin's for a replay of a replay, though
+    the mint was asked to replay R1. Probed with `platform_util.file_lock` on the
+    origin's own sidecar, not `state_lock`, whose thread-local reentrancy would
+    re-enter it.
+
+    Ablation (performed): write the chained lease under R1's lock only — the
+    origin's lock was free at the lease write and this FAILED."""
+    if chained:
+        engine, finished = _re_deferred_replay(project, tmp_path, monkeypatch)
+    else:
+        engine, _marker = _finished_kept_unit(project, tmp_path)
+        finished = engine.run_dir
+    lock_path = runs.lock_path_for(engine.run_dir / "state.json", follow_final_symlink=False)
+    probes: list[bool] = []
+    real_write = runs.write_mount_lease
+
+    def write(lender, **kwargs):
+        try:
+            with platform_util.file_lock(lock_path, blocking=False):
+                probes.append(False)
+        except platform_util.LockUnavailableError:
+            probes.append(True)
+        return real_write(lender, **kwargs)
+
+    monkeypatch.setattr(runs, "write_mount_lease", write)
+
+    replay = _mint_from(project, engine, finished)
+
+    assert probes == [True], "the origin's state lock was held at the lease write"
+    assert runs.lease_borrowers(engine.run_dir) == [replay.name]
+
+
+def test_chained_replay_from_a_legacy_replay_leases_it(project, tmp_path, monkeypatch):
+    """A replay run an older binary minted moved the tree under its own
+    ``worktrees/``: it is the physical holder, so a replay of it leases it, not
+    the origin it came from."""
+    engine, r1 = _re_deferred_replay(project, tmp_path, monkeypatch)
+    moved = _as_legacy_moved_replay(project, engine.run_dir, r1)
+
+    r2 = _mint_from(project, engine, r1)
+
+    assert load_state(r2).tasks["1-1-a"].worktree_path == str(moved)
+    assert runs.lease_borrowers(r1) == [r2.name]
+    assert runs.read_mount_leases(engine.run_dir) == []  # R1's own lease was dropped
+    assert runs.lease_held(r1) and not runs.lease_held(engine.run_dir)
+
+
+def test_replay_landing_tears_down_the_lent_mount(project, tmp_path, monkeypatch):
+    """A replay that passes and merges tears its unit down in the origin that lent
+    it: with every `git worktree remove` failing, the rmtree fallback is confined
+    to the lender's ``worktrees/`` through the lease
+    (`WorktreeFlow.mount_confinement_root`), so the tree is reclaimed rather than
+    refused as outside the replay run's own dir.
+
+    Ablation (performed): drop the lease arm of `mount_confinement_root` — the
+    fallback refuses the rmtree, the tree survives and this FAILS."""
+    engine, marker = _finished_kept_unit(project, tmp_path)
+    unit = Path(engine.state.tasks["1-1-a"].worktree_path)
+    marker.write_text("up\n")
+    _mock_adapters(monkeypatch)
+    _always_fail_worktree_remove(monkeypatch)
+
+    assert _resolve_finished(project, engine, "--story", "1-1-a", "--resume") == 0
+
+    [replay_dir] = _replay_dirs(engine)
+    replay = load_state(replay_dir)
+    assert replay.finished and replay.tasks["1-1-a"].phase == Phase.DONE
+    assert "change for 1-1-a" in (project.project / "src.txt").read_text()
+    assert not unit.exists()
+    assert "rmtree refused" not in json.dumps(Journal(replay_dir).entries())
+    assert not runs.lease_held(engine.run_dir)
 
 
 @pytest.mark.parametrize(
@@ -13901,7 +14198,7 @@ def test_resolve_finished_run_preflight_refusal_mints_nothing(
     project, tmp_path, monkeypatch, arrange
 ):
     """A resume preflight the replay run would fail refuses BEFORE anything is
-    minted, so no replay run is left owning the moved worktree."""
+    minted, so no replay run is left holding the kept worktree."""
     engine, _marker = _finished_kept_unit(project, tmp_path)
     finished_before = _state_bytes(engine.run_dir)
     unit = Path(engine.state.tasks["1-1-a"].worktree_path)
@@ -13932,6 +14229,39 @@ def _escalated_replay(project, tmp_path, monkeypatch):
     # `warn` — under a loaded xdist leg that note lands in the exact-notes
     # assertions of the delete tests. No session is live here; answer so.
     monkeypatch.setattr(runs, "mux_sessions", lambda *, on_fault=None: [])
+    return engine, replay_dir
+
+
+def _as_legacy_moved_replay(project, origin_dir: Path, replay_dir: Path) -> Path:
+    """Re-shape the in-place replay run at ``replay_dir`` as one an older binary
+    minted: its kept tree `git worktree move`d from ``origin_dir`` under the replay
+    run's OWN ``worktrees/`` (the task's path and spec spellings re-homed there, its
+    inode unchanged) and no mount lease in the origin. Returns the moved tree."""
+    from bmad_loop.unitreplay import rehomed
+
+    state = load_state(replay_dir)
+    task = state.tasks["1-1-a"]
+    src = Path(task.worktree_path)
+    assert src.parent == origin_dir / "worktrees"
+    dst = replay_dir / "worktrees" / src.name
+    dst.parent.mkdir()
+    git(project.project, "worktree", "move", str(src), str(dst))
+    (origin_dir / runs.MOUNT_LEASES_DIR / replay_dir.name).unlink()
+    task.worktree_path = str(dst)
+    task.spec_file = rehomed(task.spec_file, src, dst)
+    task.dispatched_spec_file = rehomed(task.dispatched_spec_file, src, dst)
+    for record in task.sessions:
+        if record.result_json is not None and isinstance(record.result_json.get("spec_file"), str):
+            record.result_json["spec_file"] = rehomed(record.result_json["spec_file"], src, dst)
+    save_state(replay_dir, state)
+    return dst
+
+
+def _legacy_escalated_replay(project, tmp_path, monkeypatch):
+    """`_escalated_replay` in the legacy moved shape (`_as_legacy_moved_replay`).
+    Returns (origin engine, replay dir)."""
+    engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    _as_legacy_moved_replay(project, engine.run_dir, replay_dir)
     return engine, replay_dir
 
 
@@ -13995,7 +14325,7 @@ def test_abandon_closes_an_escalated_replay_run_and_keeps_its_branch(
 
     out = capsys.readouterr().out
     assert f"kept on branch {branch}" in out
-    assert not unit.exists() and _registered_under(project, replay_dir) == []
+    assert not unit.exists() and _registered_under(project, unit.parent) == []
     assert _branch_sha(project, branch) == sha
     replay = load_state(replay_dir)
     assert replay.finished and not replay.paused and replay.paused_stage is None
@@ -14049,7 +14379,7 @@ def test_abandon_admits_cleared_escalation_pause(project, tmp_path, monkeypatch,
     assert _abandon(project, replay_dir, "--no-interactive") == 0, capsys.readouterr().err
 
     assert f"kept on branch {branch}" in capsys.readouterr().out
-    assert not unit.exists() and _registered_under(project, replay_dir) == []
+    assert not unit.exists() and _registered_under(project, unit.parent) == []
     assert _branch_sha(project, branch) == sha
     replay = load_state(replay_dir)
     assert replay.finished and replay.paused_stage is None
@@ -14124,12 +14454,12 @@ def test_abandon_parks_the_kept_units_ignored_spec_and_board(
 
 def test_delete_deregisters_a_paused_runs_kept_worktree(project, tmp_path, monkeypatch):
     """DW-538: deleting a paused (NOT abandoned) replay run that still holds its kept
-    worktree leaves no `.git/worktrees/<id>` admin entry behind — `delete_run` prunes
+    worktree under its own dir (the legacy moved shape) leaves no `.git/worktrees/<id>` admin entry behind — `delete_run` prunes
     against the run's code root after the rmtree, silently, when that worked.
 
     Ablation: drop the `_prune_deleted_run_worktrees` call from `delete_run` and
     `git worktree list` still names the unit path (as prunable)."""
-    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    _engine, replay_dir = _legacy_escalated_replay(project, tmp_path, monkeypatch)
     replay = load_state(replay_dir)
     assert replay.paused and not replay.finished
     unit = Path(replay.tasks["1-1-a"].worktree_path)
@@ -14182,7 +14512,7 @@ def test_delete_prunes_against_the_moved_projects_code_root(project, tmp_path, m
 
     Ablation: prune `state.code_root` unrebased and the unit stays registered, with a
     warning aimed at the gone path."""
-    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    _engine, replay_dir = _legacy_escalated_replay(project, tmp_path, monkeypatch)
     _record_launch_under(replay_dir, tmp_path / "renamed-away")
     assert _registered_under(project, replay_dir) != []
     notes: list[str] = []
@@ -14201,7 +14531,7 @@ def test_delete_warns_when_a_kept_worktree_stays_registered(project, tmp_path, m
 
     Ablation: have `_prune_deleted_run_worktrees` return `None` after its re-list
     and `notes == []`, failing the unpack."""
-    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    _engine, replay_dir = _legacy_escalated_replay(project, tmp_path, monkeypatch)
     unit = Path(load_state(replay_dir).tasks["1-1-a"].worktree_path)
     monkeypatch.setattr(verify, "worktree_prune", lambda _repo: None)
     notes: list[str] = []
@@ -14224,7 +14554,7 @@ def test_delete_warns_when_the_run_state_is_missing(project, tmp_path, monkeypat
 
     Ablation: make the state-is-None arm return `_prune_deleted_run_worktrees`'s
     result alone and `notes == []`, failing the unpack."""
-    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    _engine, replay_dir = _legacy_escalated_replay(project, tmp_path, monkeypatch)
     (replay_dir / "state.json").unlink()
     notes: list[str] = []
 
@@ -14243,7 +14573,7 @@ def test_delete_warns_when_the_worktree_listing_fails(project, tmp_path, monkeyp
 
     Ablation: return `None` from the `except verify.GitError` branch of
     `_prune_deleted_run_worktrees` and `notes == []`, failing the unpack."""
-    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    _engine, replay_dir = _legacy_escalated_replay(project, tmp_path, monkeypatch)
 
     def _unlistable(_repo):
         raise verify.GitError("git worktree list: simulated fault")
@@ -14267,7 +14597,7 @@ def test_delete_deregisters_a_kept_worktree_whose_directory_is_gone(project, tmp
 
     Ablation: key `held_worktrees` on `os.path.lexists(run_dir / "worktrees")` alone
     and the unit stays registered."""
-    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    _engine, replay_dir = _legacy_escalated_replay(project, tmp_path, monkeypatch)
     shutil.rmtree(replay_dir / "worktrees")
     assert _registered_under(project, replay_dir) != []
     notes: list[str] = []
@@ -14390,7 +14720,7 @@ def test_abandon_refuses_when_the_teardown_leaves_the_worktree(
     state_before = _state_bytes(replay_dir)
     rows = len(Journal(replay_dir).entries())
 
-    def partial(_repo, path, _branch, *, run_dir):
+    def partial(_repo, path, _branch, *, run_dir, root=None):
         if leftover == "registered":
             shutil.rmtree(path)  # the dir goes, git's admin entry stays
 
@@ -14427,7 +14757,7 @@ def test_abandon_completes_when_the_worktree_is_already_gone(
         git(project.project, "worktree", "remove", "--force", str(unit))
     else:
         shutil.rmtree(unit)
-        assert _registered_under(project, replay_dir)  # the admin entry survives
+        assert _registered_under(project, unit.parent)  # the admin entry survives
     if branch_gone:
         # update-ref, not `branch -D`: a stale admin entry still "has it checked out"
         git(project.project, "update-ref", "-d", f"refs/heads/{task.branch}")
@@ -14438,7 +14768,7 @@ def test_abandon_completes_when_the_worktree_is_already_gone(
 
     replay = load_state(replay_dir)
     assert replay.finished and not replay.paused
-    assert _registered_under(project, replay_dir) == []
+    assert _registered_under(project, unit.parent) == []
     row = Journal(replay_dir).entries()[-1]
     assert row["kind"] == "replay-abandoned" and row["worktree"] == str(unit)
     assert row["ref"] is None and row["branch_kept"] is (not branch_gone)
@@ -14469,7 +14799,7 @@ def test_abandon_rebases_the_kept_worktree_of_a_moved_project(
     assert _abandon(project, replay_dir, "--no-interactive") == 0
 
     ref = f"refs/attempt-preserve-dirty/{replay_dir.name}-{head[:8]}-abandon"
-    assert not unit.exists() and _registered_under(project, replay_dir) == []
+    assert not unit.exists() and _registered_under(project, unit.parent) == []
     assert git(project.project, "show", f"{ref}:extra-notes.txt") == "unsaved operator notes"
     row = Journal(replay_dir).entries()[-1]
     assert row["kind"] == "replay-abandoned" and row["ref"] == ref
@@ -14840,9 +15170,9 @@ def test_abandon_refuses_another_worktree_registered_at_the_kept_path(
 def test_abandon_refuses_a_recorded_worktree_outside_the_runs_worktrees(
     project, tmp_path, monkeypatch, capsys
 ):
-    """A recorded `worktree_path` naming a linked worktree outside the run's own
-    worktrees dir — with an identity record that matches it — is refused on placement
-    alone: abandon removes only a unit this run mounted.
+    """A recorded `worktree_path` naming a linked worktree outside both the run's own
+    worktrees dir and a lender's — with an identity record that matches it — is
+    refused on placement alone: abandon removes only a unit this run mounted.
 
     Ablation: drop the placement check in `_foreign_worktree_refusal` and the
     outside worktree is removed."""
@@ -14859,9 +15189,75 @@ def test_abandon_refuses_a_recorded_worktree_outside_the_runs_worktrees(
 
     assert _abandon(project, replay_dir, "--no-interactive") == 1
 
-    assert "is not under run" in capsys.readouterr().err
+    assert "is neither under run" in capsys.readouterr().err
     assert elsewhere.is_dir()
     assert _state_bytes(replay_dir) == before
+
+
+def test_abandon_tears_down_a_leased_mount(project, tmp_path, monkeypatch, capsys):
+    """An in-place replay run's tree lives in the origin that lends it. Abandon
+    admits it through the lease, removes it there — with `git worktree remove`
+    failing, the rmtree fallback is confined to the lender's ``worktrees/`` — and
+    journals as for any abandon. The replay run finishing releases the lease; the
+    lease file stays as an inert record.
+
+    Ablations (performed): drop the lease arm of `_foreign_worktree_refusal`'s
+    placement check (abandon refuses the tree as foreign); drop ``root=`` from the
+    abandon's `discard_worktree` call (the rmtree is refused, the tree survives,
+    "still on disk"). Each FAILS this."""
+    engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    unit = Path(load_state(replay_dir).tasks["1-1-a"].worktree_path)
+    assert unit.parent == engine.run_dir / "worktrees"
+    assert runs.lease_borrowers(engine.run_dir) == [replay_dir.name]
+    _always_fail_worktree_remove(monkeypatch)
+    capsys.readouterr()
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 0, capsys.readouterr().err
+
+    assert not unit.exists() and _registered_under(project, engine.run_dir) == []
+    row = Journal(replay_dir).entries()[-1]
+    assert row["kind"] == "replay-abandoned" and row["worktree"] == str(unit)
+    assert load_state(replay_dir).finished
+    assert not runs.lease_held(engine.run_dir)
+    assert (engine.run_dir / runs.MOUNT_LEASES_DIR / replay_dir.name).is_file()
+
+
+def test_abandon_refuses_a_mount_in_a_run_that_lends_it_no_lease(
+    project, tmp_path, monkeypatch, capsys
+):
+    """A tree in another run's ``worktrees/`` is this replay run's to tear down only
+    while that run holds this run's lease: without it, abandon refuses on
+    placement and changes nothing.
+
+    Ablation (performed): accept any sibling run's ``worktrees/`` in
+    `_leased_mount_root` (skip the lease file check) — the tree is removed and
+    this FAILS."""
+    engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    (engine.run_dir / runs.MOUNT_LEASES_DIR / replay_dir.name).unlink()
+    before = _snapshot_untouched(project, replay_dir)
+    capsys.readouterr()
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    assert "is neither under run" in capsys.readouterr().err
+    assert _snapshot_untouched(project, replay_dir) == before
+
+
+def test_abandon_closes_a_legacy_moved_replay(project, tmp_path, monkeypatch, capsys):
+    """A replay run an older binary minted holds its tree under its own
+    ``worktrees/`` (moved there with `git worktree move`): abandon still admits
+    and removes it, and closes the run."""
+    _engine, replay_dir = _legacy_escalated_replay(project, tmp_path, monkeypatch)
+    unit = Path(load_state(replay_dir).tasks["1-1-a"].worktree_path)
+    assert unit.parent == replay_dir / "worktrees"
+    capsys.readouterr()
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 0, capsys.readouterr().err
+
+    assert not unit.exists() and _registered_under(project, replay_dir) == []
+    row = Journal(replay_dir).entries()[-1]
+    assert row["kind"] == "replay-abandoned" and row["worktree"] == str(unit)
+    assert load_state(replay_dir).finished
 
 
 def test_abandon_refuses_while_the_moved_kept_unit_is_registered_under_the_run(
@@ -14889,6 +15285,41 @@ def test_abandon_refuses_while_the_moved_kept_unit_is_registered_under_the_run(
     assert (moved / "extra-notes.txt").is_file()
     assert _state_bytes(replay_dir) == before
     assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
+
+
+@pytest.mark.parametrize("head", ["branch", "detached"])
+def test_abandon_refuses_while_the_kept_unit_is_moved_within_its_lender(
+    project, tmp_path, monkeypatch, capsys, head
+):
+    """An in-place replay's tree, moved by hand to another path under the lender's
+    ``worktrees/``: the recorded path is gone, which reads as already torn down,
+    but finishing would release the lease and leave the moved tree — uncommitted
+    work and all — to the lender's next reclaim. Abandon refuses while a worktree
+    under the lender holds this unit: its branch checked out, or (detached) the
+    inode the mint recorded. The tree, the run and the lease stay as they were.
+
+    Ablations (performed): drop the `_refuse_unit_left_in_lender` call (both cases
+    FAIL, the run recorded finished with no snapshot); drop its inode match (the
+    ``detached`` case FAILS)."""
+    engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    unit = Path(load_state(replay_dir).tasks["1-1-a"].worktree_path)
+    assert unit.parent == engine.run_dir / "worktrees"
+    moved = unit.parent / "moved-by-hand"
+    git(project.project, "worktree", "move", str(unit), str(moved))
+    if head == "detached":
+        git(moved, "checkout", "-q", "--detach")
+    (moved / "extra-notes.txt").write_text("unsaved operator notes\n", encoding="utf-8")
+    before = _state_bytes(replay_dir)
+    capsys.readouterr()
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    err = capsys.readouterr().err
+    assert str(moved) in err and "git worktree move" in err
+    assert (moved / "extra-notes.txt").is_file()
+    assert _state_bytes(replay_dir) == before
+    assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
+    assert runs.lease_borrowers(engine.run_dir) == [replay_dir.name]
 
 
 # --------------------------------------------- tickets: the dirty-initiative gate

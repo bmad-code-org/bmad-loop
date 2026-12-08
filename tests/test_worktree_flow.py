@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import NUL_PATH_RESOLVE_FAULTS, git, refuse_to_resolve
 
-from bmad_loop import artifact_publication, platform_util, verify
+from bmad_loop import artifact_publication, platform_util, runs, verify
 from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.gates import ATTENTION_FILE
 from bmad_loop.install import provision_worktree as install_provision_worktree
@@ -2153,6 +2153,195 @@ def test_reopen_unit_escalates_when_worktree_missing(tmp_path):
     with pytest.raises(_Pause) as excinfo:
         flow.reopen_unit(task)
     assert "is gone" in excinfo.value.reason
+
+
+def test_reopen_unit_accepts_an_in_place_adopted_mount(project, tmp_path):
+    """A coordinator adopts a worker's unit IN PLACE, so the recorded mount lies
+    under the lending worker run's ``worktrees/``, not this flow's run dir.
+    `reopen_unit` validates the mount by registration + branch only and reopens
+    it where it is. Positive pin: it guards against a future placement check
+    (e.g. "the mount must be under this run's worktrees/") that would escalate
+    every resumed adopted unit."""
+    runs_dir = project.project / ".bmad-loop" / "runs"
+    run_dir = runs_dir / "20261207-000000-aaaa"
+    lender = runs_dir / "20261207-010203-beef"
+    unit = open_unit_workspace(
+        project.project, project, lender.name, "1-1", "main", "story", lender
+    )
+    assert unit.path.parent == unit_worktrees_dir(lender)
+    task = StoryTask(story_key="1-1", epic=1)
+    task.worktree_path = str(unit.path)
+    task.branch = unit.branch
+    task.baseline_commit = unit.baseline
+    flow = _make_flow(
+        tmp_path,
+        paths=project,
+        state=SimpleNamespace(
+            worker_of=None,
+            target_branch="main",
+            run_id=run_dir.name,
+            tasks={"1-1": task},
+            workers={"1-1": {"run_id": lender.name, "state": "done"}},
+        ),
+    )
+    flow.run_dir = run_dir
+
+    reopened = flow.reopen_unit(task)
+
+    assert flow.calls.pauses == []
+    assert reopened.path == unit.path
+    assert reopened.branch == unit.branch
+    assert reopened.workspace.root == unit.path
+
+
+def test_mount_confinement_root_only_names_this_runs_workers(tmp_path):
+    """The teardown rmtree fallback reaches a mount outside this run's own
+    ``worktrees/`` only for a unit adopted in place from one of THIS run's
+    workers: ``<runs>/<W>/worktrees`` where W is a valid run id that
+    ``state.workers`` records, a sibling of this run dir and not this run.
+    Everything else is None (this run's own ``worktrees/``).
+
+    Each refusal is isolated to one check: the bad-id and own-run cases are
+    listed in ``state.workers`` and the off-runs-dir case uses a listed id.
+
+    Ablations (performed), each failing its case below: return the
+    ``worktrees/`` parent without the workers membership check (the unlisted
+    sibling); drop the ``is_valid_run_id`` check (the bad id); drop the
+    own-run-name check (this run's own mount); drop the sibling-of-run-dir
+    check (the listed id outside the runs dir); drop the ``worktrees`` name
+    check (a listed worker's ``candidates/``). The empty-path guard has no
+    observable ablation: ``Path("")`` already fails the ``worktrees`` check."""
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "20261207-000000-aaaa"
+    worker = "20261207-010203-beef"
+    bad_id = "not.a-run-id"
+    flow = _make_flow(
+        tmp_path,
+        state=SimpleNamespace(
+            worker_of=None,
+            target_branch="main",
+            run_id=run_dir.name,
+            replay_of=None,
+            tasks={},
+            workers={
+                "1-1": {"run_id": worker, "state": "done"},
+                "1-2": {"run_id": bad_id, "state": "done"},
+                "1-3": {"run_id": run_dir.name, "state": "done"},
+            },
+        ),
+    )
+    flow.run_dir = run_dir
+
+    def root_of(path) -> Path | None:
+        return flow.mount_confinement_root(
+            StoryTask(story_key="1-1", epic=1, worktree_path=str(path))
+        )
+
+    assert root_of(runs_dir / worker / "worktrees" / "1-1") == runs_dir / worker / "worktrees"
+    assert root_of(runs_dir / "20261207-010203-cafe" / "worktrees" / "1-1") is None  # unlisted
+    assert root_of(tmp_path / worker / "worktrees" / "1-1") is None  # not under the runs dir
+    assert root_of(runs_dir / bad_id / "worktrees" / "1-1") is None  # listed, but not a run id
+    assert root_of(run_dir / "worktrees" / "1-1") is None  # this run's own mount
+    assert root_of(runs_dir / worker / "candidates" / "1-1") is None  # not a worktrees/ dir
+    assert root_of("") is None
+
+
+def test_mount_confinement_root_names_the_lender_of_a_leased_replay_mount(tmp_path):
+    """A replay run borrows a finished run's kept unit in place
+    (`unitreplay.mint_replay_run`), so its mount lies in the LENDER's
+    ``worktrees/``; the teardown rmtree fallback reaches it only while the lender
+    holds this run's mount lease ``mount-leases/<run id>``. No lease, a lease for
+    another replay run, or a run that is not a replay is None.
+
+    Ablations (performed): drop the lease arm (the leased case reads None); drop
+    its ``replay_of`` condition (the non-replay case reads the lender)."""
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "20261207-000000-aaaa"
+    lender = runs_dir / "20261207-010203-beef"
+    mount = lender / "worktrees" / "1-1"
+    mount.mkdir(parents=True)
+    state = SimpleNamespace(
+        worker_of=None,
+        target_branch="main",
+        run_id=run_dir.name,
+        replay_of=lender.name,
+        tasks={},
+        workers={},
+    )
+    flow = _make_flow(tmp_path, state=state)
+    flow.run_dir = run_dir
+    task = StoryTask(story_key="1-1", epic=1, worktree_path=str(mount))
+
+    assert flow.mount_confinement_root(task) is None  # no lease
+    runs.write_mount_lease(
+        lender,
+        replay_run="20261207-000000-bbbb",
+        replay_of=lender.name,
+        story_key="1-1",
+        worktree=str(mount),
+    )
+    assert flow.mount_confinement_root(task) is None  # another replay run's lease
+    runs.write_mount_lease(
+        lender, replay_run=run_dir.name, replay_of=lender.name, story_key="1-1", worktree=str(mount)
+    )
+    assert flow.mount_confinement_root(task) == lender / "worktrees"
+    state.replay_of = None
+    assert flow.mount_confinement_root(task) is None  # not a replay run
+
+
+@pytest.mark.parametrize("linked", ["lender", "worktrees"])
+def test_mount_confinement_root_refuses_a_linked_lender_or_worktrees_dir(tmp_path, linked):
+    """A worker's lender dir or its ``worktrees/`` dir that is a symlink (a
+    junction on Windows reads the same through `platform_util.is_link_like`) is
+    None: `workspace._rmtree_confined` resolves both its root and its target, so
+    a linked root would confine the teardown fallback to wherever the link
+    points. The same layout with real dirs is still named.
+
+    Ablations (performed), each failing its case: drop the lender
+    ``is_link_like`` check (``lender``); drop the ``worktrees/`` one
+    (``worktrees``)."""
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "20261207-000000-aaaa"
+    worker = "20261207-010203-beef"
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "worktrees" / "1-1").mkdir(parents=True)
+    runs_dir.mkdir()
+    try:
+        if linked == "lender":
+            (runs_dir / worker).symlink_to(elsewhere, target_is_directory=True)
+        else:
+            (runs_dir / worker).mkdir()
+            (runs_dir / worker / "worktrees").symlink_to(
+                elsewhere / "worktrees", target_is_directory=True
+            )
+    except OSError as e:
+        pytest.skip(f"cannot create a symlink here: {e}")
+    flow = _make_flow(
+        tmp_path,
+        state=SimpleNamespace(
+            worker_of=None,
+            target_branch="main",
+            run_id=run_dir.name,
+            replay_of=None,
+            tasks={},
+            workers={"1-1": {"run_id": worker, "state": "done"}},
+        ),
+    )
+    flow.run_dir = run_dir
+    task = StoryTask(
+        story_key="1-1", epic=1, worktree_path=str(runs_dir / worker / "worktrees" / "1-1")
+    )
+
+    assert flow.mount_confinement_root(task) is None
+
+    # A listed worker with real dirs is accepted.
+    real = "20261207-010203-cafe"
+    (runs_dir / real / "worktrees" / "1-2").mkdir(parents=True)
+    flow.state.workers["1-2"] = {"run_id": real, "state": "done"}
+    task = StoryTask(
+        story_key="1-2", epic=1, worktree_path=str(runs_dir / real / "worktrees" / "1-2")
+    )
+    assert flow.mount_confinement_root(task) == runs_dir / real / "worktrees"
 
 
 def test_gc_run_worktrees_noop_when_not_isolated(tmp_path):

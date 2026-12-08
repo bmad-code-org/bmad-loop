@@ -20,6 +20,7 @@ real-spawn budget (the fake tree never spawns `tickets.py`).
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import subprocess
 import sys
@@ -31,9 +32,10 @@ from typing import Any
 
 import pytest
 from conftest import FakeTicketTree, V7Layout, git, ticket_row
+from test_coordinator_io import _add_submodule
 from test_tickets_engine import _builds, _MountTree, _policy
 
-from bmad_loop import coordinator_io, runs
+from bmad_loop import cli, coordinator_io, runs
 from bmad_loop import tickets_engine as tickets_engine_mod
 from bmad_loop import verify, workerrun
 from bmad_loop.adapters.mock import MockAdapter
@@ -88,7 +90,9 @@ class FakeWorkerSpawner:
       ``story_filter`` the key, one task in ``phase`` with its commit, branch,
       worktree, identity, baseline/dispatch base and the coordinator's ticket
       binding); and ``worker-outcome.json`` through `workerrun`. Returns the
-      unit commit sha (also in ``commits[key]``).
+      unit commit sha (also in ``commits[key]``). ``before_commit(worktree)``,
+      when given, runs in the unit worktree just before that commit, so what it
+      stages (a submodule a build initialized) is part of the recorded commit.
     * ``die(key)`` makes the worker exit with no outcome file.
     * ``pause(key, reason, *, usage=None, stage=PAUSE_ESCALATION)`` leaves a
       worker run paused (``paused_*`` set, ``usage=(reset_at, limit_class)`` the
@@ -157,7 +161,13 @@ class FakeWorkerSpawner:
         """Keys spawned and neither completed nor killed, in spawn order."""
         return [r.unit for r in self.requests if r.run_id not in self._dead]
 
-    def complete(self, key: str, phase: Phase = Phase.BUILT) -> str:
+    def complete(
+        self,
+        key: str,
+        phase: Phase = Phase.BUILT,
+        *,
+        before_commit: Callable[[Path], None] | None = None,
+    ) -> str:
         req = self.request(key)
         project = req.project
         parent = load_state(runs.run_dir_for(project, req.parent_run_id))
@@ -174,6 +184,8 @@ class FakeWorkerSpawner:
         verify.worktree_add(project, worktree, branch, base=req.base, create=True)
         (worktree / f"unit-{key}.txt").write_text(f"built {key}\n", encoding="utf-8")
         git(worktree, "add", f"unit-{key}.txt")
+        if before_commit is not None:
+            before_commit(worktree)
         git(worktree, "commit", "-q", "-m", f"build {key}")
         sha = git(worktree, "rev-parse", "HEAD")
         task = StoryTask(
@@ -1896,6 +1908,43 @@ def test_resume_integrates_an_adopted_unit_only_behind_its_head(project_v7):
     assert _kinds(engine, "resume-integrate") == []
 
 
+def test_coordinator_journals_an_adoption_whose_worker_journal_was_unread(project_v7, monkeypatch):
+    """When adoption reports a degrade (`adopt_worker_unit`'s ``on_degrade``: the
+    worker's journal could not be read for the handoff dedupe), the coordinator
+    journals ``worker-handoff-dedupe-unread`` naming the unit, its worker run
+    and the reason — and the unit still lands.
+
+    Ablation (performed): drop the engine's ``on_degrade`` argument — the
+    wrapper finds no callback and the one-row unpack FAILS."""
+    real = tickets_engine_mod.adopt_worker_unit
+
+    def adopt(**kw: Any) -> StoryTask:
+        task = real(**kw)
+        if kw["story_key"] == "1.2" and kw.get("on_degrade") is not None:
+            kw["on_degrade"]("simulated unread journal")
+        return task
+
+    monkeypatch.setattr(tickets_engine_mod, "adopt_worker_unit", adopt)
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            for key in spawner.running():
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    [row] = _kinds(engine, "worker-handoff-dedupe-unread")
+    assert row["story_key"] == "1.2"
+    assert row["run_id"] == spawner.request("1.2").run_id
+    assert row["reason"] == "simulated unread journal"
+    assert load_state(engine.run_dir).tasks["1.2"].phase == Phase.DONE
+
+
 # ------------------------------------------------- faulted worker records
 
 
@@ -1906,7 +1955,7 @@ def _fault_adoption_of(monkeypatch, key: str) -> dict[str, bool]:
 
     def adopt(**kw: Any) -> StoryTask:
         if on["on"] and kw["story_key"] == key:
-            raise WorkerAdoptionError("its worktree could not be moved (simulated)")
+            raise WorkerAdoptionError("its worktree could not be adopted (simulated)")
         return real(**kw)
 
     monkeypatch.setattr(tickets_engine_mod, "adopt_worker_unit", adopt)
@@ -3270,3 +3319,108 @@ def test_replay_finishes_only_the_lane_head_whose_landing_is_recorded(project_v7
 
     head.phase = Phase.PENDING  # an unfinished head: nothing behind it lands
     assert engine._replay_defers_to_lane(behind, landing_recorded=True)
+
+
+# ------------------------------------------------- in-place adoption
+
+
+def _worker_dir(spawner: FakeWorkerSpawner, key: str) -> Path:
+    req = spawner.request(key)
+    return runs.run_dir_for(req.project, req.run_id)
+
+
+def _admin_modules(repo: Path) -> list[Path]:
+    """The submodule clones git keeps under a linked worktree's admin dir."""
+    common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    return sorted((common / "worktrees").glob("*/modules"))
+
+
+def test_lane_lands_a_worker_unit_whose_build_initialized_a_submodule(project_v7, tmp_path):
+    """`1.1`'s worker builds its unit with a submodule initialized in the unit
+    worktree (part of the recorded commit). git refuses to move such a tree, so
+    the coordinator adopts it in place, under the worker run's `worktrees/`, and
+    the lane lands it: the commit reaches the target, the mount is gone from
+    `git worktree list` with no submodule clone left in git's admin dirs, and
+    once the coordinator finishes the worker run is reclaimable.
+    Ablation (performed): restore the `verify.worktree_move` into
+    `<parent>/worktrees/<key>` in `adopt_worker_unit`'s in-place arm — git
+    refuses the move, the worker faults, the run drains to a pause and this
+    FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.1", before_commit=lambda wt: _add_submodule(wt, tmp_path))
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert [e["error"] for e in _kinds(engine, "worker-faulted")] == []
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    worker_dir = _worker_dir(spawner, "1.1")
+    mount = unit_worktrees_dir(worker_dir) / safe_segment("1.1")
+    sha = spawner.commits["1.1"]
+    assert git(project_v7.project, "ls-tree", sha, "vendor/sub").split()[:2] == ["160000", "commit"]
+    state = load_state(engine.run_dir)
+    assert state.finished and state.tasks["1.1"].phase == Phase.DONE
+    assert state.workers["1.1"]["state"] == "integrated"
+    assert _on_target(project_v7, engine, sha)
+    assert not unit_worktrees_dir(engine.run_dir).exists()
+    assert not verify.worktree_is_registered(project_v7.project, mount)
+    assert not mount.exists()
+    assert _admin_modules(project_v7.project) == []
+    assert not runs.worker_held(worker_dir)
+    assert runs.reclaimable(worker_dir)
+
+
+def test_worker_held_spares_an_in_place_mount_until_the_parent_finishes(project_v7, capsys):
+    """`1.1`'s worker pauses escalated at the lane head and `1.2`'s is adopted
+    BUILT behind it, in place: its mount stays under the finished `1.2` worker
+    run's `worktrees/` while the coordinator pauses. While the coordinator is
+    unfinished, neither the automatic reclaim (`reconcile_stale_worktrees`) nor
+    `bmad-loop clean` touches that mount; once the coordinator is finished, the
+    worker's reclaim removes it.
+    Ablation (performed): make `runs.worker_held` return False — the reclaim
+    removes the mount while the coordinator is still paused and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.pause("1.1", "CRITICAL: the spec contradicts itself")
+        if n == 4:
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    assert engine.run().paused
+    repo = project_v7.project
+    worker_dir = _worker_dir(spawner, "1.2")
+    mount = unit_worktrees_dir(worker_dir) / safe_segment("1.2")
+    parent = load_state(engine.run_dir)
+    assert not parent.finished and parent.tasks["1.2"].phase == Phase.BUILT
+    assert Path(parent.tasks["1.2"].worktree_path) == mount  # adopted in place
+    assert load_state(worker_dir).finished
+
+    reclaimed, fault = runs.reconcile_stale_worktrees(repo, repo)
+    assert fault is None and mount not in reclaimed
+    assert mount.is_dir() and verify.worktree_is_registered(repo, mount)
+
+    rc = cli.cmd_clean(
+        argparse.Namespace(
+            project=str(repo), dry_run=False, keep=None, retain=None, hard=False, json=False
+        )
+    )
+    assert rc == 0
+    assert mount.is_dir() and verify.worktree_is_registered(repo, mount)
+    assert f"held by coordinator run {engine.state.run_id}" in capsys.readouterr().err
+
+    finished = load_state(engine.run_dir)
+    finished.finished = True
+    save_state(engine.run_dir, finished)
+
+    reclaimed, fault = runs.reconcile_stale_worktrees(repo, repo)
+    assert fault is None
+    assert mount in reclaimed
+    assert not mount.exists() and not verify.worktree_is_registered(repo, mount)

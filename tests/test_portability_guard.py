@@ -301,6 +301,9 @@ RUN_STATE_TRANSACTIONS = {
     # a chain switch's claim of its control window for the next run, under the
     # hold every claim is made under (the record's writers, cleanup's removal)
     ("cli.py", "_drive_initiative_chain"),
+    # `clean`'s hold re-read, worktree reconcile and trim, under the run's lock a
+    # replay mint writes its mount lease under (non-blocking: left untouched)
+    ("cli.py", "cmd_clean"),
     ("journal.py", "save_state"),
     ("runs.py", "rearm_escalation"),
     ("runs.py", "rearm_for_reverify"),
@@ -309,19 +312,23 @@ RUN_STATE_TRANSACTIONS = {
     ("runs.py", "_stop_run_once"),
     ("runs.py", "archive_run"),
     ("runs.py", "delete_run"),
+    # the stale reclaim's hold re-read and worktree removal, under the finished
+    # run's lock a replay mint writes its mount lease under (non-blocking: skip)
+    ("runs.py", "reconcile_stale_worktrees"),
     ("runsetup.py", "compose_run"),
     ("runsetup.py", "compose_sweep"),
     ("tui/app.py", "_do_rearm"),
     # the tickets "Request replan": a locked re-check of the pause, then the plan's
     # `mark(reason="replan")` to draft (the resume launches after the lock is released)
     ("tui/app.py", "_ticket_replan_worker"),
-    # DW-525: the locked re-check + worktree move under the FINISHED run's lock
+    # DW-525: the locked re-check under the FINISHED run's lock, and the lease and
+    # mount re-proof under the LENDER's (the same lock unless the replay is chained)
     ("unitreplay.py", "mint_replay_run"),
     # DW-535: the re-check, snapshot, teardown and `finished` write of an abandon
     ("unitreplay.py", "abandon_replay_run"),
     # a coordinator's adoption of a finished worker's unit: the locked re-check of
-    # the worker's state, the worktree move and the `worker-handoff` row, under
-    # the WORKER run's lock
+    # the worker's state and its in-place worktree, and the `worker-handoff` row,
+    # under the WORKER run's lock
     ("coordinator_io.py", "adopt_worker_unit"),
     # a resumed coordinator republishing a finished worker's missing
     # `worker-outcome.json` from its locked, re-validated state
@@ -391,6 +398,14 @@ REFUSAL_HELPER_DEFS = {
     # coordinate; test_coordinator_engine.py
     # test_resume_refuses_to_run_leftover_workers_sequentially_without_a_coordinator
     ("tickets_engine.py", "_refuse_stranded_units"),
+    # the locked double-replay guard: a lease for the same unit whose replay run
+    # exists (from another source: while it still needs the tree), or an unreadable
+    # one; test_unitreplay.py
+    ("unitreplay.py", "_refuse_leased_rival"),
+    # abandon over an in-place kept unit moved by hand within its lender;
+    # test_engine_worktree.py
+    # test_abandon_refuses_while_the_kept_unit_is_moved_within_its_lender
+    ("unitreplay.py", "_refuse_unit_left_in_lender"),
     # DW-535: abandon over a kept unit moved under the run dir; test_engine_worktree.py
     ("unitreplay.py", "_refuse_worktrees_left_under_run"),
     ("win32_at.py", "_refuse_link"),  # ELOOP for a symlink/junction under O_NOFOLLOW
@@ -1881,6 +1896,10 @@ JOURNAL_KINDS = frozenset(
         # `cause`/`stage` resolved through `_note_hold`'s literal `extra` keys).
         "worker-dispatched",
         "worker-finished",
+        # tickets_engine.py `_poll_workers`: an adoption whose worker journal could
+        # not be read, so the handoff row skipped its dedupe (`story_key` routed,
+        # `run_id` benign, `reason` dropped by name).
+        "worker-handoff-dedupe-unread",
         "admission-held",
         # coordinator_io.py `_journal_handoff`: a worker's unit handed to its
         # coordinator — `from_worktree`/`worktree` routed by name, `parent_run` benign.

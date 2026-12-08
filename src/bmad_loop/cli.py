@@ -9807,7 +9807,8 @@ def _resolve_reverify_finished(
         return 1
     pol = policy_mod.load(_policy_path(project))
     # The resume preflights the replay run will face, taken BEFORE anything is minted
-    # so a refusal there cannot strand a replay run that owns the moved worktree.
+    # so a refusal there cannot strand a replay run that holds a lease on the kept
+    # worktree.
     if (rc := _reject_under_floor_git(paths.project)) is not None:
         return rc
     if (rc := _reject_isolation_conflict(paths, pol)) is not None:
@@ -9864,13 +9865,22 @@ def _resolve_reverify_finished(
     except verify.GitError as e:
         print(f"error: cannot read HEAD of {wt} ({e})", file=sys.stderr)
         return 1
+    # The hold lands on the run that physically holds the tree (the lender), which for
+    # a replay of a replay is the origin, not the run named here.
+    holder = (
+        f"run {wt.parent.parent.name}, which holds that worktree,"
+        if wt.parent.name == "worktrees"
+        else "the run that holds that worktree"
+    )
     print(
         f"replaying {story_key} from finished run {args.run_id} in a NEW replay run — run "
         f"{args.run_id} stays finished. The attempt is branch {task.branch} in its kept "
         f"worktree {wt}, HEAD {head[:12]} above baseline "
         f"{(task.baseline_commit or '')[:12]}, plus any uncommitted changes; the "
-        "worktree moves into the replay run's directory. No dev session and no resolve "
-        "agent run: the [verify] commands are replayed, then review follows policy and "
+        f"replay re-verifies the worktree where it stands, and {holder} is held from "
+        "cleanup until the replay run finishes. No dev "
+        "session and no resolve agent run: the [verify] commands are replayed, then "
+        "review follows policy and "
         f"the unit merges into target branch {target} on a pass",
         file=sys.stderr,
     )
@@ -11244,7 +11254,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
             # first. `delete_run` re-checks under the lock.
             runs.refuse_held_sweep_closes(project, run_dir)
             runs.refuse_worker_held(run_dir)
-        except (runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+        except (runs.HeldSweepClosesError, runs.RunHeldError) as e:
             print(str(e), file=sys.stderr)
             return 1
     rc = _stop_or_block_live_engine(run_dir, args.run_id, args.force)
@@ -11252,7 +11262,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
         return rc
     try:
         runs.delete_run(project, run_dir, force=args.force)
-    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.RunHeldError) as e:
         # `--force` waives none: the held refusals name their own remedies.
         print(str(e), file=sys.stderr)
         return 1
@@ -11276,7 +11286,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
             # As on `delete`: refuse a held run before `--force` can stop it.
             runs.refuse_held_sweep_closes(project, run_dir, "archive")
             runs.refuse_worker_held(run_dir, "archive")
-        except (runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+        except (runs.HeldSweepClosesError, runs.RunHeldError) as e:
             print(str(e), file=sys.stderr)
             return 1
     rc = _stop_or_block_live_engine(run_dir, args.run_id, args.force)
@@ -11284,7 +11294,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
         return rc
     try:
         dest = runs.archive_run(project, run_dir, force=args.force)
-    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.WorkerHeldError) as e:
+    except (runs.LiveEngineError, runs.HeldSweepClosesError, runs.RunHeldError) as e:
         # `--force` waives none, as on `delete`.
         print(str(e), file=sys.stderr)
         return 1
@@ -11689,6 +11699,9 @@ def cmd_clean(args: argparse.Namespace) -> int:
     archive/delete runs past the retention window. Only terminal (finished or
     stopped) runs are touched; running, unknown-host, paused and interrupted
     runs, and sweep runs holding unlanded ledger closes, are always left intact.
+    So are a worker run its unfinished coordinator still integrates from and a
+    run that lends a kept worktree to an unfinished replay run, each named on
+    stderr.
 
     Every per-candidate refusal is DATA, never an abort: this is a sweep, so one
     busy run must not cost the operator the report of the runs already reclaimed
@@ -11726,6 +11739,16 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 print(
                     f"run {run_dir.name}: held by coordinator run "
                     f"{_worker_coordinator(run_dir)} — left untouched",
+                    file=sys.stderr,
+                )
+        elif runs.lease_held(run_dir):
+            # A run that lends a kept worktree to an unfinished replay run: the
+            # replay re-verifies in that tree. Reported the same way.
+            protected.append(run_dir.name)
+            if not args.json:
+                print(
+                    f"run {run_dir.name}: held by replay run "
+                    f"{runs.lease_borrowers_text(run_dir)} — left untouched",
                     file=sys.stderr,
                 )
         elif runs.reclaimable(run_dir):
@@ -11802,7 +11825,59 @@ def cmd_clean(args: argparse.Namespace) -> int:
         run_bytes = _dir_size(run_dir)
         # collect, never print-as-you-mutate: the document is emitted once at the
         # end, so every per-item line has to survive the loop as data
-        run_worktrees, wt_fault = runs.reconcile_orphan_worktrees(repo, run_dir, dry_run=dry)
+        # The worktree reconcile and the trim (which takes `worktrees/` too) run
+        # under the run's state lock, the holds re-read there: a replay mint
+        # writes its mount lease under the lender's lock (`unitreplay._lease_mount`),
+        # so a lease cannot land between the read and the removal. Released before
+        # `delete_run`/`archive_run`, which take the same lock and re-check both.
+        try:
+            with contextlib.ExitStack() as held:
+                try:
+                    held.enter_context(state_lock(run_dir, blocking=False))
+                except LockUnavailableError:
+                    raise
+                except OSError as e:
+                    # The acquisition alone, never the body: the lock sidecar could
+                    # not be provisioned. A per-run fault, so the runs already
+                    # reclaimed stay reported and `--json` still emits its document.
+                    protected.append(run_dir.name)
+                    worktree_faults.append(
+                        f"{run_dir.name}: cannot take the run's state lock "
+                        f"({type(e).__name__}: {e}) — left untouched"
+                    )
+                    if not args.json:
+                        print(
+                            f"warning: run {run_dir.name}: cannot take the run's state "
+                            f"lock ({type(e).__name__}: {e}) — left untouched",
+                            file=sys.stderr,
+                        )
+                    continue
+                if runs.worker_held(run_dir) or runs.lease_held(run_dir):
+                    protected.append(run_dir.name)
+                    if not args.json:
+                        print(
+                            f"run {run_dir.name}: became held by another run mid-clean "
+                            "— left untouched",
+                            file=sys.stderr,
+                        )
+                    continue
+                run_worktrees, wt_fault = runs.reconcile_orphan_worktrees(
+                    repo, run_dir, dry_run=dry
+                )
+                if run_dir.name in past:
+                    shrunk = runs.trim_run_dir(run_dir, dry_run=dry)  # shrink before archiving
+                elif pol.cleanup.trim_artifacts:
+                    shrunk = runs.trim_run_dir(run_dir, dry_run=dry)
+                else:
+                    shrunk = False
+        except LockUnavailableError:
+            protected.append(run_dir.name)
+            if not args.json:
+                print(
+                    f"run {run_dir.name}: run state locked by another process — left untouched",
+                    file=sys.stderr,
+                )
+            continue
         if wt_fault is not None:
             # DW-470: not "no orphaned worktrees". The passes below still run —
             # their git admin entries may outlive a trim, which `git worktree
@@ -11819,7 +11894,6 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 print(f"{'would remove' if dry else 'removed'} worktree {wt}")
         if run_dir.name in past:
             freed += run_bytes
-            shrunk = runs.trim_run_dir(run_dir, dry_run=dry)  # shrink before archiving
             try:
                 if args.hard or not pol.cleanup.archive_old:
                     if not dry:
@@ -11833,7 +11907,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 runs.LiveEngineError,
                 runs.LiveSessionError,
                 runs.HeldSweepClosesError,
-                runs.WorkerHeldError,
+                runs.RunHeldError,
                 LockUnavailableError,
             ) as e:
                 # A session or engine appeared between the loop-top sample and the
@@ -11865,6 +11939,8 @@ def cmd_clean(args: argparse.Namespace) -> int:
                         reason = _held_closes_reason(e)
                     elif isinstance(e, runs.WorkerHeldError):
                         reason = "worker run held by its unfinished coordinator"
+                    elif isinstance(e, runs.LeaseHeldError):
+                        reason = "run lends its kept worktree to an unfinished replay run"
                     elif isinstance(e, LockUnavailableError):
                         reason = "run state locked by another process"
                     else:
@@ -11873,10 +11949,9 @@ def cmd_clean(args: argparse.Namespace) -> int:
                         f"run {run_dir.name}: {reason} — not removed",
                         file=sys.stderr,
                     )
-        elif pol.cleanup.trim_artifacts:
-            if runs.trim_run_dir(run_dir, dry_run=dry):
-                freed += heavy_bytes
-                trimmed.append(run_dir.name)
+        elif shrunk:
+            freed += heavy_bytes
+            trimmed.append(run_dir.name)
 
     # After the loop, so the counterparts the removals above already took are gone
     # from the enumeration rather than counted twice. Their bytes stay out of

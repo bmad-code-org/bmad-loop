@@ -42,7 +42,9 @@ max_parallel = 2`, (18) three independent tickets build in overlapping worker
 runs and land on the target in dispatch order, the moved target's candidate
 verified again, and (19) a dependent ticket is dispatched only once its
 prerequisite is integrated (T1, and T2's shared store, where the prerequisite
-reads `built` before it lands). Rows 7–9 run over T1 and T3. A run that finishes
+reads `built` before it lands), and (20) two tickets whose builds each add and
+initialize a submodule land from worktrees adopted in place. Rows 7–9 run over T1
+and T3. A run that finishes
 an epic it committed a ticket of always ends paused at `epic-boundary` for a
 person to close the epic.
 
@@ -76,6 +78,7 @@ from conftest import (
     install_sweep_skill,
     real_mux_e2e,
     remove_tree,
+    submodule_source,
     ticket_slug,
     v7_layout,
     write_ticket_tree,
@@ -244,12 +247,18 @@ events = {{ SessionStart = "SessionStart", Stop = "Stop" }}
 # instead of failing the session, so the row names which barrier did not hold.
 # `hold`: 1.1 keeps its session open for three coordinator ticks after writing its
 # plan `built`, unless its coordinator dispatches 1.2 first (which it must not).
+# `submodule`: 1.1 and 1.2 pass the same overlap barrier (so both build on one
+# base), and each build adds the repository at `@SUB@` as the submodule
+# `vendor/sub` and initializes it in its unit worktree before it commits, so the
+# worktree's admin dir holds that clone under `modules/` (git refuses to move such
+# a worktree at every force level).
 FAKE_PARALLEL_BUILD_AUTO = r"""#!/usr/bin/env bash
 set -e
 PY=@PY@
 BAR=@BAR@
 RUNS=@RUNS@
 MODE=@MODE@
+SUB=@SUB@
 rd="$BMAD_LOOP_RUN_DIR"; tid="$BMAD_LOOP_TASK_ID"; ref="$BMAD_LOOP_STORY_KEY"
 prompt="${1:-}"
 
@@ -286,7 +295,7 @@ write_plan() {
         "$id" "$1" "$baseline" "$ref" "$1" > "$plan"
 }
 build() {
-    if [ "$MODE" = overlap ]; then
+    if [ "$MODE" = overlap ] || [ "$MODE" = submodule ]; then
         case "$ref" in
             1.1|1.2)
                 other=1.2; [ "$ref" = 1.2 ] && other=1.1
@@ -294,6 +303,8 @@ build() {
                 "$PY" -I "$BAR/barrier.py" wait-file "$BAR/started-$other" 60 \
                     || touch "$BAR/overlap-timeout-$ref" ;;
         esac
+    fi
+    if [ "$MODE" = overlap ]; then
         if [ "$ref" = 1.1 ]; then
             "$PY" -I "$BAR/barrier.py" wait-finished "$RUNS" 1.2 120 \
                 || touch "$BAR/order-timeout"
@@ -303,6 +314,10 @@ build() {
     write_plan built
     if [ "$MODE" = hold ] && [ "$ref" = 1.1 ]; then
         "$PY" -I "$BAR/barrier.py" wait-dispatched "$RUNS" 1.2 6 || true
+    fi
+    if [ "$MODE" = submodule ]; then
+        git -c protocol.file.allow=always submodule add -q "$SUB" vendor/sub
+        git -c protocol.file.allow=always submodule update -q --init
     fi
     git add -A
     git commit -q -m "build $ref"
@@ -1498,8 +1513,19 @@ def _barrier_dir(sandbox: V7Layout) -> Path:
     return bar
 
 
-def _parallel_subs(bar: Path, root: Path, mode: str) -> dict[str, str]:
-    return {"BAR": str(bar), "RUNS": str(root / ".bmad-loop" / "runs"), "MODE": mode}
+def _parallel_subs(bar: Path, root: Path, mode: str, sub: Path | None = None) -> dict[str, str]:
+    return {
+        "BAR": str(bar),
+        "RUNS": str(root / ".bmad-loop" / "runs"),
+        "MODE": mode,
+        "SUB": str(sub or ""),
+    }
+
+
+def _sub_repo(sandbox: V7Layout) -> Path:
+    """The `submodule` fake's submodule source: a one-commit repository beside the
+    project (never inside it, for the same reason as `_barrier_dir`)."""
+    return submodule_source(sandbox.project.parent / "subrepo", "lib.txt", "vendored\n")
 
 
 def test_e2e_tickets_parallel_overlap_lands_in_dispatch_order(project_v7):
@@ -1633,4 +1659,55 @@ def test_e2e_tickets_parallel_dependency_waits_for_integration(project_v7, topol
     )
     assert _plan_status(layout, "Cart model") == "done"
     assert _plan_status(layout, "Cart rules") == "done"
+    _assert_ended_at_epic_boundary(doc)
+
+
+def test_e2e_tickets_parallel_submodule_units_land(project_v7):
+    """(20) `max_parallel = 2` over two independent tickets whose builds each add the
+    submodule `vendor/sub` and initialize it in their unit worktree, built at once
+    on one base (the overlap barrier), so each mount's admin dir holds the clone
+    under `modules/` (git refuses `git worktree move` for
+    such a tree at every force level). The coordinator adopts each unit in place,
+    under its worker run, and the lane lands both on the target in dispatch order
+    1.1, 1.2: no worker faults, the run finishes, and every mount is torn down with
+    its submodule clone. Ablation: make `adopt_worker_unit` move the worker's tree
+    under the coordinator's `worktrees/` again and the move refusal faults the
+    worker, so the run drains to a `worker-drain` pause and nothing lands."""
+    bar = _barrier_dir(project_v7)
+    sub = _sub_repo(project_v7)
+    root = project_v7.project
+    layout = _scaffold(
+        project_v7,
+        _epic(EntrySpec(1, "Cart model"), EntrySpec(2, "Cart rules")),
+        isolation="worktree",
+        max_parallel=2,
+        fake=FAKE_PARALLEL_BUILD_AUTO,
+        subs=_parallel_subs(bar, root, "submodule", sub),
+    )
+
+    _ok(_run(root, "run", timeout=300))
+
+    assert sorted(p.name for p in bar.glob("*-timeout*")) == []  # both built at once
+    parent = _parent_run_dir(root)
+    assert _run_journal(parent, "worker-faulted") == []
+    dispatched = _run_journal(parent, "worker-dispatched")
+    assert _keys(dispatched) == ["1.1", "1.2"]
+    assert len({row["dispatch_base"] for row in dispatched}) == 1, dispatched
+    assert _in_flight_peak(parent) == 2
+    assert _keys(_run_journal(parent, "candidate-advanced")) == ["1.1", "1.2"]
+    doc = _status_doc(root, parent)
+    states = {t["story_key"]: t["worker"]["state"] for t in doc["tasks"]}
+    assert states == {"1.1": "integrated", "1.2": "integrated"}, states
+    for title in ("Cart model", "Cart rules"):
+        assert _plan_status(layout, title) == "done"
+    # Both units carried the initialized submodule onto the target.
+    assert _git(root, "ls-tree", "HEAD", "vendor/sub").split()[:2] == ["160000", "commit"]
+    head_files = _git(root, "ls-tree", "--name-only", "HEAD").split()
+    assert {".gitmodules", "src-1.1.txt", "src-1.2.txt"} <= set(head_files)
+
+    common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    assert sorted(common.glob("worktrees/*/modules")) == []
+    assert _git(root, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert _git(root, "branch", "--list", "bmad-loop/*").strip() == ""
+    assert _clean(root)
     _assert_ended_at_epic_boundary(doc)

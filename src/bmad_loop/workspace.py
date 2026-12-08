@@ -643,6 +643,7 @@ def close_unit_workspace(
     diff_max_file_bytes: int | None = None,
     on_teardown_degraded: Callable[[str], None] | None = None,
     forensic_extra: str = "",
+    root: Path | None = None,
 ) -> Path | None:
     """Tear down (or preserve) a unit's worktree.
 
@@ -677,6 +678,10 @@ def close_unit_workspace(
     written — the caller's record of changes `git diff` cannot see, such as a
     story's edit to a skip-worktree-pinned hook config (DW-479). A non-empty extra
     writes the patch even when the git diff is empty or its capture failed.
+
+    root confines the rmtree fallback (see _rmtree_confined): None is this run's
+    worktrees dir; a coordinator passes the lending worker run's worktrees dir
+    for a unit it adopted in place (`WorktreeFlow.mount_confinement_root`).
     """
     patch: Path | None = None
     if not success:
@@ -741,17 +746,18 @@ def close_unit_workspace(
             # (plain rmtree + prune) and degrade to a warning: the content already
             # landed, so this is housekeeping, not a run failure. Both git errors
             # go into the message — each half of the fingerprint is diagnostic.
-            # The rmtree is confined to the run's worktrees dir: on resume the
-            # path comes from persisted state (_reopen_unit), which git validates
-            # but rmtree would not.
-            removed = _rmtree_confined(unit.path, run_dir)
+            # The rmtree is confined to the run's worktrees dir (or the lending
+            # worker's, `root`): on resume the path comes from persisted state
+            # (_reopen_unit), which git validates but rmtree would not.
+            removed = _rmtree_confined(unit.path, run_dir, root=root)
             verify.worktree_prune(unit.repo_root)
             msg = (
                 f"worktree remove failed for {unit.path} ({first_err}); "
                 f"force retry failed ({retry_err}); fell back to rmtree+prune"
             )
             if not removed:
-                msg += f" (rmtree refused: {unit.path} resolves outside this run's worktrees dir)"
+                where = f"worktrees dir {root}" if root is not None else "this run's worktrees dir"
+                msg += f" (rmtree refused: {unit.path} resolves outside {where})"
             elif unit.path.exists():
                 # rmtree lost the race too (the writer recreated files under it):
                 # the dir survives under the gitignored run dir and is reclaimed
@@ -818,11 +824,19 @@ def discard_candidate_worktree(repo_root: Path, path: Path, run_dir: Path) -> No
         pass  # not empty (another preserved candidate) or already gone
 
 
-def discard_worktree(repo_root: Path, worktree_path: str, branch: str, *, run_dir: Path) -> None:
+def discard_worktree(
+    repo_root: Path,
+    worktree_path: str,
+    branch: str,
+    *,
+    run_dir: Path,
+    root: Path | None = None,
+) -> None:
     """Best-effort force teardown of a worktree + branch by path/name, for
     resume-restart of a crashed/interrupted unit. Tolerant of partial state.
     `worktree_path` arrives from persisted task state, so the rmtree fallback is
-    confined to `run_dir`'s worktrees dir (see _rmtree_confined)."""
+    confined to `run_dir`'s worktrees dir, or to ``root`` when given (a lending
+    worker run's, see close_unit_workspace; _rmtree_confined)."""
     if worktree_path:
         wt = Path(worktree_path)
         try:
@@ -833,7 +847,7 @@ def discard_worktree(repo_root: Path, worktree_path: str, branch: str, *, run_di
             # dropped admin entry) can keep `git worktree remove` from clearing
             # the dir. A leftover dir breaks the resume re-mount at this same path
             # (`git worktree add` refuses a non-empty target), so drop to rmtree.
-            _rmtree_confined(wt, run_dir)
+            _rmtree_confined(wt, run_dir, root=root)
         # prune git's admin entry regardless (harmless when nothing is stale) so a
         # half-removed worktree can't block that re-mount.
         verify.worktree_prune(repo_root)

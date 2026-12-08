@@ -157,7 +157,7 @@ A finished worktree run can keep deferred units. To replay one:
 
 1. Check out the run's target branch in the main checkout and make sure it is clean.
 2. `bmad-loop resolve <finished-run> --reverify --story <key>`. `--story` is required. Not available for stories-mode runs.
-3. Confirm. A new replay run is created, the unit's worktree moves into it, verification replays, review follows policy, and the unit merges into the target branch. The original run stays finished.
+3. Confirm. A new replay run is created and borrows the unit's worktree where it stands, in the finished run. Verification replays, review follows policy, and the unit merges into the target branch. The original run stays finished, and is held against `clean`, `delete` and `archive` until the replay run finishes.
 4. If the replay run pauses at `escalation` (journaled `replay-merge-refused`) because the story is already `done`, close it with `--abandon` (below). If the board could not be read, fix it, then `bmad-loop resolve <replay-run> --adopt-branch`.
 
 Replay before the next `run` or `sweep` starts: `[cleanup] auto_clean_on_finish` (default on) reclaims kept worktrees of finished runs.
@@ -167,7 +167,7 @@ Replay before the next `run` or `sweep` starts: `[cleanup] auto_clean_on_finish`
 When an escalated replay run is no longer needed:
 
 1. `bmad-loop resolve <replay-run> --abandon`. `--no-interactive` skips the confirm. Do not combine it with `--resume` or `--no-resume` (usage error).
-2. The unmerged changes are parked on `refs/attempt-preserve-dirty/<run>-<head8>-abandon` and the printed ref names it. The worktree is removed, the branch is kept, and the run is recorded finished. The board, the ledger and the original run are untouched.
+2. The unmerged changes are parked on `refs/attempt-preserve-dirty/<run>-<head8>-abandon` and the printed ref names it. The worktree is removed from the finished run that holds it, the branch is kept, and the run is recorded finished. The board, the ledger and the original run are untouched.
 3. Copy the ref to a branch if you need it longer than `scm.preserve_keep` keeps it.
 
 Refused on a run that is not a replay run, a story that is not escalated, or a story with no kept unit.

@@ -928,7 +928,8 @@ def test_cmd_clean_text_names_a_lock_held_run_and_keeps_its_siblings(project, ca
 
     assert rc == 0  # not an aborted clean
     out, err = capsys.readouterr()
-    assert f"run {held.name}: run state locked by another process — not removed" in err
+    # Refused ahead of its worktree reconcile and trim, so nothing of it was touched.
+    assert f"run {held.name}: run state locked by another process — left untouched" in err
     assert "engine resumed mid-clean" not in err
     assert "agent session appeared mid-clean" not in err
     assert held.is_dir() and not early.exists() and not late.exists()
@@ -1586,3 +1587,460 @@ def test_clean_reports_and_keeps_a_held_worker_run(project, capsys):
     assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
     assert worker.is_dir()
     assert f"held by coordinator run {_COORD}" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------- mount leases
+
+_LENDER, _BORROWER = "20260101-000000-1e2d", "20260101-000001-b0b0"
+
+
+def _lease(lender, name=_BORROWER, **kw):
+    """A lease on ``lender`` for replay run ``name``, written as a mint would."""
+    kw.setdefault("replay_of", lender.name)
+    kw.setdefault("story_key", "1-1-a")
+    kw.setdefault("worktree", str(lender / "worktrees" / "1-1-a"))
+    return runs.write_mount_lease(lender, replay_run=name, **kw)
+
+
+def test_lease_held_an_unfinished_borrower_holds(tmp_path):
+    """Paused, stopped and crashed (no terminal flag) borrowers all hold: the
+    replay may still re-verify in the lent tree.
+
+    Ablation (performed): return False for a readable borrower state in
+    `lease_holds` -> every row read released and this FAILED."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    _lease(lender)
+    for kw in ({"paused_reason": "gate"}, {"stopped": True}, {}):
+        _state_run(tmp_path, _BORROWER, **kw)
+        assert runs.lease_held(lender), kw
+        assert runs.lease_borrowers(lender) == [_BORROWER]
+
+
+def test_lease_held_a_finished_borrower_releases(tmp_path):
+    """Ablation (performed): drop the `state.finished` release in `lease_holds`
+    -> the finished borrower still held and this FAILED."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    _lease(lender)
+    _state_run(tmp_path, _BORROWER, finished=True)
+    assert not runs.lease_held(lender)
+    assert runs.lease_borrowers(lender) == []
+    assert (lender / runs.MOUNT_LEASES_DIR / _BORROWER).is_file(), "release deletes nothing"
+
+
+def test_lease_held_an_absent_borrower_dir_releases(tmp_path):
+    """A lease whose replay run was never published (or was deleted) releases.
+
+    Ablation (performed): hold on `FileNotFoundError` in `lease_holds` -> the
+    lease held and this FAILED."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    _lease(lender)
+    assert not (tmp_path / ".bmad-loop" / "runs" / _BORROWER).exists(), "premise"
+    assert not runs.lease_held(lender)
+
+
+def test_lease_held_a_borrower_dir_without_state_holds(tmp_path):
+    """A claimed dir with no state.json is a mint in flight, or one a SIGKILL
+    left behind: it holds until it is deleted.
+
+    Ablation (performed): release when `_state_or_none(borrower)` is None -> the
+    stateless borrower released and this FAILED."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    _lease(lender)
+    (tmp_path / ".bmad-loop" / "runs" / _BORROWER).mkdir()
+    assert runs.lease_held(lender)
+
+
+def test_lease_held_an_unreadable_borrower_state_holds(tmp_path):
+    """Ablation (performed): release when `_state_or_none(borrower)` is None ->
+    the corrupt borrower released and this FAILED."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    _lease(lender)
+    borrower = _state_run(tmp_path, _BORROWER, finished=True)
+    (borrower / STATE_FILE).write_text("{ not json", encoding="utf-8")
+    assert runs.lease_held(lender)
+
+
+def test_lease_held_a_lease_name_that_is_not_a_run_id_holds(tmp_path):
+    """A lease file name that is not a run id cannot name a borrower this could
+    rule out, so it holds, even with no dir by that name.
+
+    Ablation (performed): drop the `is_valid_run_id` check in `lease_holds` ->
+    the name read as an absent borrower, released, and this FAILED."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    (lender / runs.MOUNT_LEASES_DIR).mkdir()
+    (lender / runs.MOUNT_LEASES_DIR / "not.a.run").write_text("{}", encoding="utf-8")
+    assert runs.lease_held(lender)
+    assert runs.lease_borrowers(lender) == ["not.a.run"]
+
+
+def test_lease_held_no_mount_leases_dir_is_false(tmp_path):
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    assert not runs.lease_held(lender)
+    assert runs.lease_borrowers(lender) == []
+    (lender / runs.MOUNT_LEASES_DIR).mkdir()
+    assert not runs.lease_held(lender)
+
+
+def test_lease_held_an_unlistable_mount_leases_dir_holds(tmp_path, monkeypatch):
+    """A listing fault other than a missing dir cannot rule a borrower out: it
+    holds, and the operator text names the fault instead of an empty list.
+
+    Ablation (performed): return False from `lease_held` on `OSError` -> the
+    unlistable dir released and this FAILED."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    _lease(lender)
+    leases = lender / runs.MOUNT_LEASES_DIR
+    real_scandir = os.scandir
+
+    def scandir(path="."):
+        if Path(path) == leases:
+            raise PermissionError(13, "denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(runs.os, "scandir", scandir)
+    assert runs.lease_held(lender)
+    with pytest.raises(PermissionError):
+        runs.lease_borrowers(lender)
+    assert "cannot list mount-leases/" in runs.lease_borrowers_text(lender)
+    with pytest.raises(PermissionError):
+        runs.read_mount_leases(lender)
+
+
+def test_read_mount_leases_round_trips_a_written_lease(tmp_path):
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    assert runs.read_mount_leases(lender) == []
+    wt = str(lender / "worktrees" / "1-1-a")
+
+    path = runs.write_mount_lease(
+        lender, replay_run=_BORROWER, replay_of=_LENDER, story_key="1-1-a", worktree=wt
+    )
+
+    assert path == lender / runs.MOUNT_LEASES_DIR / _BORROWER
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "replay_run": _BORROWER,
+        "replay_of": _LENDER,
+        "story_key": "1-1-a",
+        "worktree": wt,
+    }
+    assert runs.read_mount_leases(lender) == [
+        runs.MountLease(_BORROWER, _LENDER, "1-1-a", wt, readable=True)
+    ]
+
+
+def test_read_mount_leases_exclusive_create_refuses_a_second_write(tmp_path):
+    """Ablation (performed): open the lease with "w" instead of "x" -> the
+    second write replaced the first and this FAILED."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    path = _lease(lender, story_key="first")
+    before = path.read_bytes()
+    with pytest.raises(FileExistsError):
+        _lease(lender, story_key="second")
+    assert path.read_bytes() == before
+    with pytest.raises(ValueError):
+        _lease(lender, name="../escape")
+    assert not (lender / "escape").exists()
+
+
+def test_read_mount_leases_an_unreadable_file_is_not_readable(tmp_path):
+    """A lease that is not JSON, not the four strings, or names another replay
+    run reads as ``readable=False`` under its file name, not as an error."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    leases = lender / runs.MOUNT_LEASES_DIR
+    leases.mkdir()
+    bad = {
+        "20260101-000002-0001": "{ not json",
+        "20260101-000002-0002": json.dumps({"replay_run": "20260101-000002-0002"}),
+        "20260101-000002-0003": json.dumps(
+            {"replay_run": _BORROWER, "replay_of": "x", "story_key": "x", "worktree": "x"}
+        ),
+    }
+    for name, body in bad.items():
+        (leases / name).write_text(body, encoding="utf-8")
+    (leases / "20260101-000002-0004").mkdir()
+
+    got = runs.read_mount_leases(lender)
+
+    assert [m.replay_run for m in got] == [*bad, "20260101-000002-0004"]
+    assert all(not m.readable and m.worktree is None for m in got)
+
+
+def test_reclaim_paths_spare_a_leased_run(project, capsys):
+    """A finished run that lends a kept worktree to an unfinished replay run is
+    spared by every reclaim path: `reclaimable`, the stale reconcile (the real
+    worktree survives), and `delete`/`archive` with and without `--force`. Once
+    the replay finishes, the lease releases and each path reclaims as usual.
+
+    Ablation (performed), one path at a time: drop `and not lease_held(run_dir)`
+    from `reclaimable` -> FAILED; drop `or lease_held(run_dir)` from
+    `reconcile_stale_worktrees` -> the worktree was reclaimed and this FAILED;
+    drop the lease arm from `refuse_worker_held` -> delete and archive went
+    through and this FAILED."""
+    repo = project.project
+    lender = _state_run(repo, _LENDER, finished=True)
+    wt = lender / "worktrees" / "1-1-a"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "lb", "main")
+    borrower = _state_run(repo, _BORROWER, paused_reason="gate")
+    _lease(lender, worktree=str(wt))
+
+    assert not runs.reclaimable(lender)
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert handled == [] and fault is None
+    for action in ("delete", "archive"):
+        for extra in ([], ["--force"]):
+            assert cli.main([action, _LENDER, "--project", str(repo), *extra]) == 1
+            err = capsys.readouterr().err
+            assert f"unfinished replay run(s) {_BORROWER}" in err, (action, extra)
+            assert f"refusing to {action} it" in err
+        with pytest.raises(runs.LeaseHeldError):
+            getattr(runs, f"{action}_run")(repo, lender, force=True)
+    assert (lender / STATE_FILE).is_file() and wt.is_dir()
+    assert not (repo / ".bmad-loop" / "archive").exists()
+
+    _state_run(repo, _BORROWER, finished=True)
+    assert borrower.is_dir()
+    assert runs.reclaimable(lender)
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+    assert not wt.exists()
+    assert [p.name for p in handled] == ["1-1-a"] and fault is None
+    assert cli.main(["archive", _LENDER, "--project", str(repo)]) == 0
+    assert not lender.exists()
+
+
+def test_clean_reports_and_keeps_a_leased_run(project, capsys):
+    """`clean` leaves a run that lends its kept worktree to an unfinished replay
+    run whole, and says why on stderr.
+
+    Ablation (performed): drop the `elif runs.lease_held(run_dir):` arm in
+    `cmd_clean` -> the lender still fell to `protected` via `reclaimable`, but no
+    "held by replay run" line was printed and this FAILED."""
+    install_bmad_config(project)
+    repo = project.project
+    lender = _state_run(repo, _LENDER, finished=True)
+    wt = lender / "worktrees" / "1-1-a"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "lb", "main")
+    _state_run(repo, _BORROWER, paused_reason="gate")
+    _lease(lender, worktree=str(wt))
+
+    rc = cli.cmd_clean(_clean_args(repo))
+
+    assert rc == 0
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert (lender / runs.MOUNT_LEASES_DIR / _BORROWER).is_file()
+    err = capsys.readouterr().err
+    assert f"run {_LENDER}: held by replay run {_BORROWER} — left untouched" in err
+
+
+def _kept_lender(repo):
+    """A finished run holding a real kept worktree, lent to nobody yet."""
+    lender = _state_run(repo, _LENDER, finished=True)
+    wt = lender / "worktrees" / "1-1-a"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "lb", "main")
+    return lender, wt
+
+
+def _lease_lands_after(monkeypatch, name, lender, wt):
+    """Right after a ``runs.<name>(lender)`` read, mint a replay that leases ``wt``
+    — when no lease holds yet and the lender's state lock is free, as a real mint
+    (`unitreplay._lease_mount`) needs it; under a held lock the mint would wait,
+    so nothing lands. The interleaving a lock-free read followed by a removal
+    loses to."""
+    real, held = getattr(runs, name), runs.lease_held
+    lock_path = runs.lock_path_for(lender / STATE_FILE, follow_final_symlink=False)
+
+    def landing(run_dir, *args, **kwargs):
+        answer = real(run_dir, *args, **kwargs)
+        if run_dir == lender and not held(lender):
+            try:
+                with platform_util.file_lock(lock_path, blocking=False):
+                    _state_run(lender.parent.parent.parent, _BORROWER, paused_reason="gate")
+                    _lease(lender, worktree=str(wt))
+            except platform_util.LockUnavailableError:
+                pass
+        return answer
+
+    monkeypatch.setattr(runs, name, landing)
+
+
+def test_reclaim_reads_the_lease_under_the_lenders_lock(project, monkeypatch):
+    """A mint writes its lease under the lender's state lock, so the stale reclaim
+    reads the lease, and removes, under that lock: no lease can land between the
+    read and the removal. The tree is reclaimed before any lease, never under one.
+
+    Ablation (performed): read `lease_held` before taking the lock in
+    `reconcile_stale_worktrees` — the lease landed after the read, the tree was
+    reclaimed under it and this FAILED."""
+    repo = project.project
+    lender, wt = _kept_lender(repo)
+    _lease_lands_after(monkeypatch, "lease_held", lender, wt)
+
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+
+    assert fault is None
+    assert [p.name for p in handled] == ["1-1-a"] and not wt.exists()
+    assert runs.read_mount_leases(lender) == [], "no lease landed under the held lock"
+
+
+def test_reclaim_skips_a_run_whose_state_lock_is_held(project):
+    """A finished run whose state lock is held (a replay mint mid-lease) is in use:
+    the reclaim skips it without waiting, and reclaims it once the lock is free.
+
+    Held through `platform_util.file_lock` on the run's own sidecar, not
+    `state_lock`, whose thread-local reentrancy would let the reclaim re-enter it.
+
+    Ablation (performed): drop the `state_lock(run_dir, blocking=False)` in
+    `reconcile_stale_worktrees` — the tree was reclaimed under the held lock and
+    this FAILED."""
+    repo = project.project
+    lender, wt = _kept_lender(repo)
+    lock_path = runs.lock_path_for(lender / STATE_FILE, follow_final_symlink=False)
+
+    with platform_util.file_lock(lock_path):
+        handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+    assert handled == [] and fault is None
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+    assert [p.name for p in handled] == ["1-1-a"] and fault is None
+    assert not wt.exists()
+
+
+@pytest.mark.parametrize("retain", [0, 5], ids=["past-retention", "trim-only"])
+def test_clean_rereads_the_lease_under_the_lenders_lock(project, monkeypatch, capsys, retain):
+    """`clean` collects its candidates lock-free, then reconciles and trims each
+    under the run's state lock with the holds re-read there: a lease that lands
+    after the candidate scan spares the tree and the run, reported on stderr.
+
+    Ablation (performed): drop the re-read under the lock in `cmd_clean` — the
+    worktree was reconciled away under the new lease and this FAILED."""
+    install_bmad_config(project)
+    repo = project.project
+    lender, wt = _kept_lender(repo)
+    _lease_lands_after(monkeypatch, "reclaimable", lender, wt)
+
+    rc = cli.cmd_clean(_clean_args(repo, retain=retain, hard=True))
+
+    assert rc == 0
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert (lender / STATE_FILE).is_file()
+    err = capsys.readouterr().err
+    assert f"run {_LENDER}: became held by another run mid-clean — left untouched" in err
+
+
+def test_delete_of_a_stateless_borrower_releases_the_lease(tmp_path):
+    """A replay mint SIGKILLed after its claim and lease, before its state.json,
+    leaves a claimed dir that holds the lender. Removing that dir is the remedy:
+    the lease then names an absent run and releases."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    borrower = tmp_path / ".bmad-loop" / "runs" / _BORROWER
+    borrower.mkdir()
+    _lease(lender)
+    assert runs.lease_held(lender) and not runs.reclaimable(lender)
+
+    runs.delete_run(tmp_path, borrower)
+
+    assert not borrower.exists()
+    assert not runs.lease_held(lender)
+    assert runs.reclaimable(lender)
+
+
+def test_held_refusal_names_the_by_hand_remedy_for_a_stateless_borrower(tmp_path):
+    """No run command reaches a borrower dir without state.json — every run lookup
+    (`runs.resolve_run_dir`) requires one, so `delete <borrower>` cannot — and the
+    held refusal names removing it by hand. A borrower with state keeps its plain
+    name.
+
+    Ablation (performed): return "" from `runs.stateless_borrower_note` — no
+    remedy is named and this FAILS."""
+    lender = _state_run(tmp_path, _LENDER, finished=True)
+    stateless = tmp_path / ".bmad-loop" / "runs" / _BORROWER
+    stateless.mkdir()
+    _lease(lender)
+    paused = "20260101-000002-c0c0"
+    _state_run(tmp_path, paused, paused_reason="gate")
+    _lease(lender, paused)
+
+    with pytest.raises(runs.LeaseHeldError) as e:
+        runs.refuse_worker_held(lender)
+
+    message = str(e.value)
+    assert f"{_BORROWER} (no state.json" in message
+    assert f"remove {stateless} by hand" in message
+    assert f"{paused} (no state.json" not in message and paused in message
+    # A lease name that is no run id names no dir: no by-hand note for it.
+    (lender / runs.MOUNT_LEASES_DIR / "notes").write_text("", encoding="utf-8")
+    assert "notes (no state.json" not in runs.lease_borrowers_text(lender)
+    with pytest.raises(runs.RunRefError):
+        runs.resolve_run_dir(tmp_path, _BORROWER)
+
+
+def _lock_fault_for(monkeypatch, module, faulted: Path) -> None:
+    """``module.state_lock`` raises a provisioning ``PermissionError`` for
+    ``faulted`` (its lock sidecar cannot be opened) and locks every other run."""
+    real = module.state_lock
+
+    def lock(run_dir, *args, **kwargs):
+        if run_dir == faulted:
+            raise PermissionError(13, "Permission denied", "locks/sidecar.lock")
+        return real(run_dir, *args, **kwargs)
+
+    monkeypatch.setattr(module, "state_lock", lock)
+
+
+def _stopped_run_with_worktree(repo, run_id, branch, **kw):
+    run_dir = _state_run(repo, run_id, **kw)
+    wt = run_dir / "worktrees" / "u"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, branch, "main")
+    return run_dir, wt
+
+
+def test_clean_json_reports_a_run_whose_state_lock_cannot_be_provisioned(
+    project, monkeypatch, capsys
+):
+    """A lock sidecar that cannot be opened raises a plain ``OSError`` from the
+    acquisition, not `LockUnavailableError`. `clean` records it as that run's
+    fault — protected, its worktree left — and goes on with the others, so
+    ``--json`` still emits its one document.
+
+    Ablation (performed): drop the acquisition's ``OSError`` arm in `cmd_clean` —
+    the error escapes, no document is printed, and this FAILS."""
+    install_bmad_config(project)
+    repo = project.project
+    faulted, faulted_wt = _stopped_run_with_worktree(
+        repo, "20260101-000000-aaaa", "fa", stopped=True
+    )
+    _ok, ok_wt = _stopped_run_with_worktree(repo, "20260101-000001-bbbb", "fb", stopped=True)
+    _lock_fault_for(monkeypatch, cli, faulted)
+
+    doc = _clean_json(repo, capsys)
+
+    assert faulted.name in doc["protected"]
+    assert any(
+        f.startswith(f"{faulted.name}: cannot take the run's state lock")
+        for f in doc["worktree_faults"]
+    )
+    assert faulted_wt.is_dir() and not ok_wt.exists()
+
+
+def test_reclaim_reports_a_run_whose_state_lock_cannot_be_provisioned(project, monkeypatch):
+    """The start-of-run reclaim treats a lock-provisioning ``OSError`` the same
+    way: that run is not reconciled and the fault says so; the others are.
+
+    Ablation (performed): drop the acquisition's ``OSError`` arm in
+    `reconcile_stale_worktrees` — the error escapes and this FAILS."""
+    repo = project.project
+    faulted, faulted_wt = _stopped_run_with_worktree(
+        repo, "20260101-000000-aaaa", "fa", finished=True
+    )
+    _ok, ok_wt = _stopped_run_with_worktree(repo, "20260101-000001-bbbb", "fb", finished=True)
+    _lock_fault_for(monkeypatch, runs, faulted)
+
+    handled, fault = runs.reconcile_stale_worktrees(repo, repo)
+
+    assert handled == [ok_wt]
+    assert fault is not None and f"run {faulted.name}: cannot take its state lock" in fault
+    assert faulted_wt.is_dir() and not ok_wt.exists()

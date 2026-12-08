@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from . import (
     bmadconfig,
@@ -67,6 +67,7 @@ from .mountpaths import project_offset
 from .platform_util import (
     MAX_SEGMENT,
     NEVER_MATCHING_IDENTITY,
+    LockUnavailableError,
     RootIdentityRecord,
     UnconfinedWriteError,
     _mkstemp_beside,
@@ -3950,25 +3951,46 @@ def prior_sweep_closes(project: Path, *, exclude: str) -> list[PriorSweepCloses]
     return rows
 
 
-class WorkerHeldError(Exception):
+class RunHeldError(Exception):
+    """:func:`delete_run` or :func:`archive_run` refused a run another unfinished
+    run still needs a worktree from. The base the CLI and TUI catch; the
+    subclass says which hold refused."""
+
+
+class WorkerHeldError(RunHeldError):
     """:func:`delete_run` or :func:`archive_run` refused a worker run its
     unfinished coordinator still integrates from (:func:`worker_held`)."""
 
 
+class LeaseHeldError(RunHeldError):
+    """:func:`delete_run` or :func:`archive_run` refused a run that lends a kept
+    worktree to an unfinished replay run (:func:`lease_held`)."""
+
+
 def refuse_worker_held(run_dir: Path, action: str = "delete") -> None:
-    """Raise :class:`WorkerHeldError` when ``run_dir`` is a worker run its
-    coordinator still needs (:func:`worker_held`). The :func:`delete_run` and
-    :func:`archive_run` gate: removing the run dir would take the worktree the
-    coordinator lands the unit from. ``force`` never waives it."""
-    if not worker_held(run_dir):
-        return
-    state = _state_or_none(run_dir)
-    coordinator = state.worker_of if state is not None else None
-    raise WorkerHeldError(
-        f"run {run_dir.name} is a worker run of coordinator run {coordinator}, which "
-        f"has not finished and integrates from its worktree — refusing to {action} it; "
-        f"let the coordinator finish, or {action} the coordinator first"
-    )
+    """Raise a :class:`RunHeldError` when another unfinished run still needs a
+    worktree that lives under ``run_dir``. The :func:`delete_run` and
+    :func:`archive_run` gate: removing the run dir would take that worktree.
+    ``force`` never waives it.
+
+    :class:`WorkerHeldError` when ``run_dir`` is a worker run its coordinator
+    still integrates from (:func:`worker_held`). :class:`LeaseHeldError` when
+    ``run_dir`` lends a kept worktree to an unfinished replay run
+    (:func:`lease_held`); the message names the borrowers it can list."""
+    if worker_held(run_dir):
+        state = _state_or_none(run_dir)
+        coordinator = state.worker_of if state is not None else None
+        raise WorkerHeldError(
+            f"run {run_dir.name} is a worker run of coordinator run {coordinator}, which "
+            f"has not finished and integrates from its worktree — refusing to {action} it; "
+            f"let the coordinator finish, or {action} the coordinator first"
+        )
+    if lease_held(run_dir):
+        raise LeaseHeldError(
+            f"run {run_dir.name} lends its kept worktree to unfinished replay run(s) "
+            f"{lease_borrowers_text(run_dir)} — refusing to {action} it; finish or "
+            f"abandon the replay first, or delete it"
+        )
 
 
 def refuse_held_sweep_closes(project: Path, run_dir: Path, action: str = "delete") -> None:
@@ -4032,9 +4054,11 @@ def delete_run(
     removal, a sweep run that holds unlanded ledger closes raises
     :class:`HeldSweepClosesError` (:func:`refuse_held_sweep_closes`). So does a
     run that could not be checked. So does a worker run its unfinished coordinator
-    still integrates from (:func:`refuse_worker_held`, :class:`WorkerHeldError`).
-    ``force`` waives neither; the failed-launch unwind (``_expected_composer_claim``)
-    skips both, because a run it just composed holds nothing.
+    still integrates from (:func:`refuse_worker_held`, :class:`WorkerHeldError`),
+    and so does a run that lends a kept worktree to an unfinished replay run
+    (:class:`LeaseHeldError`). ``force`` waives none of them; the failed-launch
+    unwind (``_expected_composer_claim``) skips them all, because a run it just
+    composed holds nothing.
 
     A run dir holding ``worktrees/`` (a paused isolated run's kept unit), or whose
     state records a unit mount (``worktrees/`` already removed by hand), is pruned
@@ -4187,7 +4211,8 @@ def archive_run(
     restores an archive, and ``resume`` resolves runs only under the runs dir, so
     an archived holder could never land or reopen its closes (DW-572). A worker
     run its unfinished coordinator still needs raises :class:`WorkerHeldError`
-    the same way."""
+    the same way, and a run lending a kept worktree to an unfinished replay run
+    raises :class:`LeaseHeldError`."""
     _refuse_uncontained_run_dir(project, run_dir, "archive")
     with state_lock(run_dir, blocking=wait_for_lock):
         if engine_liveness(run_dir) == "alive":
@@ -4302,7 +4327,8 @@ def worker_held(run_dir: Path) -> bool:
     coordinator still needs: True while the coordinator run is unfinished.
 
     A worker records ``finished`` once its unit is BUILT — true from its own view
-    — but the coordinator integrates from that worktree, so every automatic or
+    — but the coordinator adopts that worktree in place and integrates from it
+    until it lands (`coordinator_io.adopt_worker_unit`), so every automatic or
     explicit reclaim must spare it until the coordinator itself is finished. An
     unreadable coordinator state holds (fail closed), as does a ``worker_of``
     that is not a run id (it cannot name a coordinator this could rule out). A
@@ -4330,6 +4356,183 @@ def worker_held(run_dir: Path) -> bool:
     return not (pstate is not None and pstate.finished)
 
 
+MOUNT_LEASES_DIR: Final = "mount-leases"
+
+
+@dataclass(frozen=True)
+class MountLease:
+    """One lease file under ``<lender>/mount-leases/`` (:func:`read_mount_leases`).
+
+    ``replay_run`` is the file name: the borrowing replay run's id. The other
+    fields come from the file's JSON and are ``None`` when ``readable`` is False
+    (the file could not be read, is not one JSON object of four strings, or
+    names a ``replay_run`` other than its own file name)."""
+
+    replay_run: str
+    replay_of: str | None
+    story_key: str | None
+    worktree: str | None
+    readable: bool
+
+
+def write_mount_lease(
+    lender_dir: Path, *, replay_run: str, replay_of: str, story_key: str, worktree: str
+) -> Path:
+    """Record that replay run ``replay_run`` borrows a kept worktree that lives
+    under ``lender_dir``, the run dir that physically holds the mount. Returns
+    the lease path, ``lender_dir/mount-leases/<replay_run>``.
+
+    The file is created exclusively, as ``coordinator_io.fence_worker_launch``
+    claims its run dir: a second lease for the same replay run raises
+    :class:`FileExistsError`. Its content is one JSON object ``{replay_run,
+    replay_of, story_key, worktree}``. Every failure raises (fail loud); the
+    caller turns it into its own refusal. A ``replay_run`` that is not a run id
+    raises :class:`ValueError` before anything is written: the name is a path
+    segment, and :func:`lease_held` could never release it.
+
+    Release is implicit (:func:`lease_held`): the borrower finishes, or its run
+    dir is gone. No lease file is ever deleted on release, and ``clean`` does
+    not trim them (:func:`trim_run_dir` takes only the heavy entries). A
+    released lease is an inert record that goes away with the lender's dir."""
+    if not is_valid_run_id(replay_run):
+        raise ValueError(f"not a run id, refusing to lease to it: {replay_run!r}")
+    leases = lender_dir / MOUNT_LEASES_DIR
+    leases.mkdir(exist_ok=True)
+    path = leases / replay_run
+    payload = {
+        "replay_run": replay_run,
+        "replay_of": replay_of,
+        "story_key": story_key,
+        "worktree": worktree,
+    }
+    with open(path, "x", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, sort_keys=True) + "\n")
+    return path
+
+
+def _read_mount_lease(path: Path) -> MountLease:
+    unreadable = MountLease(path.name, None, None, None, readable=False)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return unreadable
+    fields = ("replay_run", "replay_of", "story_key", "worktree")
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in fields):
+        return unreadable
+    if data["replay_run"] != path.name:
+        return unreadable
+    return MountLease(
+        path.name, data["replay_of"], data["story_key"], data["worktree"], readable=True
+    )
+
+
+def read_mount_leases(lender_dir: Path) -> list[MountLease]:
+    """Every lease under ``lender_dir/mount-leases/``, sorted by file name.
+
+    A missing dir is ``[]``: the run lends nothing. Any other listing
+    ``OSError`` raises, since "no leases" would be a false answer. A file whose
+    JSON cannot be read yields a :class:`MountLease` with ``readable=False`` and
+    ``replay_run`` taken from its name. Release is implicit and lease files are
+    never deleted (:func:`write_mount_lease`), so this lists released leases too;
+    :func:`lease_held` says which still hold."""
+    try:
+        names = sorted(entry.name for entry in os.scandir(lender_dir / MOUNT_LEASES_DIR))
+    except FileNotFoundError:
+        return []
+    return [_read_mount_lease(lender_dir / MOUNT_LEASES_DIR / name) for name in names]
+
+
+def lease_holds(run_dir: Path, name: str) -> bool:
+    """Whether the lease ``run_dir/mount-leases/<name>`` still holds, by
+    :func:`lease_held`'s rules for one borrower. The lease file itself is not read."""
+    if not is_valid_run_id(name):
+        return True
+    borrower = run_dir.parent / name
+    try:
+        borrower.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    state = _state_or_none(borrower)
+    return not (state is not None and state.finished)
+
+
+def lease_borrowers(run_dir: Path) -> list[str]:
+    """The ids of the replay runs whose leases on ``run_dir`` still hold
+    (:func:`lease_held`'s rules), sorted. A ``mount-leases/`` listing
+    ``OSError`` other than :class:`FileNotFoundError` raises: it cannot name
+    anyone, and :func:`lease_held` reads it as holding."""
+    try:
+        names = sorted(entry.name for entry in os.scandir(run_dir / MOUNT_LEASES_DIR))
+    except FileNotFoundError:
+        return []
+    return [name for name in names if lease_holds(run_dir, name)]
+
+
+def lease_borrowers_text(run_dir: Path) -> str:
+    """:func:`lease_borrowers` joined for an operator message, or the listing
+    fault when the leases cannot be listed. A borrower dir with no ``state.json``
+    is named with its own remedy (:func:`stateless_borrower_note`)."""
+    try:
+        names = lease_borrowers(run_dir)
+    except OSError as e:
+        return f"(cannot list {MOUNT_LEASES_DIR}/: {type(e).__name__}: {e})"
+    return ", ".join(
+        name + (stateless_borrower_note(run_dir.parent / name) if is_valid_run_id(name) else "")
+        for name in names
+    )
+
+
+def stateless_borrower_note(borrower: Path) -> str:
+    """An operator note for a lease borrower dir that holds no ``state.json``, or
+    ``""`` when it holds one (or cannot be probed). Such a dir is a replay mint in
+    flight, or one interrupted between its claim and its state write. No run
+    command reaches it — every run lookup (:func:`resolve_run_dir`) requires
+    ``state.json`` — so the remedy is removing the dir by hand, once no ``resolve``
+    is minting."""
+    try:
+        (borrower / STATE_FILE).lstat()
+    except FileNotFoundError:
+        return (
+            f" (no state.json: a replay mint in flight, or one interrupted — once no "
+            f"`bmad-loop resolve` is running, remove {borrower} by hand to release it)"
+        )
+    except OSError:
+        return ""
+    return ""
+
+
+def lease_held(run_dir: Path) -> bool:
+    """True while ``run_dir`` lends a kept worktree to a replay run that still
+    needs it: any lease under ``run_dir/mount-leases/`` holds.
+
+    A lease is named for its borrower, the replay run ``run_dir.parent/<name>``.
+    The rules fail closed, as :func:`worker_held`'s do:
+
+    - a lease file name that is not a run id holds (it cannot name a borrower
+      this could rule out);
+    - a borrower dir that is absent releases (its ``lstat`` raises
+      :class:`FileNotFoundError`): a mint that never published, or a deleted
+      replay. Any other ``lstat`` ``OSError`` holds;
+    - a borrower whose ``state.json`` is missing or unreadable holds: a mint in
+      flight, or a claimed dir a SIGKILL left behind. No run command reaches a
+      stateless dir, so its remedy is removing it by hand
+      (:func:`stateless_borrower_note`, which the refusals print);
+    - a finished borrower releases; an unfinished one (running, paused,
+      stopped, crashed) holds;
+    - a ``mount-leases/`` listing ``OSError`` other than
+      :class:`FileNotFoundError` holds;
+    - no ``mount-leases/`` dir is False.
+
+    Release is implicit: no lease file is ever deleted, by the borrower or by
+    ``clean`` (:func:`write_mount_lease`)."""
+    try:
+        return bool(lease_borrowers(run_dir))
+    except OSError:
+        return True
+
+
 def reclaimable(run_dir: Path) -> bool:
     """A terminal run (finished or stopped) with no live engine — eligible for
     the *explicit* `clean` command. A stopped run is technically resumable, so
@@ -4338,11 +4541,16 @@ def reclaimable(run_dir: Path) -> bool:
     runs are never reclaimed: paused/interrupted are actively resumable, and a
     missing pid could mean a foreign-host run, so we require positive local
     termination evidence (finished or stopped). A worker run its unfinished
-    coordinator still needs (:func:`worker_held`) is never reclaimable."""
+    coordinator still needs (:func:`worker_held`) is never reclaimable, nor is a
+    run that lends a kept worktree to an unfinished replay run (:func:`lease_held`)."""
     if engine_alive(run_dir):
         return False
     state = _state_or_none(run_dir)
-    return bool(state and (state.finished or state.stopped)) and not worker_held(run_dir)
+    return (
+        bool(state and (state.finished or state.stopped))
+        and not worker_held(run_dir)
+        and not lease_held(run_dir)
+    )
 
 
 def reconcile_orphan_worktrees(
@@ -4398,20 +4606,47 @@ def reconcile_stale_worktrees(
     crash between merge and teardown). Deliberately finished-ONLY — a stopped run
     is still resumable, so its worktree is left for `resume`/`clean` to handle and
     never stranded out from under the operator. A finished worker run is spared
-    while its coordinator is unfinished (:func:`worker_held`): its BUILT worktree
-    is what the coordinator integrates from.
+    while its coordinator is unfinished (:func:`worker_held`): its BUILT worktree,
+    adopted in place, is what the coordinator integrates from until it lands. A
+    finished run that lends a kept worktree to an unfinished replay run is spared
+    the same way (:func:`lease_held`): the replay re-verifies in that tree.
+
+    Both holds are read, and the worktrees removed, under the run's
+    :func:`state_lock`, taken without waiting: a replay mint writes its lease
+    under that same lock (`unitreplay.mint_replay_run`), so a lease cannot land
+    between the read and the removal. A run whose lock is held is skipped — in
+    use, which is what a hold means here — and the next start reconsiders it.
 
     ``(handled, fault)``: ``fault`` joins :func:`list_run_dirs`' (DW-468) — a run
     the listing could not read was not reconciled — with each distinct
-    :func:`reconcile_orphan_worktrees` fault (DW-470), so the caller says so
-    rather than letting "reclaimed nothing" stand for either."""
+    :func:`reconcile_orphan_worktrees` fault (DW-470) and each run whose state lock
+    could not be provisioned, so the caller says so rather than letting "reclaimed
+    nothing" stand for any of them."""
     handled: list[Path] = []
     run_dirs, fault = list_run_dirs(project)
     faults = [fault] if fault is not None else []
     for run_dir in run_dirs:
-        if not is_finished(run_dir) or worker_held(run_dir):
+        if not is_finished(run_dir):
             continue
-        run_handled, run_fault = reconcile_orphan_worktrees(repo, run_dir, dry_run=dry_run)
+        try:
+            with contextlib.ExitStack() as held:
+                try:
+                    held.enter_context(state_lock(run_dir, blocking=False))
+                except LockUnavailableError:
+                    raise
+                except OSError as exc:
+                    # The acquisition alone: the lock sidecar could not be
+                    # provisioned. This run is not reconciled, and the fault says so.
+                    faults.append(
+                        f"run {run_dir.name}: cannot take its state lock "
+                        f"({type(exc).__name__}: {exc}); its worktrees were not reconciled"
+                    )
+                    continue
+                if worker_held(run_dir) or lease_held(run_dir):
+                    continue
+                run_handled, run_fault = reconcile_orphan_worktrees(repo, run_dir, dry_run=dry_run)
+        except LockUnavailableError:
+            continue
         handled += run_handled
         # A listing fault is repo-wide and repeats per run verbatim; say it once.
         if run_fault is not None and run_fault not in faults:

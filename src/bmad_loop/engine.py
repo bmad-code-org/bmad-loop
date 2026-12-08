@@ -2514,7 +2514,13 @@ class Engine:
         `attempt_dirty` and `_rollback_cleanup_plan` both read as "nothing here is this
         attempt's to remove", and the same one `sweep`'s migration refusal already uses.
         """
-        discard_worktree(self.paths.repo_root, task.worktree_path, "", run_dir=self.run_dir)
+        discard_worktree(
+            self.paths.repo_root,
+            task.worktree_path,
+            "",
+            run_dir=self.run_dir,
+            root=self._worktree_flow.mount_confinement_root(task),
+        )
         # A probe pass vouched for the discarded tree, not the replacement a later
         # mount may open at the same path (DW-523).
         self._env_probes_fresh_root = None
