@@ -78,6 +78,7 @@ from conftest import (
     install_sweep_skill,
     real_mux_e2e,
     remove_tree,
+    submodule_source,
     ticket_slug,
     v7_layout,
     write_ticket_tree,
@@ -1524,14 +1525,7 @@ def _parallel_subs(bar: Path, root: Path, mode: str, sub: Path | None = None) ->
 def _sub_repo(sandbox: V7Layout) -> Path:
     """The `submodule` fake's submodule source: a one-commit repository beside the
     project (never inside it, for the same reason as `_barrier_dir`)."""
-    sub = sandbox.project.parent / "subrepo"
-    sub.mkdir()
-    subprocess.run(["git", "init", "-q", str(sub)], check=True, capture_output=True)
-    (sub / "lib.txt").write_text("vendored\n", encoding="utf-8")
-    ident = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
-    _git(sub, "add", "lib.txt")
-    _git(sub, *ident, "commit", "-q", "-m", "sub")
-    return sub
+    return submodule_source(sandbox.project.parent / "subrepo", "lib.txt", "vendored\n")
 
 
 def test_e2e_tickets_parallel_overlap_lands_in_dispatch_order(project_v7):

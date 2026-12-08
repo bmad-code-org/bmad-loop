@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from conftest import git
+from conftest import git, submodule_source
 
 from bmad_loop import (
     coordinator_io,
@@ -665,12 +665,7 @@ def test_adopt_retry_refuses_a_moved_tree_git_does_not_register(project):
 def _add_submodule(src: Path, tmp_path: Path) -> Path:
     """Initialize a submodule in the worktree ``src``, as a build can; return
     its populated checkout, which tracks one file, ``README``."""
-    sub = tmp_path / "sub"
-    ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
-    subprocess.run(["git", *ident, "init", "-q", str(sub)], check=True)
-    (sub / "README").write_text("sub\n", encoding="utf-8")
-    for argv in (["add", "README"], ["commit", "-q", "-m", "s"]):
-        subprocess.run(["git", *ident, "-C", str(sub), *argv], check=True)
+    sub = submodule_source(tmp_path / "sub", "README", "sub\n")
     subprocess.run(
         [
             "git",
