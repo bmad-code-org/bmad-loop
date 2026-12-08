@@ -94,6 +94,7 @@ from .platform_util import (
     atomic_write_text,
     comparable_path,
     filesystem_type,
+    is_link_like,
     root_identity_record,
 )
 from .statemachine import advance
@@ -1978,7 +1979,10 @@ class WorktreeFlow:
         (`runs.write_mount_lease`). Anything else — this run's own mount (a replay
         minted by an older binary moved it there), an unrelated sibling run, a path
         outside the runs dir — is None, which keeps `workspace._rmtree_confined` at
-        this run's ``worktrees/``."""
+        this run's ``worktrees/``. So is a lender dir or ``worktrees/`` dir that is
+        a symlink or a Windows junction (`platform_util.is_link_like`): the rmtree
+        confinement resolves both its root and its target, so a linked root would
+        confine the fallback to wherever the link points."""
         if not task.worktree_path:
             return None
         wt = Path(task.worktree_path)
@@ -1988,6 +1992,8 @@ class WorktreeFlow:
             or lender.name == self.run_dir.name
             or not runs.is_valid_run_id(lender.name)
             or comparable_path(lender.parent) != comparable_path(self.run_dir.parent)
+            or is_link_like(lender)
+            or is_link_like(wt.parent)
         ):
             return None
         if self.state.replay_of and (lender / runs.MOUNT_LEASES_DIR / self.state.run_id).is_file():

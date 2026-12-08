@@ -2289,6 +2289,61 @@ def test_mount_confinement_root_names_the_lender_of_a_leased_replay_mount(tmp_pa
     assert flow.mount_confinement_root(task) is None  # not a replay run
 
 
+@pytest.mark.parametrize("linked", ["lender", "worktrees"])
+def test_mount_confinement_root_refuses_a_linked_lender_or_worktrees_dir(tmp_path, linked):
+    """A worker's lender dir or its ``worktrees/`` dir that is a symlink (a
+    junction on Windows reads the same through `platform_util.is_link_like`) is
+    None: `workspace._rmtree_confined` resolves both its root and its target, so
+    a linked root would confine the teardown fallback to wherever the link
+    points. The same layout with real dirs is still named.
+
+    Ablations (performed), each failing its case: drop the lender
+    ``is_link_like`` check (``lender``); drop the ``worktrees/`` one
+    (``worktrees``)."""
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "20261207-000000-aaaa"
+    worker = "20261207-010203-beef"
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "worktrees" / "1-1").mkdir(parents=True)
+    runs_dir.mkdir()
+    try:
+        if linked == "lender":
+            (runs_dir / worker).symlink_to(elsewhere, target_is_directory=True)
+        else:
+            (runs_dir / worker).mkdir()
+            (runs_dir / worker / "worktrees").symlink_to(
+                elsewhere / "worktrees", target_is_directory=True
+            )
+    except OSError as e:
+        pytest.skip(f"cannot create a symlink here: {e}")
+    flow = _make_flow(
+        tmp_path,
+        state=SimpleNamespace(
+            worker_of=None,
+            target_branch="main",
+            run_id=run_dir.name,
+            replay_of=None,
+            tasks={},
+            workers={"1-1": {"run_id": worker, "state": "done"}},
+        ),
+    )
+    flow.run_dir = run_dir
+    task = StoryTask(
+        story_key="1-1", epic=1, worktree_path=str(runs_dir / worker / "worktrees" / "1-1")
+    )
+
+    assert flow.mount_confinement_root(task) is None
+
+    # A listed worker with real dirs is accepted.
+    real = "20261207-010203-cafe"
+    (runs_dir / real / "worktrees" / "1-2").mkdir(parents=True)
+    flow.state.workers["1-2"] = {"run_id": real, "state": "done"}
+    task = StoryTask(
+        story_key="1-2", epic=1, worktree_path=str(runs_dir / real / "worktrees" / "1-2")
+    )
+    assert flow.mount_confinement_root(task) == runs_dir / real / "worktrees"
+
+
 def test_gc_run_worktrees_noop_when_not_isolated(tmp_path):
     flow = _make_flow(tmp_path, policy=_policy(isolation="none"))
     flow.gc_run_worktrees()  # returns before touching git

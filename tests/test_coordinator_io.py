@@ -169,6 +169,54 @@ def test_adopt_in_place_replay_is_idempotent(project):
     assert (worker_dir / "state.json").read_bytes() == state_before
 
 
+def test_adopt_surfaces_an_unreadable_worker_journal(project):
+    """A worker journal that cannot be read (invalid UTF-8) defeats the handoff
+    dedupe: the row is still appended, and ``on_degrade`` receives the reason —
+    called once the worker's state lock is released (taking another run's lock
+    inside it would raise). A readable journal reports nothing.
+
+    Ablations (performed): drop the degrade return in `_journal_handoff` — the
+    callback is never called and the one-reason unpack FAILS; call
+    ``on_degrade`` inside the worker's state lock — the callback's lock RAISES."""
+    worker_dir, parent_dir, src, base = _worker_unit(project)
+    reasons: list[str] = []
+
+    def on_degrade(reason: str) -> None:
+        with state_lock(parent_dir):  # RuntimeError while the worker's lock is held
+            reasons.append(reason)
+
+    clean = coordinator_io.adopt_worker_unit(
+        project=project.project,
+        parent_run_dir=parent_dir,
+        parent_run_id=_PARENT,
+        worker_run_dir=worker_dir,
+        story_key=_KEY,
+        dispatch_seq=3,
+        dispatch_base=base,
+        on_degrade=on_degrade,
+    )
+    assert reasons == []
+    journal = worker_dir / "journal.jsonl"
+    with journal.open("ab") as f:
+        f.write(b'{"kind": "note", "text": "\xff\xfe"}\n')
+    replay = coordinator_io.adopt_worker_unit(
+        project=project.project,
+        parent_run_dir=parent_dir,
+        parent_run_id=_PARENT,
+        worker_run_dir=worker_dir,
+        story_key=_KEY,
+        dispatch_seq=3,
+        dispatch_base=base,
+        on_degrade=on_degrade,
+    )
+
+    assert replay.to_dict() == clean.to_dict()
+    [reason] = reasons
+    assert _WORKER in reason and "could not be read" in reason
+    # the unread journal could not dedupe: a second handoff row landed
+    assert journal.read_bytes().count(b'"kind": "worker-handoff"') == 2
+
+
 def test_adopt_keeps_the_workers_dispatch_base_when_none_is_given(project):
     worker_dir, parent_dir, _src, base = _worker_unit(project)
 

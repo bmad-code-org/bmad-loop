@@ -1908,6 +1908,43 @@ def test_resume_integrates_an_adopted_unit_only_behind_its_head(project_v7):
     assert _kinds(engine, "resume-integrate") == []
 
 
+def test_coordinator_journals_an_adoption_whose_worker_journal_was_unread(project_v7, monkeypatch):
+    """When adoption reports a degrade (`adopt_worker_unit`'s ``on_degrade``: the
+    worker's journal could not be read for the handoff dedupe), the coordinator
+    journals ``worker-handoff-dedupe-unread`` naming the unit, its worker run
+    and the reason — and the unit still lands.
+
+    Ablation (performed): drop the engine's ``on_degrade`` argument — the
+    wrapper finds no callback and the one-row unpack FAILS."""
+    real = tickets_engine_mod.adopt_worker_unit
+
+    def adopt(**kw: Any) -> StoryTask:
+        task = real(**kw)
+        if kw["story_key"] == "1.2" and kw.get("on_degrade") is not None:
+            kw["on_degrade"]("simulated unread journal")
+        return task
+
+    monkeypatch.setattr(tickets_engine_mod, "adopt_worker_unit", adopt)
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            for key in spawner.running():
+                spawner.complete(key)
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    [row] = _kinds(engine, "worker-handoff-dedupe-unread")
+    assert row["story_key"] == "1.2"
+    assert row["run_id"] == spawner.request("1.2").run_id
+    assert row["reason"] == "simulated unread journal"
+    assert load_state(engine.run_dir).tasks["1.2"].phase == Phase.DONE
+
+
 # ------------------------------------------------- faulted worker records
 
 

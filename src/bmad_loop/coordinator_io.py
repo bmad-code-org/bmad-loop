@@ -479,6 +479,7 @@ def adopt_worker_unit(
     story_key: str,
     dispatch_seq: int | None,
     dispatch_base: str | None,
+    on_degrade: Callable[[str], None] | None = None,
 ) -> StoryTask:
     """Take ownership of ``story_key``'s unit from the finished worker run at
     ``worker_run_dir`` and return the coordinator's copy of its task.
@@ -509,11 +510,16 @@ def adopt_worker_unit(
     worker's ``state.json`` is never written; its journal gets one
     ``worker-handoff`` row (`_journal_handoff`; a replayed adoption adds
     none), so the adoption is an idempotent state copy a crash can retry.
+    When the worker's journal cannot be read, that dedupe cannot run: the row
+    is appended anyway and ``on_degrade`` receives the reason once the
+    worker's state lock is released (the coordinator journals it), so the
+    unread journal is never mistaken for a clean scan.
 
     Raises :class:`WorkerAdoptionError`, an ``OSError``/``ValueError``/
     ``GitError`` included; the engine's hard-stop ``RunStopped`` and anything
     that is not an ``Exception`` propagate as is, so a stop signal landing
     mid-adoption is a stop, never a refused unit."""
+    degrade: str | None = None
     try:
         with state_lock(worker_run_dir):
             try:
@@ -595,12 +601,14 @@ def adopt_worker_unit(
                 # Spec spellings stay anchored (absolute) on the gone mount above.
                 copy.worktree_path = ""
                 copy.worktree_identity = None
-            _journal_handoff(worker_run_dir, worker, parent_run_id, story_key, src, copy)
+            degrade = _journal_handoff(worker_run_dir, worker, parent_run_id, story_key, src, copy)
     except (OSError, ValueError, verify.GitError) as exc:
         raise WorkerAdoptionError(
             f"adopting {story_key} from worker run dir {worker_run_dir} failed "
             f"({type(exc).__name__}: {exc})"
         ) from exc
+    if degrade is not None and on_degrade is not None:
+        on_degrade(degrade)
     return copy
 
 
@@ -719,12 +727,14 @@ def _journal_handoff(
     story_key: str,
     src: Path | None,
     copy: StoryTask,
-) -> None:
+) -> str | None:
     """Journal ``worker-handoff`` in the worker run, once per
     ``parent_run``/``story_key``: a replayed adoption (the coordinator crashed
     before saving the copy) finds its row and adds none. A journal that cannot
     be read appends anyway — a duplicate row is harmless, as nothing in
-    ``src/`` reads it back, while skipping could leave no pointer at all."""
+    ``src/`` reads it back, while skipping could leave no pointer at all — and
+    returns the degrade's reason for the caller to surface (a failed
+    observation is not a clean scan); None otherwise."""
     entries = runs.journal_entries_or_none(worker_run_dir)
     if entries is not None and any(
         e.get("kind") == "worker-handoff"
@@ -732,7 +742,7 @@ def _journal_handoff(
         and e.get("story_key") == story_key
         for e in entries
     ):
-        return
+        return None
     Journal(worker_run_dir, pin=worker).append(
         "worker-handoff",
         parent_run=parent_run_id,
@@ -740,3 +750,9 @@ def _journal_handoff(
         from_worktree=str(src) if src is not None else "",
         worktree=copy.worktree_path or "",
     )
+    if entries is None:
+        return (
+            f"worker run {worker.run_id}'s journal could not be read, so its "
+            "worker-handoff row was appended without the duplicate check"
+        )
+    return None
