@@ -391,6 +391,9 @@ REFUSAL_HELPER_DEFS = {
     # coordinate; test_coordinator_engine.py
     # test_resume_refuses_to_run_leftover_workers_sequentially_without_a_coordinator
     ("tickets_engine.py", "_refuse_stranded_units"),
+    # the locked double-replay guard: a lease for the same unit whose replay run
+    # exists, or an unreadable one; test_unitreplay.py
+    ("unitreplay.py", "_refuse_leased_rival"),
     # DW-535: abandon over a kept unit moved under the run dir; test_engine_worktree.py
     ("unitreplay.py", "_refuse_worktrees_left_under_run"),
     ("win32_at.py", "_refuse_link"),  # ELOOP for a symlink/junction under O_NOFOLLOW

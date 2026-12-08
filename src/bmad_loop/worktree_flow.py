@@ -1969,9 +1969,16 @@ class WorktreeFlow:
         records name: derived from persisted records, never stored (the same
         doctrine as `workspace.candidate_worktree_path`), so a corrupt
         ``worktree_path`` can point the rmtree at no more than a worker of this
-        run's own ``worktrees/``. Anything else — this run's own mount, an
-        unrelated sibling run, a path outside the runs dir — is None, which
-        keeps `workspace._rmtree_confined` at this run's ``worktrees/``."""
+        run's own ``worktrees/``.
+
+        A replay run (``state.replay_of``) borrows a finished run's kept unit in
+        place (`unitreplay.mint_replay_run`), so its mount lies under the LENDER's
+        ``worktrees/``. That dir is the answer too when the lender, placed as
+        above, holds this run's mount lease ``mount-leases/<run id>``
+        (`runs.write_mount_lease`). Anything else — this run's own mount (a replay
+        minted by an older binary moved it there), an unrelated sibling run, a path
+        outside the runs dir — is None, which keeps `workspace._rmtree_confined` at
+        this run's ``worktrees/``."""
         if not task.worktree_path:
             return None
         wt = Path(task.worktree_path)
@@ -1983,6 +1990,8 @@ class WorktreeFlow:
             or comparable_path(lender.parent) != comparable_path(self.run_dir.parent)
         ):
             return None
+        if self.state.replay_of and (lender / runs.MOUNT_LEASES_DIR / self.state.run_id).is_file():
+            return wt.parent
         workers = {record.get("run_id") for record in self.state.workers.values()}
         return wt.parent if lender.name in workers else None
 

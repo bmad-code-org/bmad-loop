@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import NUL_PATH_RESOLVE_FAULTS, git, refuse_to_resolve
 
-from bmad_loop import artifact_publication, platform_util, verify
+from bmad_loop import artifact_publication, platform_util, runs, verify
 from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.gates import ATTENTION_FILE
 from bmad_loop.install import provision_worktree as install_provision_worktree
@@ -2221,6 +2221,7 @@ def test_mount_confinement_root_only_names_this_runs_workers(tmp_path):
             worker_of=None,
             target_branch="main",
             run_id=run_dir.name,
+            replay_of=None,
             tasks={},
             workers={
                 "1-1": {"run_id": worker, "state": "done"},
@@ -2243,6 +2244,49 @@ def test_mount_confinement_root_only_names_this_runs_workers(tmp_path):
     assert root_of(run_dir / "worktrees" / "1-1") is None  # this run's own mount
     assert root_of(runs_dir / worker / "candidates" / "1-1") is None  # not a worktrees/ dir
     assert root_of("") is None
+
+
+def test_mount_confinement_root_names_the_lender_of_a_leased_replay_mount(tmp_path):
+    """A replay run borrows a finished run's kept unit in place
+    (`unitreplay.mint_replay_run`), so its mount lies in the LENDER's
+    ``worktrees/``; the teardown rmtree fallback reaches it only while the lender
+    holds this run's mount lease ``mount-leases/<run id>``. No lease, a lease for
+    another replay run, or a run that is not a replay is None.
+
+    Ablations (performed): drop the lease arm (the leased case reads None); drop
+    its ``replay_of`` condition (the non-replay case reads the lender)."""
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "20261207-000000-aaaa"
+    lender = runs_dir / "20261207-010203-beef"
+    mount = lender / "worktrees" / "1-1"
+    mount.mkdir(parents=True)
+    state = SimpleNamespace(
+        worker_of=None,
+        target_branch="main",
+        run_id=run_dir.name,
+        replay_of=lender.name,
+        tasks={},
+        workers={},
+    )
+    flow = _make_flow(tmp_path, state=state)
+    flow.run_dir = run_dir
+    task = StoryTask(story_key="1-1", epic=1, worktree_path=str(mount))
+
+    assert flow.mount_confinement_root(task) is None  # no lease
+    runs.write_mount_lease(
+        lender,
+        replay_run="20261207-000000-bbbb",
+        replay_of=lender.name,
+        story_key="1-1",
+        worktree=str(mount),
+    )
+    assert flow.mount_confinement_root(task) is None  # another replay run's lease
+    runs.write_mount_lease(
+        lender, replay_run=run_dir.name, replay_of=lender.name, story_key="1-1", worktree=str(mount)
+    )
+    assert flow.mount_confinement_root(task) == lender / "worktrees"
+    state.replay_of = None
+    assert flow.mount_confinement_root(task) is None  # not a replay run
 
 
 def test_gc_run_worktrees_noop_when_not_isolated(tmp_path):
