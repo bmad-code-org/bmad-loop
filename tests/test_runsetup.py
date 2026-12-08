@@ -2582,6 +2582,118 @@ def test_compose_sweep_records_no_parent_off_v7(tmp_path):
     assert load_state(composed.run_dir).parent_initiative is None
 
 
+def test_compose_sweep_stamps_the_launch_grant_set(tmp_path):
+    """A sweep launch stamps the digest of the grant set it was handed, as
+    `compose_run` does, so the parallel workers a v7 sweep spawns can refuse a
+    store that moved since.
+
+    Ablation (performed): drop the `write_trusted_grants_digest` call in
+    `compose_sweep` -> the stamp read back (None, None) and this FAILED."""
+    from bmad_loop.plugins.grants import GrantRecord, GrantSet, grants_digest
+
+    grants = GrantSet(records=(GrantRecord("p", "plugins/p", "a" * 64, (), "t"),))
+    composed = runsetup.compose_sweep(
+        project=tmp_path,
+        paths=_fake_paths(tmp_path),
+        policy=policy_mod.loads(""),
+        run_id=RUN_ID,
+        prompting=False,
+        decisions_only=False,
+        max_bundles=None,
+        repeat=None,
+        max_cycles=None,
+        trigger="cli",
+        make_adapters=_accepting_adapters,
+        sweep_engine_cls=_CapturingEngine,
+        trusted_config_digest="deadbeef",
+        plugin_grants=grants,
+    )
+
+    assert grants_digest(grants) != grants_digest(GrantSet.empty())  # premise
+    stamp = runs.read_trusted_grants_digest(tmp_path, composed.run_id)
+    assert stamp == (grants_digest(grants), None)
+
+
+def test_compose_sweep_worker_stamps_the_seed_and_forces_one_bundle(project_v7, monkeypatch):
+    """With `worker=` the sweep is a parallel fan-out worker of a v7 sweep: the
+    store topology, tree pins and target come from the seed verbatim (the
+    topology is re-classified never), the bundle key rides `story_filter` with
+    `max_stories = 1`, the `worker_*` pins are stamped, and the caller's options
+    are overridden to one unprompted, non-repeating cycle of one bundle under the
+    trigger ``worker`` -- what `sweep.json` freezes and its digest pins.
+
+    Ablation (performed): drop the `if worker is not None:` option overrides at
+    the top of `compose_sweep` -> the caller's options reached `sweep.json` and
+    the engine and this FAILED; route a worker through `_run_store_topology` (drop
+    the worker arm of the topology choice) -> the patched classifier raised and
+    this FAILED."""
+    from bmad_loop.workerrun import WorkerSeed
+
+    def no_classification(*_a, **_k):
+        raise AssertionError("a worker re-classified its coordinator's store topology")
+
+    monkeypatch.setattr(runsetup, "_run_store_topology", no_classification)
+    paths = bmadconfig.load_paths(project_v7.project, want_tickets=True)
+    assert paths.era == "v7"  # premise: the v7 arm would classify
+    seed = WorkerSeed(
+        worker_of="20990101-000000-c0de",
+        unit="dw-fix-things",
+        base="b" * 40,
+        slot=2,
+        slots=3,
+        target_branch="integration/main",
+        initiative="initiative-pinned",
+        initiative_folder="/pinned/folder",
+        parent_initiative="initiative-parent",
+        store_topology={"layout": "T1", "pinned": "by-the-coordinator"},
+    )
+    composed = runsetup.compose_sweep(
+        project=project_v7.project,
+        paths=paths,
+        policy=policy_mod.loads(""),
+        run_id=RUN_ID,
+        prompting=True,
+        decisions_only=True,
+        max_bundles=7,
+        repeat=True,
+        max_cycles=5,
+        trigger="cli",
+        make_adapters=_accepting_adapters,
+        sweep_engine_cls=_CapturingEngine,
+        trusted_config_digest="deadbeef",
+        worker=seed,
+    )
+
+    sweep_bytes = (composed.run_dir / "sweep.json").read_bytes()
+    options = json.loads(sweep_bytes.decode("utf-8"))
+    assert options["trigger"] == "worker"
+    assert (options["prompting"], options["decisions_only"], options["repeat"]) == (
+        False,
+        False,
+        False,
+    )
+    assert (options["max_bundles"], options["max_cycles"]) == (1, 1)
+    kw = composed.engine.kwargs
+    assert (kw["prompting"], kw["decisions_only"], kw["repeat"]) == (False, False, False)
+    assert (kw["max_bundles"], kw["max_cycles"]) == (1, 1)
+    state = load_state(composed.run_dir)
+    assert state.run_type == "sweep"
+    assert state.sweep_options_digest == hashlib.sha256(sweep_bytes).hexdigest()
+    assert state.store_topology == {"layout": "T1", "pinned": "by-the-coordinator"}
+    assert (state.initiative, state.initiative_folder) == ("initiative-pinned", "/pinned/folder")
+    assert state.parent_initiative == "initiative-parent"
+    assert state.target_branch == "integration/main"
+    assert (state.story_filter, state.max_stories) == ("dw-fix-things", 1)
+    assert (state.worker_of, state.worker_slot, state.worker_slots) == (
+        "20990101-000000-c0de",
+        2,
+        3,
+    )
+    assert state.worker_base == "b" * 40
+    (start,) = [e for e in composed.journal.entries() if e["kind"] == "run-start"]
+    assert start["trigger"] == "worker"
+
+
 def _parent_breakdown(project_v7):
     return project_v7.initiative_folder / "tickets" / "tickets.toml"
 

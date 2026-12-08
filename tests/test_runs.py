@@ -11781,6 +11781,87 @@ def test_held_sweep_closes_never_folds_a_fault_into_nothing_held(project_v7_stor
         runs.held_sweep_closes(paths.project, engine.run_dir)
 
 
+_SWEEP_COORD = "20990101-000000-c0de"
+
+
+def _held_sweep_worker(v7):
+    """`_held_sweep_run` as a parallel fan-out WORKER of the v7 sweep
+    ``_SWEEP_COORD``: its bundle close is re-written under the operation id the
+    engine gives a worker, the coordinator's (``worker_of``), not the worker's
+    own run id. Returns the engine, its paths and the task."""
+    from conftest import write_ledger
+
+    ts = _seam()
+    engine, paths, _store, _rel, task = ts._held_sweep_run(v7)
+    write_ledger(paths, {"DW-1": "open"}, commit=False)  # drop the run-keyed close
+    _rewrite_state(engine, worker_of=_SWEEP_COORD, target_branch="main")
+    op_id = engine._bundle_close_operation_id(task)
+    assert op_id == runs.bundle_close_operation_id(_SWEEP_COORD, task.story_key)  # premise
+    deferredwork.mark_done_many_reopenable(
+        paths.deferred_work, task.dw_ids, engine._today(), engine._bundle_close_note(task), op_id
+    )
+    text = paths.deferred_work.read_text(encoding="utf-8")
+    assert not ts.ledger_entries(paths)["DW-1"].open  # premise: the close stands
+    own_id = runs.bundle_close_operation_id(engine.state.run_id, task.story_key)
+    note = engine._bundle_close_note(task)
+    assert deferredwork.held_reopenable_closes(text, ["DW-1"], note, own_id) == []  # premise
+    return engine, paths, task
+
+
+def _save_sweep_coordinator(engine, *, finished: bool) -> None:
+    coord_dir = engine.run_dir.parent / _SWEEP_COORD
+    coord_dir.mkdir(parents=True, exist_ok=True)
+    save_state(
+        coord_dir,
+        RunState(
+            run_id=_SWEEP_COORD,
+            project=str(engine.paths.project),
+            started_at="x",
+            run_type="sweep",
+            target_branch="main",
+            finished=finished,
+            run_dir_identity=platform_util.root_identity_record(coord_dir),
+        ),
+    )
+
+
+def test_held_sweep_closes_keys_a_workers_close_on_its_coordinator(project_v7_store_repo):
+    """A sweep worker's engine closes its bundle under the COORDINATOR's operation
+    id (so the coordinator's reopen finds it), and the discovery reads it under
+    that same id: an unfinished worker holding such a close reports it.
+
+    Ablation (performed): key the operation id in `held_sweep_closes` on
+    `state.run_id` alone -> the close was not found ([]) and this FAILED."""
+    engine, paths, _task = _held_sweep_worker(project_v7_store_repo)
+    _save_sweep_coordinator(engine, finished=False)
+
+    assert runs.held_sweep_closes(paths.project, engine.run_dir) == ["DW-1"]
+
+
+def test_held_sweep_closes_counts_a_finished_worker_its_coordinator_still_needs(
+    project_v7_store_repo,
+):
+    """A worker records `finished` once its bundle is BUILT, but its coordinator
+    integrates from that worktree until it lands: while the coordinator is
+    unfinished (`worker_held`), the finished worker still holds its close. Once the
+    coordinator finished, the worker holds nothing.
+
+    Ablation (performed): drop `and not worker_held(run_dir)` from the finished
+    check in `held_sweep_closes` -> the coordinator-held row answered [] and this
+    FAILED."""
+    engine, paths, _task = _held_sweep_worker(project_v7_store_repo)
+    _rewrite_state(engine, finished=True)
+    _save_sweep_coordinator(engine, finished=False)
+    assert runs.worker_held(engine.run_dir)  # premise
+
+    assert runs.held_sweep_closes(paths.project, engine.run_dir) == ["DW-1"]
+
+    _save_sweep_coordinator(engine, finished=True)
+    assert not runs.worker_held(engine.run_dir)  # premise
+
+    assert runs.held_sweep_closes(paths.project, engine.run_dir) == []
+
+
 def test_prior_sweep_closes_skips_the_new_run_and_live_runs(project_v7_store_repo, monkeypatch):
     """The sweep-start scan reports a held run, but not the run named by
     `exclude` (the new sweep), and not a live run whose close is still in

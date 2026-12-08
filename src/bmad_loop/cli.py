@@ -4832,9 +4832,10 @@ def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
     drifted from the coordinator's trusted baseline — siblings must all run the
     config the coordinator launched under — all before any run dir is minted.
     Composed straight through `runsetup.compose_run` (not `_launch_run`, whose
-    chained-child checks the re-rooted paths already answer). Exit 1 when the run
-    crashed, else 0; the coordinator reads ``worker-outcome.json``, never the exit
-    code."""
+    chained-child checks the re-rooted paths already answer). A v7 sweep
+    coordinator's worker builds one bundle instead (`_cmd_run_sweep_worker`). Exit 1
+    when the run crashed, else 0; the coordinator reads ``worker-outcome.json``,
+    never the exit code."""
     project = _project(args)
     pol = policy_mod.load(_policy_path(project))
     try:
@@ -4845,11 +4846,57 @@ def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
     if (refusal := workerrun.parent_refusal(parent)) is not None:
         print(f"error: cannot start a worker of {w.worker_of}: {refusal}", file=sys.stderr)
         return ExitCode.FAILURE
+    gated_run = _worker_gates(project, pol, parent, w)
+    if isinstance(gated_run, int):
+        return gated_run
+    paths, gated, profiles, digest = gated_run
+    if parent.run_type == "sweep":
+        return _cmd_run_sweep_worker(args, w, project, pol, parent, gated_run)
+    composed = runsetup.compose_run(
+        project=project,
+        paths=paths,
+        policy=pol,
+        run_id=args.run_id,
+        epic_filter=None,
+        story_filter=w.unit,
+        max_stories=1,
+        source=worksource.SOURCE_TICKETS,
+        spec_folder="",
+        sweep_factory=_worker_sweep_factory,
+        make_adapters=_make_adapters,
+        engine_cls=Engine,
+        stories_engine_cls=StoriesEngine,
+        tickets_engine_cls=TicketsEngine,
+        trusted_config_digest=digest,
+        profiles=profiles,
+        plugin_grants=gated,
+        worker=workerrun.WorkerSeed.from_parent(
+            parent, unit=w.unit, base=w.base, slot=w.slot, slots=w.slots
+        ),
+    )
+    print(f"run {composed.run_id} starting (worker of {w.worker_of}, slot {w.slot}/{w.slots})")
+    summary = composed.engine.run()
+    print(summary.render())
+    return ExitCode.FAILURE if summary.crashed else ExitCode.OK
+
+
+def _worker_gates(
+    project: Path, pol, parent: RunState, w: WorkerArgs
+) -> tuple[bmadconfig.ProjectPaths, GrantSet, Any, str] | int:
+    """The gates every worker launch runs once its coordinator was accepted
+    (`workerrun.parent_refusal`), tickets and sweep alike, in order: worktree
+    isolation, the coordinator's re-rooted paths, the git floor, the isolation
+    conflict, the dispatch base, `_launch_gates(..., worker=True)` with the tickets
+    source, the coordinator's config-digest pin and its plugin-grants pin. Returns
+    ``(paths, grants, profiles, digest)`` for the composition, or an rc to abort
+    with; nothing is minted before every gate passed."""
     if (refusal := _worker_isolation_refusal(pol)) is not None:
         print(f"error: {refusal}", file=sys.stderr)
         return ExitCode.FAILURE
     try:
-        paths = runs.paths_for_state(bmadconfig.load_paths(project, want_tickets=True), parent)
+        paths = runs.paths_for_state(
+            bmadconfig.load_paths(project, want_tickets=runs.resolves_as_tickets(parent)), parent
+        )
     except (ValueError, bmadconfig.BmadConfigError) as e:
         print(f"error: cannot root a worker of {w.worker_of}: {e}", file=sys.stderr)
         return ExitCode.FAILURE
@@ -4897,21 +4944,40 @@ def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
     if (refusal := _worker_grants_refusal(project, w.worker_of, gated)) is not None:
         print(f"error: coordinator run {w.worker_of}: {refusal}", file=sys.stderr)
         return ExitCode.FAILURE
-    composed = runsetup.compose_run(
+    return paths, gated, profiles, digest
+
+
+def _cmd_run_sweep_worker(
+    args: argparse.Namespace,
+    w: WorkerArgs,
+    project: Path,
+    pol,
+    parent: RunState,
+    gated_run: tuple[bmadconfig.ProjectPaths, GrantSet, Any, str],
+) -> int:
+    """A v7 sweep coordinator's WORKER run (`workerrun`): one bundle, built to
+    BUILT on the pinned dispatch base from the coordinator's placeholder task.
+
+    `_cmd_run_worker` already ran every worker gate (`_worker_gates`); this composes
+    through `runsetup.compose_sweep(worker=...)`, which forces one unprompted
+    cycle of one bundle and freezes those options in ``sweep.json`` for a resume.
+    The bundle key rides ``--worker-unit``: the argv contract is the tickets
+    worker's. Exit 1 when the run crashed, else 0; the coordinator reads
+    ``worker-outcome.json``, never the exit code."""
+    paths, gated, profiles, digest = gated_run
+    composed = runsetup.compose_sweep(
         project=project,
         paths=paths,
         policy=pol,
         run_id=args.run_id,
-        epic_filter=None,
-        story_filter=w.unit,
-        max_stories=1,
-        source=worksource.SOURCE_TICKETS,
-        spec_folder="",
-        sweep_factory=_worker_sweep_factory,
+        prompting=False,
+        decisions_only=False,
+        max_bundles=1,
+        repeat=False,
+        max_cycles=1,
+        trigger="worker",
         make_adapters=_make_adapters,
-        engine_cls=Engine,
-        stories_engine_cls=StoriesEngine,
-        tickets_engine_cls=TicketsEngine,
+        sweep_engine_cls=SweepEngine,
         trusted_config_digest=digest,
         profiles=profiles,
         plugin_grants=gated,
@@ -4919,7 +4985,7 @@ def _cmd_run_worker(args: argparse.Namespace, w: WorkerArgs) -> int:
             parent, unit=w.unit, base=w.base, slot=w.slot, slots=w.slots
         ),
     )
-    print(f"run {composed.run_id} starting (worker of {w.worker_of}, slot {w.slot}/{w.slots})")
+    print(f"sweep {composed.run_id} starting (worker of {w.worker_of}, slot {w.slot}/{w.slots})")
     summary = composed.engine.run()
     print(summary.render())
     return ExitCode.FAILURE if summary.crashed else ExitCode.OK

@@ -42486,3 +42486,386 @@ def test_host_loss_after_precheck_reprechecks_on_resume(project, monkeypatch):
     assert resumed.state.tasks["dw-fix"].phase == Phase.DONE
     assert len(_records(resumed, "candidate-composed")) == 2
     assert "unit-merged" in journal_kinds(resumed)
+
+
+# ----------------------------------------------- v7 sweep bundle worker runs
+#
+# A sweep worker (`workerrun`) is a sweep run with `state.worker_of` set: it
+# binds the one bundle its coordinator registered as a placeholder task
+# (`story_filter`), copies that placeholder's intent document verbatim, drives
+# the bundle to BUILT in its own worktree on the pinned dispatch base, and
+# leaves every landing, ledger publication and harvest carry to its
+# coordinator. Driven here as a T3 store (a nested store repository holding the
+# ledger, shared by every checkout) under worktree isolation. Real git, mock
+# adapter, zero tokens.
+
+_BW_COORD_ID = "20990101-000000-c0de"
+_BW_WORKER_ID = "20990101-000001-c0de"
+_BW_KEY = "dw-fix-things"
+_BW_INTENT = (
+    "# Deferred-work bundle: fix-things\n"
+    "\n"
+    "bundle_name: fix-things\n"
+    "dw_ids: DW-1\n"
+    "\n"
+    "## Intent\n"
+    "\n"
+    "Coordinator triage prose: bound the retry ceiling and keep the backoff\n"
+    "capped at the configured limit, nothing else.\n"
+    "\n"
+    "## Human decision\n"
+    "\n"
+    "The operator chose option 2: keep the legacy flag for one more release.\n"
+    "\n"
+    "## Ledger entries (verbatim)\n"
+    "\n"
+    "### DW-1: placeholder body the coordinator rendered\n"
+)
+
+
+def _bw_dev_effect(paths: ProjectPaths, name: str, *, deferred=None):
+    """A v7 build-auto bundle session inside the unit worktree (``spec.cwd``):
+    it edits the checkout's code and finishes the plan, which lives in the shared
+    store, at `built`."""
+
+    def effect(spec):
+        cwd = Path(spec.cwd)
+        baseline = rev_parse_head(cwd)
+        source = cwd / "src.txt"
+        source.write_text(source.read_text(encoding="utf-8") + f"change for dw-{name}\n", "utf-8")
+        plan = _v7_plan(paths, name)
+        write_spec(plan, "built", baseline, deferred=deferred)
+        return SessionResult(
+            status="completed",
+            result_json={
+                "workflow": "auto-dev",
+                "story_key": f"dw-{name}",
+                "spec_file": str(plan),
+                "baseline_commit": baseline,
+                "tasks_total": 1,
+                "tasks_done": 1,
+                "verification": [],
+                "escalations": [],
+                "followup_review_recommended": False,
+            },
+        )
+
+    return effect
+
+
+def _bw_policy(**kwargs) -> Policy:
+    return Policy(
+        gates=GatesPolicy(mode="none"),
+        notify=QUIET,
+        review=ReviewPolicy(enabled=False),
+        dev=DevPolicy(skill="bmad-dev-auto"),
+        scm=ScmPolicy(isolation="worktree", rollback_on_failure=True, delete_branch=False),
+        **kwargs,
+    )
+
+
+def _bw_coordinator(paths: ProjectPaths, topology, *, worker_run_id: str = _BW_WORKER_ID):
+    """Save the coordinator's state: an unfinished v7 sweep holding the bundle's
+    placeholder task (ids and an intent document in its own run dir) and a
+    worker record naming ``worker_run_id``. Returns the coordinator's run dir and
+    its intent document."""
+    from bmad_loop.coordinator import WorkerRecord
+
+    repo = paths.repo_root
+    coord_dir = paths.project / ".bmad-loop" / "runs" / _BW_COORD_ID
+    intent = coord_dir / "bundles" / "fix-things" / "intent.md"
+    intent.parent.mkdir(parents=True)
+    intent.write_text(_BW_INTENT, encoding="utf-8")
+    base = rev_parse_head(repo)
+    coord = RunState(
+        run_id=_BW_COORD_ID,
+        project=str(paths.project),
+        started_at="now",
+        run_type="sweep",
+        store_topology=topology.to_dict(),
+        initiative=paths.active_initiative,
+        initiative_folder=str(paths.initiative_folder),
+        target_branch=verify.current_branch(repo),
+    )
+    coord.tasks[_BW_KEY] = StoryTask(
+        story_key=_BW_KEY, epic=0, dw_ids=["DW-1"], bundle_file=str(intent)
+    )
+    record = WorkerRecord(
+        story_key=_BW_KEY,
+        run_id=worker_run_id,
+        slot=1,
+        pid=0,
+        dispatch_seq=None,
+        dispatch_base=base,
+        state="running",
+    )
+    coord.workers[_BW_KEY] = record.to_dict()
+    save_state(coord_dir, coord)
+    return coord_dir, intent
+
+
+def _bw_engine(
+    paths: ProjectPaths, topology, script, policy: Policy, state: RunState | None = None
+):
+    """A `SweepEngine` for the worker run ``_BW_WORKER_ID`` (slot 1 of 2) of
+    ``_BW_COORD_ID``, built like `make_sweep` builds a run, with the worker pins
+    `runsetup.compose_sweep` stamps. ``state`` resumes a saved one instead."""
+    repo = paths.repo_root
+    run_dir = paths.project / ".bmad-loop" / "runs" / _BW_WORKER_ID
+    if state is None:
+        state = RunState(
+            run_id=_BW_WORKER_ID,
+            project=str(paths.project),
+            started_at="now",
+            run_type="sweep",
+            store_topology=topology.to_dict(),
+            initiative=paths.active_initiative,
+            initiative_folder=str(paths.initiative_folder),
+            story_filter=_BW_KEY,
+            max_stories=1,
+            target_branch=verify.current_branch(repo),
+            worker_of=_BW_COORD_ID,
+            worker_slot=1,
+            worker_slots=2,
+            worker_base=rev_parse_head(repo),
+        )
+        state.run_dir_identity = platform_util.root_identity_record(run_dir)
+    adapter = MockAdapter(script, usage_per_session=TokenUsage(input_tokens=10, output_tokens=5))
+    engine = SweepEngine(
+        paths=paths,
+        policy=policy,
+        adapter=adapter,
+        run_dir=run_dir,
+        journal=Journal(run_dir),
+        state=state,
+        prompting=False,
+        prompter=DecisionPrompter(input_fn=lambda _: "", print_fn=lambda _line: None),
+    )
+    return engine, adapter
+
+
+def _bw_store(v7):
+    """The T3 store with `{DW-1: open}` committed in its own repository. Returns
+    the paths, the store, the ledger's store-relative path and the topology."""
+    store = v7.output_folder
+    paths = _v7_paths(v7)
+    write_ledger(paths, {"DW-1": "open"}, commit=False)
+    git(store, "add", "-A")
+    git(store, "commit", "-q", "-m", "ledger")
+    ledger_rel = paths.deferred_work.resolve().relative_to(store.resolve()).as_posix()
+    topology = ticketstore.assess_store(paths, "worktree")
+    assert isinstance(topology, ticketstore.StoreTopology) and topology.layout == "T3"
+    return paths, store, ledger_rel, topology
+
+
+def test_bundle_worker_builds_to_built_without_triage_or_dispatch_seq(project_v7_store_repo):
+    """A sweep worker binds its coordinator's placeholder bundle and drives it to
+    BUILT: one session (the bundle's dev, never a triage), no dispatch order
+    stamped, `worker-start` and `worker-built` journaled, the run finished with
+    its `worker-outcome.json` written, and the worker's own intent document is
+    the coordinator's bytes verbatim — triage prose and human decision note
+    included, which a re-render from the ledger would not reproduce.
+    Ablations (performed): (1) delete the `worker_of` dispatch to
+    `_bundle_worker_loop` at the head of `SweepEngine._loop` -> FAILED (the run
+    triages instead and registers no bundle task); (2) stamp the order in the
+    `worker_of` return of `Engine._land_driven_unit` with the
+    `WorkerIntegrationRefused` raise in `_record_dispatch` deleted -> FAILED
+    (`dispatch_seq` is 1); with that raise kept, the stamp crashes the run ->
+    FAILED (the run is not finished)."""
+    from bmad_loop import workerrun
+
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _coord_dir, coord_intent = _bw_coordinator(paths, topology)
+    engine, adapter = _bw_engine(
+        paths, topology, [_bw_dev_effect(paths, "fix-things")], _bw_policy()
+    )
+    base = engine.state.worker_base
+
+    engine.run()
+
+    state = load_state(engine.run_dir)
+    task = state.tasks[_BW_KEY]
+    assert list(state.tasks) == [_BW_KEY]  # no triage task
+    assert len(adapter.sessions) == 1
+    assert "triage" not in adapter.sessions[0].task_id
+    assert task.phase == Phase.BUILT and task.commit_sha
+    assert task.dispatch_seq is None
+    assert task.dispatch_base == base
+    assert task.dw_ids == ["DW-1"]
+    assert state.finished and not state.paused_reason
+    [start] = _records(engine, "worker-start")
+    assert (start["story_key"], start["worker_of"], start["slot"], start["slots"]) == (
+        _BW_KEY,
+        _BW_COORD_ID,
+        1,
+        2,
+    )
+    [built] = _records(engine, "worker-built")
+    assert (built["story_key"], built["commit_sha"]) == (_BW_KEY, task.commit_sha)
+    worker_intent = engine.run_dir / "bundles" / "fix-things" / "intent.md"
+    assert Path(task.bundle_file) == worker_intent
+    assert worker_intent.read_bytes() == coord_intent.read_bytes()
+    outcome = workerrun.read_worker_outcome(engine.run_dir)
+    assert outcome is not None
+    assert (outcome["phase"], outcome["unit"], outcome["worker_of"]) == (
+        "built",
+        _BW_KEY,
+        _BW_COORD_ID,
+    )
+
+
+def _bw_close_held(paths: ProjectPaths, run_id: str) -> list[str]:
+    """The ids the shared ledger holds closed under the bundle's note and the
+    operation id keyed on ``run_id``."""
+    return deferredwork.held_reopenable_closes(
+        paths.deferred_work.read_text(encoding="utf-8"),
+        ["DW-1"],
+        runs.bundle_close_note(_BW_KEY),
+        runs.bundle_close_operation_id(run_id, _BW_KEY),
+    )
+
+
+def test_bundle_worker_close_uses_coordinator_operation_id(project_v7_store_repo):
+    """The close a worker writes into the shared store's ledger is keyed on its
+    COORDINATOR's run id, so the coordinator's later reopen of a deferred bundle
+    (and the held-close discovery) finds it: the ledger holds DW-1 closed under
+    `bundle_close_operation_id(<coordinator>, key)` and under no operation of
+    the worker's own run id.
+    Ablation (performed): revert `SweepEngine._bundle_close_operation_id` to key
+    on `self.state.run_id` -> FAILED (the close is held under the worker's run id,
+    not the coordinator's)."""
+    paths, store, ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology)
+    engine, _ = _bw_engine(paths, topology, [_bw_dev_effect(paths, "fix-things")], _bw_policy())
+
+    engine.run()
+
+    task = load_state(engine.run_dir).tasks[_BW_KEY]
+    assert task.phase == Phase.BUILT
+    assert task.bundle_closes_intended == ["DW-1"]
+    assert not ledger_entries(paths)["DW-1"].open  # premise: the close is in the shared ledger
+    assert _bw_close_held(paths, _BW_COORD_ID) == ["DW-1"]
+    assert _bw_close_held(paths, _BW_WORKER_ID) == []
+    # a worker never publishes: the close stays uncommitted for its coordinator
+    assert deferredwork.open_ids(git(store, "show", f"HEAD:{ledger_rel}")) == {"DW-1"}
+    assert _records(engine, "store-committed") == []
+
+
+def test_bundle_worker_defer_leaves_harvest_and_close_for_coordinator(
+    project_v7_store_repo, tmp_path
+):
+    """A worker bundle whose accepted dev harvested a plan finding, then failed
+    its verify gate out to DEFERRED, takes the base defer alone: the harvest the
+    mount filed into the shared ledger is not carried (no `harvest-carried` row),
+    the bundle's close stays in place under the coordinator's operation id (not
+    reopened), and the store repository gets no commit. The reopen, the carry and the publish
+    are the coordinator's, in dispatch order.
+    Ablations (performed): (1) delete the `worker_of` early return in
+    `SweepEngine._carry_harvest_before_defer` -> FAILED (the worker carries the
+    harvest); (2) delete the `worker_of` arm in `SweepEngine._defer` -> FAILED
+    (the close is reopened and the deferred ledger published)."""
+    paths, store, ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology)
+    store_head = git(store, "rev-parse", "HEAD").strip()
+    policy = _bw_policy(
+        verify=VerifyPolicy(commands=(passes_once(tmp_path / "verify-ran"),)),
+        limits=LimitsPolicy(max_dev_attempts=1),
+    )
+    engine, _ = _bw_engine(
+        paths,
+        topology,
+        [_bw_dev_effect(paths, "fix-things", deferred=[SWEEP_FINDING])],
+        policy,
+    )
+
+    engine.run()
+
+    task = load_state(engine.run_dir).tasks[_BW_KEY]
+    assert task.phase == Phase.DEFERRED
+    assert task.harvested_deferrals  # premise: there was a harvest to carry
+    assert task.bundle_closes_intended == ["DW-1"]  # premise: the close was written
+    assert _records(engine, "harvest-carried") == []
+    # the mount's own harvest filed DW-2 into the shared ledger; nothing carried it
+    assert [r["dw_ids"] for r in _records(engine, "spec-deferrals-harvested")] == [["DW-2"]]
+    assert _records(engine, "sweep-bundle-reopened") == []
+    assert not ledger_entries(paths)["DW-1"].open
+    assert _bw_close_held(paths, _BW_COORD_ID) == ["DW-1"]
+    assert git(store, "rev-parse", "HEAD").strip() == store_head
+    assert [r for r in journal_kinds(engine) if r.startswith("store-commit")] == []
+
+
+def test_bundle_worker_resume_replays_no_deferred_carry(project_v7_store_repo):
+    """A resumed worker whose bundle stands DEFERRED and mounted with its harvest
+    carry still pending replays no carry: the coordinator carries a deferred
+    bundle's harvest in its integration lane. No `resume-ledger-carry` row, no
+    `harvest-carried` row, the ledger and the store untouched, and the settled
+    bundle runs no session.
+    Ablation (performed): delete the `worker_of` early return in
+    `SweepEngine._replay_unlatched_ledger_carries` -> FAILED (the base replay
+    journals `resume-ledger-carry` and carries the harvest)."""
+    paths, store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology)
+    store_head = git(store, "rev-parse", "HEAD").strip()
+    ledger_before = paths.deferred_work.read_bytes()
+    engine, _ = _bw_engine(paths, topology, [], _bw_policy())
+    engine.state.tasks[_BW_KEY] = StoryTask(
+        story_key=_BW_KEY,
+        epic=0,
+        dw_ids=["DW-1"],
+        phase=Phase.DEFERRED,
+        dispatch_base=engine.state.worker_base,
+        worktree_path=str(paths.repo_root.parent / "unit"),
+        harvest_carry_commit_pending=True,
+        harvested_deferrals=[
+            {
+                "origin": "spec-deferred plan-dw-fix-things.md",
+                "title": SWEEP_FINDING["summary"],
+                "reason": SWEEP_FINDING["evidence"],
+                "location": SWEEP_FINDING["location"],
+                "severity": SWEEP_FINDING["severity"],
+                "source_spec": "plan-dw-fix-things.md",
+            }
+        ],
+    )
+    engine._save()
+    resumed, adapter = _bw_engine(
+        paths, topology, [], engine.policy, state=load_state(engine.run_dir)
+    )
+
+    summary = resumed.run()
+
+    assert not summary.crashed and not summary.paused
+    assert adapter.sessions == []
+    assert _records(resumed, "resume-ledger-carry") == []
+    assert _records(resumed, "harvest-carried") == []
+    assert paths.deferred_work.read_bytes() == ledger_before
+    assert git(store, "rev-parse", "HEAD").strip() == store_head
+    task = load_state(resumed.run_dir).tasks[_BW_KEY]
+    assert task.phase == Phase.DEFERRED
+    assert task.harvest_carry_commit_pending is True
+
+
+def test_bundle_worker_bind_refuses_foreign_worker_record(project_v7_store_repo):
+    """A coordinator whose worker record for the bundle names ANOTHER run does
+    not hand that bundle to this one: the bind pauses the worker at the story
+    gate before any task is registered (so a resume binds again), no session
+    runs and no intent document is copied.
+    Ablation (performed): delete the `record.get("run_id") != self.state.run_id`
+    check in `SweepEngine._bind_worker_unit` -> FAILED (the worker binds and
+    builds the bundle)."""
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology, worker_run_id="20990101-000002-beef")
+    engine, adapter = _bw_engine(
+        paths, topology, [_bw_dev_effect(paths, "fix-things")], _bw_policy()
+    )
+
+    engine.run()
+
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_STORY_GATE
+    assert state.paused_story_key == _BW_KEY
+    assert "records no worker" in (state.paused_reason or "")
+    assert state.tasks == {}
+    assert not state.finished
+    assert adapter.sessions == []
+    assert not (engine.run_dir / "bundles").exists()

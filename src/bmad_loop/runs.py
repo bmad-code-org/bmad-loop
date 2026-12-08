@@ -3826,7 +3826,8 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
     A run holds a close when all of these are true:
 
     - it is an unfinished, isolated sweep (``state.target_branch`` or the task's
-      ``worktree_path``);
+      ``worktree_path``). A sweep WORKER that finished with its bundle BUILT counts
+      as unfinished while its coordinator still needs it (:func:`worker_held`);
     - it has a task whose code has not landed (:func:`_bundle_code_landed`) with
       ``bundle_closes_intended`` set;
     - the ledger lies in the shared store (``bmadconfig.load_paths`` in the
@@ -3834,7 +3835,8 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
       :func:`live_store_topology`);
     - the ledger still shows that task's close as undoable under its note and
       operation id (``deferredwork.held_reopenable_closes``), which is exactly
-      what ``deferredwork.mark_open_many`` would reopen.
+      what ``deferredwork.mark_open_many`` would reopen. A worker's close is keyed
+      on its coordinator's run id (``state.worker_of``), as the engine writes it.
 
     Read-only. An absent ``state.json`` or ledger answers ``[]``: there is no
     record of a close. Any other fault raises :class:`HeldClosesUnknownError`
@@ -3849,7 +3851,7 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
         raise HeldClosesUnknownError(
             f"its run state could not be read ({type(e).__name__}: {e})"
         ) from e
-    if state.run_type != "sweep" or state.finished:
+    if state.run_type != "sweep" or (state.finished and not worker_held(run_dir)):
         return []
     candidates = [
         task
@@ -3900,7 +3902,7 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
                 text,
                 task.bundle_closes_intended,
                 bundle_close_note(task.story_key),
-                bundle_close_operation_id(state.run_id, task.story_key),
+                bundle_close_operation_id(state.worker_of or state.run_id, task.story_key),
             )
         )
     return list(dict.fromkeys(held))

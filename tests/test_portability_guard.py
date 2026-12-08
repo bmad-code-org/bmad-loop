@@ -444,9 +444,9 @@ ISOLATION_CONFLICT_CALLERS = {
     ("cli.py", "cmd_validate"): 1,  # reports a Finding rather than aborting
     ("cli.py", "_prepare_resume_locked"): 1,  # behind both `resume` and the re-arm
     ("cli.py", "_warn_preflight_would_abort"): 1,  # the dry-run honesty banner
-    # a parallel fan-out worker launch, before its run dir is minted;
-    # test_workerrun.py test_worker_refuses_an_isolation_conflict
-    ("cli.py", "_cmd_run_worker"): 1,
+    # a parallel fan-out worker launch (tickets and sweep), before its run dir is
+    # minted; test_workerrun.py test_worker_refuses_an_isolation_conflict
+    ("cli.py", "_worker_gates"): 1,
     ("cli.py", "factory"): 1,  # `_sweep_factory`'s closure: raises — no rc channel
     ("tui/app.py", "_guarded"): 1,  # the pre-launch toast guard
     ("tui/app.py", "_do_rearm"): 1,

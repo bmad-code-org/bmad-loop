@@ -50,6 +50,7 @@ from .escalation import (
     session_failure_reason,
     usage_limit_pause,
 )
+from .journal import load_state
 from .model import PAUSE_ESCALATION, PAUSE_STORY_GATE, Phase, StoryTask, result_mapping
 from .platform_util import (
     DIR_FD_ANCHORED_WRITES,
@@ -1698,6 +1699,9 @@ class SweepEngine(Engine):
             for key in self.state.tasks
         )
         self.prompter = prompter or DecisionPrompter()
+        # A worker run's bound bundle (`_bind_worker_unit`): its ids and the intent
+        # document copied into this run dir. None until bound.
+        self._worker_bundle: tuple[list[str], str] | None = None
         # The two decision quarantines — ids already journaled as skipped, and
         # ids whose recorded answer was already journaled as DROPPED (and
         # notified) — live on `state` (`sweep_skipped_decisions` /
@@ -2168,6 +2172,9 @@ class SweepEngine(Engine):
         )
 
     def _loop(self) -> None:
+        if self.state.worker_of:
+            self._bundle_worker_loop()
+            return
         ledger = self.workspace.paths.deferred_work
         cycle = max(1, self.state.sweep_cycle)
         # A regeneration refusal (DW-243/252) PAUSES from `_ensure_bundle_intent`
@@ -2873,6 +2880,129 @@ class SweepEngine(Engine):
             self._run_story(task)
             self._emit("post_bundle", task)
         return recovered
+
+    def _bundle_worker_loop(self) -> None:
+        """A sweep worker run's whole loop (`workerrun`): bind the one bundle its
+        coordinator registered (``story_filter``), drive it to BUILT, and return.
+
+        No triage, decision phase, cycle, grading or ledger publication runs here,
+        and no ``dispatch_seq`` is stamped: the coordinator owns all of them. A
+        resumed worker whose bundle is registered and unsettled takes the sweep's
+        own recovery (`_recover_inflight_bundle`), then re-drives it from its intent
+        document when recovery handed the dispatch back. A BUILT bundle is settled
+        and nothing re-runs."""
+        key = self._require_worker_shape()
+        self._check_stop_request()
+        task = self.state.tasks.get(key)
+        if task is None:
+            # Bind first: a refusal pauses with no task registered, so a resume
+            # asks again.
+            self._bind_worker_unit(key)
+            if self._worker_bundle is None:  # pragma: no cover - bind raises instead
+                raise RuntimeError(f"worker bundle {key} was not bound")
+            dw_ids, bundle_file = self._worker_bundle
+            task = StoryTask(
+                story_key=key,
+                epic=0,
+                dw_ids=list(dw_ids),
+                bundle_file=bundle_file,
+                dispatch_base=self.state.worker_base,
+            )
+            self.state.tasks[key] = task
+            self._work_clock_open(task, restart=True)
+            self.journal.append("bundle-start", story_key=key, dw_ids=list(dw_ids))
+            self._journal_worker_start(key)
+            self._save()
+            self._emit("pre_bundle", task)
+            self._run_story(task)
+            self._emit("post_bundle", task)
+        elif not task.settled and not self._recover_inflight_bundle(task):
+            self._ensure_bundle_intent(task)  # every refusal raises RunPaused
+            self._save()
+            self._emit("pre_bundle", task)
+            self._run_story(task)
+            self._emit("post_bundle", task)
+        self._clear_accept_baseline()
+        self._journal_worker_built(task)
+
+    def _bind_worker_unit(self, key: str) -> None:
+        """Bind a sweep worker's bundle from its coordinator's placeholder task,
+        before the worker registers its own.
+
+        The coordinator's state is read, never written. It must hold, under
+        ``key`` (a bundle key), a placeholder with ids and a readable intent
+        document, and a worker record naming this run. The intent bytes are copied
+        verbatim into this run's ``bundles/<dirname>/intent.md`` (the dirname
+        `_ensure_bundle_intent` recovers from the key) so the triage prose and any
+        human decision note ride along; a re-render from the ledger would lose
+        both. Any fault pauses at the story gate before a task is registered, so a
+        resume binds again."""
+        self._worker_bundle = None
+        fault: str | None = None
+        dw_ids: list[str] = []
+        text = ""
+        match = BUNDLE_KEY_RE.match(key)
+        if match is None:
+            fault = f"{key!r} is not a sweep bundle key"
+        else:
+            coordinator = self.state.worker_of or ""
+            try:
+                parent = load_state(self.run_dir.parent / coordinator)
+            except Exception as e:  # noqa: BLE001 - any unreadable coordinator state refuses
+                fault = f"coordinator run {coordinator} could not be read ({type(e).__name__}: {e})"
+            else:
+                placeholder = parent.tasks.get(key)
+                record = parent.workers.get(key) or {}
+                if record.get("run_id") != self.state.run_id:
+                    fault = f"coordinator run {coordinator} records no worker {self.state.run_id} for it"
+                elif placeholder is None or not placeholder.dw_ids:
+                    fault = f"coordinator run {coordinator} holds no placeholder with ids for it"
+                elif not placeholder.bundle_file:
+                    fault = f"coordinator run {coordinator} records no intent document for it"
+                else:
+                    try:
+                        text = Path(placeholder.bundle_file).read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError) as e:
+                        fault = (
+                            f"its intent document {placeholder.bundle_file} could not be read "
+                            f"({type(e).__name__}: {e})"
+                        )
+                    else:
+                        dw_ids = list(placeholder.dw_ids)
+        path = Path()
+        if fault is None and match is not None:
+            cycle = int(match.group(1)) if match.group(1) else 1
+            name = match.group(2)
+            dirname = name if cycle == 1 else f"c{cycle}-{name}"
+            path = self.run_dir / "bundles" / dirname / "intent.md"
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text_confined(
+                    path, text, confine_root=_project_of_run_dir(self.run_dir)
+                )
+            except OSError as e:
+                fault = f"its intent document could not be copied to {path} ({e})"
+        if fault is not None:
+            raise RunPaused(
+                f"worker bundle {key}: {fault} — then `bmad-loop resume {self.state.run_id}`",
+                PAUSE_STORY_GATE,
+                key,
+            )
+        self._worker_bundle = (dw_ids, str(path))
+
+    def _replay_unlatched_ledger_carries(self) -> None:
+        """The base replay, except in a worker run: a sweep worker never carries
+        a harvest (its coordinator does, in its integration lane)."""
+        if self.state.worker_of:
+            return
+        super()._replay_unlatched_ledger_carries()
+
+    def _carry_harvest_before_defer(self, task: StoryTask) -> None:
+        """The base carry, except in a worker run: the coordinator carries a
+        deferred bundle's harvest in its integration lane."""
+        if self.state.worker_of:
+            return
+        super()._carry_harvest_before_defer(task)
 
     def _warn_stranded_bundles(self) -> None:
         """Invariant: _finish_inflight_bundles has driven every persisted bundle to
@@ -9505,6 +9635,8 @@ class SweepEngine(Engine):
         or a later publisher. So does a ledger gone or unreadable in the store
         repository (:meth:`_store_ledger_to_publish`). A ledger already at the
         store's HEAD journals nothing."""
+        if self.state.worker_of:
+            return  # a worker never lands; its coordinator publishes
         topology = self.store_topology
         if topology is None or topology.store_repo is None or not task.bundle_closes_intended:
             return
@@ -9544,7 +9676,13 @@ class SweepEngine(Engine):
         its operation id being per run and bundle.
         An unshared ledger copy dies with the worktree, as before. A raise from
         the base (a ``RunPaused`` from its rollback included) propagates
-        untouched, with no publish."""
+        untouched, with no publish.
+
+        A worker run (`workerrun`) takes the base defer alone: the reopen, the
+        harvest carry and the publish are its coordinator's, in dispatch order."""
+        if self.state.worker_of:
+            super()._defer(task, reason)
+            return
         if (self._isolated or task.worktree_path) and self.paths.in_shared_store(
             self.paths.deferred_work
         ):
@@ -9574,6 +9712,8 @@ class SweepEngine(Engine):
         or a later publisher, as does a ledger gone or unreadable in the store
         repository (:meth:`_store_ledger_to_publish`); a ledger already at the
         store's HEAD journals nothing."""
+        if self.state.worker_of:
+            return  # the coordinator publishes in its integration lane
         topology = self.store_topology
         if topology is None or topology.store_repo is None:
             return
@@ -9930,8 +10070,11 @@ class SweepEngine(Engine):
     def _bundle_close_operation_id(self, task: StoryTask) -> str:
         """Stable identity for a close and its possible defer-time undo. The
         format is :func:`~bmad_loop.runs.bundle_close_operation_id`, which the
-        held-close discovery (:func:`~bmad_loop.runs.held_sweep_closes`) shares."""
-        return bundle_close_operation_id(self.state.run_id, task.story_key)
+        held-close discovery (:func:`~bmad_loop.runs.held_sweep_closes`) shares.
+
+        Keyed on the coordinator's run id in a worker run, so the coordinator's
+        reopen of a deferred bundle finds the close its worker wrote."""
+        return bundle_close_operation_id(self.state.worker_of or self.state.run_id, task.story_key)
 
     def _bundle_close_note(self, task: StoryTask) -> str:
         """Resolution note shared by a bundle close and its possible undo. The

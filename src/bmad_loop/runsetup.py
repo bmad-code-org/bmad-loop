@@ -1698,6 +1698,7 @@ def compose_sweep(
     on_started: Callable[[], None] | None = None,
     plugin_grants: GrantSet = GrantSet.empty(),
     parent_initiative: str | None = None,
+    worker: WorkerSeed | None = None,
 ) -> ComposedRun:
     """Stand up a sweep run: allocate the run dir, persist state + pid, record the
     sweep options, build the adapters, and wire the ``SweepEngine`` — everything
@@ -1768,13 +1769,34 @@ def compose_sweep(
     of the unwind; what the unwind decides is only what that refusal costs. Normally
     it refuses a child that left nothing behind; under the refused unwind above it
     refuses one that is composed and resumable, which is the better of the two.
-    Neither is a second launch, and that is the safe direction for a launcher."""
+    Neither is a second launch, and that is the safe direction for a launcher.
+
+    The launch's grant digest is stamped out of the tree, as in :func:`compose_run`,
+    so a sweep that coordinates parallel workers holds the set each worker is
+    judged against.
+
+    ``worker`` composes a parallel fan-out worker of a v7 sweep (`workerrun`) for
+    one bundle: ``paths`` are already re-rooted on the coordinator's state
+    (:func:`runs.paths_for_state`), the store topology is NOT re-classified, the
+    tree pins and ``target_branch`` come from the seed, the bundle key rides
+    ``story_filter`` with ``max_stories = 1``, and the ``worker_*`` pins are
+    stamped (as :func:`build_run_state` does for a tickets worker). The options are
+    forced to one unprompted, non-repeating cycle of one bundle under the trigger
+    ``worker``, and that is what ``sweep.json`` freezes for a resume."""
     # Validate the typed seam as well as argparse callers: frontends and auto
     # sweeps call this composer directly, and an invalid or unresumably large
     # selector must fail before a run directory is published.
     from .sweep import select_entries
 
     select_entries((), only_ids=only_ids, min_severity=min_severity)
+    if worker is not None:
+        prompting = False
+        decisions_only = False
+        max_bundles = 1
+        repeat = False
+        max_cycles = 1
+        trigger = "worker"
+        parent_initiative = worker.parent_initiative
     v7 = paths.era == "v7"
     options = {
         "prompting": prompting,
@@ -1798,7 +1820,13 @@ def compose_sweep(
     # records its topology as a tickets run does (before the claim, for the same
     # reason): `SweepEngine` shares a store no checkout carries and publishes an
     # accepted plan in a store's own repository, and a resume refuses a changed one.
-    store_topology = _run_store_topology(paths, policy, worksource.SOURCE_TICKETS) if v7 else {}
+    # A worker copies its coordinator's classification verbatim.
+    if worker is not None:
+        store_topology = dict(worker.store_topology)
+    elif v7:
+        store_topology = _run_store_topology(paths, policy, worksource.SOURCE_TICKETS)
+    else:
+        store_topology = {}
     # Same claim, same reason, same placement outside the try as in `compose_run`.
     composer_claim = _claim_run_dir(run_dir)
     # Atomic from the first published artifact onward, exactly as in `compose_run`
@@ -1827,6 +1855,16 @@ def compose_sweep(
             parent_initiative=parent_initiative if v7 else None,
             store_topology=store_topology,
         )
+        if worker is not None:
+            state.initiative = worker.initiative
+            state.initiative_folder = worker.initiative_folder
+            state.story_filter = worker.unit
+            state.max_stories = 1
+            state.target_branch = worker.target_branch
+            state.worker_of = worker.worker_of
+            state.worker_slot = worker.slot
+            state.worker_slots = worker.slots
+            state.worker_base = worker.base
         journal = Journal(run_dir, pin=state)
         # Persist the sweep options atomically (tmp + os.replace), the way save_state
         # writes state.json: a resume reads this back to rebuild the SweepEngine, so a
@@ -1843,6 +1881,9 @@ def compose_sweep(
             save_state(run_dir, state)
             # Out of the tree, same ordering and same reason as compose_run's stamp.
             runs.write_trusted_config_digest(project, run_id, trusted_config_digest)
+            # The grant set this launch read, for the parallel workers it may
+            # spawn: each refuses unless the store still digests to this.
+            runs.write_trusted_grants_digest(project, run_id, grants_digest(plugin_grants))
             runs.write_pid(run_dir)
         adapters = make_adapters(project, run_dir, policy, profiles=profiles)
         journal.append("run-start", run_id=run_id, run_type="sweep", trigger=trigger)

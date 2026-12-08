@@ -1840,7 +1840,16 @@ class Engine:
         """Stamp ``task``'s dispatch order once (`StoryTask.dispatch_seq` = 1 +
         the highest in the run) and, under worktree isolation, queue it for
         integration. Idempotent; no save (the caller's persists it) and no
-        journal row."""
+        journal row.
+
+        A worker run (`workerrun`) never stamps an order or enqueues: its
+        coordinator assigns both, so reaching here in a worker raises
+        `WorkerIntegrationRefused`."""
+        if self.state.worker_of:
+            raise workerrun.WorkerIntegrationRefused(
+                f"worker run {self.state.run_id} must not stamp a dispatch order "
+                f"for {task.story_key}"
+            )
         if task.dispatch_seq is None:
             task.dispatch_seq = 1 + max(
                 (t.dispatch_seq or 0 for t in self.state.tasks.values()), default=0
@@ -2173,20 +2182,28 @@ class Engine:
             self.state.tasks[key] = task
             self._work_clock_open(task, restart=True)
             self.journal.append("story-start", story_key=key)
-            self.journal.append(
-                "worker-start",
-                story_key=key,
-                worker_of=self.state.worker_of,
-                slot=self.state.worker_slot,
-                slots=self.state.worker_slots,
-                dispatch_base=self.state.worker_base,
-            )
+            self._journal_worker_start(key)
             self._save()
             self._run_story(task)
+        self._journal_worker_built(task)
+
+    def _journal_worker_start(self, key: str) -> None:
+        """The ``worker-start`` row a worker run writes once it registers its unit."""
+        self.journal.append(
+            "worker-start",
+            story_key=key,
+            worker_of=self.state.worker_of,
+            slot=self.state.worker_slot,
+            slots=self.state.worker_slots,
+            dispatch_base=self.state.worker_base,
+        )
+
+    def _journal_worker_built(self, task: StoryTask) -> None:
+        """The ``worker-built`` row, when the worker's unit stands at BUILT."""
         if task.phase == Phase.BUILT:
             self.journal.append(
                 "worker-built",
-                story_key=key,
+                story_key=task.story_key,
                 commit_sha=task.commit_sha,
                 branch=task.branch,
                 worktree=task.worktree_path,
@@ -2205,10 +2222,11 @@ class Engine:
         return key
 
     def _bind_worker_unit(self, key: str) -> None:
-        """Bind a worker run's seeded unit before its task is registered. Workers
-        build tickets only (the CLI refuses every other source), so the base engine
-        refuses; `TicketsEngine` overrides it."""
-        raise RuntimeError("worker runs build tickets only")
+        """Bind a worker run's seeded unit before its task is registered. Worker
+        runs build tickets or sweep bundles (the CLI refuses every other
+        coordinator), so the base engine refuses; `TicketsEngine` and `SweepEngine`
+        override it."""
+        raise RuntimeError("worker runs build tickets or sweep bundles")
 
     def _worker_slot_env(self) -> dict[str, str]:
         """A worker run's slot pair for its sessions' env (`envvars.slot_env`);
@@ -11561,6 +11579,18 @@ class Engine:
         )
         self._save()
 
+    def _carry_harvest_before_defer(self, task: StoryTask) -> None:
+        """The isolated defer's harvest carry, ahead of its terminal advance. That
+        carry commits into the main checkout, so it holds the cross-run integration
+        lock and checks the checkout is on the target with no foreign merge — only
+        when there is a harvest to carry (the carry is a no-op without one, and
+        must not wait on another run). `SweepEngine` leaves it to the coordinator
+        in a worker run."""
+        if task.harvested_deferrals:
+            with self._worktree_flow.integration_guard(task):
+                self._worktree_flow.require_integration_target(task)
+                self._carry_harvested_deferrals(task)
+
     def _defer(self, task: StoryTask, reason: str) -> None:
         task.defer_reason = reason
         # `self._isolated` is LIVE policy (`_worktree_flow.isolated` reads
@@ -11599,10 +11629,7 @@ class Engine:
             # cross-run integration lock and checks the checkout is on the target
             # with no foreign merge — only when there is a harvest to carry (the
             # carry is a no-op without one, and must not wait on another run).
-            if task.harvested_deferrals:
-                with self._worktree_flow.integration_guard(task):
-                    self._worktree_flow.require_integration_target(task)
-                    self._carry_harvested_deferrals(task)
+            self._carry_harvest_before_defer(task)
             advance(task, Phase.DEFERRED)
             self._record_defer(task, reason)
             return
