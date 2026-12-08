@@ -24,7 +24,9 @@ breaking changes may land in a minor release.
   its own resolve, then resumes the parent; the pause reason names it.
 - Show parallel workers: `status --json` `max_parallel`, `in_flight`, `draining`,
   `worker_of`, `worker_slot` and a per-task `worker`; `list` nests worker runs under their
-  run; `attach --story KEY`; the TUI lists every live agent and follows a worker's log.
+  run; `attach --story KEY`; the TUI lists every live agent, badges a `worker-drain` pause
+  (`p` shows its reason), and follows a worker's log: a task row picked with `enter`, else
+  a parked agent, else the first, with `Y`/`N` and `a` on the same worker.
 - Add `[scm] verify_candidate` (`if-moved` default, `always`, `never`): re-run `[verify]`
   on a unit's composed candidate before the target advances. `if-moved` runs it when the
   target moved since the unit was cut or the composed tree differs from the unit's commit.

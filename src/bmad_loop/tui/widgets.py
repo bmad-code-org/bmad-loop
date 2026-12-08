@@ -39,6 +39,7 @@ from ..model import (
     PAUSE_TICKET_HITL,
     PAUSE_TICKET_REFINE,
     PAUSE_TICKET_TREE,
+    PAUSE_WORKER_DRAIN,
     Phase,
     RunState,
     format_clock,
@@ -92,6 +93,7 @@ _PAUSE_BADGES: dict[str, tuple[str, str, str]] = {
     PAUSE_TICKET_HITL: ("hitl", "hitl ticket", "yellow"),
     PAUSE_TICKET_REFINE: ("refine", "ticket needs refining", "yellow"),
     PAUSE_TICKET_TREE: ("tree", "ticket tree", "bold red"),
+    PAUSE_WORKER_DRAIN: ("drain", "worker drain", "yellow"),
 }
 
 # Tickets mode reuses `epic-boundary` for an epic awaiting closure (its

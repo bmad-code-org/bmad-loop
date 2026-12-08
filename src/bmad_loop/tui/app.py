@@ -58,6 +58,7 @@ from ..model import (
     PAUSE_TICKET_HITL,
     PAUSE_TICKET_REFINE,
     PAUSE_TICKET_TREE,
+    PAUSE_WORKER_DRAIN,
     Phase,
     RunState,
     StoryTask,
@@ -114,13 +115,15 @@ _PERSISTENT_TOAST_S = 24 * 60 * 60.0
 
 # Pause stages whose payload is the pause reason, never a spec: the viewer is
 # `PauseReasonModal`. The three ticket stages are raised at pick time, before the
-# ticket is recorded in state.tasks, or (ticket-tree) about the tree itself.
+# ticket is recorded in state.tasks, or (ticket-tree) about the tree itself; a
+# worker drain's reason lists each blocking worker run and its remedy.
 _SPECLESS_STAGES = (
     PAUSE_STORY_GATE,
     PAUSE_ENVIRONMENT,
     PAUSE_TICKET_HITL,
     PAUSE_TICKET_REFINE,
     PAUSE_TICKET_TREE,
+    PAUSE_WORKER_DRAIN,
 )
 
 
@@ -721,13 +724,14 @@ class BmadLoopApp(App[None]):
         ok, agent_live = self._mux_guarded(lambda: launch.agent_session_exists(session))
         if not ok:
             return
-        # A parallel coordinator (#229) whose own engine has no session open while
-        # the Log pane follows one of its workers: attach to that worker run's own
-        # session. A dead worker session leaves everything keyed to the parent.
+        # A parallel coordinator (#229) whose Log pane follows one of its workers
+        # (a picked task row, a parked worker, or the first live agent): attach to
+        # that worker run's own session, whether or not the parent's own session
+        # is open, so `a` lands where the Log and `Y`/`N` point. A dead worker
+        # session leaves everything keyed to the parent.
         agent_run = run_id
         if (
-            not agent_live
-            and self._dashboard.decision_pending is None
+            self._dashboard.decision_pending is None
             and (worker := self._dashboard.followed_worker_run_id) is not None
         ):
             worker_session = runs.session_name(worker)
@@ -1148,6 +1152,8 @@ class BmadLoopApp(App[None]):
             # pause (DW-523) is the same shape: the failed probe and its remedy
             # are the reason, and the only action is resume. So are the tickets
             # pick pauses (hitl, refine, tree): the ticket is not in state.tasks yet.
+            # So is a parallel coordinator's worker drain: the reason names each
+            # blocking worker run and its remedy, then the parent resume.
             # A tickets epic boundary is an epic awaiting closure: its paused key
             # is the epic slug, and the viewer leads with the recorded verdict and
             # the retrospective's path, read from state.json alone.

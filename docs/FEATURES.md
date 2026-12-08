@@ -531,7 +531,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - The settings editor checks edits with the same policy parser a run uses, and will not save an invalid value.
   - Resized pane sizes are saved per project under `[tui]` in policy.toml and restored on the next launch.
   - In tickets mode the middle pane is a tickets board, and **Request replan** goes through `tickets.py mark`.
-  - In a parallel tickets run the header lists every live agent, worker runs have no row of their own, and the Log tab follows the first live worker while the run has no open session of its own.
+  - In a parallel tickets run the header lists every live agent, worker runs have no row of their own, and the Log tab follows one agent: a task row picked with `enter` (or a click on the highlighted row), else a parked agent, else the first; `Y`/`N` and `a` target the same worker. A `worker-drain` pause shows a `drain` badge, and `p` opens its pause reason.
   - A session parked on a permission prompt shows in the header with the CLI's auto-deny countdown. `Y` approves and `N` denies it only while a fresh pane capture still matches the profile's `[parked_answers]` guards.
   - The task table's `time` column shows the worked time the engine records in `state.json`: the total, plus the time since the last restart once the two differ. It leaves out pauses, usage-limit waits and parked prompts, ticks only while the run is `running`, and reads `-` for a run recorded before worked time was kept. `status` and `status --json` report the same figures.
 - **Config:** `bmad-loop tui --low-frame-rate`, `[tui] low_frame_rate`; profile keys `auto_deny_patterns`, `[parked_answers]`

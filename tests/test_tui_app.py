@@ -2034,7 +2034,7 @@ async def test_poll_skips_while_another_holds_the_lock(project_tree):
             # exit_on_error=False surfaces a body exception as WorkerFailed at
             # the await instead of tearing the app down mid-test.
             worker = screen.run_worker(
-                lambda: DashboardScreen._poll.__wrapped__(screen, ctx, gen, False, None),
+                lambda: DashboardScreen._poll.__wrapped__(screen, ctx, gen, False, None, None),
                 thread=True,
                 group="poll-probe-581",
                 exit_on_error=False,
@@ -13526,6 +13526,349 @@ async def test_attach_retargets_to_the_followed_worker(project_tree, monkeypatch
     assert selected == [_PARALLEL_A]
     assert calls == [["tmux", "switch-client", "-t", f"={worker_session}"]]
     assert stamps == []
+
+
+# ------------------------- parallel run views: drain badge, followed worker
+
+
+_TWO_WORKERS = (("1-1-alpha", _PARALLEL_A, "codex"), ("1-2-beta", _PARALLEL_B, "claude"))
+
+
+def _write_run_log(run_dir: Path, task: str, marker: str) -> None:
+    (run_dir / "logs").mkdir(exist_ok=True)
+    (run_dir / "logs" / f"{task}.log").write_bytes(f"{marker}\r\n".encode())
+
+
+def _patch_worker_attach(monkeypatch, live_sessions: set[str]) -> tuple[list[str], list[list[str]]]:
+    """Stub the mux for `a`: `live_sessions` are the agent sessions that exist,
+    no run has a ctl window. Returns (runs whose agent window was selected,
+    attach argvs)."""
+    selected: list[str] = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "session_exists", lambda session: session in live_sessions)
+    monkeypatch.setattr(launch, "ctl_window_lookup", lambda proj, run_id: (None, 0))
+    monkeypatch.setattr(launch, "select_agent_window", lambda p, r: selected.append(r))
+    calls, _stamps = _patch_attach_exec(monkeypatch)
+    return selected, calls
+
+
+async def _pick_task_row(pilot, screen: DashboardScreen, key: str) -> None:
+    tasks_table = screen.query_one("#tasks", DataTable)
+    await until(pilot, lambda: key in screen._task_rows)
+    tasks_table.focus()
+    tasks_table.move_cursor(row=tasks_table.get_row_index(key))
+    await pilot.press("enter")
+
+
+async def test_worker_drain_pause_shows_its_badge(project_tree, monkeypatch):
+    """A run paused at `worker-drain` carries the `drain` tag in the runs table
+    and `worker drain` in the run header, not the raw stage.
+
+    ABLATION: drop the `PAUSE_WORKER_DRAIN` row from `_PAUSE_BADGES` and the tag
+    reads `worker-drain` (the note wait times out)."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    run_dir, _plan = _tickets_paused_run(
+        project_tree.project, stage="worker-drain", key="1.1", reason="worker runs drained"
+    )
+    app = BmadLoopApp(project_tree.project)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == run_dir.name)
+        runs = screen.query_one("#runs", DataTable)
+        await until(
+            pilot,
+            lambda: run_dir.name in screen._run_rows
+            and runs.get_cell(run_dir.name, "note").plain == "drain",
+        )
+        header = screen.query_one("#runheader", RunHeader)
+        await until(pilot, lambda: "[worker drain]" in str(header.content))
+
+
+async def test_review_pause_routes_worker_drain_to_the_reason_viewer(project_tree, monkeypatch):
+    """`p` on a `worker-drain` pause opens the pause-reason viewer titled
+    `worker drain`, its reason (each worker run's remedy) the payload, even with
+    the trigger ticket recorded in state.tasks with a plan; Resume resumes.
+
+    ABLATION: drop `PAUSE_WORKER_DRAIN` from `_SPECLESS_STAGES` and `p` toasts "no
+    review viewer" (the modal wait times out)."""
+    spec_reads: list[bool] = []
+
+    def unused_spec_read(*args):
+        spec_reads.append(True)
+        return None, "", True
+
+    monkeypatch.setattr(BmadLoopApp, "_paused_spec", unused_spec_read)
+    calls: list[str] = []
+    monkeypatch.setattr(launch, "mux_available", lambda: True)
+    monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: calls.append(rid))
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
+    reason = (
+        "worker run 20260611-100001-c1c1 for 1.1 paused: escalation — "
+        "bmad-loop resolve 20260611-100001-c1c1; then bmad-loop resume 20260611-100000-aaaa"
+    )
+    _tickets_paused_run(
+        project_tree.project,
+        stage="worker-drain",
+        key="1.1",
+        reason=reason,
+        plan_status="in-progress",
+    )
+    app = BmadLoopApp(project_tree.project)
+    async with app.run_test() as pilot:
+        await _open_review(app, pilot, PauseReasonModal)
+        assert spec_reads == []
+        title = render(app.screen.query_one(".title").content).strip()
+        assert title == "worker drain — pause reason"
+        await ready(pilot, "#reason Static")
+        assert reason in str(app.screen.query_one("#reason Static", Static).content)
+        await click(pilot, await ready(pilot, "#act-resume"))
+        await until(pilot, lambda: calls == ["20260611-100000-aaaa"])
+
+
+@pytest.mark.usefixtures("force_tmux_backend")  # pin tmux against win32-matching externals
+async def test_parked_higher_slot_worker_is_followed(project_tree, monkeypatch):
+    """With no task row picked, a parked worker (slot 2) is followed over the
+    first one (slot 1): the Log shows its log and parked note, `Y` answers its
+    run and `a` attaches its session — all three on the same run.
+
+    ABLATION: drop the parked branch of `_followed_agent` and the Log, `Y` and `a`
+    land on slot 1's run (the BETA-LOG wait times out)."""
+    from bmad_loop import parked_answer
+
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=_TWO_WORKERS)
+    _write_run_log(dirs[_PARALLEL_A], "1-1-alpha-dev-1", "ALPHA-LOG")
+    _write_run_log(dirs[_PARALLEL_B], "1-2-beta-dev-1", "BETA-LOG")
+    Journal(dirs[_PARALLEL_B]).append(
+        "session-parked", task_id="1-2-beta-dev-1", pane="%7", subtype="permission_prompt"
+    )
+    answered: list[str] = []
+
+    def fake_answer(project, rid, choice, *, mux):
+        answered.append(rid)
+        return parked_answer.AnswerOutcome(True, "sent approve (Enter)")
+
+    monkeypatch.setattr(parked_answer, "answer", fake_answer)
+    worker_b = runs_mod.session_name(_PARALLEL_B)
+    selected, calls = _patch_worker_attach(
+        monkeypatch, {runs_mod.session_name(_PARALLEL_A), worker_b}
+    )
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        screen.query_one("#tabs", TabbedContent).active = "tab-log"
+        await until(pilot, lambda: "BETA-LOG" in log_text(screen))
+        assert "parked on a permission prompt" in log_text(screen)
+        assert screen.followed_worker_run_id == _PARALLEL_B
+        await until(pilot, lambda: _parked_keys(screen) == {"Y", "N"})
+        await pilot.press("Y")
+        await until(pilot, lambda: answered == [_PARALLEL_B])
+        await pilot.press("a")
+        await until(pilot, lambda: bool(calls))
+    assert selected == [_PARALLEL_B]
+    assert calls == [["tmux", "switch-client", "-t", f"={worker_b}"]]
+
+
+@pytest.mark.usefixtures("force_tmux_backend")  # pin tmux against win32-matching externals
+async def test_task_row_pick_follows_that_worker_and_escape_clears_it(project_tree, monkeypatch):
+    """`enter` on a task row follows that story's live worker (slot 2 over the
+    default slot 1), toasting which run; `a` attaches it; `escape` drops the pick
+    and the default follow resumes.
+
+    ABLATION: drop the `#tasks` arm of `on_data_table_row_selected` and the Log
+    stays on slot 1 (the BETA-LOG wait times out); drop the `_follow_story` reset
+    in `action_unpin_log` and `escape` leaves the Log on slot 2."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=_TWO_WORKERS)
+    _write_run_log(dirs[_PARALLEL_A], "1-1-alpha-dev-1", "ALPHA-LOG")
+    _write_run_log(dirs[_PARALLEL_B], "1-2-beta-dev-1", "BETA-LOG")
+    worker_b = runs_mod.session_name(_PARALLEL_B)
+    selected, calls = _patch_worker_attach(
+        monkeypatch, {runs_mod.session_name(_PARALLEL_A), worker_b}
+    )
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        screen.query_one("#tabs", TabbedContent).active = "tab-log"
+        await until(pilot, lambda: "ALPHA-LOG" in log_text(screen))
+        assert screen.followed_worker_run_id == _PARALLEL_A
+        await _pick_task_row(pilot, screen, "1-2-beta")
+        await until(pilot, lambda: "BETA-LOG" in log_text(screen))
+        assert screen.followed_worker_run_id == _PARALLEL_B
+        assert any(
+            "Log follows 1-2-beta" in e.message and _PARALLEL_B in e.message for e in emitted(app)
+        )
+        await pilot.press("a")
+        await until(pilot, lambda: bool(calls))
+        assert selected == [_PARALLEL_B]
+        assert calls == [["tmux", "switch-client", "-t", f"={worker_b}"]]
+        await pilot.press("escape")
+        await until(pilot, lambda: "ALPHA-LOG" in log_text(screen))
+        assert screen.followed_worker_run_id == _PARALLEL_A
+
+
+async def test_task_row_pick_without_a_session_waits_for_one(project_tree, monkeypatch):
+    """A picked story with no live session keeps the default follow (slot 1) and
+    toasts that it follows once one opens; when that story's worker opens its
+    next session (dev → review), the Log follows it — the pick is a story key.
+
+    ABLATION: return None from `_followed_agent` for an unmatched pick (no
+    fall-through) and the settled polls show the coordinator's own log run."""
+    snapshots: list = []
+    apply_snapshot = DashboardScreen._apply
+
+    def track_poll(self, snapshot):
+        snapshots.append(snapshot)
+        apply_snapshot(self, snapshot)
+
+    monkeypatch.setattr(DashboardScreen, "_apply", track_poll)
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=_TWO_WORKERS)
+    # slot 2's dev session has ended; its review session is not open yet
+    Journal(dirs[_PARALLEL_B]).append("session-end", task_id="1-2-beta-dev-1", role="dev")
+    _write_run_log(dirs[_PARALLEL_A], "1-1-alpha-dev-1", "ALPHA-LOG")
+    _write_run_log(dirs[_PARALLEL_B], "1-2-beta-review-1", "BETA-REVIEW-LOG")
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.followed_worker_run_id == _PARALLEL_A)
+        await _pick_task_row(pilot, screen, "1-2-beta")
+        await until(
+            pilot,
+            lambda: any("1-2-beta has no live session" in e.message for e in emitted(app)),
+        )
+        seen = len(snapshots)
+        await until(pilot, lambda: len(snapshots) >= seen + 2)
+        assert snapshots[-1].log_run_id == _PARALLEL_A
+        assert screen.followed_worker_run_id == _PARALLEL_A
+        Journal(dirs[_PARALLEL_B]).append(
+            "session-start",
+            task_id="1-2-beta-review-1",
+            role="review",
+            adapter="claude",
+            model="",
+            story_key="1-2-beta",
+        )
+        screen.query_one("#tabs", TabbedContent).active = "tab-log"
+        await until(pilot, lambda: "BETA-REVIEW-LOG" in log_text(screen))
+        assert screen.followed_worker_run_id == _PARALLEL_B
+
+
+@pytest.mark.usefixtures("force_tmux_backend")  # pin tmux against win32-matching externals
+@pytest.mark.parametrize(
+    ("follow", "worker_live"), [("park", True), ("park", False), ("pick", True)]
+)
+async def test_attach_prefers_the_followed_worker_over_the_parents_session(
+    project_tree, monkeypatch, follow, worker_live
+):
+    """The coordinator has its own open session, and the Log follows a worker
+    (parked, or picked on its task row while unparked): `a` attaches the worker's
+    session, as `Y`/`N` and the Log target it. A dead worker session falls back to
+    the coordinator's own.
+
+    ABLATION: restore the `not agent_live` gate on the worker redirect in
+    `action_attach` and both live rows attach the coordinator's session."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=_TWO_WORKERS)
+    Journal(dirs[_PARALLEL_PARENT]).append(
+        "session-start", task_id="1-0-lane-dev-1", role="dev", adapter="claude", model=""
+    )
+    if follow == "park":
+        Journal(dirs[_PARALLEL_B]).append(
+            "session-parked", task_id="1-2-beta-dev-1", pane="%7", subtype="permission_prompt"
+        )
+    parent = runs_mod.session_name(_PARALLEL_PARENT)
+    worker_b = runs_mod.session_name(_PARALLEL_B)
+    selected, calls = _patch_worker_attach(
+        monkeypatch, {parent, worker_b} if worker_live else {parent}
+    )
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        if follow == "pick":
+            # unpicked, the coordinator's own session is the followed agent
+            await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+            await _pick_task_row(pilot, screen, "1-2-beta")
+        await until(pilot, lambda: screen.followed_worker_run_id == _PARALLEL_B)
+        await pilot.press("a")
+        await until(pilot, lambda: bool(calls))
+    expected = (_PARALLEL_B, worker_b) if worker_live else (_PARALLEL_PARENT, parent)
+    assert selected == [expected[0]]
+    assert calls == [["tmux", "switch-client", "-t", f"={expected[1]}"]]
+
+
+async def test_journal_pin_hides_a_followed_workers_answer_keys(project_tree, monkeypatch):
+    """A journal-jump pin shows the coordinator's own log, so a parked worker the
+    Log otherwise follows offers no `Y`/`N`: the answer would go to the
+    coordinator, whose pane has no prompt.
+
+    ABLATION: set `live = followed` in `_poll` (no `run_id == log_run` check) and
+    the pinned snapshot stays answerable, `Y`/`N` still shown."""
+    snapshots: list = []
+    apply_snapshot = DashboardScreen._apply
+
+    def track_poll(self, snapshot):
+        snapshots.append(snapshot)
+        apply_snapshot(self, snapshot)
+
+    monkeypatch.setattr(DashboardScreen, "_apply", track_poll)
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    dirs = _make_parallel_runs(root, workers=_TWO_WORKERS)
+    _write_run_log(dirs[_PARALLEL_PARENT], "1-0-lane-dev-1", "LANE-LOG")
+    Journal(dirs[_PARALLEL_B]).append(
+        "session-parked", task_id="1-2-beta-dev-1", pane="%7", subtype="permission_prompt"
+    )
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.followed_worker_run_id == _PARALLEL_B)
+        await until(pilot, lambda: _parked_keys(screen) == {"Y", "N"})
+        screen._jump_to_log_event({"log_task": "1-0-lane-dev-1", "log_pos": 0})
+        await until(pilot, lambda: bool(snapshots) and snapshots[-1].log_pinned)
+        assert snapshots[-1].log_run_id == _PARALLEL_PARENT
+        assert not snapshots[-1].parked_answerable
+        assert not snapshots[-1].log_parked
+        assert screen.followed_worker_run_id is None
+        assert _parked_keys(screen) == set()
+
+
+async def test_selecting_another_run_clears_the_task_row_pick(project_tree, monkeypatch):
+    """A task-row pick belongs to the run it was made in: selecting another run
+    and coming back follows the default (slot 1) again.
+
+    ABLATION: drop the `_follow_story` reset in `_select_run` and the return
+    follows slot 2 (the slot-1 wait times out)."""
+    monkeypatch.setattr(data, "liveness", lambda run_dir: "alive")
+    root = project_tree.project
+    other = "20260611-090000-bbbb"
+    make_run(root, other, finished=True)
+    _make_parallel_runs(root, workers=_TWO_WORKERS)
+    app = BmadLoopApp(root)
+    async with app.run_test() as pilot:
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+        screen = dashboard(app)
+        await until(pilot, lambda: screen.followed_worker_run_id == _PARALLEL_A)
+        await _pick_task_row(pilot, screen, "1-2-beta")
+        await until(pilot, lambda: screen.followed_worker_run_id == _PARALLEL_B)
+        runs = screen.query_one("#runs", DataTable)
+        runs.move_cursor(row=runs.get_row_index(other))
+        await until(pilot, lambda: screen.selected_run_id == other)
+        runs.move_cursor(row=runs.get_row_index(_PARALLEL_PARENT))
+        await until(pilot, lambda: screen.selected_run_id == _PARALLEL_PARENT)
+        await until(pilot, lambda: screen.followed_worker_run_id == _PARALLEL_A)
 
 
 async def test_dashboard_header_names_an_unreadable_worker(project_tree, monkeypatch):
