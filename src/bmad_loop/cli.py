@@ -5312,9 +5312,15 @@ def _child_runs_holding(project: Path) -> tuple[dict[str, tuple[str, str, str]],
     resume drives on (and a chained one's resume closes its child itself). A sweep
     holds its initiative only while live: it works the child's ledger, writes no
     ticket or initiative status, and its resume does not go on with the chain. A
-    run whose state cannot be read joins the fault: it may hold any child."""
+    parallel worker run (``worker_of``) carries its coordinator's initiative and
+    defers to it while the coordinator is listed: it holds only while live, and the
+    coordinator's own entry holds the child while the coordinator is unfinished, so
+    a stopped worker left behind a finished coordinator holds nothing. An orphan
+    worker, whose coordinator is not listed, holds by its own status. A run whose
+    state cannot be read joins the fault: it may hold any child."""
     infos, fault = runs.discover_runs(project)
     faults = [] if fault is None else [fault]
+    listed = {info.run_id for info in infos}
     held: dict[str, tuple[str, str, str]] = {}
     for info in infos:
         if info.status == runs.FINISHED:
@@ -5326,6 +5332,8 @@ def _child_runs_holding(project: Path) -> tuple[dict[str, tuple[str, str, str]],
             state = load_state(info.run_dir)
         except (OSError, ValueError, KeyError, TypeError) as e:
             faults.append(f"run {info.run_id}: cannot read its state ({type(e).__name__}: {e})")
+            continue
+        if info.worker_of in listed and info.worker_of != info.run_id and not live:
             continue
         if state.initiative and state.initiative not in held:
             why = "run-live" if live else "run-unfinished"

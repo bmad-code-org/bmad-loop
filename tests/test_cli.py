@@ -18911,8 +18911,20 @@ def test_run_builds_a_drained_child_whose_epics_are_still_open(project, monkeypa
     assert _initiative_status(project, CHAIN_AUTH) and _initiative_status(project, CHAIN_BILLING)
 
 
-def _record_child_run(root, run_id, *, run_type="story", paused=False):
-    """A recorded, unfinished run of AUTH under the parent."""
+def _record_child_run(
+    root,
+    run_id,
+    *,
+    run_type="story",
+    paused=False,
+    finished=False,
+    stopped=False,
+    worker_of=None,
+    chained=True,
+):
+    """A recorded run of AUTH: unfinished unless ``finished``, a child run of the
+    parent while ``chained`` (else a direct run of AUTH, as a parallel run is), and a
+    parallel worker run of the coordinator ``worker_of`` when it is given."""
     from bmad_loop.journal import save_state
     from bmad_loop.model import RunState
 
@@ -18922,7 +18934,11 @@ def _record_child_run(root, run_id, *, run_type="story", paused=False):
         started_at="2099-01-01T00:00:00",
         run_type=run_type,
         initiative=CHAIN_AUTH,
-        parent_initiative=CHAIN_PARENT,
+        parent_initiative=CHAIN_PARENT if chained else None,
+        finished=finished,
+        stopped=stopped,
+        worker_of=worker_of,
+        worker_slot=1 if worker_of else None,
     )
     if paused:
         state.record_pause("scripted pause", "ticket-tree", None)
@@ -18988,6 +19004,74 @@ def test_run_closes_a_drained_child_whose_only_unfinished_run_is_a_dead_sweep(
 
     assert [s.initiative for _, s, _ in built] == [CHAIN_BILLING]
     assert _initiative_status(project, CHAIN_AUTH)
+
+
+@pytest.mark.parametrize("coordinator", ["finished", "paused", "gone"])
+def test_a_stopped_worker_run_defers_its_hold_on_a_drained_child_to_its_coordinator(
+    project, monkeypatch, capsys, coordinator
+):
+    """A parallel worker run of AUTH (a direct parallel run: chained runs refuse
+    `max_parallel` > 1) carries its coordinator's initiative. A stopped worker left
+    behind a finished coordinator defers to it and holds nothing, so AUTH is closed
+    and BILLING built; behind a paused coordinator the coordinator itself holds AUTH;
+    an orphan worker, whose coordinator run dir is gone, holds AUTH by its own
+    status. Ablation (performed): drop the `worker_of` deferral in
+    `_child_runs_holding` and the stopped worker holds AUTH behind its finished
+    coordinator, BILLING never launching — the `finished` case FAILS."""
+    built = _chain_project(project, monkeypatch, capsys, ["drain"])
+    root = project.project
+    _drain_child(root, CHAIN_AUTH)
+    coord, worker = "20990101-000000-0001", "20990101-000000-0002"
+    if coordinator != "gone":
+        _record_child_run(
+            root,
+            coord,
+            chained=False,
+            finished=coordinator == "finished",
+            paused=coordinator == "paused",
+        )
+    _record_child_run(root, worker, chained=False, stopped=True, worker_of=coord)
+    monkeypatch.setattr(runs, "liveness", lambda _run_dir: "dead")
+
+    assert cli.main(["run", "--project", str(root)]) == 0
+
+    out = capsys.readouterr().out
+    if coordinator == "finished":
+        assert [s.initiative for _, s, _ in built] == [CHAIN_BILLING]
+        assert f"initiative chain {CHAIN_PARENT}: closed {CHAIN_AUTH} (drained)" in out
+        assert _initiative_status(project, CHAIN_AUTH)
+    else:
+        holder, status = (coord, "paused") if coordinator == "paused" else (worker, "stopped")
+        assert built == [] and not _initiative_status(project, CHAIN_AUTH)
+        assert (
+            f"initiative chain {CHAIN_PARENT}: leaves {CHAIN_AUTH} open (run-unfinished: "
+            f"run {holder} is {status})"
+        ) in out
+
+
+def test_a_live_worker_run_holds_a_drained_child_behind_a_finished_coordinator(
+    project, monkeypatch, capsys
+):
+    """A worker run that is still live holds AUTH (`run-live`) even though its
+    coordinator is finished: the deferral spares only a worker that is not running.
+    Ablation (performed): skip every worker with a listed coordinator, live or not,
+    and AUTH is closed under the live worker — this FAILS."""
+    built = _chain_project(project, monkeypatch, capsys, [])
+    root = project.project
+    _drain_child(root, CHAIN_AUTH)
+    coord, worker = "20990101-000000-0001", "20990101-000000-0002"
+    _record_child_run(root, coord, chained=False, finished=True)
+    _record_child_run(root, worker, chained=False, worker_of=coord)
+    monkeypatch.setattr(runs, "liveness", lambda _run_dir: "alive")
+
+    assert cli.main(["run", "--project", str(root)]) == 0
+
+    out = capsys.readouterr().out
+    assert built == [] and not _initiative_status(project, CHAIN_AUTH)
+    assert (
+        f"initiative chain {CHAIN_PARENT}: leaves {CHAIN_AUTH} open (run-live: run {worker} "
+        "is running)"
+    ) in out
 
 
 def test_pre_pick_close_skips_a_drained_child_whose_store_is_refused(project, monkeypatch, capsys):
