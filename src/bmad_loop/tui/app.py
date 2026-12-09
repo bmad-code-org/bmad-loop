@@ -2312,7 +2312,8 @@ class BmadLoopApp(App[None]):
                 "graceful stop",
                 f"stop run {run_id} after its in-flight work finishes?\n"
                 "the in-flight story/bundle completes through commit; a parallel run "
-                "admits nothing new and lets its running worker runs finish and land. "
+                "admits nothing new, lets its running worker runs settle and lands what "
+                "it can (a worker that pauses or fails leaves the run paused instead). "
                 "then the run finalizes and stops (resumable). `x` instead abandons "
                 "in-flight work (a live parent stops its worker runs).",
                 confirm_label="graceful stop",

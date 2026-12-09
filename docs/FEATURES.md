@@ -201,7 +201,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - A session that completed before the interruption is not re-run; its recorded result is used on resume.
   - `bmad-loop stop` signals the engine and kills the agent session; a wedged engine is force-killed after 10 s only while its process identity still matches.
   - `stop --graceful` lets the in-flight story or bundle finish through commit, suppresses pending auto-sweeps, then stops resumable.
-  - On a parallel tickets run, a graceful stop lets every running worker run finish and land, and a hard stop also stops every running worker run.
+  - On a parallel tickets run, a graceful stop lets every running worker run settle and lands what it can (a worker that pauses or fails leaves the run paused instead), and a hard stop also stops every running worker run.
   - `resume --accept-baseline` keeps commits above an in-place story's baseline instead of parking and resetting them, for that resume only.
   - `state.json` and `journal.jsonl` are written and re-read only in the run directory recorded at the run's creation; a directory swapped for a link or another directory is refused.
 - **Config:** `bmad-loop resume --accept-baseline`, `bmad-loop stop --graceful`, `bmad-loop stop --cancel-graceful`, `[adapter] cleanup_session_on_finish`

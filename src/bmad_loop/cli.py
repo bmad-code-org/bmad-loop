@@ -92,6 +92,7 @@ from .documents import (
 from .engine import Engine, _publication_refusal
 from .escalation import (
     HOOK_CHANNEL_SILENT_PREFIX,
+    USAGE_LIMIT_REASON_PREFIX,
     cleared_pause_escalation_keys,
     critical_session_reason,
     display_critical_reason,
@@ -8552,6 +8553,20 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            if getattr(args, "_worker_drain_rearm", False) and not _worker_usage_limit_pause(
+                fresh_state, story_key
+            ):
+                # The parent's record of this worker named a usage limit; the worker's
+                # own pause is the authority at the write. A worker resolved and resumed
+                # on its own since may have escalated for another reason, which needs
+                # its own resolve, never this unattended re-arm.
+                print(
+                    f"run {args.run_id} is no longer paused on a usage limit "
+                    f"(now: {fresh_state.paused_reason or 'no pause reason'!r}) — not "
+                    f"re-arming; resolve it alone: bmad-loop resolve {args.run_id}",
+                    file=sys.stderr,
+                )
+                return 1
             waited_on = getattr(args, "at_reset_pause", None)
             if waited_on is not None and _at_reset_pause_identity(fresh_state) != waited_on:
                 print(
@@ -8682,6 +8697,77 @@ def _worker_still_escalated(worker_state: RunState) -> bool:
     return task is not None and task.phase == Phase.ESCALATED
 
 
+def _worker_usage_limit_pause(worker_state: RunState, story_key: str | None) -> bool:
+    """Whether a worker run's OWN pause is still a usage-limit escalation of
+    ``story_key``: paused at the escalation stage on that story, with a reason
+    starting with :data:`~bmad_loop.escalation.USAGE_LIMIT_REASON_PREFIX` — the
+    reason the coordinator copies into its worker record
+    (:func:`coordinator.is_usage_limited`). The parent's record can be stale: a worker
+    resolved and resumed on its own can escalate again for another reason. So
+    ``resolve <parent>`` re-arms a worker only while this holds, read again under the
+    worker's lock at the write. A cleared pause (#958) has no reason to read, so it is
+    left to ``resolve <worker>``."""
+    return (
+        story_key is not None
+        and worker_state.paused_stage == PAUSE_ESCALATION
+        and worker_state.paused_story_key == story_key
+        and (worker_state.paused_reason or "").startswith(USAGE_LIMIT_REASON_PREFIX)
+    )
+
+
+# The journal kinds that close a re-arm: the window of the latest re-arm's records
+# opens after the previous one of these for the same story.
+_REARM_CLOSES = frozenset({"story-escalation-resolved", "rearm-aborted"})
+
+
+def _worker_rearm_held(worker_dir: Path, story_key: str) -> bool | None:
+    """Whether the latest re-arm of ``story_key`` in a worker run journaled a record
+    that holds the resume (`runs.rearm_holds_the_resume`), or None when the worker's
+    journal cannot be read.
+
+    A re-arm journals its holding records before its closing
+    ``story-escalation-resolved``, so the window runs from just after the previous
+    re-arm's close (resolved or aborted) for that story to the latest
+    ``story-escalation-resolved``. A re-run of ``resolve <parent>`` reads it for a
+    worker an interrupted earlier run already re-armed, whose hold otherwise lived
+    only in that earlier invocation."""
+    entries = runs.journal_entries_or_none(worker_dir)
+    if entries is None:
+        return None
+    mine = [e for e in entries if e.get("story_key") == story_key]
+    closes = [i for i, e in enumerate(mine) if e.get("kind") == "story-escalation-resolved"]
+    if not closes:
+        return False
+    for entry in reversed(mine[: closes[-1]]):
+        if entry.get("kind") in _REARM_CLOSES:
+            break
+        if runs.rearm_holds_the_resume(entry):
+            return True
+    return False
+
+
+def _rearmed_worker_holds(record: WorkerRecord, worker_dir: Path, worker_state: RunState) -> bool:
+    """Whether a worker that ``resolve <parent>`` skips as no longer escalated was
+    re-armed by an earlier, interrupted ``resolve <parent>`` whose re-arm held the
+    resume: still paused on its usage limit (a re-arm does not clear the pause; a
+    resume does) and the latest re-arm journaled a holding record
+    (:func:`_worker_rearm_held`). An unreadable worker journal holds too, with a
+    warning: resuming would re-drive a worker whose hold nothing could rule out."""
+    if not _worker_usage_limit_pause(worker_state, record.story_key):
+        return False
+    held = _worker_rearm_held(worker_dir, record.story_key)
+    if held is None:
+        print(
+            f"warning: worker run {record.run_id}: cannot read its journal to tell whether "
+            "its re-arm held the resume — treating it as held",
+            file=sys.stderr,
+        )
+        return True
+    if held:
+        print(f"worker run {record.run_id} for {record.story_key}: its re-arm held the resume")
+    return held
+
+
 def _resolve_worker_drain(
     args: argparse.Namespace, project: Path, run_dir: Path, state: RunState
 ) -> int:
@@ -8697,12 +8783,20 @@ def _resolve_worker_drain(
     engine not live — before the first worker is touched. The parent lock is never
     held across a worker's resolve. Each worker is re-armed by ``cmd_resolve`` itself
     (``--no-interactive --no-resume``, never ``--force``), so it keeps every refusal
-    ``resolve <worker>`` makes and re-arms through ``runs.rearm_escalation``. A worker
+    ``resolve <worker>`` makes and re-arms through ``runs.rearm_escalation``.
+
+    The locked re-check also refuses when the usage-limited worker runs differ from
+    the ones listed before the confirm: the operator agreed to re-arm those. A worker
     no longer escalated (:func:`_worker_still_escalated`) is skipped, so the gesture is
-    re-runnable; the first worker that fails stops it with that worker's rc and the
-    parent stays paused. A worker re-arm that holds the resume
-    (`runs.rearm_holds_the_resume`) lets the remaining workers re-arm, then leaves the
-    parent paused, since its resume would resume that worker. No resolve agent runs: a usage limit has no spec to fix.
+    re-runnable; one escalated for a reason other than its usage limit
+    (:func:`_worker_usage_limit_pause`, re-checked by the nested resolve under the
+    worker's lock) is skipped and left to ``resolve <worker>``. The first worker that
+    fails stops the gesture with that worker's rc and the parent stays paused. A worker
+    re-arm that holds the resume (`runs.rearm_holds_the_resume`) lets the remaining
+    workers re-arm, then leaves the parent paused, since its resume would resume that
+    worker; a re-run keeps the hold of a worker an earlier run re-armed
+    (:func:`_rearmed_worker_holds`). No resolve agent runs: a usage limit has no spec
+    to fix.
     """
     run_id = run_dir.name
     if (rc := _resolve_pre_session_gates(args, project, run_dir, state)) is not None:
@@ -8758,18 +8852,40 @@ def _resolve_worker_drain(
                 file=sys.stderr,
             )
             return 1
+        confirmed = workers
         workers = usage_limited_workers(
             {k: WorkerRecord.from_dict(k, v) for k, v in fresh.workers.items()}
         )
-    held: str | None = None
+        if [r.run_id for r in workers] != [r.run_id for r in confirmed]:
+            print(
+                f"the usage-limited worker runs of run {run_id} changed while resolve was "
+                f"in progress (now: {', '.join(r.run_id for r in workers) or 'none'}) — "
+                f"not re-arming; re-run `bmad-loop resolve {run_id}` to review them",
+                file=sys.stderr,
+            )
+            return 1
+    held: WorkerRecord | None = None
     for record in workers:
         worker_dir = runs.run_dir_for(project, record.run_id)
-        if runs.is_run(worker_dir) and not _worker_still_escalated(load_state(worker_dir)):
-            print(
-                f"worker run {record.run_id} for {record.story_key} is no longer escalated "
-                "— skipped"
-            )
-            continue
+        if runs.is_run(worker_dir):
+            worker_state = load_state(worker_dir)
+            if not _worker_still_escalated(worker_state):
+                print(
+                    f"worker run {record.run_id} for {record.story_key} is no longer "
+                    "escalated — skipped"
+                )
+                if held is None and _rearmed_worker_holds(record, worker_dir, worker_state):
+                    held = record
+                continue
+            if not _worker_usage_limit_pause(
+                worker_state, runs.default_escalation_key(worker_state)
+            ):
+                print(
+                    f"worker run {record.run_id} for {record.story_key} is escalated for "
+                    f"another reason ({worker_state.paused_reason or 'no pause reason'!r}) "
+                    f"— skipped; resolve it alone: bmad-loop resolve {record.run_id}"
+                )
+                continue
         print(f"re-arming worker run {record.run_id} for {record.story_key}")
         worker_args = argparse.Namespace(**vars(args))
         worker_args.run_id = record.run_id
@@ -8796,11 +8912,18 @@ def _resolve_worker_drain(
             )
             return rc
         if worker_args.hold_resume and held is None:
-            held = record.run_id
+            held = record
     if held is not None and args.resume is not False:
+        # The worker's own warning names the target branch, but a worker re-drives
+        # from the commit its coordinator pinned at dispatch (`dispatch_base`), so a
+        # correction committed on the target never reaches it: say what resume does.
+        base = f" {held.dispatch_base[:12]}" if held.dispatch_base else ""
         print(
-            f"NOT resuming run {run_id} — worker {held}'s correction has to reach the "
-            f"re-drive first (see the warning above). Then: bmad-loop resume {run_id}"
+            f"NOT resuming run {run_id} — worker {held.run_id}'s re-arm warned that its "
+            "correction must reach the re-drive first (see above). A worker re-drives "
+            f"from its pinned dispatch base{base}, not from the target branch, so a "
+            "correction committed on the target does not reach it. `bmad-loop resume "
+            f"{run_id}` re-drives {held.story_key} from that base as it stands."
         )
         return 0
     if args.resume is False:
@@ -13022,8 +13145,10 @@ def main(argv: list[str] | None = None) -> int:
         "--graceful",
         action="store_true",
         help="instead of the default hard stop, let the in-flight story or bundle finish "
-        "through commit (a parallel run admits nothing new and lets its running worker "
-        "runs finish and land), then stop resumably; also suppresses pending auto-sweeps",
+        "through commit (a parallel run admits nothing new, lets its running worker runs "
+        "settle and lands what it can; a worker that pauses, such as on a usage limit, "
+        "or fails leaves the run paused instead), then stop resumably; also suppresses "
+        "pending auto-sweeps",
     )
     stop_grp.add_argument(
         "--cancel-graceful",
