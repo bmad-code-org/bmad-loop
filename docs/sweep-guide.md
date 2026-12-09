@@ -104,6 +104,32 @@ A sweep runs on a v7 project the same way, with these differences:
 - **Plans in a store repository.** When the ticket store is its own git repository (nested or outside the checkout), the bundle's code commit cannot carry its plan. Once the code has landed, the accepted plan gets its own commit there, `chore(sweep): <bundle> plan [bmad-loop <run>]`, with `Bmad-Code-*` trailers naming the code. This is best effort, like a tickets run's store commit: a failure is journaled (`store-commit-failed` or `store-commit-foreign-dirt`) and the plan stays uncommitted for a human. The bundle's ledger close is committed there the same best-effort way, as `chore(sweep): close resolved deferred-work entries` with the same trailers and the same journaled failures (a ledger gone or unreadable there is journaled `store-commit-failed` too), and is withheld (`sweep-ledger-commit-withheld`) while the run holds its ledger in doubt.
 - **Deferred bundles in a store repository.** A bundle that defers never lands code, but its ledger writes (the reopen of its close, any harvested deferrals) are committed in the store repository as `chore(sweep): record a deferred bundle's ledger writes`, the same best-effort and withheld way, with only the `Bmad-Code-Repo` trailer. A landed bundle's harvested deferrals ride its close commit; one that landed with no close commits them as `chore(deferred-work): carry harvested findings from <bundle>`, as does a resume that replays a deferred bundle's harvest. These are best effort too.
 
+## Parallel bundles
+
+On a BMAD v7 project, a sweep builds up to `[scm] max_parallel` bundles at once under the same settings a parallel tickets run needs ([Running tickets in parallel](tickets-guide.md#running-tickets-in-parallel)):
+
+```toml
+[scm]
+isolation = "worktree"
+max_parallel = 3
+
+[stories]
+source = "tickets"
+```
+
+Triage, decisions and grading stay in the sweep run. Each cycle's bundles are then handed out:
+
+- **Worker runs.** Each admitted bundle is built by a worker run of its own, as a parallel ticket is: its own state, journal, worktree and agent session under `.bmad-loop/runs/<worker-run-id>/`, with its process output in the sweep run's `workers/<bundle-key>.log` (`dw-<name>`). The worker builds the bundle's intent through dev, verify and review, then stops; the sweep run adopts the unit and lands it.
+- **Landing order.** Bundles are admitted in the triage plan's bundle order while a slot is free, and land one at a time in dispatch order, never completion order: a bundle that finishes first waits behind an earlier one still building.
+- **`after`.** A bundle whose `after` names a bundle still building or waiting to land is held (`admission-held`, `prerequisite-pending`) and admitted once every bundle it names has landed. When one of them defers, escalates or is skipped, the dependent is skipped with its entries open (`sweep-bundle-prerequisite-unmet`), and so are bundles that in turn name it.
+- **Pre-check on a moved target.** A bundle merges directly into the target, as a sequential bundle does. When the target moved since the bundle was dispatched, which another bundle's landing usually causes, the merge is first composed in a throwaway candidate worktree, and `[verify]` runs there per `[scm] verify_candidate` (`never` composes and skips the verify). A conflict or a failing verify keeps the branch and escalates before the target is touched. After the direct merge, the target's tree must equal the candidate's: a mismatch is journaled `candidate-precheck-mismatch`, the target is restored to its pre-merge state, and the run pauses (`artifact target integration validation failed …`). Under `verify_candidate = "always"` every bundle is pre-checked; a bundle whose target did not move merges with no candidate, as in a sequential sweep.
+- **Shared append-only files.** Files listed in `[parallel] shared_append` use git's `union` merge driver in both the pre-check candidate and the direct merge, so bundles that each append to a changelog land without a conflict ([details](tickets-guide.md#running-tickets-in-parallel)).
+- **Ledger.** A worker closes its bundle's entries in the shared ledger as soon as its dev is accepted, as a sequential bundle does, and leaves every other ledger write to the sweep run. The sweep run settles each bundle in landing order: a landed bundle's close stands and its harvested deferrals are carried; a deferred bundle's close is reopened and its harvested deferrals are carried. In a store repository (nested or outside the checkout), the ledger's store commit waits until the cycle has no bundle in flight, then lands once as `chore(sweep): close resolved deferred-work entries`, so it never publishes the early close of a bundle whose code has not landed. Each bundle's plan is still committed there as it lands. A run that stops or crashes before that commit keeps it owed (`sweep_ledger_store_publish_owed`), and its resume makes it.
+- **A ledger the code repository tracks.** When the checkout carries the ledger (it is committed with the code), each worktree writes its own copy and a bundle's close rides its code commit, so the sweep admits one bundle at a time there (`admission-held`, `ledger-in-checkout`) and gets no parallelism.
+- **Sequential fallbacks.** An auto-sweep started from inside `bmad-loop run`, a chained initiative child's sweep, a replay and a v6 sweep run their bundles one at a time, whatever `max_parallel` says. With `max_parallel` above 1 such a sweep journals `coordinator-unavailable` once, with a `reason` (`nested-sweep`, `chained-sweep`, `replay` or `v6-sweep`).
+
+**Stop and resume.** `bmad-loop stop --graceful` drains the sweep: it admits no new bundle, lets the running worker runs finish, lands their bundles in dispatch order, then stops. A hard stop also stops every worker run. A worker that pauses, dies or faults drains the run to a `worker-drain` pause, as in a tickets run; its reason names each blocking worker run and its remedy. `bmad-loop resume <run-id>` first settles the bundles worker runs still hold: it re-adopts or resumes them and lands them in dispatch order before re-triaging. It does this even when `max_parallel` was lowered to 1, and refuses (exit 1) under an `[scm]` config that cannot land them. While the sweep run is unfinished, `bmad-loop clean`, `delete` and `archive` leave its worker runs untouched, and each new sweep warns about the closes its worker runs still hold (`sweep-prior-run-holds-closes`).
+
 ## Story-declared closure (`closes_deferred`)
 
 A story can close ledger entries when it commits.
@@ -189,19 +215,19 @@ A stored answer is usable only if it is a JSON object whose `effect` is `build`,
 
 The sweep commits each ledger or store change it makes as its own file-scoped commit: only that file is staged, and the whole file is committed.
 
-| Commit message                                                              | When                                                                                                                                                             |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chore(sweep): record deferred-work decisions`                              | after the decision phase                                                                                                                                         |
-| `chore(sweep): close resolved deferred-work entries`                        | already-resolved entries and decided closes; a landed bundle's close when the ledger is in a store repository                                                    |
-| `chore(sweep): record a deferred bundle's ledger writes`                    | a deferred bundle's reopened close and harvested deferrals when the ledger is in a store repository                                                              |
-| `chore(deferred-work): carry harvested findings from <bundle>`              | an isolated bundle's harvested deferrals when the ledger is in a store repository and the bundle landed with no close, or on resume of a deferred bundle's carry |
-| `chore(sweep): commit ledger at the sweep cycle boundary`                   | between repeat cycles                                                                                                                                            |
-| `chore(sweep): commit ledger after recovering in-flight bundles`            | on resume, after in-flight bundles are recovered                                                                                                                 |
-| `chore(sweep): commit a ledger write an interrupted phase left unpublished` | on resume, for a write an interrupted phase did not commit                                                                                                       |
-| `chore(sweep): drop consumed deferred-work pre-answers`                     | end-of-cycle prune of the project store                                                                                                                          |
-| `chore(sweep): drop stale deferred-work pre-answer`                         | a `stale-option` drop                                                                                                                                            |
-| `chore(sweep): migrate legacy deferred-work entries to DW format`           | legacy-ledger migration                                                                                                                                          |
-| `chore(sweep): ingest retro action items`                                   | retro action items added to the ledger at sweep start                                                                                                            |
+| Commit message                                                              | When                                                                                                                                                                             |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chore(sweep): record deferred-work decisions`                              | after the decision phase                                                                                                                                                         |
+| `chore(sweep): close resolved deferred-work entries`                        | already-resolved entries and decided closes; a landed bundle's close when the ledger is in a store repository; with parallel bundles, once per cycle when no bundle is in flight |
+| `chore(sweep): record a deferred bundle's ledger writes`                    | a deferred bundle's reopened close and harvested deferrals when the ledger is in a store repository                                                                              |
+| `chore(deferred-work): carry harvested findings from <bundle>`              | an isolated bundle's harvested deferrals when the ledger is in a store repository and the bundle landed with no close, or on resume of a deferred bundle's carry                 |
+| `chore(sweep): commit ledger at the sweep cycle boundary`                   | between repeat cycles                                                                                                                                                            |
+| `chore(sweep): commit ledger after recovering in-flight bundles`            | on resume, after in-flight bundles are recovered                                                                                                                                 |
+| `chore(sweep): commit a ledger write an interrupted phase left unpublished` | on resume, for a write an interrupted phase did not commit                                                                                                                       |
+| `chore(sweep): drop consumed deferred-work pre-answers`                     | end-of-cycle prune of the project store                                                                                                                                          |
+| `chore(sweep): drop stale deferred-work pre-answer`                         | a `stale-option` drop                                                                                                                                                            |
+| `chore(sweep): migrate legacy deferred-work entries to DW format`           | legacy-ledger migration                                                                                                                                                          |
+| `chore(sweep): ingest retro action items`                                   | retro action items added to the ledger at sweep start                                                                                                                            |
 
 `bmad-loop decisions` commits each file it wrote separately as `chore(decisions): pre-answer <id>`: the ledger only if a `decision:` line landed, and the project store only for `build` or `keep-open`. A ledger the sweep marked as in doubt blocks every further ledger publish for that run (`sweep-ledger-commit-withheld`).
 
@@ -232,24 +258,27 @@ An empty ledger is publishable. A store that is not valid JSON is still publisha
 
 `bmad-loop diagnose [run-id]` collects the publication entries in a "Sweep publication and repeat stops" section. For the raw `message`, `repo` and `error` text, read `.bmad-loop/runs/<run-id>/journal.jsonl`.
 
-| Journal kind                        | Meaning                                                                                                                   |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `sweep-ledger-commit`               | committed (`message`, `commit`, `file`)                                                                                   |
-| `sweep-ledger-commit-clean`         | nothing to commit; also seen when the path is gitignored                                                                  |
-| `sweep-ledger-commit-refused`       | refused before staging (`refuse_cause`)                                                                                   |
-| `sweep-ledger-commit-unavailable`   | the ledger is in no git repo, or a store commit failed (`repo`, `error`)                                                  |
-| `sweep-ledger-commit-withheld`      | blocked because the ledger is in doubt (`reason: ledger-in-doubt`)                                                        |
-| `sweep-bundles-withheld`            | bundles not dispatched (this cycle's, or in-flight ones on resume) because the ledger is in doubt                         |
-| `sweep-bundle-skipped`              | a bundle skipped whole (`entry-not-open`, `failed-or-escalated-earlier`, `human-chose-keep-open`)                         |
-| `sweep-bundle-prerequisite-unmet`   | a bundle skipped because a bundle named in its `after` did not land this run (`name`, `dw_ids`, `after`)                  |
-| `sweep-decision-effect-unavailable` | an answer's ledger effect did not land                                                                                    |
-| `sweep-decision-effect-reapplied`   | a stored `close` the ledger had not taken was applied again                                                               |
-| `sweep-repeat-done`                 | a repeat run stopped (`stop_cause`)                                                                                       |
-| `sweep-prior-run-holds-closes`      | at a sweep's start: an earlier run still holds closes whose code never landed (`run_id`, `dw_ids`)                        |
-| `sweep-prior-run-closes-unknown`    | at a sweep's start: an earlier run could not be checked (`run_id`, absent when the runs dir could not be listed; `error`) |
-| `engine-ledger-commit`              | the engine committed its own ledger changes (`story_key`, `site`, `commit`, `added`)                                      |
-| `engine-ledger-commit-failed`       | that commit failed or found nothing to commit; the session launched anyway (`story_key`, `site`, `error`)                 |
-| `engine-ledger-commit-refused`      | the ledger failed the publication check, so nothing was committed (`story_key`, `site`, `refuse_cause`, `error`)          |
+| Journal kind                        | Meaning                                                                                                                                                                               |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sweep-ledger-commit`               | committed (`message`, `commit`, `file`)                                                                                                                                               |
+| `sweep-ledger-commit-clean`         | nothing to commit; also seen when the path is gitignored                                                                                                                              |
+| `sweep-ledger-commit-refused`       | refused before staging (`refuse_cause`)                                                                                                                                               |
+| `sweep-ledger-commit-unavailable`   | the ledger is in no git repo, or a store commit failed (`repo`, `error`)                                                                                                              |
+| `sweep-ledger-commit-withheld`      | blocked because the ledger is in doubt (`reason: ledger-in-doubt`)                                                                                                                    |
+| `sweep-bundles-withheld`            | bundles not dispatched (this cycle's, or in-flight ones on resume) because the ledger is in doubt                                                                                     |
+| `sweep-bundle-skipped`              | a bundle skipped whole (`entry-not-open`, `failed-or-escalated-earlier`, `human-chose-keep-open`)                                                                                     |
+| `sweep-bundle-prerequisite-unmet`   | a bundle skipped because a bundle named in its `after` did not land this run (`name`, `dw_ids`, `after`)                                                                              |
+| `admission-held`                    | parallel bundles: a bundle not yet admitted (`reason`: `prerequisite-pending` waits on its `after`, `ledger-in-checkout` waits for the bundle ahead to land)                          |
+| `coordinator-unavailable`           | `max_parallel` is above 1 but this sweep runs its bundles one at a time (`reason`: `nested-sweep`, `chained-sweep`, `replay`, `v6-sweep`)                                             |
+| `candidate-precheck-mismatch`       | a pre-checked bundle's merge left a target tree other than its verified candidate's; the target is restored and the run pauses (`story_key`, `branch`, `target`, `candidate`, `head`) |
+| `sweep-decision-effect-unavailable` | an answer's ledger effect did not land                                                                                                                                                |
+| `sweep-decision-effect-reapplied`   | a stored `close` the ledger had not taken was applied again                                                                                                                           |
+| `sweep-repeat-done`                 | a repeat run stopped (`stop_cause`)                                                                                                                                                   |
+| `sweep-prior-run-holds-closes`      | at a sweep's start: an earlier run still holds closes whose code never landed (`run_id`, `dw_ids`)                                                                                    |
+| `sweep-prior-run-closes-unknown`    | at a sweep's start: an earlier run could not be checked (`run_id`, absent when the runs dir could not be listed; `error`)                                                             |
+| `engine-ledger-commit`              | the engine committed its own ledger changes (`story_key`, `site`, `commit`, `added`)                                                                                                  |
+| `engine-ledger-commit-failed`       | that commit failed or found nothing to commit; the session launched anyway (`story_key`, `site`, `error`)                                                                             |
+| `engine-ledger-commit-refused`      | the ledger failed the publication check, so nothing was committed (`story_key`, `site`, `refuse_cause`, `error`)                                                                      |
 
 A ledger `git status` fault other than "not a repository", or a commit git refuses, ends the sweep as a crash: the run records `run-crash` and writes `crash.txt` in the run dir.
 

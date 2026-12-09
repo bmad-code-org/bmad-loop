@@ -201,7 +201,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - A session that completed before the interruption is not re-run; its recorded result is used on resume.
   - `bmad-loop stop` signals the engine and kills the agent session; a wedged engine is force-killed after 10 s only while its process identity still matches.
   - `stop --graceful` lets the in-flight story or bundle finish through commit, suppresses pending auto-sweeps, then stops resumable.
-  - On a parallel tickets run, a graceful stop lets every running worker run settle and lands what it can (a worker that pauses or fails leaves the run paused instead), and a hard stop also stops every running worker run.
+  - On a parallel tickets run or sweep, a graceful stop lets every running worker run settle and lands what it can (a worker that pauses or fails leaves the run paused instead), and a hard stop also stops every running worker run.
   - `resume --accept-baseline` keeps commits above an in-place story's baseline instead of parking and resetting them, for that resume only.
   - `state.json` and `journal.jsonl` are written and re-read only in the run directory recorded at the run's creation; a directory swapped for a link or another directory is refused.
 - **Config:** `bmad-loop resume --accept-baseline`, `bmad-loop stop --graceful`, `bmad-loop stop --cancel-graceful`, `[adapter] cleanup_session_on_finish`
@@ -313,7 +313,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - Each unit gets a `bmad-loop/<run-id>/<story>` branch (`bmad-loop/<run-id>` with `branch_per = "run"`), mounted under `.bmad-loop/runs/<run-id>/worktrees/`.
   - A gitignored sprint board is seeded into the unit, and only the story's own status advance is carried back to the main board.
   - A ticket store the code checkout does not track is shared: the unit reads and marks the project's store in place, never a copy.
-  - A finished story unit is composed onto the latest target (`ff`, `merge` or `squash`) in a separate candidate worktree, and the target only ever fast-forwards to that candidate; a sweep bundle merges into the target directly. On success the worktree is removed and, by default, the branch deleted.
+  - A finished story unit is composed onto the latest target (`ff`, `merge` or `squash`) in a separate candidate worktree, and the target only ever fast-forwards to that candidate; a sweep bundle merges into the target directly, first composed and verified in a pre-check candidate when the target moved since its dispatch. On success the worktree is removed and, by default, the branch deleted.
   - `[verify]` reruns on the candidate per `verify_candidate`: by default (`if-moved`) whenever the target moved since the unit was cut or the candidate's tree differs from the unit's commit; `always` and `never` force it on or off. A failing candidate keeps the branch and the candidate and escalates; the target is untouched.
   - Files listed in `[parallel] shared_append` are composed with git's `union` merge driver in a `merge` or `squash` candidate, so two units appending to one file both land, their lines kept in the order git's union merge composes them; under `ff` it has no effect, and a repository attributes source that overrides it is journaled.
   - A deferred unit's diff is saved to `.bmad-loop/runs/<run-id>/failed/<unit>/changes.patch`; its worktree and branch stay with `keep_failed`. An escalated unit's worktree stays mounted.
@@ -326,7 +326,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 ### Parallel units
 
 - **Stability:** experimental
-- **Description:** In tickets mode under worktree isolation, up to `[scm] max_parallel` tickets build at once, each in its own worker run, worktree and multiplexer session, and land on the target one at a time in dispatch order.
+- **Description:** In tickets mode under worktree isolation, up to `[scm] max_parallel` tickets, or a v7 sweep's bundles, build at once, each in its own worker run, worktree and multiplexer session, and land on the target one at a time in dispatch order.
 - **Properties:**
   - Above 1, policy load refuses the value unless `isolation = "worktree"`, `branch_per = "story"`, `merge_strategy` is `merge` or `squash`, and `[stories] source = "tickets"`.
   - Above 1, `run --spec` exits 2, `run` on a parent initiative exits 1, and `resume` or `resolve` of a sprint, stories or chained-child run exits 1.
@@ -337,10 +337,12 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - A worker that pauses, dies or faults, a policy or profile change, or a graceful stop drains: nothing new is admitted, running tickets finish and land, then the run pauses (`worker-drain`, or the stage of a landing pause raised meanwhile) or stops. A hard stop stops every worker run.
   - A worker run's sessions and the commands it runs (`[verify]`, `[environment]` probes, declarative plugin hooks) get `BMAD_LOOP_SLOT` (1-based) and `BMAD_LOOP_SLOTS`; the parent's candidate `[verify]` gets a reserved slot one past every worker's.
   - `max_parallel = 1` (the default) builds one ticket at a time.
-  - Sweeps run one bundle at a time, whatever `max_parallel` says.
+  - A sweep on a v7 project fans its bundles out the same way: a bundle whose `after` names a bundle that did not land is skipped with its entries left open, and a bundle landing on a target that moved since its dispatch is first composed and verified in a pre-check candidate.
+  - A parallel sweep's ledger store commit (nested or external store) waits until no bundle is in flight, then lands once per cycle.
+  - A sweep whose ledger the code repository tracks admits one bundle at a time; an auto-sweep, a chained child's sweep, a replay and a v6 sweep run their bundles one at a time and journal `coordinator-unavailable`.
 - **Config:** `[scm] max_parallel`, `[scm] verify_candidate`, `[scm] integration_lock_timeout_min`; `bmad-loop attach <run-id> --story KEY`
-- **Tested by:** `tests/test_policy.py`, `tests/test_cli.py`, `tests/test_tickets_e2e.py`, `tests/test_coordinator.py`, `tests/test_coordinator_engine.py`, `tests/test_coordinator_io.py`, `tests/test_workerrun.py`, `tests/test_integrationlock.py`, `tests/test_engine_worktree.py`, `tests/test_tickets_engine.py`, `tests/test_tickets_source.py`, `tests/test_sweep.py`, `tests/test_runs.py`, `tests/test_cleanup.py`, `tests/test_tui_data.py`, `tests/test_tui_app.py`
-- **Docs:** [Running tickets in parallel](tickets-guide.md#running-tickets-in-parallel), [[scm] settings](reference/configuration.md#scm)
+- **Tested by:** `tests/test_policy.py`, `tests/test_cli.py`, `tests/test_tickets_e2e.py`, `tests/test_coordinator.py`, `tests/test_coordinator_engine.py`, `tests/test_coordinator_io.py`, `tests/test_workerrun.py`, `tests/test_integrationlock.py`, `tests/test_engine_worktree.py`, `tests/test_tickets_engine.py`, `tests/test_tickets_source.py`, `tests/test_sweep.py`, `tests/test_sweep_coordinator.py`, `tests/test_runs.py`, `tests/test_cleanup.py`, `tests/test_tui_data.py`, `tests/test_tui_app.py`
+- **Docs:** [Running tickets in parallel](tickets-guide.md#running-tickets-in-parallel), [Parallel bundles](sweep-guide.md#parallel-bundles), [[scm] settings](reference/configuration.md#scm)
 
 ## Agents & platforms
 

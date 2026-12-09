@@ -457,7 +457,7 @@ kind = "int"
 minimum = 1
 default_ref = "ScmPolicy.max_parallel"
 label = "parallel tickets"
-description = "tickets mode: tickets built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash"
+description = "tickets mode: tickets (or a v7 sweep's bundles) built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash · a sweep whose ledger the code repository tracks builds one bundle at a time"
 [[section.field]]
 key = "verify_candidate"
 kind = "select"
