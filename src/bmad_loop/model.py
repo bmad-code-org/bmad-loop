@@ -2005,6 +2005,12 @@ class RunState:
     # stays dirty ahead of the cycle's bundles. A pre-latch `state.json` loads
     # False and resumes exactly as before.
     sweep_ledger_commit_owed: bool = False
+    # coordinated v7 sweeps only: a ledger store commit (T3/T4) a bundle's close
+    # or defer owed while workers were in flight. Its whole-file commit waits for
+    # the cycle's zero-in-flight barrier, so it never captures another in-flight
+    # bundle's early close; a resume publishes it before cycle 1. A pre-latch
+    # `state.json` loads False.
+    sweep_ledger_store_publish_owed: bool = False
     # auto-sweep triggers already fired this run (e.g. "epic-1", "run-end");
     # guards re-fire on resume
     sweeps_triggered: list[str] = field(default_factory=list)
@@ -2237,6 +2243,7 @@ class RunState:
             "sweep_unlanded_decisions": self.sweep_unlanded_decisions,
             "sweep_ledger_in_doubt": self.sweep_ledger_in_doubt,
             "sweep_ledger_commit_owed": self.sweep_ledger_commit_owed,
+            "sweep_ledger_store_publish_owed": self.sweep_ledger_store_publish_owed,
             "sweeps_triggered": self.sweeps_triggered,
             "sweeps_refused": self.sweeps_refused,
             "target_branch": self.target_branch,
@@ -2301,6 +2308,7 @@ class RunState:
             sweep_unlanded_decisions=[str(s) for s in d.get("sweep_unlanded_decisions", [])],
             sweep_ledger_in_doubt=bool(d.get("sweep_ledger_in_doubt", False)),
             sweep_ledger_commit_owed=bool(d.get("sweep_ledger_commit_owed", False)),
+            sweep_ledger_store_publish_owed=bool(d.get("sweep_ledger_store_publish_owed", False)),
             sweeps_triggered=[str(s) for s in d.get("sweeps_triggered", [])],
             sweeps_refused={str(k): str(v) for k, v in d.get("sweeps_refused", {}).items()},
             target_branch=str(d.get("target_branch", "")),

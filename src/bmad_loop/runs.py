@@ -3815,6 +3815,36 @@ def _bundle_code_landed(task: StoryTask) -> bool:
     return not task.worktree_path or task.isolated_ledger_carried
 
 
+def _unadopted_worker_tasks(project: Path, state: RunState) -> list[StoryTask]:
+    """For :func:`held_sweep_closes`: the task each worker run of the coordinator
+    ``state`` built for a unit the coordinator has not integrated and whose own
+    placeholder records no close yet. Read-only, no lock (the worker's state is
+    never written here). A worker record naming no valid run id, or a worker
+    run dir with no ``state.json`` yet, contributes nothing: no close was
+    recorded there. Any other unreadable worker state raises
+    :class:`HeldClosesUnknownError`, never folded into "nothing held"."""
+    tasks: list[StoryTask] = []
+    for key, record in state.workers.items():
+        own = state.tasks.get(key)
+        if record.get("state") == "integrated" or (own is not None and own.bundle_closes_intended):
+            continue
+        run_id = record.get("run_id")
+        if not isinstance(run_id, str) or not is_valid_run_id(run_id):
+            continue
+        try:
+            worker = load_state(run_dir_for(project, run_id))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except Exception as e:  # any unreadable or unparseable state is "unknown"
+            raise HeldClosesUnknownError(
+                f"worker run {run_id}'s run state could not be read ({type(e).__name__}: {e})"
+            ) from e
+        task = worker.tasks.get(key)
+        if worker.worker_of == state.run_id and task is not None:
+            tasks.append(task)
+    return tasks
+
+
 def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
     """The deferred-work ids whose ledger close the sweep run at ``run_dir`` still
     holds with no code landed, in task order. An isolated v7 bundle over a shared
@@ -3838,6 +3868,11 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
       what ``deferredwork.mark_open_many`` would reopen. A worker's close is keyed
       on its coordinator's run id (``state.worker_of``), as the engine writes it.
 
+    A parallel sweep's coordinator also holds the closes of its worker runs not
+    yet integrated (:func:`_unadopted_worker_tasks`): its placeholder for a
+    bundle a worker still builds carries no ``bundle_closes_intended``, so each
+    such worker's own run state is read, read-only, for the task it closed.
+
     Read-only. An absent ``state.json`` or ledger answers ``[]``: there is no
     record of a close. Any other fault raises :class:`HeldClosesUnknownError`
     and is never folded into ``[]``. Used by the :func:`delete_run` and
@@ -3855,7 +3890,7 @@ def held_sweep_closes(project: Path, run_dir: Path) -> list[str]:
         return []
     candidates = [
         task
-        for task in state.tasks.values()
+        for task in [*state.tasks.values(), *_unadopted_worker_tasks(project, state)]
         if not _bundle_code_landed(task)
         and task.bundle_closes_intended
         and (state.target_branch or task.worktree_path)

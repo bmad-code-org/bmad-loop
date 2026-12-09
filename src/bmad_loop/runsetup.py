@@ -1043,19 +1043,22 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
     coordinator whatever max_parallel now says, so a config that cannot run one
     (`coordinator.coordination_config_ok`) is refused too.
 
-    ``run_type`` is checked because a sweep persists no source: its ``source``
-    reads as the ``"sprint-status"`` default, yet a sweep runs one bundle at a
-    time whatever max_parallel says, so it is never refused (a chained parent's
-    run-end sweep carries ``parent_initiative`` too)."""
-    if state.run_type != "story":
+    A sweep takes only that last arm. It persists no source (its ``source``
+    reads as the ``"sprint-status"`` default), and a sweep that cannot fan its
+    bundles out runs them one at a time, journaling why
+    (``coordinator-unavailable``), so neither its source nor a chained parent's
+    ``parent_initiative`` refuses it; its stranded parallel units do, as a
+    story run's do. Any other run type is never refused."""
+    if state.run_type not in ("story", "sweep"):
         return None
     n = scm.max_parallel
-    if n > 1 and state.source != worksource.SOURCE_TICKETS:
+    sweep = state.run_type == "sweep"
+    if not sweep and n > 1 and state.source != worksource.SOURCE_TICKETS:
         return (
             f"run {state.run_id}: [scm] max_parallel = {n} runs tickets only, and this "
             f"run's work source is {state.source!r}; set max_parallel = 1 to resume it"
         )
-    if n > 1 and state.parent_initiative:
+    if not sweep and n > 1 and state.parent_initiative:
         return (
             f"run {state.run_id}: [scm] max_parallel = {n} builds a single initiative's "
             f"tickets in parallel, and this run is a child of initiative chain "

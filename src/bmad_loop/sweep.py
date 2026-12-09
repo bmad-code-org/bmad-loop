@@ -1818,6 +1818,14 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         self._bundle_skipped: set[str] = set()
         self._bundle_prepared: dict[str, StoryTask] = {}
         self._coordinator_unavailable_noted = False
+        # Set while `_coordinate_with_barrier` runs the coordinator: a ledger store
+        # commit (T3/T4) a bundle's close, defer or harvest carry owes is latched
+        # (`sweep_ledger_store_publish_owed`) for the zero-in-flight barrier rather
+        # than committed while another worker's early close sits in the ledger.
+        self._ledger_publish_at_barrier = False
+        # Set while `_settle_deferred_head` runs, so its harvest carry leaves the
+        # ledger to the deferred publisher that follows it.
+        self._settling_deferred_head = False
 
     def _ledger_unfit_to_publish(self) -> bool:
         """This cycle's verdict from BOTH phases that can raise it (DW-216/217/220),
@@ -2208,6 +2216,7 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             self._bundle_worker_loop()
             return
         self._note_coordinator_unavailable()
+        self._settle_parallel_units()
         ledger = self.workspace.paths.deferred_work
         cycle = max(1, self.state.sweep_cycle)
         # A regeneration refusal (DW-243/252) PAUSES from `_ensure_bundle_intent`
@@ -2889,6 +2898,10 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         recovered = 0
         for task in list(self.state.tasks.values()):
             if task.settled or not BUNDLE_KEY_RE.match(task.story_key):
+                continue
+            if self._inflight_owned_elsewhere(task):
+                # A worker run still holds it: the coordinator's to land, never
+                # this pass's to drive in-process a second time.
                 continue
             recovered += 1
             self.journal.append(
@@ -3698,7 +3711,7 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                 continue
             self._bundle_names[bundle.name] = resolved
             self._bundle_queue.append(bundle)
-        if self._coordinate():
+        if self._coordinate_with_barrier():
             landed = {
                 name
                 for name, (resolved_name, _attempt) in self._bundle_names.items()
@@ -3715,6 +3728,108 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                     if self.state.tasks[key].phase == Phase.DONE:
                         landed.add(bundle.name)
         return list(self._bundle_graded)
+
+    def _coordinate_with_barrier(self) -> bool:
+        """`_coordinate`, with every ledger store commit its lane owes held for the
+        barrier it returns at (no worker in flight, nothing queued for landing) and
+        published there once (`_publish_owed_ledger`). Workers close their ids
+        early in the one shared ledger, so a whole-file store commit made while
+        one is in flight would publish that bundle's close before its code landed.
+        A pause, stop or crash out of the coordinator leaves the persisted latch
+        for the resume (`_settle_parallel_units`)."""
+        self._ledger_publish_at_barrier = True
+        try:
+            handoff = self._coordinate()
+        finally:
+            self._ledger_publish_at_barrier = False
+        self._publish_owed_ledger()
+        return handoff
+
+    def _owe_ledger_publish(self) -> None:
+        """Latch, and persist, the barrier's ledger store commit."""
+        if not self.state.sweep_ledger_store_publish_owed:
+            self.state.sweep_ledger_store_publish_owed = True
+            self._save()
+
+    def _publish_owed_ledger(self) -> None:
+        """Publish the ledger store commit a coordinated cycle owes
+        (`sweep_ledger_store_publish_owed`) as one whole-file
+        :class:`~bmad_loop.ticketstore.StoreCommitter` commit, ``chore(sweep):
+        close resolved deferred-work entries``, its code trailer the target's
+        head, then clear the latch. Journaled as :meth:`_publish_bundle_close`'s
+        commit is, under a ``sweep-cycle-<n>`` key since it covers every bundle
+        the cycle settled. Withheld while the run holds its ledger in doubt
+        (``sweep-ledger-commit-withheld``), the latch kept. A no-op without the
+        latch, so a sequential sweep never reaches it."""
+        if not self.state.sweep_ledger_store_publish_owed:
+            return
+        topology = self.store_topology
+        if topology is not None and topology.store_repo is not None:
+            ledger = self.paths.deferred_work
+            message = "chore(sweep): close resolved deferred-work entries"
+            barrier = StoryTask(story_key=f"sweep-cycle-{self.state.sweep_cycle}", epic=0)
+            if self._store_ledger_to_publish(barrier, topology.store_repo, ledger, message):
+                if self._ledger_unfit_to_publish():
+                    self._withhold_ledger_publish(message)
+                    return
+                try:
+                    head: str | None = verify.rev_parse_head(self.paths.repo_root)
+                except verify.GitError:
+                    head = None  # provenance only: the commit still lands
+                self._commit_store_ledger(
+                    barrier, topology.store_repo, ledger, message, code_commit=head
+                )
+        self.state.sweep_ledger_store_publish_owed = False
+        self._save()
+
+    def _settle_parallel_units(self) -> None:
+        """Answer a resume's parallel bundles before anything reads the run's
+        bundle tasks. With worker runs recorded and not yet landed
+        (`_unsettled_units`), a coordinating sweep runs one settle pass: the
+        coordinator over an empty queue (`_coordinate_with_barrier`), which
+        re-adopts, polls and lands them in dispatch order, so the in-flight
+        recovery, the ledger-doubt withhold and `_warn_stranded_bundles` never
+        meet a worker's placeholder. A sweep that can no longer coordinate them
+        pauses instead (`_refuse_stranded_units`), else clears a drain an earlier
+        coordinator left. Then a ledger store commit a crashed barrier still owes
+        is published (`_publish_owed_ledger`), before cycle 1. A sweep that never
+        fanned out does nothing here."""
+        if self._coordinating:
+            if self._unsettled_units():
+                if self._settling:
+                    self.journal.append("coordinator-settling", count=len(self._unsettled_units()))
+                self._coordinate_with_barrier()
+        else:
+            self._refuse_stranded_units()
+            self._clear_stale_drain()
+        self._publish_owed_ledger()
+
+    def _settle_deferred_head(self, task: StoryTask) -> None:
+        """Settle a worker run's DEFERRED bundle in the coordinator's integration
+        lane, in dispatch order: a sweep worker leaves its ledger writes to its
+        coordinator (`_defer`, `_carry_harvest_before_defer`). With the ledger in
+        the shared ticket store the bundle's early close is reopened
+        (`_reopen_ledger_after_defer`, this run's operation id), its harvested
+        deferrals are carried under the integration lock
+        (`_carry_harvest_before_defer`), and `_publish_deferred_ledger` is the one
+        publisher of both: the carry leaves the ledger to it while this runs
+        (`_store_publishes_harvest_carry`), and in a coordinated cycle it latches
+        the store commit for the barrier. Each step is idempotent (the reopen
+        undoes only this run's close, the carry dedupes and replays its own commit
+        latch, a ledger at the store's HEAD commits nothing), so a crash before
+        the lane retires the head re-runs it safely. A reopen fault propagates:
+        the head stays queued for the next step. A bundle no worker ran settled
+        in its own defer and is left alone."""
+        if task.story_key not in self.state.workers:
+            return
+        self._settling_deferred_head = True
+        try:
+            if self.paths.in_shared_store(self.paths.deferred_work):
+                self._reopen_ledger_after_defer(task)
+            self._carry_harvest_before_defer(task)
+            self._publish_deferred_ledger(task)
+        finally:
+            self._settling_deferred_head = False
 
     def _grade_bundle(self, key: str) -> None:
         if key not in self._bundle_graded:
@@ -9898,6 +10013,9 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         topology = self.store_topology
         if topology is None or topology.store_repo is None or not task.bundle_closes_intended:
             return
+        if self._ledger_publish_at_barrier:
+            self._owe_ledger_publish()  # published at the cycle's barrier
+            return
         ledger = self.workspace.paths.deferred_work
         message = "chore(sweep): close resolved deferred-work entries"
         if not self._store_ledger_to_publish(task, topology.store_repo, ledger, message):
@@ -9974,6 +10092,9 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             return  # the coordinator publishes in its integration lane
         topology = self.store_topology
         if topology is None or topology.store_repo is None:
+            return
+        if self._ledger_publish_at_barrier:
+            self._owe_ledger_publish()  # published at the cycle's barrier
             return
         ledger = self.paths.deferred_work
         message = "chore(sweep): record a deferred bundle's ledger writes"
@@ -10116,7 +10237,17 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
 
         A harvest-only terminal composite and the resume replay
         (``_replay_unlatched_ledger_carries``, phase already DEFERRED) have no
-        store publisher after them, so the carry commits those itself."""
+        store publisher after them, so the carry commits those itself.
+
+        Also True while :meth:`_settle_deferred_head` runs (its
+        :meth:`_publish_deferred_ledger` follows the carry) and for any carry in
+        a coordinated cycle, which latches the barrier's commit instead
+        (:meth:`_coordinate_with_barrier`)."""
+        if self._settling_deferred_head:
+            return True
+        if self._ledger_publish_at_barrier:
+            self._owe_ledger_publish()
+            return True
         if terminal_composite:
             return bool(task.bundle_closes_intended)
         return task.phase != Phase.DEFERRED

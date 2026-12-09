@@ -13,6 +13,11 @@ id, a persisted worker `RunState` and a real `worker-outcome.json`, so
 adoption, the integration lane and the merge onto the target all run for real.
 The parent's only scripted session is the triage. Zero LLM tokens, no tmux, no
 real processes.
+
+The shared-store ledger tests cover what the coordinator owns for its workers:
+a deferred bundle's reopen, harvest carry and publish in the integration lane,
+the one ledger store commit held for the cycle's zero-in-flight barrier, and a
+resume that settles worker-held bundles and an owed publish before its cycle.
 """
 
 from __future__ import annotations
@@ -32,13 +37,15 @@ from test_sweep import (
 )
 
 from bmad_loop import artifact_publication, deferredwork, runs, ticketstore, verify, workerrun
+from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.coordinator import HOLD_LEDGER_IN_CHECKOUT, HOLD_PREREQUISITE_PENDING
 from bmad_loop.engine import _run_depth
-from bmad_loop.journal import load_state, save_state
+from bmad_loop.journal import Journal, load_state, save_state
 from bmad_loop.model import Phase, RunState, StoryTask
 from bmad_loop.platform_util import root_identity_record, safe_segment
 from bmad_loop.policy import DevPolicy, GatesPolicy, Policy, ReviewPolicy, ScmPolicy
+from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.sweep import SweepEngine
 from bmad_loop.workspace import unit_branch_name, unit_worktrees_dir
 
@@ -66,7 +73,34 @@ class SweepBundleSpawner(FakeWorkerSpawner):
         self.paths = paths
         self.ledger_in_checkout = ledger_in_checkout
 
-    def complete_bundle(self, key: str, phase: Phase = Phase.BUILT) -> str | None:
+    def close_early(self, key: str) -> None:
+        """What a running shared-store worker writes once its dev session is
+        accepted, long before its code lands: its bundle's ids closed in the one
+        shared ledger under the coordinator's operation id."""
+        req = self.request(key)
+        parent = load_state(runs.run_dir_for(req.project, req.parent_run_id))
+        deferredwork.mark_done_many_reopenable(
+            self.paths.deferred_work,
+            list(parent.tasks[key].dw_ids),
+            "2026-12-08",
+            runs.bundle_close_note(key),
+            runs.bundle_close_operation_id(req.parent_run_id, key),
+        )
+
+    def complete_bundle(
+        self,
+        key: str,
+        phase: Phase = Phase.BUILT,
+        *,
+        close_ledger: bool = False,
+        harvest: dict | None = None,
+    ) -> str | None:
+        """Play ``key``'s worker out to ``phase``. On a DEFERRED bundle,
+        ``close_ledger`` leaves what a shared-store worker that accepted its dev
+        session and then deferred leaves: its ids closed in the shared ledger
+        under the coordinator's operation id, with ``bundle_closes_intended``
+        recorded (a worker defer leaves the reopen to its coordinator), and
+        ``harvest`` one ``harvested_deferrals`` record the coordinator carries."""
         req = self.request(key)
         project = req.project
         parent = load_state(runs.run_dir_for(project, req.parent_run_id))
@@ -116,6 +150,17 @@ class SweepBundleSpawner(FakeWorkerSpawner):
             self.commits[key] = sha
         else:
             task.defer_reason = "verify failed"
+            if close_ledger:
+                deferredwork.mark_done_many_reopenable(
+                    self.paths.deferred_work,
+                    dw_ids,
+                    "2026-12-08",
+                    runs.bundle_close_note(key),
+                    runs.bundle_close_operation_id(req.parent_run_id, key),
+                )
+                task.bundle_closes_intended = list(dw_ids)
+            if harvest is not None:
+                task.harvested_deferrals = [dict(harvest)]
         state = RunState(
             run_id=req.run_id,
             project=str(project),
@@ -232,6 +277,38 @@ def _trust(engine: SweepEngine, digest: Digest) -> None:
     """Make the run's config and grant digests match the probes': no drift."""
     digest.value = engine.state.trusted_config_digest
     runs.write_trusted_grants_digest(engine.paths.project, engine.state.run_id, _GRANTS)
+
+
+def _resume(
+    paths: ProjectPaths,
+    engine: SweepEngine,
+    *,
+    spawner: FakeWorkerSpawner,
+    clock: TickClock,
+    script: tuple = (),
+    state: RunState | None = None,
+) -> tuple[SweepEngine, MockAdapter]:
+    """A fresh engine over ``engine``'s persisted state (or ``state``), as
+    `bmad-loop resume` builds it: pause and stop cleared, the journal reopened
+    off disk, the same spawner, policy and digest probes."""
+    if state is None:
+        state = load_state(engine.run_dir)
+    state.clear_pause()
+    state.stopped = False
+    adapter = MockAdapter(list(script))
+    resumed = SweepEngine(
+        paths=paths,
+        policy=engine.policy,
+        adapter=adapter,
+        run_dir=engine.run_dir,
+        journal=Journal(engine.run_dir),
+        state=state,
+        worker_spawner=spawner,
+        coordinator_sleep=clock,
+        digest_probe=Digest(state.trusted_config_digest),
+        grants_probe=lambda: _GRANTS,
+    )
+    return resumed, adapter
 
 
 def _key(name: str) -> str:
@@ -687,3 +764,382 @@ def test_v6_sweep_never_coordinates(project):
     assert len(adapter.sessions) == 2
     assert engine.state.tasks[KA].phase == Phase.DONE
     assert not ledger_entries(project)["DW-1"].open
+
+
+# ------------------------------------------------- shared-store ledger publish
+
+_CLOSE_SUBJECT = "chore(sweep): close resolved deferred-work entries"
+
+_HARVEST = {
+    "origin": f"spec-deferred plan-{KA}.md",
+    "title": "The retry cap should be configurable",
+    "reason": f"hardcoded while fixing {KA}",
+    "location": "src/retry.py:88",
+    "severity": "low",
+    "source_spec": f"plan-{KA}.md",
+}
+
+
+def _ledger_rel(paths: ProjectPaths, store) -> str:
+    return paths.deferred_work.resolve().relative_to(store.resolve()).as_posix()
+
+
+def _ledger_store_commits(paths: ProjectPaths, store, since: str) -> list[tuple[str, str]]:
+    """``(sha, subject)`` of every store commit after ``since`` touching the
+    ledger, newest first."""
+    out = git(store, "log", "--format=%H %s", f"{since}..HEAD", "--", _ledger_rel(paths, store))
+    commits: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        if line.strip():
+            sha, subject = line.split(" ", 1)
+            commits.append((sha, subject))
+    return commits
+
+
+def _harvested_rows(paths: ProjectPaths) -> list[str]:
+    return [i for i, e in ledger_entries(paths).items() if e.title == _HARVEST["title"]]
+
+
+def test_adopted_deferred_bundle_reopens_carries_and_publishes_in_lane(project_v7_store_repo):
+    """A shared-store worker that closed its bundle's id early and harvested one
+    finding, then deferred, is settled by its coordinator in the integration
+    lane: the early close is reopened (`sweep-bundle-reopened` naming the id),
+    the harvest is carried into the shared ledger exactly once, and the ledger
+    writes reach the store repository in exactly one store commit for the run,
+    the ledger left clean there.
+    Ablation (performed): make `SweepEngine._settle_deferred_head` return at
+    once -> FAILED (no `sweep-bundle-reopened` row: the worker's early close of
+    DW-1 stands)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1",))
+    store = project_v7_store_repo.output_folder
+    setup = git(store, "rev-parse", "HEAD")
+    spawner = SweepBundleSpawner(paths)
+
+    def on_tick(n: int) -> None:
+        if n == 2 and KA in spawner.running():
+            spawner.complete_bundle(KA, Phase.DEFERRED, close_ledger=True, harvest=_HARVEST)
+            assert not ledger_entries(paths)["DW-1"].open  # premise: the early close
+
+    engine = _coordinator(
+        paths, topology, [_bundle(A, "DW-1")], spawner=spawner, clock=TickClock(on_tick)
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert spawner.events == [("spawn", KA), ("complete", KA)]
+    state = load_state(engine.run_dir)
+    assert state.tasks[KA].phase == Phase.DEFERRED
+    reopened = _records(engine, "sweep-bundle-reopened")
+    assert [(r["story_key"], r["dw_ids"]) for r in reopened] == [(KA, ["DW-1"])]
+    assert ledger_entries(paths)["DW-1"].open
+    assert len(_harvested_rows(paths)) == 1
+    commits = _ledger_store_commits(paths, store, setup)
+    assert [subject for _sha, subject in commits] == [_CLOSE_SUBJECT]
+    assert git(store, "status", "--porcelain", "--", _ledger_rel(paths, store)) == ""
+    assert not state.sweep_ledger_store_publish_owed
+
+
+@pytest.mark.parametrize("crash_at", ["publish", "retire"])
+def test_deferred_head_settle_is_idempotent_across_a_crash(project_v7_store_repo, crash_at):
+    """A coordinator that dies inside a DEFERRED lane head's settle leaves the
+    head queued, and the resumed coordinator settles it again: either the
+    process dies after the reopen and the harvest carry but before the ledger
+    publish (``publish``), or after the whole settle, its barrier latch saved,
+    but before the lane retires the head (``retire``). The re-run reopens
+    nothing a second time (one `sweep-bundle-reopened` row), its carry appends
+    nothing (the harvest is in the ledger once, the replay's `harvest-carried`
+    row names no id), and the ledger reaches the store in exactly one commit,
+    the cycle barrier's, the latch cleared and the head retired.
+    Ablation (performed): drop the `_ledger_publish_at_barrier` arm of
+    `SweepEngine._publish_deferred_ledger` -> FAILED (both cases: the re-run
+    commits the ledger under "record a deferred bundle's ledger writes" from the
+    lane, not the barrier's one commit; ``retire`` also fails its premise that
+    the crash left the latch persisted)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1",))
+    store = project_v7_store_repo.output_folder
+    setup = git(store, "rev-parse", "HEAD")
+    spawner = SweepBundleSpawner(paths)
+
+    def on_tick(n: int) -> None:
+        if n == 2 and KA in spawner.running():
+            spawner.complete_bundle(KA, Phase.DEFERRED, close_ledger=True, harvest=_HARVEST)
+
+    engine = _coordinator(
+        paths, topology, [_bundle(A, "DW-1")], spawner=spawner, clock=TickClock(on_tick)
+    )
+    calls: list[str] = []
+    if crash_at == "publish":
+        real_publish = engine._publish_deferred_ledger
+
+        def crash_once(task: StoryTask) -> None:
+            calls.append(task.story_key)
+            if len(calls) == 1:
+                raise RuntimeError("host lost mid-settle")
+            real_publish(task)
+
+        engine._publish_deferred_ledger = crash_once  # type: ignore[method-assign]
+    else:
+        real_settle = engine._settle_deferred_head
+
+        def crash_after(task: StoryTask) -> None:
+            real_settle(task)
+            calls.append(task.story_key)
+            raise RuntimeError("host lost mid-settle")
+
+        engine._settle_deferred_head = crash_after  # type: ignore[method-assign]
+
+    crashed = engine.run()
+
+    assert crashed.crashed and "host lost mid-settle" in (crashed.crash_error or "")
+    assert calls == [KA]
+    mid = load_state(engine.run_dir)
+    assert mid.integration_queue == [KA]  # premise: the head is still queued
+    assert mid.sweep_ledger_store_publish_owed is (crash_at == "retire")
+    assert ledger_entries(paths)["DW-1"].open and len(_harvested_rows(paths)) == 1
+    assert _ledger_store_commits(paths, store, setup) == []
+
+    resumed, adapter = _resume(paths, engine, spawner=spawner, clock=TickClock())
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert adapter.sessions == []
+    reopened = _records(resumed, "sweep-bundle-reopened")
+    assert [(r["story_key"], r["dw_ids"]) for r in reopened] == [(KA, ["DW-1"])]
+    carried = [r["dw_ids"] for r in _records(resumed, "harvest-carried")]
+    assert len(carried) == 2 and len(carried[0]) == 1 and carried[1] == []
+    assert ledger_entries(paths)["DW-1"].open
+    assert len(_harvested_rows(paths)) == 1
+    commits = _ledger_store_commits(paths, store, setup)
+    assert [subject for _sha, subject in commits] == [_CLOSE_SUBJECT]
+    assert git(store, "status", "--porcelain", "--", _ledger_rel(paths, store)) == ""
+    final = load_state(resumed.run_dir)
+    assert not final.sweep_ledger_store_publish_owed
+    assert KA not in final.integration_queue
+    assert final.tasks[KA].phase == Phase.DEFERRED
+
+
+def test_t3_ledger_store_commit_waits_for_cycle_barrier(project_v7_store_repo):
+    """Two bundles over the T3 store: a's worker builds while b's worker, still
+    in flight, has already closed b's id in the one shared ledger. a lands, yet
+    no ledger store commit is made while b is in flight (a whole-file commit
+    then would publish b's close before b's code landed); once b lands too the
+    cycle's zero-in-flight barrier makes exactly one ledger store commit,
+    "chore(sweep): close resolved deferred-work entries", holding both ids
+    closed, and the persisted latch is clear.
+    Ablation (performed): drop the `_ledger_publish_at_barrier` arm of
+    `SweepEngine._publish_bundle_close` (publish at landing again) -> FAILED (a's
+    landing commits the ledger while b is in flight, with b's early close in
+    it)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2"))
+    store = project_v7_store_repo.output_folder
+    setup = git(store, "rev-parse", "HEAD")
+    spawner = SweepBundleSpawner(paths)
+    holder: list[SweepEngine] = []
+    mid_flight: list[tuple[int, list[tuple[str, str]], bool]] = []
+
+    def on_tick(n: int) -> None:
+        if n == 1:
+            spawner.close_early(KB)
+            spawner.complete_bundle(KA)
+        if KB in spawner.running():
+            merged = [r["story_key"] for r in _records(holder[0], "unit-merged")]
+            mid_flight.append((n, _ledger_store_commits(paths, store, setup), KA in merged))
+        if n == 5:
+            spawner.complete_bundle(KB)
+
+    engine = _coordinator(
+        paths,
+        topology,
+        [_bundle(A, "DW-1"), _bundle(B, "DW-2")],
+        spawner=spawner,
+        clock=TickClock(on_tick),
+    )
+    holder.append(engine)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert any(a_landed for _n, _c, a_landed in mid_flight)  # premise: a landed mid-flight
+    assert [c for _n, c, _a in mid_flight if c] == []  # no ledger commit while b flew
+    assert [r["story_key"] for r in _records(engine, "unit-merged")] == [KA, KB]
+    commits = _ledger_store_commits(paths, store, setup)
+    assert [subject for _sha, subject in commits] == [_CLOSE_SUBJECT]
+    head_ledger = git(store, "show", f"{commits[0][0]}:{_ledger_rel(paths, store)}")
+    assert deferredwork.open_ids(head_ledger) == set()
+    assert git(store, "status", "--porcelain", "--", _ledger_rel(paths, store)) == ""
+    committed = [r["story_key"] for r in _records(engine, "store-committed")]
+    assert committed.count("sweep-cycle-1") == 1
+    state = load_state(engine.run_dir)
+    assert not state.sweep_ledger_store_publish_owed
+    assert state.tasks[KA].phase == state.tasks[KB].phase == Phase.DONE
+
+
+def test_owed_ledger_publish_replays_on_resume(project_v7_store_repo):
+    """A coordinated sweep that died at its cycle barrier persisted the owed
+    ledger store commit (`sweep_ledger_store_publish_owed`) with the ledger
+    dirty in the store. The resume publishes it, one "chore(sweep): close
+    resolved deferred-work entries" commit holding the dirty close, before the
+    resumed cycle's triage session starts, and clears the latch.
+    Ablation (performed): drop the `_publish_owed_ledger()` call at the end of
+    `SweepEngine._settle_parallel_units` -> FAILED (the owed commit is made only
+    after cycle 1's triage session started)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2"))
+    store = project_v7_store_repo.output_folder
+    setup = git(store, "rev-parse", "HEAD")
+    digest = Digest("")
+    engine, _ = make_sweep(
+        paths,
+        [],
+        policy=_policy(2),
+        store_topology=topology.to_dict(),
+        worker_spawner=SweepBundleSpawner(paths),
+        coordinator_sleep=TickClock(),
+        digest_probe=digest,
+        grants_probe=lambda: _GRANTS,
+    )
+    _trust(engine, digest)
+    # the barrier's whole-file commit was owed when the host died: a bundle's
+    # close sits uncommitted in the store's ledger
+    deferredwork.mark_done_many_reopenable(
+        paths.deferred_work,
+        ["DW-2"],
+        "2026-12-08",
+        runs.bundle_close_note(KB),
+        runs.bundle_close_operation_id(engine.state.run_id, KB),
+    )
+    engine.state.sweep_ledger_store_publish_owed = True
+    save_state(engine.run_dir, engine.state)
+    assert git(store, "status", "--porcelain", "--", _ledger_rel(paths, store)) != ""  # premise
+
+    triage = triage_effect(triage_result(["DW-1"], skip=[{"id": "DW-1", "reason": "later"}]))
+    resumed, adapter = _resume(
+        paths, engine, spawner=SweepBundleSpawner(paths), clock=TickClock(), script=(triage,)
+    )
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    commits = _ledger_store_commits(paths, store, setup)
+    assert [subject for _sha, subject in commits] == [_CLOSE_SUBJECT]
+    head_ledger = git(store, "show", f"{commits[0][0]}:{_ledger_rel(paths, store)}")
+    assert deferredwork.open_ids(head_ledger) == {"DW-1"}
+    assert git(store, "status", "--porcelain", "--", _ledger_rel(paths, store)) == ""
+    entries = resumed.journal.entries()
+    published = next(
+        i
+        for i, e in enumerate(entries)
+        if e["kind"] == "store-committed" and e.get("commit") == commits[0][0]
+    )
+    triage_start = next(
+        i
+        for i, e in enumerate(entries)
+        if e["kind"] == "session-start" and e.get("role") == "triage"
+    )
+    assert published < triage_start
+    assert len(adapter.sessions) == 1
+    assert not load_state(resumed.run_dir).sweep_ledger_store_publish_owed
+
+
+def _lodge_hard_stop(engine: SweepEngine) -> None:
+    """Drop a stop request the way `bmad-loop stop` (hard) would."""
+    (engine.run_dir / STOP_REQUEST_FILE).write_text(
+        '{"requested_at": "2026-12-08T00:00:00", "mode": "hard"}', encoding="utf-8"
+    )
+
+
+def test_resume_readopts_and_settles_before_retriage(project_v7_store_repo):
+    """A coordinated sweep hard-stopped with bundle a's worker in flight is
+    resumed while that worker still runs. The resume's settle pass re-adopts
+    the worker (`worker-readopted`, never re-spawned), waits for it and lands
+    its bundle (`unit-merged`) before anything else reads the run's bundle
+    tasks: no `sweep-inflight-redrive` or `sweep-inflight-stranded` row names
+    it, no session is driven for it in-process, and the resumed run never
+    starts a triage session ahead of the landing.
+    Ablation (performed): drop the `_settle_parallel_units()` call in
+    `SweepEngine._loop` -> FAILED (the resumed cycle's stranded-bundle check
+    journals `sweep-inflight-stranded` for a's placeholder before the
+    coordinator re-adopts and lands it)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1",))
+    spawner = SweepBundleSpawner(paths)
+    holder: list[SweepEngine] = []
+
+    def first_tick(n: int) -> None:
+        if n == 2:
+            _lodge_hard_stop(holder[0])
+
+    first = _coordinator(
+        paths, topology, [_bundle(A, "DW-1")], spawner=spawner, clock=TickClock(first_tick)
+    )
+    holder.append(first)
+    stopped = first.run()
+    assert stopped.paused or load_state(first.run_dir).stopped  # premise: a hard stop
+    before = load_state(first.run_dir)
+    assert before.workers[KA]["state"] == "stopped"  # premise: the worker was in flight
+    old = spawner.request(KA)
+    spawner.forced[old.run_id] = "alive"  # its process outlived the stop
+
+    def resumed_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete_bundle(KA)
+
+    offset = len(first.journal.entries())
+    resumed, adapter = _resume(paths, first, spawner=spawner, clock=TickClock(resumed_tick))
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    entries = resumed.journal.entries()[offset:]  # the resumed process's rows
+    kinds = [e["kind"] for e in entries]
+    assert [r.unit for r in spawner.requests] == [KA]  # spawned once, never re-spawned
+    assert [e["story_key"] for e in entries if e["kind"] == "worker-readopted"] == [KA]
+    assert [e["story_key"] for e in entries if e["kind"] == "unit-merged"] == [KA]
+    landed = kinds.index("unit-merged")
+    assert "sweep-inflight-stranded" not in kinds
+    assert "sweep-inflight-redrive" not in kinds
+    triage_starts = [
+        i
+        for i, e in enumerate(entries)
+        if e["kind"] == "session-start" and e.get("role") == "triage"
+    ]
+    assert all(i > landed for i in triage_starts)
+    assert adapter.sessions == []  # the bundle is never driven in-process
+    final = load_state(resumed.run_dir)
+    assert final.tasks[KA].phase == Phase.DONE
+    assert _on_target(paths, resumed, spawner.commits[KA])
+    assert not ledger_entries(paths)["DW-1"].open
+
+
+def test_finish_inflight_bundles_leaves_a_worker_owned_placeholder(project_v7_store_repo):
+    """The sweep's in-flight recovery pass leaves a bundle whose worker run still
+    holds it (record ``running``) to the coordinator: on a resumed coordinator's
+    persisted placeholder it recovers nothing (returns 0), journals no
+    `sweep-inflight-redrive` and starts no session.
+    Ablation (performed): drop the `_inflight_owned_elsewhere` skip in
+    `SweepEngine._finish_inflight_bundles` -> FAILED (the placeholder is
+    re-driven in-process: a dev session for it starts on the parent's adapter,
+    whose empty script raises `ScriptExhausted`)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1",))
+    spawner = SweepBundleSpawner(paths)
+    holder: list[SweepEngine] = []
+
+    def first_tick(n: int) -> None:
+        if n == 2:
+            _lodge_hard_stop(holder[0])
+
+    first = _coordinator(
+        paths, topology, [_bundle(A, "DW-1")], spawner=spawner, clock=TickClock(first_tick)
+    )
+    holder.append(first)
+    first.run()
+    state = load_state(first.run_dir)
+    assert not state.tasks[KA].settled  # premise: a placeholder, not terminal
+    state.workers[KA]["state"] = "running"
+    offset = len(first.journal.entries())
+    engine, adapter = _resume(paths, first, spawner=spawner, clock=TickClock(), state=state)
+
+    recovered = engine._finish_inflight_bundles()
+
+    assert recovered == 0
+    kinds = [e["kind"] for e in engine.journal.entries()[offset:]]
+    assert "sweep-inflight-redrive" not in kinds
+    assert adapter.sessions == []
+    assert engine.state.tasks[KA].phase == state.tasks[KA].phase

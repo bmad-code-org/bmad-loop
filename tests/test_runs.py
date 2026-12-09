@@ -11838,6 +11838,48 @@ def test_held_sweep_closes_keys_a_workers_close_on_its_coordinator(project_v7_st
     assert runs.held_sweep_closes(paths.project, engine.run_dir) == ["DW-1"]
 
 
+def test_held_sweep_closes_counts_unintegrated_workers(project_v7_store_repo):
+    """A parallel sweep's coordinator holds the close a worker run wrote for a
+    bundle it has not integrated yet: its own placeholder for the bundle records
+    no close (`bundle_closes_intended` empty), so the discovery reads the worker
+    run's state for it and names the worker's closed id. Once the coordinator's
+    worker record reads ``integrated`` it holds nothing for that bundle.
+
+    Ablation (performed): drop the `_unadopted_worker_tasks` fold from
+    `held_sweep_closes`' candidates -> the coordinator answered [] and this
+    FAILED."""
+    engine, paths, task = _held_sweep_worker(project_v7_store_repo)
+    worker = engine.state
+    coord_dir = engine.run_dir.parent / _SWEEP_COORD
+    coord_dir.mkdir(parents=True, exist_ok=True)
+    record = {"run_id": worker.run_id, "slot": 1, "dispatch_seq": 1, "state": "running"}
+    coordinator = RunState(
+        run_id=_SWEEP_COORD,
+        project=str(paths.project),
+        started_at="x",
+        run_type="sweep",
+        target_branch="main",
+        store_topology=dict(worker.store_topology),
+        initiative=worker.initiative,
+        initiative_folder=worker.initiative_folder,
+        run_dir_identity=platform_util.root_identity_record(coord_dir),
+        workers={task.story_key: dict(record)},
+        tasks={
+            task.story_key: StoryTask(story_key=task.story_key, epic=0, dw_ids=list(task.dw_ids))
+        },
+    )
+    save_state(coord_dir, coordinator)
+    assert task.bundle_closes_intended == ["DW-1"]  # premise: the worker recorded its close
+    assert not coordinator.tasks[task.story_key].bundle_closes_intended  # premise
+
+    assert runs.held_sweep_closes(paths.project, coord_dir) == ["DW-1"]
+
+    coordinator.workers[task.story_key]["state"] = "integrated"
+    save_state(coord_dir, coordinator)
+
+    assert runs.held_sweep_closes(paths.project, coord_dir) == []
+
+
 def test_held_sweep_closes_counts_a_finished_worker_its_coordinator_still_needs(
     project_v7_store_repo,
 ):

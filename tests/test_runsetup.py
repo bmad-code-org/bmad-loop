@@ -2882,3 +2882,43 @@ def test_sweep_initiative_conflict_judges_a_chained_sweep_by_which_paths_it_gets
     for kind in (False, True):
         assert judge(unchained, loaded, rerooted=kind) is None
         assert judge(unchained, rerooted, rerooted=kind) == judge(unchained, rerooted)
+
+
+def test_parallel_source_conflict_judges_a_sweep_only_on_its_stranded_units():
+    """A sweep persists no work source and may be a chained parent's run-end
+    sweep, yet it fans bundles out to worker runs too: `parallel_source_conflict`
+    refuses a sweep only for parallel units not landed under an `[scm]` config
+    that cannot coordinate them (the refusal names the units), never for its
+    defaulted source or its `parent_initiative` at max_parallel 2.
+
+    Ablation (performed): restore the `run_type != "story"` early return ->
+    the stranded sweep is waved through (None) and this FAILED."""
+    workers = {
+        "dw-fix-a": {"run_id": "w1", "slot": 1, "dispatch_seq": 1, "state": "running"},
+        "dw-fix-b": {"run_id": "w2", "slot": 2, "dispatch_seq": 2, "state": "built"},
+    }
+    stranded = RunState(
+        run_id="s1",
+        project="p",
+        started_at="now",
+        run_type="sweep",
+        workers=workers,
+        integration_queue=["dw-fix-b"],
+    )
+    clean = RunState(run_id="s2", project="p", started_at="now", run_type="sweep")
+    chained = RunState(
+        run_id="s3", project="p", started_at="now", run_type="sweep", parent_initiative="shop"
+    )
+    parallel = policy_mod.ScmPolicy(
+        isolation="worktree", branch_per="story", merge_strategy="merge", max_parallel=2
+    )
+    assert clean.source != worksource.SOURCE_TICKETS  # premise: the defaulted source
+
+    refusal = runsetup.parallel_source_conflict(stranded, policy_mod.ScmPolicy(isolation="none"))
+    assert refusal is not None
+    assert refusal.startswith("run s1: its parallel units ")
+    assert "dw-fix-a" in refusal and "dw-fix-b" in refusal and "not landed yet" in refusal
+    assert runsetup.parallel_source_conflict(stranded, parallel) is None
+    for scm in (parallel, policy_mod.ScmPolicy(isolation="none", max_parallel=2)):
+        assert runsetup.parallel_source_conflict(clean, scm) is None
+        assert runsetup.parallel_source_conflict(chained, scm) is None
