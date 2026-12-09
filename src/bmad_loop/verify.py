@@ -8477,6 +8477,27 @@ def global_attributes_bytes(repo: Path) -> bytes:
         return b""
 
 
+# wildmatch metacharacters a literal attributes pattern escapes with a backslash.
+_ATTR_PATTERN_SPECIAL = frozenset("*?[]\\")
+
+
+def attributes_literal_pattern(rel: str) -> bytes:
+    """The anchored attributes-file pattern that matches exactly the POSIX path
+    ``rel`` (relative to the work tree's top level) and nothing else.
+
+    Each wildmatch metacharacter (``*``, ``?``, ``[``, ``]``, ``\\``) is escaped
+    with a backslash, so a directory named ``x[1]`` does not also select ``x1``.
+    A pattern holding whitespace, a double quote or a control byte is written in
+    git's C-quoted form (git unquotes a pattern that begins with ``"``), since a
+    bare space or tab would end the pattern and a newline the line."""
+    escaped = "".join(f"\\{c}" if c in _ATTR_PATTERN_SPECIAL else c for c in rel)
+    raw = b"/" + os.fsencode(escaped)
+    if not any(b <= 0x20 or b in (0x22, 0x7F) for b in raw):
+        return raw
+    quoted = _c_quote_path(raw, quote_fully=False)
+    return quoted if quoted.startswith(b'"') else b'"' + quoted + b'"'
+
+
 def merge_attr_values(
     repo: Path, paths: Sequence[str], *, config: Sequence[str] = ()
 ) -> dict[str, str]:

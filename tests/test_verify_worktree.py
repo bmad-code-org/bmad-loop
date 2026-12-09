@@ -488,6 +488,37 @@ def test_merge_attr_values_reports_union_and_a_gitattributes_override(project, t
     assert verify.merge_attr_values(repo, []) == {}
 
 
+@pytest.mark.parametrize(
+    ("literal", "decoy"),
+    [
+        ("app/CHANGELOG.md", "CHANGELOG.md"),
+        ("x[1]/c.md", "x1/c.md"),
+        ("q*/c.md", "qq/c.md"),
+        ("w?/c.md", "wx/c.md"),
+        ("back\\slash/c.md", "backslash/c.md"),
+        ("my app/c.md", "my"),
+        ('say "hi"/c.md', "say"),
+        ("tab\tdir/c.md", "tab"),
+    ],
+)
+def test_attributes_literal_pattern_matches_only_its_own_path(project, tmp_path, literal, decoy):
+    """An offset spelled with a glob character, a backslash, whitespace or a quote
+    still selects exactly the one literal path, and not the path its unescaped
+    spelling would glob to or truncate at. `check-attr` reads paths that need
+    not exist, so no such directory is created.
+
+    Ablation, performed: return ``b"/" + os.fsencode(rel)`` unescaped and every
+    special-character row reddens (the decoy matches or the literal does not)."""
+    repo = project.project
+    attrs = tmp_path / "attrs"
+    attrs.write_bytes(verify.attributes_literal_pattern(literal) + b" merge=union\n")
+    config = (f"core.attributesFile={attrs.as_posix()}",)
+
+    values = verify.merge_attr_values(repo, [literal, decoy], config=config)
+
+    assert values == {literal: "union", decoy: "unspecified"}
+
+
 def test_global_attributes_bytes_reads_the_configured_file(project, tmp_path):
     repo = project.project
     attrs = tmp_path / "global-attrs"

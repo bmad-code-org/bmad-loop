@@ -249,7 +249,7 @@ Composing units that touch the same files.
 
 | Key | Type | Default | Allowed | Description |
 | --- | --- | --- | --- | --- |
-| `shared_append` | array of strings | `[]` |  | worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (the target's lines, then the unit's); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · sweep bundles merge directly and are not covered |
+| `shared_append` | array of strings | `[]` |  | worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · sweep bundles merge directly and are not covered |
 
 ### `[cleanup]`
 

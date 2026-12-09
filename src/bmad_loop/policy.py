@@ -787,7 +787,8 @@ class ParallelPolicy:
     # shared_append: project-relative files that units only append to (a
     # changelog, an index). Worktree mode composes each listed path with git's
     # built-in `merge=union` driver in a `merge` or `squash` integration
-    # candidate, so the target's lines come first and the unit's after; every
+    # candidate, so both sides' added lines are kept in the order git's union
+    # merge composes them (no guaranteed target-then-unit order); every
     # other path still escalates a content conflict. No effect under
     # `merge_strategy = "ff"`, which never merges content. The attribute reaches only the candidate composition,
     # through a per-invocation `core.attributesFile`. A sweep bundle merges
@@ -1922,8 +1923,8 @@ worktree_seed = []           # extra gitignored files to copy into each worktree
 [parallel]
 # shared_append: project-relative files units only append to (a changelog, an
 # index). Worktree mode composes each listed path with git's built-in
-# merge=union driver in a merge or squash integration candidate: the target's
-# lines first, then the unit's. Every other path still escalates a content
+# merge=union driver in a merge or squash integration candidate: both sides'
+# lines are kept, in git's union order. Every other path still escalates a content
 # conflict. No effect under merge_strategy = "ff" (it never merges content).
 # Literal paths only (no globs); sweep bundles merge directly and are not covered.
 shared_append = []           # e.g. ["CHANGELOG.md"]

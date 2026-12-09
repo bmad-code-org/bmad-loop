@@ -89,7 +89,7 @@ from .install import (
     strip_relay_hooks,
 )
 from .model import Phase
-from .mountpaths import rebased_project
+from .mountpaths import project_offset, rebased_project
 from .platform_util import (
     atomic_write_bytes_confined,
     atomic_write_text,
@@ -3937,24 +3937,44 @@ class WorktreeFlow:
         ``info/attributes`` or a tracked ``.gitattributes``: it reaches git only
         through the merge's own ``-c core.attributesFile``. That override REPLACES
         the operator's global attributes file, so its bytes are copied in first
-        and the ``/<path> merge=union`` lines follow. ``core.attributesFile`` is
+        and the ``/<path> merge=union`` lines follow. Each listed path is
+        project-relative, while those lines (and the ``check-attr`` probe) are
+        anchored at the candidate's top level, a checkout of the whole
+        repository: a project nested in ``repo_root`` gets its offset prefixed
+        (``/app/CHANGELOG.md``), escaped as a literal pattern
+        (`verify.attributes_literal_pattern`). ``core.attributesFile`` is
         the lowest-precedence source, so a listed path a tracked
         ``.gitattributes`` or ``info/attributes`` gives another ``merge`` value
-        keeps that value: it is journaled ``shared-append-overridden`` and
-        composes normally. A read or write fault raises into the caller's
-        compose-failure escalation."""
+        keeps that value: it is journaled ``shared-append-overridden``, keyed by
+        the listed spelling, and composes normally. A read or write fault raises
+        into the caller's compose-failure escalation."""
         listed = self.policy.parallel.shared_append
         if not listed:
             return ()
+        offset = project_offset(self.paths.project, self.paths.repo_root)
+        if offset is None:
+            # worktree isolation refuses this layout before any candidate exists
+            raise verify.GitError(
+                f"shared_append: project {self.paths.project} lies outside repo_root "
+                f"{self.paths.repo_root}"
+            )
+        in_repo = {rel: rel if offset == "." else f"{offset}/{rel}" for rel in listed}
         body = verify.global_attributes_bytes(candidate)
         if body and not body.endswith(b"\n"):
             body += b"\n"
-        body += b"".join(f"/{rel} merge=union\n".encode() for rel in listed)
+        body += b"".join(
+            verify.attributes_literal_pattern(in_repo[rel]) + b" merge=union\n" for rel in listed
+        )
         attributes = self.run_dir / "shared-append.attributes"
         atomic_write_bytes_confined(attributes, body, confine_root=self.run_dir)
         config = (f"core.attributesFile={attributes.as_posix()}",)
-        values = verify.merge_attr_values(candidate, listed, config=config)
-        overridden = {rel: value for rel, value in values.items() if value != "union"}
+        values = verify.merge_attr_values(candidate, list(in_repo.values()), config=config)
+        missing = [rel for rel in listed if in_repo[rel] not in values]
+        if missing:
+            raise verify.GitError(f"git check-attr merge answered no value for {missing!r}")
+        overridden = {
+            rel: values[in_repo[rel]] for rel in listed if values[in_repo[rel]] != "union"
+        }
         if overridden:
             self.journal.append(
                 "shared-append-overridden", story_key=task.story_key, overridden=overridden

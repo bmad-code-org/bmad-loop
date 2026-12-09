@@ -6143,6 +6143,81 @@ def test_shared_append_unreadable_global_attributes_escalates(project):
     assert not (engine.run_dir / "shared-append.attributes").exists()
 
 
+def _run_nested_with_target_append(project, shared_append, *, tracked_attributes=None):
+    """`_run_with_target_append` under nested roots (the project at `<repo>/app`):
+    the target and the unit each append to the PROJECT's `app/src.txt`, while the
+    checkout root's own `src.txt` stays untouched on both sides."""
+    paths = nested_repo_root_paths(project)
+    if tracked_attributes is not None:
+        (paths.project / ".gitattributes").write_text(tracked_attributes)
+    commit_sprint(paths, {"1-1-a": "ready-for-dev"})
+    base = wt_dev_effect(paths, "1-1-a", write_src=False, followup_review=False)
+
+    def dev(spec):
+        src = spec.cwd / "src.txt"  # the mount project's file: `<mount>/app/src.txt`
+        src.write_text(src.read_text() + "change for 1-1-a\n")
+        return base(spec)
+
+    engine, _ = make_engine(
+        paths,
+        [dev],
+        policy=_shared_append_policy("merge", shared_append),
+    )
+    engine.state.repo_root = str(paths.repo_root)  # as runsetup stamps it at run start
+    import bmad_loop.engine as eng
+
+    real_open = eng.open_unit_workspace
+
+    def diverging_open(*a, **k):
+        unit = real_open(*a, **k)
+        src = paths.project / "src.txt"
+        src.write_text(src.read_text() + "target line\n")
+        git(paths.repo_root, "add", "-A")
+        git(paths.repo_root, "commit", "-q", "-m", "target appends")
+        return unit
+
+    eng.open_unit_workspace = diverging_open
+    try:
+        summary = engine.run()
+    finally:
+        eng.open_unit_workspace = real_open
+    return paths, engine, summary
+
+
+def test_shared_append_nested_project_anchors_on_the_project_offset(project):
+    """A project nested at `<repo>/app`: a listed project-relative `src.txt` names
+    `app/src.txt` in the whole-repository candidate, so the rule is
+    `/app/src.txt merge=union` and the unit lands; the checkout root's `src.txt`
+    gets no rule.
+
+    Ablation, performed: drop the offset prefix in `_shared_append_config` and the
+    rule reads `/src.txt`, so `app/src.txt` conflicts and the unit escalates."""
+    paths, engine, summary = _run_nested_with_target_append(project, ("src.txt",))
+
+    assert summary.done == 1 and not summary.paused and summary.escalated == 0, journal_kinds(
+        engine
+    )
+    assert (paths.project / "src.txt").read_text() == "original\ntarget line\nchange for 1-1-a\n"
+    assert (engine.run_dir / "shared-append.attributes").read_bytes() == (
+        b"/app/src.txt merge=union\n"
+    )
+    composed = [e for e in engine.journal.entries() if e["kind"] == "candidate-composed"]
+    assert [e.get("shared_append") for e in composed] == [["src.txt"]]
+    assert "shared-append-overridden" not in journal_kinds(engine)
+
+
+def test_shared_append_nested_override_is_journaled_by_the_listed_path(project):
+    """Under nested roots the `check-attr` probe asks about `app/src.txt`, and the
+    `shared-append-overridden` row names the path as the policy lists it."""
+    _paths, engine, summary = _run_nested_with_target_append(
+        project, ("src.txt",), tracked_attributes="src.txt merge=binary\n"
+    )
+
+    assert summary.paused and summary.escalated == 1
+    rows = [e for e in engine.journal.entries() if e["kind"] == "shared-append-overridden"]
+    assert [(r["story_key"], r["overridden"]) for r in rows] == [("1-1-a", {"src.txt": "binary"})]
+
+
 def test_shared_append_has_no_effect_under_ff(project):
     """Under `merge_strategy = "ff"`, which never content-merges, `shared_append`
     is inert: the compose neither reads the global attributes file nor writes
