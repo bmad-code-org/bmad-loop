@@ -3654,7 +3654,8 @@ class WorktreeFlow:
         arms whose refusal can leave no MERGE_HEAD of its own), the restore runs
         only behind `verify.integration_retire_state_recoverable`: a foreign
         merge on a receipt path keeps the receipt live and journaled rather than
-        losing that merge's content and conflict stages. Without that evidence
+        losing that merge's content and conflict stages, or an operator's
+        unstaged resolution. Without that evidence
         every divergence is this refusal's own residue (a squash conflict's
         stages and staged adds, a failed abort or rollback, a half-applied
         file), which the restore clears as before."""

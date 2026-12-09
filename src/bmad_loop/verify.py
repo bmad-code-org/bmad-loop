@@ -2926,9 +2926,19 @@ def _restore_receipt_snapshots(
 
 
 def _receipt_snapshots_complete(
-    repo: Path, run_dir: Path, snapshots: list[dict[str, object]]
+    repo: Path,
+    run_dir: Path,
+    snapshots: list[dict[str, object]],
+    *,
+    links: frozenset[str] | None = None,
 ) -> bool:
-    links = _captured_links(snapshots)
+    """Whether every entry in ``snapshots`` reads as captured: index and worktree.
+
+    ``links`` names the receipt's captured symlinks when ``snapshots`` is a
+    subset of the receipt (default: the ones ``snapshots`` itself captures).
+    """
+    if links is None:
+        links = _captured_links(snapshots)
     for entry in snapshots:
         rel, target = _confined_repo_operand(repo, entry["path"])
         if _index_state(repo, rel) != _validated_index_state(entry["index"]):
@@ -4367,9 +4377,12 @@ def integration_retire_state_recoverable(
     receipt path, not only the cleanup's operands, so it asks two questions.
     The operands must be pre-clean or the planned result
     (`integration_cleanup_state_recoverable`). Every other receipt path must
-    still carry its captured index entry, a submodule its captured gitlink: a
-    merge stages its result or its conflict stages on each path it touches,
-    and the restore would flatten both, with the worktree content beside them.
+    still read exactly as captured — its index entry and its worktree shape
+    and bytes — and a submodule must carry its captured gitlink: a merge
+    stages its result or its conflict stages on each path it touches, an
+    operator resolving it may stage one side and edit the resolution without
+    staging it, and the restore would flatten all of them. As with the
+    operands, drift there is that merge's or cannot be told from it.
     """
     if not integration_cleanup_state_recoverable(
         repo,
@@ -4385,12 +4398,9 @@ def integration_retire_state_recoverable(
         run_dir, snapshots, submodules, operation_identity
     )
     operands = set(preflight_integration_paths(cleaned))
-    for entry in validated:
-        rel = str(entry["path"])
-        if rel in operands:
-            continue
-        if _index_state(repo, rel) != _validated_index_state(entry["index"]):
-            return False
+    retained = [entry for entry in validated if str(entry["path"]) not in operands]
+    if not _receipt_snapshots_complete(repo, run_dir, retained, links=_captured_links(validated)):
+        return False
     for entry in validated_submodules:
         # the reading the restore pre-validates with, asked of the index's
         # gitlink rather than the old revision's

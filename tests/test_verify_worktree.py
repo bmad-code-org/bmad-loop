@@ -1472,9 +1472,10 @@ def test_retire_proof_reads_a_foreign_merge_on_any_receipt_path(project, tmp_pat
     """DW-682: a typed merge refusal's retire writes back EVERY receipt path, so
     while a merge this run did not start is in progress it asks two things —
     the cleanup operands are pre-clean or the planned result, and every other
-    receipt path still carries its captured index entry. A merge stages its
-    result or conflict stages on each path it touches; a worktree-only edit on
-    a non-operand is not a merge's and does not refuse.
+    receipt path still reads as captured, index entry and worktree bytes. A
+    merge stages its result or conflict stages on each path it touches; a
+    worktree-only edit on a non-operand refuses too (see
+    `test_retire_proof_keeps_an_unstaged_foreign_merge_resolution`).
     `foreign_merge_in_progress` tells such a merge from this run's own: the
     run's `--no-ff` leg leaves its own revision in MERGE_HEAD when its abort
     fails, and an arm whose refusal leaves none passes None, so any MERGE_HEAD
@@ -1510,7 +1511,7 @@ def test_retire_proof_reads_a_foreign_merge_on_any_receipt_path(project, tmp_pat
 
     assert recoverable()
     (repo / "src.txt").write_text("worktree only\n")
-    assert recoverable()  # not a merge's: the restore's to clear
+    assert not recoverable()  # an unstaged edit on a non-operand receipt path
     git(repo, "add", "--", "src.txt")
     assert not recoverable()  # staged on a non-operand receipt path
     git(repo, "checkout", "HEAD", "--", "src.txt")
@@ -1526,6 +1527,55 @@ def test_retire_proof_reads_a_foreign_merge_on_any_receipt_path(project, tmp_pat
     git(repo, "merge", "--abort")
     assert not verify.foreign_merge_in_progress(repo, "0" * 40)
     assert recoverable()
+
+
+def test_retire_proof_keeps_an_unstaged_foreign_merge_resolution(project, tmp_path):
+    """A foreign merge conflicts on a non-operand receipt path; the operator
+    stages HEAD's side (`checkout HEAD --`, the captured index entry and flag
+    word again) and then edits the resolution without staging it. The index
+    reads as captured, HEAD is unchanged and MERGE_HEAD stands — only the
+    worktree bytes differ, and the retire's restore would write the captured
+    snapshot over them.
+
+    Ablation: compare only the non-operand index entries and the unstaged
+    resolution reads as recoverable."""
+    repo = project.project
+    run_dir = repo / ".bmad-loop" / "runs" / "r1"
+    run_dir.mkdir(parents=True)
+    _branch_with(repo, tmp_path, modifies={"src.txt": "branch\n"})
+    (repo / "src.txt").write_text("main side\n")
+    git(repo, "commit", "-q", "-am", "diverge")
+    pre = verify.rev_parse_head(repo)
+    snapshots, submodules = verify.capture_integration_state(
+        repo, run_dir, "c" * 32, ("src.txt",), run_dir_identity=_minted(run_dir)
+    )
+    captured_index = verify._index_state(repo, "src.txt")
+
+    def recoverable():
+        return verify.integration_retire_state_recoverable(
+            repo,
+            run_dir,
+            snapshots,
+            submodules,
+            cleaned=(),
+            untracked=(),
+            revision=pre,
+            operation_identity="c" * 32,
+        )
+
+    assert recoverable()
+    proc = verify.git_bytes(repo, "merge", "--no-commit", "--no-ff", "feat")
+    assert proc.returncode != 0  # conflicted on src.txt
+    assert verify.foreign_merge_in_progress(repo, None)
+    assert not recoverable()  # conflict stages
+    git(repo, "checkout", "HEAD", "--", "src.txt")  # stage HEAD's side
+    assert verify._index_state(repo, "src.txt") == captured_index
+    assert recoverable()  # nothing unstaged yet: the captured bytes stand
+    (repo / "src.txt").write_text("operator's resolution\n")
+    assert verify._index_state(repo, "src.txt") == captured_index
+    assert verify.rev_parse_head(repo) == pre
+    assert verify.foreign_merge_in_progress(repo, None)
+    assert not recoverable()
 
 
 def test_retire_proof_reads_a_foreign_merge_on_a_receipt_gitlink(project, tmp_path):
