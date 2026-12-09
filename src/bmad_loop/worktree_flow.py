@@ -5792,7 +5792,7 @@ class WorktreeFlow:
             task.story_key,
         )
 
-    def require_target_checked_out(self, task: StoryTask) -> None:
+    def require_target_checked_out(self, task: StoryTask | None) -> None:
         """Pause unless the main checkout is on the run's pinned target branch.
 
         `verify.merge_branch` merges into whatever the main checkout has checked out,
@@ -5802,35 +5802,57 @@ class WorktreeFlow:
         there. Asked before any hook, write-ahead record or target mutation, so the
         pause leaves nothing to undo: check the target out and a plain
         `bmad-loop resume` replays the merge. A run with no pinned target (persisted
-        before target_branch existed) keeps merging into the checkout as it did."""
+        before target_branch existed) keeps merging into the checkout as it did.
+
+        Task-less (``task`` None) for a run-level commit into the main checkout
+        (`commit_guard`): the row then carries no ``branch`` and an empty
+        ``story_key``, and the pause says nothing was committed."""
         target = self.state.target_branch
         if not target:
             return
         repo = self.paths.repo_root
+        key = task.story_key if task else ""
+        what = f"merging {task.branch} into {target}" if task else f"committing to {target}"
         try:
             on = verify.current_branch(repo)
         except verify.GitError as e:
             self._pause(
-                f"cannot read the main checkout's branch before merging {task.branch} "
-                f"into {target}: {e}",
-                task.story_key,
+                f"cannot read the main checkout's branch before {what}: {e}",
+                key,
                 cause=e,
             )
         if on == target:
             return
+        unit = {} if task is None else {"branch": task.branch}
         self.journal.append(
             "merge-target-not-checked-out",
-            story_key=task.story_key,
-            branch=task.branch,
+            story_key=key,
+            **unit,
             target_branch=target,
             checked_out_branch=on,
         )
+        outcome = f"unit {task.branch} was not merged" if task else "nothing was committed there"
         self._pause(
             f"the main checkout {repo} is on {on!r}, not this run's target branch "
-            f"{target!r}, so unit {task.branch} was not merged; `git checkout {target}` "
+            f"{target!r}, so {outcome}; `git checkout {target}` "
             "there, then `bmad-loop resume`",
-            task.story_key,
+            key,
         )
+
+    @contextmanager
+    def commit_guard(self) -> Iterator[None]:
+        """`integration_guard` for a run-level commit into the main checkout (the
+        epic auto-retro commit, the sweep ledger and pre-answer-store publishes),
+        through `Engine._main_checkout_commit_guard`.
+
+        The branch is re-read UNDER the lock, before the body: while this run waited,
+        another run's `ensure_target_branch` may have checked out its own target, and
+        `verify.commit_paths` commits onto whatever HEAD names. Off the pinned target
+        the run pauses (`merge-target-not-checked-out`) with nothing committed, as
+        the lock's own pauses do, so the site's resume settle retries the commit."""
+        with self.integration_guard(None):
+            self.require_target_checked_out(None)
+            yield
 
     def require_integration_target(self, task: StoryTask) -> None:
         """Pause unless the main checkout is on the run's pinned target with no

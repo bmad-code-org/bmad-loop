@@ -7819,8 +7819,13 @@ class SweepEngine(Engine):
         migration's `commit_path_bound`) runs inside
         `Engine._main_checkout_commit_guard`, the cross-run integration lock
         (DW-658), so a publish never interleaves with another run's merge-back; a
-        lock that cannot be taken pauses the run (`RunPaused` passes the
-        `GitError` arm untouched) and a clean publish takes no lock. A dirty
+        lock that cannot be taken, or a main checkout found off the run's target
+        once it is held, pauses the run (`RunPaused` passes the `GitError` arm
+        untouched) and a clean publish takes no lock. Because the wait can be long,
+        `commit_paths`' target is validated AGAIN under the lock, so a ledger
+        removed or replaced while the run waited takes the refusal arm (latch kept)
+        rather than committing its deletion; the residual race above is then the
+        milliseconds between that re-probe and `git add`. A dirty
         ledger-family publish (outside the migration branch) latches
         `sweep_ledger_commit_owed` (`_owe_ledger_commit`) before it enters the
         guard: the boundary and stranded-close publishers latch nothing of their
@@ -7924,7 +7929,13 @@ class SweepEngine(Engine):
                         if family == "ledger" and self._isolated:
                             self._owe_ledger_commit()
                         with self._main_checkout_commit_guard():
-                            sha = verify.commit_paths(root, message, [target])
+                            # The wait can be long: re-validate the target under
+                            # the lock, so a ledger removed or replaced meanwhile
+                            # takes the refusal arm below, not a commit of its
+                            # deletion.
+                            refusal = verify.unpublishable_target(target, family)
+                            if refusal is None:
+                                sha = verify.commit_paths(root, message, [target])
                 else:
                     if accepted_baseline_text is None:
                         raise RuntimeError(

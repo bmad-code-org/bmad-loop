@@ -27473,6 +27473,48 @@ def test_isolated_auto_retro_resume_after_the_lock_pause_commits_the_retro(proje
     assert worktree_clean(project.project)
 
 
+def test_isolated_auto_retro_commit_pauses_off_the_pinned_target(project, monkeypatch):
+    """The retro commit re-reads the main checkout's branch under the integration
+    lock: while this run waited, another run's `ensure_target_branch` may have
+    checked out its own target, and `commit_paths` commits onto whatever HEAD
+    names. Off the pinned target the run pauses (`merge-target-not-checked-out`)
+    with nothing committed on the foreign branch and the retro files left dirty;
+    back on the target, the resume's re-settle commits them.
+
+    Ablation: drop the `require_target_checked_out(None)` call in
+    `WorktreeFlow.commit_guard` and this reddens — the retro commit lands on
+    `elsewhere` and nothing pauses."""
+    engine, _ = _retro_lock_engine(project, monkeypatch, AUTO_RETRO_ISOLATED)
+    engine.state.target_branch = "main"
+    git(project.project, "checkout", "-q", "-b", "elsewhere")
+    elsewhere_head = rev_parse_head(project.project)
+
+    with pytest.raises(RunPaused) as exc:
+        engine._maybe_auto_retro(1)
+
+    assert exc.value.stage == PAUSE_ESCALATION
+    assert "nothing was committed there" in exc.value.reason
+    assert "`git checkout main`" in exc.value.reason
+    row = _only(engine, "merge-target-not-checked-out")
+    assert row["target_branch"] == "main" and row["checked_out_branch"] == "elsewhere"
+    assert row["story_key"] == "" and "branch" not in row
+    assert rev_parse_head(project.project) == elsewhere_head
+    rel_doc = (project.implementation_artifacts / RETRO_DOC).relative_to(project.project)
+    assert rel_doc.as_posix() in verify.dirty_paths(project.project)
+    assert "retro-auto-uncommitted" not in _kinds(engine)
+
+    git(project.project, "checkout", "-q", "main")
+    engine._maybe_auto_retro(1)  # the resume, back on the target
+
+    assert rev_parse_head(project.project) != elsewhere_head
+    assert git(project.project, "rev-parse", "elsewhere").strip() == elsewhere_head
+    rel_board = project.sprint_status.relative_to(project.project)
+    assert _commit_of(project, "chore(retro): epic 1 retrospective") == sorted(
+        [rel_doc.as_posix(), rel_board.as_posix()]
+    )
+    assert worktree_clean(project.project)
+
+
 def _owed_run_end_retro(project, monkeypatch, policy):
     """An engine at run end whose epic 1 is complete and whose retro succeeded but
     was never committed — the state a lock pause at the retro commit leaves: the

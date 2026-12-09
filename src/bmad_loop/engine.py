@@ -1773,20 +1773,24 @@ class Engine:
         pre-answer-store publishes.
 
         Under worktree isolation the main checkout belongs to the shared merge-back,
-        so such a commit takes `WorktreeFlow.integration_guard` (task-less, like
-        `ensure_target_branch`) and can never interleave with another run's
-        integration. Wrap the git commit call ALONE: the lock must span only git
+        so such a commit takes `WorktreeFlow.commit_guard` — the task-less
+        `integration_guard`, like `ensure_target_branch`'s — and can never
+        interleave with another run's integration. Under the lock it re-reads the
+        main checkout's branch and pauses off the run's pinned target, since
+        another run may have checked out its own while this one waited. Wrap the
+        git commit call ALONE: the lock must span only git
         subprocesses, never a coding-CLI session or an operator wait, and a clean
-        (no-op) publish takes no lock at all. An acquisition failure surfaces as
-        the guard's own pause/stop (`RunPaused`), which no site's `except
-        verify.GitError` arm catches; a body `GitError` keeps its site's handling.
+        (no-op) publish takes no lock at all. An acquisition failure or an
+        off-target checkout surfaces as the guard's own pause/stop (`RunPaused`),
+        which no site's `except verify.GitError` arm catches; a body `GitError`
+        keeps its site's handling.
 
         A non-isolated run takes nothing: its sessions already write the main
         checkout unlocked, and the guard's "nothing was merged" pause would
         misdescribe it."""
         if not self._isolated:
             return contextlib.nullcontext()
-        return self._worktree_flow.integration_guard(None)
+        return self._worktree_flow.commit_guard()
 
     def _mount_root_identity(self, task: StoryTask, root: Path) -> os.stat_result | None:
         """The ``root_identity`` a mount writer pins ``root`` with (DW-445) — take it

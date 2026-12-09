@@ -10961,6 +10961,73 @@ def test_an_isolated_migration_publish_waits_for_another_runs_integration(projec
     assert _records(engine, "sweep-ledger-commit-unavailable") == []
 
 
+def test_an_isolated_ledger_publish_pauses_off_the_pinned_target(project, monkeypatch):
+    """Under the integration lock the publish re-reads the main checkout's branch:
+    another run's `ensure_target_branch` may have checked out its own target while
+    this one waited, and `commit_paths` commits onto whatever HEAD names. Off the
+    pinned target the run pauses (`merge-target-not-checked-out`) with the foreign
+    branch's HEAD unchanged and the debt latched for the resume's settle.
+
+    Ablation: drop the `require_target_checked_out(None)` call in
+    `WorktreeFlow.commit_guard` and this reddens — the ledger commits on
+    `elsewhere`."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    engine.state.target_branch = "main"
+    _dirty_the_ledger(project)
+    git(project.project, "checkout", "-q", "-b", "elsewhere")
+    head = rev_parse_head(project.project)
+
+    with pytest.raises(RunPaused) as exc:
+        engine._commit_ledger("chore(sweep): publish", path=project.deferred_work, family="ledger")
+
+    assert exc.value.stage == PAUSE_ESCALATION
+    assert "nothing was committed there" in exc.value.reason
+    [row] = _records(engine, "merge-target-not-checked-out")
+    assert row["target_branch"] == "main" and row["checked_out_branch"] == "elsewhere"
+    assert rev_parse_head(project.project) == head
+    ledger_rel = project.deferred_work.relative_to(project.project).as_posix()
+    assert ledger_rel in verify.dirty_paths(project.project)
+    assert _records(engine, "sweep-ledger-commit") == []
+    assert load_state(engine.run_dir).sweep_ledger_commit_owed is True
+
+
+def test_an_isolated_ledger_removed_during_the_lock_wait_is_refused(project, monkeypatch):
+    """The lock wait can be long, so the publish validates its target AGAIN once
+    the lock is held: a dirty tracked ledger the operator deletes while the run
+    waits takes the refusal arm (`target-absent`) — no commit of its deletion, the
+    debt latch kept, the ledger doubt armed — instead of `commit_paths` staging the
+    deletion and the success arm clearing the debt.
+
+    Ablation: drop the re-probe inside the guard and this reddens — the deletion
+    commits and the outcome is `committed`."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    _dirty_the_ledger(project)
+    head = rev_parse_head(project.project)
+    real_guard = engine._main_checkout_commit_guard
+
+    @contextlib.contextmanager
+    def removed_while_waiting():
+        project.deferred_work.unlink()
+        with real_guard():
+            yield
+
+    monkeypatch.setattr(engine, "_main_checkout_commit_guard", removed_while_waiting)
+
+    outcome = engine._commit_ledger(
+        "chore(sweep): publish", path=project.deferred_work, family="ledger"
+    )
+
+    assert outcome == "refused"
+    [refused] = _records(engine, "sweep-ledger-commit-refused")
+    assert refused["refuse_cause"] == "target-absent"
+    assert rev_parse_head(project.project) == head
+    assert _records(engine, "sweep-ledger-commit") == []
+    state = load_state(engine.run_dir)
+    assert state.sweep_ledger_commit_owed is True
+
+
 def test_an_isolated_clean_ledger_publish_takes_no_lock(project, monkeypatch):
     """S2 (DW-658): a publish with nothing to commit never waits on the
     integration lock — the lock wraps the commit alone, after `path_clean`.
