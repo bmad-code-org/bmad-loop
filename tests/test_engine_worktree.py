@@ -14553,25 +14553,27 @@ def test_abandon_discards_the_preserved_integration_candidate(
     assert Path(row["candidate_worktree"]).resolve() == cand
 
 
-@pytest.mark.parametrize("head", ["branch", "detached", "unpinned"])
+@pytest.mark.parametrize("head", ["branch", "detached", "copied", "unpinned"])
 def test_abandon_refuses_a_kept_unit_moved_into_the_candidate_path(
     project, tmp_path, monkeypatch, capsys, head
 ):
-    """DW-659's discard is for a candidate only: the kept unit moved by hand to the
-    run's candidate path is refused, not removed, and the run stays as it was —
-    ``branch``: its branch checked out there (the recorded inode made stale, as a
-    cross-filesystem move would, so only the branch match can catch it);
-    ``detached``: detached at the inode the mint recorded; ``unpinned``: detached
-    with no identity on record, which cannot be told from a candidate.
+    """DW-659's discard is for a candidate only: with the recorded unit path gone,
+    a tree at the run's candidate path is refused, not removed, and the run stays as
+    it was — ``branch``: the kept unit moved there with its branch checked out;
+    ``detached``: moved and detached at the inode the mint recorded; ``copied``:
+    detached with the recorded inode made stale, as a copy-and-`git worktree
+    repair` move would, so neither the branch nor the identity can tell it from a
+    candidate; ``unpinned``: detached with no identity on record.
 
-    Ablations (performed): drop the branch-checkout match in `_discard_own_candidate`
-    (``branch`` FAILS, the moved tree removed); drop its inode match (``detached``
-    FAILS); drop its no-identity refusal (``unpinned`` FAILS)."""
+    Ablation (performed): drop the gone-unit-path refusal in `_discard_own_candidate`
+    and ``detached``, ``copied`` and ``unpinned`` FAIL, the moved tree removed with
+    its uncommitted notes (``branch`` FAILS on its message: the branch-checkout match
+    still refuses it)."""
     _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
     state = load_state(replay_dir)
     task = state.tasks["1-1-a"]
     unit = Path(task.worktree_path)
-    if head == "branch":
+    if head == "copied":
         assert task.worktree_identity is not None
         task.worktree_identity = (task.worktree_identity[0], task.worktree_identity[1] + 1)
     elif head == "unpinned":
@@ -14588,10 +14590,35 @@ def test_abandon_refuses_a_kept_unit_moved_into_the_candidate_path(
     assert _abandon(project, replay_dir, "--no-interactive") == 1
 
     err = capsys.readouterr().err
-    assert str(moved) in err
-    assert ("may hold this unit" if head == "unpinned" else "not an integration candidate") in err
+    assert str(moved) in err and "may hold this unit" in err
     assert (moved / "extra-notes.txt").is_file()
     assert _state_bytes(replay_dir) == before
+    assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
+
+
+def test_abandon_refuses_the_unit_branch_checked_out_at_the_candidate_path(
+    project, tmp_path, monkeypatch, capsys
+):
+    """With the kept unit standing (detached), a worktree holding the unit's branch
+    at the run's candidate path is not a candidate: abandon refuses, and the tree,
+    its uncommitted notes and the unit are left as they were.
+
+    Ablation (performed): drop the branch-checkout match in `_discard_own_candidate`
+    and the tree at the candidate path is removed with its notes."""
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    task = load_state(replay_dir).tasks["1-1-a"]
+    unit = Path(task.worktree_path)
+    git(unit, "checkout", "-q", "--detach")
+    cand = candidate_worktree_path(replay_dir, "1-1-a")
+    cand.parent.mkdir()
+    git(project.project, "worktree", "add", "-q", str(cand), task.branch)
+    (cand / "extra-notes.txt").write_text("unsaved operator notes\n", encoding="utf-8")
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    err = capsys.readouterr().err
+    assert str(cand) in err and "has this unit's branch" in err
+    assert (cand / "extra-notes.txt").is_file() and unit.is_dir()
     assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
 
 

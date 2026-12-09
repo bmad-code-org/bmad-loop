@@ -843,11 +843,13 @@ def _discard_own_candidate(
     The candidate is a detached throwaway the operator has decided against by
     abandoning; left registered, it would trip `_refuse_worktrees_left_under_run`.
     The path is derived from the run dir, never read from state. It is refused, not
-    removed, when it holds this unit instead — ``task.branch`` checked out there, or
-    the inode minted for the unit (``task.worktree_identity``) — a kept tree moved
-    there by hand — and when the recorded unit path ``wt`` is gone with no identity
-    on record to tell the two apart. Runs before the unit's teardown, so a refusal
-    leaves the unit as it was. Raises AbandonError."""
+    removed, when the recorded unit path ``wt`` is gone: the kept tree may have been
+    moved there by hand, and a copy-and-repair move mints a new inode and may leave
+    HEAD detached, so neither ``task.worktree_identity`` nor the branch can tell it
+    from a candidate (the operator removes whichever it is by hand). With ``wt``
+    standing — the shape a failed compose leaves, its unit kept — it is still
+    refused when ``task.branch`` is checked out there. Runs before the unit's
+    teardown, so a refusal leaves the unit as it was. Raises AbandonError."""
     cand = candidate_worktree_path(run_dir, story_key)
     target = comparable_path(cand)
 
@@ -870,12 +872,13 @@ def _discard_own_candidate(
             "composed; the run is still paused — inspect it, remove it by hand, then "
             "re-run abandon"
         )
-    if task.worktree_identity is None and not os.path.lexists(wt):
+    if not os.path.lexists(wt):
         raise AbandonError(
-            f"{cand} may hold this unit: its recorded path {wt} is gone and no identity "
-            "was recorded to tell the two apart; the run is still paused — inspect it, "
-            "remove it by hand if it is only the integration candidate, then re-run "
-            "abandon"
+            f"{cand} may hold this unit: its recorded path {wt} is gone, so a tree "
+            "moved there cannot be told from the integration candidate; the run is still "
+            "paused — inspect it, move it back to the recorded path with `git worktree "
+            "move` if it is the unit, or remove it by hand if it is only the "
+            "integration candidate, then re-run abandon"
         )
     try:
         checked_out = verify.branch_checkout_path(repo_root, task.branch)
@@ -884,16 +887,11 @@ def _discard_own_candidate(
             f"cannot tell whether {cand} holds branch {task.branch} ({e}); the run is "
             "still paused — re-run abandon"
         ) from e
-    info = pinned_root_identity(cand) if task.worktree_identity is not None else None
-    if (checked_out is not None and comparable_path(checked_out) == target) or (
-        info is not None
-        and task.worktree_identity is not None
-        and info.st_ino == task.worktree_identity[1]
-    ):
+    if checked_out is not None and comparable_path(checked_out) == target:
         raise AbandonError(
-            f"{cand} holds this unit (branch {task.branch}), not an integration "
-            "candidate — the kept unit may have been moved there; the run is still "
-            f"paused — move it back to {wt} with `git worktree move`, then re-run abandon"
+            f"{cand} has this unit's branch {task.branch} checked out, so it is not an "
+            "integration candidate; the run is still paused — inspect it, save its work, "
+            "remove it by hand, then re-run abandon"
         )
     discard_candidate_worktree(repo_root, cand, run_dir)
     if os.path.lexists(cand) or registered():
