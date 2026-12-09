@@ -4251,6 +4251,45 @@ def test_bundle_after_a_landed_prerequisite_runs(project):
     assert entries["DW-2"].status.startswith("done")
 
 
+def test_resumed_cycle_runs_a_dependent_whose_prerequisite_landed_before_the_stop(project):
+    """A graceful stop lands between `fa` (landed) and `fb` (`after: ["fa"]`). The
+    resumed cycle re-materializes the cached plan without `fa` (its id is closed,
+    `entry-not-open`), yet `fb` still runs: `fa`'s DONE task is a met prerequisite.
+
+    ABLATION (performed): seed `landed` empty in `_cycle`'s sequential loop -> FAILED
+    (`fb` journals `sweep-bundle-prerequisite-unmet` naming `fa` and never runs)."""
+    write_ledger(project, {"DW-1": "open", "DW-2": "open"})
+    run_dir = project.project / ".bmad-loop" / "runs" / "sweep-run"
+    plan = _after_plan(after_a=..., after_b=["fa"])
+    engine, _ = make_sweep(
+        project,
+        [
+            triage_effect(plan),
+            bundle_dev_effect(project, "fa", ["DW-1"]),
+            _lodge_after(bundle_review_effect(project, "fa"), run_dir),
+        ],
+    )
+    engine.run()
+    assert load_state(run_dir).stopped  # premise: stopped with fa landed, fb not started
+    assert engine.state.tasks["dw-fa"].phase == Phase.DONE
+    assert "dw-fb" not in engine.state.tasks
+
+    resumed, adapter = resume_sweep(
+        project,
+        engine,
+        [bundle_dev_effect(project, "fb", ["DW-2"]), bundle_review_effect(project, "fb")],
+    )
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    skipped = [r for r in _records(resumed, "sweep-bundle-skipped") if r["name"] == "fa"]
+    assert skipped and skipped[-1]["reason"] == "entry-not-open"  # premise: fa dropped
+    assert _unmet_rows(resumed) == []
+    assert resumed.state.tasks["dw-fb"].phase == Phase.DONE
+    assert len(adapter.sessions) == 2
+    assert ledger_entries(project)["DW-2"].status.startswith("done")
+
+
 def test_write_intent_neutralizes_surrogates_and_keeps_the_markdown(project):
     """intent.md is written with `atomic_write_text` too, so a surrogate carried
     by the triage session's authored prose crashes the strict encode exactly as

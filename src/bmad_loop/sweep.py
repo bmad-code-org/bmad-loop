@@ -23,7 +23,17 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NoReturn, TypeVar, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Iterable,
+    Literal,
+    NoReturn,
+    TypeVar,
+    assert_never,
+)
 
 from . import deferredwork, gates, sprintstatus, ticketstore, verify
 from .adapters.generic import _result_path, load_result_document, parse_result_document
@@ -1809,11 +1819,14 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         # One coordinated cycle's admission state (`_coordinate_bundles`): the
         # bundles not yet admitted, in plan order; each plan name's resolved
         # (name, attempt); the keys `_cycle` grades; the plan names skipped,
-        # withheld or unnamed this cycle (an `after` naming one is unmet); and the
+        # withheld or unnamed this cycle (an `after` naming one is unmet); the plan
+        # names that landed before this cycle's bundles were materialized
+        # (`_bundles_landed_earlier`: an `after` naming one is met); and the
         # prepared task each dispatch registers (`_dispatch_placeholder`).
         self._bundle_cycle = 0
         self._bundle_queue: deque[Bundle] = deque()
         self._bundle_names: dict[str, tuple[str, int]] = {}
+        self._bundle_landed_earlier: frozenset[str] = frozenset()
         self._bundle_graded: list[str] = []
         self._bundle_skipped: set[str] = set()
         self._bundle_prepared: dict[str, StoryTask] = {}
@@ -3129,11 +3142,14 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                     reason="ledger-unreadable",
                 )
         elif self._coordinating:
-            graded_keys = self._coordinate_bundles(bundles, cycle)
+            graded_keys = self._coordinate_bundles(
+                bundles, cycle, landed_earlier=self._bundles_landed_earlier(plan, cycle)
+            )
         else:
             # Plan names of bundles that reached DONE this cycle: what a later
-            # bundle's `after` is checked against.
-            landed: set[str] = set()
+            # bundle's `after` is checked against. Seeded with the ones a resumed
+            # cycle already landed, which `_materialize_bundles` dropped.
+            landed: set[str] = set(self._bundles_landed_earlier(plan, cycle))
             for bundle in bundles:
                 # Item boundary: a request during bundle N lets N finish through
                 # commit; bundle N+1 never starts. A request landing during triage
@@ -3449,7 +3465,31 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
     def _bundle_key(self, name: str, cycle: int) -> str:
         return f"dw-{name}" if cycle == 1 else f"dw{cycle}-{name}"
 
-    def _bundle_name_for(self, bundle: Bundle, cycle: int) -> tuple[str, int] | None:
+    def _bundles_landed_earlier(self, plan: TriagePlan, cycle: int) -> frozenset[str]:
+        """The names of ``plan``'s bundles that already landed (DONE) this cycle,
+        before a resume re-materialized it: what an ``after`` is met by when its
+        prerequisite is no longer on the cycle's bundle list. A landed bundle
+        closed its ids, so `_materialize_bundles` drops it from a resumed cycle's
+        cached plan (``entry-not-open``) and the bundle loop never sees it again.
+
+        A bundle is matched by identity, not name: a DONE task at one of the keys
+        `_bundle_name_for` can give it (its name, then the ``-2`` … ``-9``
+        suffixes) whose ``dw_ids`` equal the bundle's as a set. Plan bundles
+        never share an id, so no other bundle of the plan can match."""
+        landed: set[str] = set()
+        for bundle in plan.bundles:
+            wanted = set(bundle.dw_ids)
+            for attempt in range(1, 10):
+                name = bundle.name if attempt == 1 else f"{bundle.name}-{attempt}"
+                task = self.state.tasks.get(self._bundle_key(name, cycle))
+                if task is not None and task.phase == Phase.DONE and set(task.dw_ids) == wanted:
+                    landed.add(bundle.name)
+                    break
+        return frozenset(landed)
+
+    def _bundle_name_for(
+        self, bundle: Bundle, cycle: int, *, reserved: Collection[str] = ()
+    ) -> tuple[str, int] | None:
         """The name this bundle runs under and the attempt that found it, or
         None when no key is available. Pure apart from the exhaustion record:
         the dedupe record belongs to `_run_bundle`, which is the only caller
@@ -3488,11 +3528,22 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         goes through `_recover_inflight_bundle` exactly as before
         (`_finish_inflight_bundles` drives persisted bundles terminal before a
         cycle picks new work, and `_warn_stranded_bundles` says so loudly when
-        one survives)."""
+        one survives).
+
+        ``reserved`` holds keys other bundles of this cycle already resolved to
+        before any task exists at them; each is passed over as a divergent
+        finished task is. The coordinator resolves every bundle up front
+        (`_coordinate_bundles`), so without it ``foo`` (deduped past a divergent
+        ``dw-foo``) and ``foo-2`` would both resolve to ``dw-foo-2``. The
+        sequential loop needs none: each bundle's task exists before the next one
+        resolves."""
         wanted = set(bundle.dw_ids)
         for attempt in range(1, 10):
             name = bundle.name if attempt == 1 else f"{bundle.name}-{attempt}"
-            task = self.state.tasks.get(self._bundle_key(name, cycle))
+            key = self._bundle_key(name, cycle)
+            if key in reserved:
+                continue
+            task = self.state.tasks.get(key)
             if task is not None and task.settled and task.dw_ids and set(task.dw_ids) != wanted:
                 continue
             return name, attempt
@@ -3511,8 +3562,8 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             self.run_dir,
             f"sweep bundle {bundle.name!r} could not be named",
             f"every key from {first} through {first}-9 (cycle {cycle}) is held by a "
-            "finished bundle carrying different deferred-work ids; not run: "
-            + ", ".join(bundle.dw_ids),
+            "finished bundle carrying different deferred-work ids or by another bundle "
+            "of this cycle; not run: " + ", ".join(bundle.dw_ids),
         )
         return None
 
@@ -3688,31 +3739,39 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         self._coordinator_unavailable_noted = True
         self.journal.append("coordinator-unavailable", reason=reason)
 
-    def _coordinate_bundles(self, bundles: list[Bundle], cycle: int) -> list[str]:
+    def _coordinate_bundles(
+        self, bundles: list[Bundle], cycle: int, *, landed_earlier: frozenset[str]
+    ) -> list[str]:
         """Run one cycle's bundles through the worker coordinator and return the
         keys `_cycle` grades, once nothing is in flight or queued for landing.
 
-        Each bundle's name is resolved once (`_bundle_name_for`; one with no key
-        left is skipped), then `_coordinate` admits them (`_admit`), polls the
-        worker runs and lands their bundles in dispatch order. When it hands
-        back to the sequential loop (`_settling`: ``max_parallel`` was lowered
-        to 1), the bundles still queued run one after another through
-        `_run_bundle`, their ``after`` checked against the bundles that landed."""
+        Each bundle's name is resolved once (`_bundle_name_for`, each resolved key
+        reserved against the bundles after it; one with no key left is skipped),
+        then `_coordinate` admits them (`_admit`), polls the worker runs and lands
+        their bundles in dispatch order. ``landed_earlier`` names the plan
+        bundles a resumed cycle already landed (`_bundles_landed_earlier`): an
+        ``after`` naming one is met. When it hands back to the sequential loop
+        (`_settling`: ``max_parallel`` was lowered to 1), the bundles still
+        queued run one after another through `_run_bundle`, their ``after``
+        checked against the bundles that landed."""
         self._bundle_cycle = cycle
         self._bundle_queue = deque()
         self._bundle_names = {}
+        self._bundle_landed_earlier = landed_earlier
         self._bundle_graded = []
         self._bundle_skipped = set()
         self._bundle_prepared = {}
+        reserved: set[str] = set()
         for bundle in bundles:
-            resolved = self._bundle_name_for(bundle, cycle)
+            resolved = self._bundle_name_for(bundle, cycle, reserved=reserved)
             if resolved is None:
                 self._bundle_skipped.add(bundle.name)
                 continue
+            reserved.add(self._bundle_key(resolved[0], cycle))
             self._bundle_names[bundle.name] = resolved
             self._bundle_queue.append(bundle)
         if self._coordinate_with_barrier():
-            landed = {
+            landed = set(landed_earlier) | {
                 name
                 for name, (resolved_name, _attempt) in self._bundle_names.items()
                 if (task := self.state.tasks.get(self._bundle_key(resolved_name, cycle)))
@@ -3838,11 +3897,14 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
     def _bundle_prerequisites(self, bundle: Bundle) -> tuple[str, ...] | None:
         """The ``after`` names of ``bundle`` that did not land and never will
         this cycle (deferred, escalated, skipped, withheld or unnamed), ``()``
-        when every prerequisite landed (DONE), or None while one is still
-        queued, building or waiting in the lane."""
+        when every prerequisite landed (DONE, this process or before a resume:
+        `_bundles_landed_earlier`), or None while one is still queued, building
+        or waiting in the lane."""
         unmet: list[str] = []
         pending = False
         for ref in bundle.after:
+            if ref in self._bundle_landed_earlier:
+                continue
             resolved = self._bundle_names.get(ref)
             if resolved is None or ref in self._bundle_skipped:
                 unmet.append(ref)

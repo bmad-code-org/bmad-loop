@@ -648,6 +648,97 @@ def test_triage_and_close_resolved_never_run_with_workers_in_flight(project_v7_s
     assert state.tasks[KA].phase == state.tasks[KB].phase == Phase.DONE
 
 
+def test_coordinated_planning_reserves_each_resolved_key(project_v7_store_repo):
+    """`dw-foo` is already settled for other ids, so bundle `foo` dedupes to
+    `dw-foo-2`; bundle `foo-2`, resolved before any task exists, must not take
+    that same key. Both are dispatched under distinct keys, both land DONE and
+    both ids close.
+    Ablation (performed): drop the `reserved` skip in
+    `SweepEngine._bundle_name_for` -> FAILED (`foo-2` resolves to `dw-foo-2`
+    too, `_admit` drops it as already held by a worker, and DW-2 stays open)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2"))
+    spawner = SweepBundleSpawner(paths)
+
+    def on_tick(n: int) -> None:
+        for key in spawner.running():
+            if n >= 2:
+                spawner.complete_bundle(key)
+
+    engine = _coordinator(
+        paths,
+        topology,
+        [_bundle("foo", "DW-1"), _bundle("foo-2", "DW-2")],
+        spawner=spawner,
+        clock=TickClock(on_tick),
+    )
+    engine.state.tasks["dw-foo"] = StoryTask(
+        story_key="dw-foo", epic=0, phase=Phase.DONE, dw_ids=["DW-9"]
+    )
+    save_state(engine.run_dir, engine.state)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert _dispatched(engine) == ["dw-foo-2", "dw-foo-2-2"]
+    state = load_state(engine.run_dir)
+    assert state.tasks["dw-foo-2"].dw_ids == ["DW-1"]
+    assert state.tasks["dw-foo-2-2"].dw_ids == ["DW-2"]
+    assert state.tasks["dw-foo-2"].phase == state.tasks["dw-foo-2-2"].phase == Phase.DONE
+    entries = ledger_entries(paths)
+    assert not entries["DW-1"].open and not entries["DW-2"].open
+
+
+def test_resumed_cycle_admits_a_dependent_whose_prerequisite_landed(project_v7_store_repo):
+    """A coordinated sweep hard-stopped with bundle a's worker in flight and b
+    (`after` a) still queued. The resume's settle pass lands a, so the resumed
+    cycle re-materializes its cached plan without a (its id is closed,
+    `entry-not-open`); b is still admitted, since a's DONE task is a met
+    prerequisite, and lands.
+    Ablation (performed): drop the `_bundle_landed_earlier` check in
+    `SweepEngine._bundle_prerequisites` -> FAILED (b journals
+    `sweep-bundle-prerequisite-unmet` naming a and is never spawned)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2"))
+    spawner = SweepBundleSpawner(paths)
+    holder: list[SweepEngine] = []
+
+    def first_tick(n: int) -> None:
+        if n == 2:
+            _lodge_hard_stop(holder[0])
+
+    first = _coordinator(
+        paths,
+        topology,
+        [_bundle(A, "DW-1"), _bundle(B, "DW-2", after=(A,))],
+        spawner=spawner,
+        clock=TickClock(first_tick),
+    )
+    holder.append(first)
+    first.run()
+    before = load_state(first.run_dir)
+    assert before.stopped and KB not in before.tasks  # premise: b never dispatched
+    spawner.forced[spawner.request(KA).run_id] = "alive"  # a's worker outlived the stop
+
+    def resumed_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete_bundle(KA)
+        for key in spawner.running():
+            if key != KA and n >= 2:
+                spawner.complete_bundle(key)
+
+    resumed, _ = _resume(paths, first, spawner=spawner, clock=TickClock(resumed_tick))
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    skipped = [r for r in _records(resumed, "sweep-bundle-skipped") if r["name"] == A]
+    assert skipped and skipped[-1]["reason"] == "entry-not-open"  # premise: a dropped
+    assert _records(resumed, "sweep-bundle-prerequisite-unmet") == []
+    assert [r.unit for r in spawner.requests] == [KA, KB]
+    state = load_state(resumed.run_dir)
+    assert state.tasks[KA].phase == state.tasks[KB].phase == Phase.DONE
+    entries = ledger_entries(paths)
+    assert not entries["DW-1"].open and not entries["DW-2"].open
+
+
 def test_ledger_doubt_withholds_remaining_bundles(project_v7_store_repo):
     """A ledger doubt the run arms while a bundle's worker is in flight withholds
     the bundles still queued: bundle b, waiting `after` a, is withheld
