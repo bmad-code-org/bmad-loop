@@ -27461,8 +27461,12 @@ def test_isolated_auto_retro_resume_after_the_lock_pause_commits_the_retro(proje
     with hold_integration_lock(project), pytest.raises(RunPaused):
         engine._maybe_auto_retro(1)
 
+    # the debt is on disk before the wait, so a fresh process's resume sees it
+    assert load_state(engine.run_dir).retro_commit_owed == 1
+
     engine._maybe_auto_retro(1)  # the resume, the lock released
 
+    assert load_state(engine.run_dir).retro_commit_owed is None
     assert len(retro.sessions) == 1
     assert _only(engine, "retro-auto-skipped")["reason"] == "already-done"
     rel_doc = (project.implementation_artifacts / RETRO_DOC).relative_to(project.project)
@@ -27518,7 +27522,8 @@ def test_isolated_auto_retro_commit_pauses_off_the_pinned_target(project, monkey
 def _owed_run_end_retro(project, monkeypatch, policy):
     """An engine at run end whose epic 1 is complete and whose retro succeeded but
     was never committed — the state a lock pause at the retro commit leaves: the
-    board reads `epic-1-retrospective: done` and the doc sits on disk, both dirty."""
+    board reads `epic-1-retrospective: done` and the doc sits on disk, both dirty,
+    and `retro_commit_owed` records epic 1."""
     write_sprint(
         project,
         {"epic-1": "done", "1-1-a": "done", "epic-1-retrospective": "optional"},
@@ -27528,6 +27533,7 @@ def _owed_run_end_retro(project, monkeypatch, policy):
     engine, _ = make_engine(project, [], policy=policy, retro_adapter=retro)
     monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
     engine.state.current_epic = 1
+    engine.state.retro_commit_owed = 1
     (project.implementation_artifacts / RETRO_DOC).write_text("# retro\n")
     set_sprint(project, "epic-1-retrospective", "done")
     return engine, retro
@@ -27592,6 +27598,35 @@ def test_isolated_already_done_retro_leaves_an_operator_board_edit(project, monk
     assert rev_parse_head(project.project) == head
     rel_board = project.sprint_status.relative_to(project.project)
     assert rel_board.as_posix() in verify.dirty_paths(project.project)
+    assert engine.state.retro_commit_owed is None  # nothing left to settle: discharged
+
+
+def test_isolated_resume_leaves_an_operator_edit_of_a_committed_retro(project, monkeypatch):
+    """The retro commit debt is recorded, not inferred from dirt: once an isolated
+    retro commit has landed, a resume that finds the retro DOC and the board
+    edited (an operator's edit during a pause) commits neither — both
+    `already-done` arms leave them dirty and pause on nothing.
+
+    Ablation: drop the `retro_commit_owed` gate in `_resettle_owed_retro` and this
+    reddens — the operator's edits are committed as `chore(retro)`."""
+    engine, _ = _retro_lock_engine(project, monkeypatch, AUTO_RETRO_ISOLATED)
+    engine._maybe_auto_retro(1)  # the retro and its commit land
+    assert engine.state.retro_commit_owed is None
+    engine.state.current_epic = 1
+    doc = project.implementation_artifacts / RETRO_DOC
+    with doc.open("a", encoding="utf-8") as fh:
+        fh.write("operator note\n")
+    with project.sprint_status.open("a", encoding="utf-8") as fh:
+        fh.write("# operator note\n")
+    head = rev_parse_head(project.project)
+
+    engine._maybe_auto_retro(1)
+    engine._run_end_retrospective()
+
+    assert rev_parse_head(project.project) == head
+    dirty = verify.dirty_paths(project.project)
+    assert doc.relative_to(project.project).as_posix() in dirty
+    assert project.sprint_status.relative_to(project.project).as_posix() in dirty
 
 
 def test_isolated_retro_with_nothing_to_commit_takes_no_lock(project, monkeypatch):

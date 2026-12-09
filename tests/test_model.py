@@ -239,6 +239,29 @@ def test_run_state_worker_fields_round_trip_and_default_none():
             RunState.from_dict(d)
 
 
+def test_run_state_retro_commit_owed_round_trips_and_defaults_none():
+    """The owed epic auto-retro commit survives the state round trip, a
+    state.json from before the field existed reads None (nothing owed), and a
+    persisted value that is not an int fails loud rather than reading as unset.
+
+    Ablation: drop `"retro_commit_owed"` from `to_dict` and the round trip reads
+    back None; drop `_optional_int` on the load and the string reads back "1"."""
+    state = _state()
+    assert state.retro_commit_owed is None
+    state.retro_commit_owed = 1
+
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert back.retro_commit_owed == 1
+    d = state.to_dict()
+    del d["retro_commit_owed"]
+    assert RunState.from_dict(d).retro_commit_owed is None
+    for bad in ("1", True, 1.0):
+        d = state.to_dict()
+        d["retro_commit_owed"] = bad
+        with pytest.raises(ValueError, match="retro_commit_owed"):
+            RunState.from_dict(d)
+
+
 def test_mint_time_root_identities_round_trip_as_two_int_lists():
     """DW-446: `RunState.run_dir_identity` and `StoryTask.worktree_identity` persist
     as a two-int JSON list (or null) and read back as the same tuple.

@@ -13281,8 +13281,11 @@ class Engine:
         stray write must not enter history silently. Resume re-enters this
         boundary; ``already-done`` keeps a succeeded retro from running twice, and
         under isolation re-settles a retro commit the lock pause left owed
-        (:meth:`_resettle_owed_retro`). ``epic_ref`` names a slug-keyed epic
-        (tickets mode, ``epic`` 0) on every row, the commit and the pause."""
+        (:meth:`_resettle_owed_retro`). That debt is persisted, not inferred from
+        dirt: an isolated epic-number run latches ``state.retro_commit_owed`` and
+        saves it BEFORE the guard, and clears it once the commit lands (a commit
+        ``GitError`` keeps it). ``epic_ref`` names a slug-keyed epic (tickets mode,
+        ``epic`` 0, which never latches) on every row, the commit and the pause."""
         repo = self.paths.repo_root
         label = f"epic {epic}" if epic_ref is None else epic_ref
         ref: dict[str, str] = {} if epic_ref is None else {"epic_ref": epic_ref}
@@ -13293,6 +13296,11 @@ class Engine:
                 wanted = {rel for p in expected if (rel := self._repo_relpath(p)) is not None}
                 to_commit = sorted(rel for rel in dirty if rel in wanted)
                 if to_commit:
+                    # The debt a lock pause leaves for the resume to settle, on disk
+                    # before the wait: the resume re-settles only a recorded epic.
+                    owe = self._isolated and epic_ref is None
+                    if owe:
+                        self._set_retro_commit_owed(epic)
                     try:
                         # DW-658: under isolation the main checkout is shared with
                         # other runs' merge-back — lock the commit alone.
@@ -13306,6 +13314,9 @@ class Engine:
                         self.journal.append(
                             "retro-auto-uncommitted", epic=epic, error=str(e), **ref
                         )
+                    else:
+                        if owe:
+                            self._set_retro_commit_owed(None)
                     dirty = verify.dirty_paths(repo)
         except verify.GitError as e:
             self.journal.append("retro-auto-dirty", epic=epic, paths=[], error=str(e), **ref)
@@ -13330,6 +13341,14 @@ class Engine:
             PAUSE_EPIC_BOUNDARY,
         )
 
+    def _set_retro_commit_owed(self, epic: int | None) -> None:
+        """Record (or, with None, discharge) the owed epic auto-retro commit and
+        persist it at once; a no-op when the record already reads ``epic``."""
+        if self.state.retro_commit_owed == epic:
+            return
+        self.state.retro_commit_owed = epic
+        self._save()
+
     def _resettle_owed_retro(self, epic: int) -> None:
         """On a resume that finds ``epic``'s retro already done, commit the retro's
         own files when they are still dirty — the retro commit an
@@ -13340,15 +13359,19 @@ class Engine:
         a non-isolated run keeps today's behavior. The board already reads done
         on that resume, so :meth:`_maybe_auto_retro`'s ``already-done`` arm and
         :meth:`_run_end_retrospective`'s ``retro_done`` arm would otherwise carry
-        the uncommitted retro past the boundary. Settles only when the source's
-        artifact checks pass and a retro DOC is dirty, as tickets mode's
-        ``_retro_doc_uncommitted`` decides it; a git fault on that read counts as
-        dirty (the settle re-reads the tree and pauses on it). A dirty board alone
+        the uncommitted retro past the boundary. Settles only an obligation this
+        run recorded — ``state.retro_commit_owed`` names ``epic`` — so a retro doc
+        or board an operator edits during a pause after the retro commit landed is
+        never committed as ``chore(retro)``. With the record in hand it settles
+        only when the source's artifact checks pass and a retro DOC is dirty, as
+        tickets mode's ``_retro_doc_uncommitted`` decides it; a git fault on that
+        read counts as dirty (the settle re-reads the tree and pauses on it); with
+        no retro doc dirty the record is discharged. A dirty board alone
         is not owed — an operator's board edit is not the retro's to commit — but
         the settle commits the board beside an owed doc and, as at any boundary
         settle, pauses on whatever else it finds dirty. Called under
         ``gates.retrospective = "auto"`` only."""
-        if not self._isolated:
+        if not self._isolated or self.state.retro_commit_owed != epic:
             return
         errors, docs = self.source.retro_artifact_errors(epic)
         if errors:
@@ -13360,6 +13383,9 @@ class Engine:
             owed = True
         if owed:
             self._settle_retro_tree(epic, True, docs)
+        else:
+            # the operator committed or cleaned the retro during the pause
+            self._set_retro_commit_owed(None)
 
     def _maybe_auto_retro(self, epic: int) -> None:
         """Run the headless ``/bmad-retrospective -H <epic>`` session when
