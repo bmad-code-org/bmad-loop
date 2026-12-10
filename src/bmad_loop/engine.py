@@ -4120,6 +4120,16 @@ class Engine:
             return task.spec_file
         return None
 
+    def _result_name_pattern_for(
+        self, task: StoryTask, prompt: str, label: str | None
+    ) -> str | None:
+        """The basename regex a session's unpinned read-back scan is bound to
+        (``SessionSpec.result_name_pattern``), or None to scan every spec. Base:
+        None. ``SweepEngine`` binds a parallel worker's bundle session to the plan
+        slug its prompt names."""
+        del task, prompt, label
+        return None
+
     def _session_success_statuses(self, role: str, label: str | None) -> tuple[str, ...]:
         """The frontmatter statuses that end a session successfully
         (``SessionSpec.success_statuses``). Base: the v6 ``done``."""
@@ -10378,6 +10388,9 @@ class Engine:
             # the v6 defaults (`done`, none) for every base and stories session.
             success_statuses=self._session_success_statuses(role, label),
             fallback_result_dirs=self._session_fallback_dirs(role, label),
+            # Read from the post-gate prompt, as `expected_spec` is: the bind
+            # holds only when the prompt named the plan slug it binds to.
+            result_name_pattern=self._result_name_pattern_for(task, prompt, label),
             skill_dir=skill_dir,
             user_skill_ids=user_skill_ids,
         )

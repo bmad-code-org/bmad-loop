@@ -42753,6 +42753,70 @@ def test_bundle_worker_builds_to_built_without_triage_or_dispatch_seq(project_v7
     )
 
 
+def test_bundle_worker_binds_its_readback_to_its_plan_slug(project_v7_store_repo):
+    """A worker run on a shared store names the exact plan slug
+    `<key>-bundle` in its bundle prompt, and binds the session's read-back
+    (`result_name_pattern`) to that slug's plan, its `-<n>` collision suffixes
+    and its no-plan fallback result: never a sibling's plan in the same
+    initiative folder, including a sibling whose key extends this one's.
+    Ablation (performed): return None from `SweepEngine._worker_plan_slug` ->
+    FAILED (the prompt keeps the lead hint and the read-back is unbound)."""
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology)
+    engine, adapter = _bw_engine(
+        paths, topology, [_bw_dev_effect(paths, "fix-things")], _bw_policy()
+    )
+
+    engine.run()
+
+    [dev] = adapter.sessions
+    assert f"Use exactly `{_BW_KEY}-bundle` as the plan slug" in dev.prompt
+    assert "Lead the plan slug" not in dev.prompt
+    pattern = dev.result_name_pattern
+    assert pattern is not None
+    for own in (
+        f"plan-{_BW_KEY}-bundle.md",
+        f"plan-{_BW_KEY}-bundle-2.md",
+        f"bmad-build-auto-result-{_BW_KEY}-bundle.md",
+    ):
+        assert re.fullmatch(pattern, own), own
+    for foreign in (
+        f"plan-{_BW_KEY}-2-bundle.md",  # the deduped sibling `dw-fix-things-2`
+        f"plan-{_BW_KEY}.md",
+        f"plan-{_BW_KEY}-bundle-cleanup.md",
+        "plan-fix-things.md",
+        f"spec-{_BW_KEY}-bundle.md",
+    ):
+        assert not re.fullmatch(pattern, foreign), foreign
+
+
+def test_sequential_sweep_on_a_shared_store_keeps_the_unbound_scan(project_v7_store_repo):
+    """A sequential v7 sweep has no sibling writer, so even on a shared store its
+    bundle prompt keeps the lead hint and its read-back scans unbound.
+    Ablation (performed): drop the `worker_of` clause of
+    `SweepEngine._worker_plan_slug` -> FAILED (the bind applies here too)."""
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    triage = triage_result(
+        ["DW-1"], bundles=[{"name": "fix-things", "dw_ids": ["DW-1"], "intent": "fix it"}]
+    )
+    engine, adapter = make_sweep(
+        paths,
+        [
+            triage_effect(triage),
+            _v7_bundle_dev_effect(paths, "fix-things", ["DW-1"], followup_review=False),
+        ],
+        policy=_v7_review_policy(enabled=False),
+        store_topology=topology.to_dict(),
+    )
+
+    engine.run()
+
+    dev = adapter.sessions[1]
+    assert "Lead the plan slug with `dw-fix-things`." in dev.prompt
+    assert "Use exactly" not in dev.prompt
+    assert dev.result_name_pattern is None
+
+
 def _bw_close_held(paths: ProjectPaths, run_id: str) -> list[str]:
     """The ids the shared ledger holds closed under the bundle's note and the
     operation id keyed on ``run_id``."""

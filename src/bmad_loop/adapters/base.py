@@ -271,6 +271,15 @@ class SessionSpec:
     # positional constructions stay valid.
     skill_dir: str | None = None
     user_skill_ids: tuple[str, ...] = ()
+    # A regex the generic read-back's directory scans fully match against each
+    # candidate's basename (`devcontract.result_name_allowed`), or None to scan
+    # every `*.md`. Set only for a parallel sweep worker's unpinned bundle
+    # session on a shared ticket store: its sibling workers write their plans
+    # into the same initiative folder, and the prompt names the one plan slug
+    # this session must use (`SweepEngine._worker_plan_slug`). Never applies to
+    # a pinned read-back (`expected_spec`). Appended LAST so positional
+    # constructions stay valid.
+    result_name_pattern: str | None = None
 
 
 @dataclass(frozen=True)

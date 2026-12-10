@@ -35,7 +35,7 @@ from typing import (
     assert_never,
 )
 
-from . import deferredwork, gates, sprintstatus, ticketstore, verify
+from . import deferredwork, devcontract, gates, sprintstatus, ticketstore, verify
 from .adapters.generic import _result_path, load_result_document, parse_result_document
 from .bmadconfig import ProjectPaths
 from .codex_trust import DAEMON_ENV_HINT
@@ -10390,6 +10390,42 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             return f"the `output_folder` directory `{shown}`", "the `output_folder` directory"
         return f"the initiative folder `{shown}`", "the initiative folder"
 
+    def _worker_plan_slug(self, task: StoryTask) -> str | None:
+        """The exact plan slug a parallel worker's bundle session is told to use,
+        ``<bundle key>-bundle``, or None outside one. Only a v7 sweep worker run
+        whose plans land in the shared ticket store gets one: its sibling workers
+        write their plans into the same initiative folder, so a scan for the
+        newest plan (the unpinned first-attempt read-back) could take a sibling's
+        plan for this bundle's. The read-back accepts only this slug's names
+        (`_result_name_pattern_for`). The ``-bundle`` terminator is what keeps
+        the bind exact: bundle keys may extend one another (``dw-foo`` and the
+        deduped ``dw-foo-2``), and build-auto's own collision suffix is a
+        trailing ``-<n>``, so a name ending in a bare key could be either. In a
+        T1 layout every worktree has its own initiative folder, and a sequential
+        sweep has no sibling writer, so both keep the plain slug hint."""
+        if not (
+            self._v7_sweep()
+            and self.state.worker_of
+            and self.paths.in_shared_store(self.paths.implementation_artifacts)
+        ):
+            return None
+        return f"{task.story_key}-bundle"
+
+    def _result_name_pattern_for(
+        self, task: StoryTask, prompt: str, label: str | None
+    ) -> str | None:
+        """Bind a parallel worker's unpinned bundle read-back to the plan slug its
+        prompt named (`_worker_plan_slug`): ``plan-<slug>.md``, build-auto's
+        ``-<n>`` collision suffixes of it, and its no-plan fallback result under
+        the same slug. Only when the prompt carries the slug, as `expected_spec`
+        pins only a spec the prompt names; a labeled workflow session owes a
+        different marker and is never bound."""
+        slug = self._worker_plan_slug(task)
+        if label is not None or slug is None or f"`{slug}`" not in prompt:
+            return super()._result_name_pattern_for(task, prompt, label)
+        prefixes = "|".join(re.escape(p) for p in ("plan-", *devcontract.FALLBACK_RESULT_PREFIXES))
+        return rf"(?:{prefixes}){re.escape(slug)}(?:-[0-9]+)?\.md"
+
     def _generic_bundle_prompt(self, task: StoryTask, feedback: Path | None) -> str:
         """Bundle invocation for the generic dev primitive (disk-resolved, see
         ``Engine._dev_skill``): the self-contained
@@ -10437,9 +10473,22 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         env_sentence = f" {env_claim}" if env_claim else ""
         # On v7 build-auto names the plan it writes for a free-form intent
         # (`plan-<slug>.md` in the initiative folder) and leads the slug with a
-        # tracking identifier when told to. The hint only makes the plan easy for
-        # an operator to find: the read-back still discovers it by scan.
-        slug_hint = f" Lead the plan slug with `{task.story_key}`." if self._v7_sweep() else ""
+        # tracking identifier when told to. For a sequential sweep the hint only
+        # makes the plan easy for an operator to find: the read-back still
+        # discovers it by scan. A parallel worker on a shared store is told the
+        # exact slug instead, and its read-back accepts only that name
+        # (`_worker_plan_slug`).
+        worker_slug = self._worker_plan_slug(task)
+        if worker_slug is not None:
+            slug_hint = (
+                f" Use exactly `{worker_slug}` as the plan slug: other bundles are "
+                f"being built in the same folder at the same time, and only a plan "
+                f"named for this slug is read back as this bundle's."
+            )
+        elif self._v7_sweep():
+            slug_hint = f" Lead the plan slug with `{task.story_key}`."
+        else:
+            slug_hint = ""
         if feedback is None:
             if task.restore_patch and task.spec_file:
                 return (

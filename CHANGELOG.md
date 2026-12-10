@@ -26,7 +26,8 @@ breaking changes may land in a minor release.
   bundle that did not land is skipped with its entries open. A bundle landing on a target
   that moved since its dispatch is first composed and verified in a pre-check candidate.
   A ledger store commit waits until no bundle is in flight; a ledger the code repository
-  tracks runs one bundle at a time.
+  tracks runs one bundle at a time. A worker on a shared store names its exact plan slug
+  and reads back only that plan, never a sibling bundle's.
 - Compose append-only files listed in `[parallel] shared_append` (a changelog, an index)
   with git's `union` merge driver in the integration candidate, so two units appending to
   the same file land with the target's lines first instead of escalating a conflict. The

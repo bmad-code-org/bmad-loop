@@ -4517,7 +4517,11 @@ class _DevSynthesisMixin(_ResultFileMixin):
         else:
             for artifacts in self._artifact_dirs(spec.cwd):
                 try:
-                    paths.extend(artifacts.glob("*.md"))
+                    paths.extend(
+                        path
+                        for path in artifacts.glob("*.md")
+                        if devcontract.result_name_allowed(path, spec.result_name_pattern)
+                    )
                 except OSError:
                     complete = False
 
@@ -4698,7 +4702,11 @@ class _DevSynthesisMixin(_ResultFileMixin):
         search_dirs = self._artifact_dirs(spec.cwd)
         while True:
             for artifacts in search_dirs:
-                spec_path = devcontract.find_result_artifact(artifacts, since_ns=handle.launched_ns)
+                spec_path = devcontract.find_result_artifact(
+                    artifacts,
+                    since_ns=handle.launched_ns,
+                    name_pattern=spec.result_name_pattern,
+                )
                 if spec_path is not None:
                     return self._synthesize_from(spec_path, spec)
             if not wait or time.monotonic() >= deadline:
@@ -5072,10 +5080,15 @@ class _DevSynthesisMixin(_ResultFileMixin):
             for artifacts in search_dirs:
                 candidates.extend(
                     devcontract.find_frontmatter_candidates(
-                        artifacts, since_ns=handle.launched_ns, terminal=terminal
+                        artifacts,
+                        since_ns=handle.launched_ns,
+                        terminal=terminal,
+                        name_pattern=spec.result_name_pattern,
                     )
                 )
             where = ", ".join(str(d) for d in search_dirs)
+            if spec.result_name_pattern is not None:
+                where += f" (only names matching {spec.result_name_pattern!r})"
         if not candidates:
             # No marker-less terminal spec either (the common resultless Stop —
             # e.g. a review that flipped to `in-review` and is mid-work): clear
