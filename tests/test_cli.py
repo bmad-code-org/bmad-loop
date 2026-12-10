@@ -6914,6 +6914,31 @@ def test_resume_restore_keeps_stopped_crashed_flags(project, monkeypatch):
     assert after.paused_stage == "escalation"
 
 
+def test_resume_restores_pause_when_the_accept_callback_fails(project, monkeypatch):
+    """`on_accepted` runs after the pause is cleared and published; one that raises
+    (resolve's hand-back printing to a strict-encoding stdout) aborts the resume
+    like a failed adapter build: the pause is put back and `resume-aborted` lands.
+
+    Ablation: call `on_accepted` before the `try` in `_resume_paused_run` — the
+    pause stays cleared and this FAILS."""
+    from bmad_loop.journal import load_state
+
+    run_dir = _failing_resume_run(project, monkeypatch)
+    monkeypatch.setattr(
+        cli, "_make_adapters", lambda *_a, **_k: pytest.fail("built past the callback")
+    )
+
+    def hand_back():
+        raise UnicodeEncodeError("charmap", "\u2713", 0, 1, "character maps to <undefined>")
+
+    with pytest.raises(UnicodeEncodeError):
+        cli._resume_paused_run(project.project, run_dir, on_accepted=hand_back)
+    after = load_state(run_dir)
+    assert after.paused_stage == "escalation"
+    assert after.paused_reason is not None
+    assert "resume-aborted" in _journal_kinds(run_dir)
+
+
 @pytest.mark.parametrize("change", ["re-paused", "finished"])
 def test_resume_restore_skips_when_state_changed(project, monkeypatch, change):
     """A run that moved while the adapters were being built — re-paused by a rival,

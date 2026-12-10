@@ -7539,7 +7539,8 @@ def _resume_paused_run(
     (exit 1, nothing written) or None to go on. ``on_accepted`` runs once this process
     has accepted the run (pid and resumed state published, the lock released), before
     the engine is built: a caller that hands the terminal back does it there, so a
-    refusal is still printed to the operator who asked."""
+    refusal is still printed to the operator who asked. A callback that raises
+    aborts the resume like a failed adapter build: the cleared pause is restored."""
     with state_lock(run_dir):
         # Cleanup removes the run under this same hold. A resume that resolved the
         # path before cleanup won must not let Journal/save_state recreate it after
@@ -7575,13 +7576,15 @@ def _resume_paused_run(
             loaded_paths,
         ) = prepared
         _claim_ctl_window(project, run_dir, state)
-    if on_accepted is not None:
-        on_accepted()
 
     # Adapter construction and the engine lifetime are deliberately outside the
     # state hold.  The pid/state publication above makes a rival control command
     # observe this process as live while these unbounded operations proceed.
     try:
+        # inside the restore guard: the pause is already cleared and published, so
+        # a callback that raises (a print to a strict-encoding stdout) must put it back
+        if on_accepted is not None:
+            on_accepted()
         composed = runsetup.compose_resume(
             project=project,
             paths=paths,
