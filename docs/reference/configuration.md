@@ -230,8 +230,8 @@ Git isolation, branching & merge-back.
 | `branch_per` | string | `"story"` | `run` / `story` | worktree mode: one branch per story, or one shared branch per run (run forces delete-branch off so the shared branch survives) |
 | `target_branch` | string | unset — default: the branch checked out at run start |  | worktree mode: branch all units merge back into (created if missing) |
 | `merge_strategy` | string | `"merge"` | `ff` / `merge` / `squash` | worktree mode: how a unit is composed onto the latest target in its integration candidate before the target fast-forwards — ff, merge, or squash (sweep bundles merge directly) |
-| `max_parallel` | integer | `1` | ≥ 1 | tickets mode: tickets built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash |
-| `verify_candidate` | string | `"if-moved"` | `always` / `if-moved` / `never` | worktree mode: re-run [verify] on the candidate a unit is composed into on the latest target — if-moved (unless the target is still the unit's base and the composed tree equals the unit's commit), always, or never |
+| `max_parallel` | integer | `1` | ≥ 1 | tickets mode: tickets (or a v7 sweep's bundles) built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash · a sweep whose ledger the code repository tracks builds one bundle at a time |
+| `verify_candidate` | string | `"if-moved"` | `always` / `if-moved` / `never` | worktree mode: re-run [verify] on the candidate a unit is composed into on the latest target — if-moved (unless the target is still the unit's base and the composed tree equals the unit's commit), always, or never · a sweep bundle is composed into a pre-check candidate only when the target moved since its dispatch (always: every bundle; never: composed, not verified), then merges directly |
 | `integration_lock_timeout_min` | integer | `30` | ≥ 1 | worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries) |
 | `delete_branch` | boolean | `true` |  | worktree mode: delete the unit branch after a successful merge |
 | `keep_failed` | boolean | `true` |  | worktree mode: keep a failed unit's worktree + branch mounted for inspection |
@@ -249,7 +249,7 @@ Composing units that touch the same files.
 
 | Key | Type | Default | Allowed | Description |
 | --- | --- | --- | --- | --- |
-| `shared_append` | array of strings | `[]` |  | worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · sweep bundles merge directly and are not covered |
+| `shared_append` | array of strings | `[]` |  | worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · a sweep bundle is covered when the target moved since its dispatch, as its pre-check candidate and direct merge both use it |
 
 ### `[cleanup]`
 

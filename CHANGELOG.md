@@ -21,12 +21,20 @@ breaking changes may land in a minor release.
   `BMAD_LOOP_SLOTS`, and run only the plugin grants the run was launched or resumed with.
   The parent's candidate `[verify]` commands and probes get a reserved slot past every
   worker's.
+- Sweeps on v7 build up to `[scm] max_parallel` bundles at once, each in a worker run,
+  landed in dispatch order. Triage may order bundles with `after`; a dependent of a
+  bundle that did not land is skipped with its entries open. A bundle landing on a target
+  that moved since its dispatch is first composed and verified in a pre-check candidate.
+  A ledger store commit waits until no bundle is in flight; a ledger the code repository
+  tracks runs one bundle at a time. A worker on a shared store names its exact plan slug
+  and reads back only that plan, never a sibling bundle's.
 - Compose append-only files listed in `[parallel] shared_append` (a changelog, an index)
   with git's `union` merge driver in the integration candidate, so two units appending to
   the same file land with the target's lines first instead of escalating a conflict. The
   attribute reaches only the candidate merge; a repository attributes source that
   overrides it is journaled `shared-append-overridden`. Applies to `merge` and `squash`
-  compositions; no effect under `ff` or on sweep bundles.
+  compositions, and to a sweep bundle's pre-check candidate and direct merge; no effect
+  under `ff`.
 - Answer a parallel run's usage-limit `worker-drain` pause in one gesture:
   `bmad-loop resolve <run-id>` on the parent re-arms every usage-limited worker run through
   its own resolve, then resumes the parent; the pause reason names it.

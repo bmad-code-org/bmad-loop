@@ -1589,6 +1589,31 @@ def test_clean_reports_and_keeps_a_held_worker_run(project, capsys):
     assert f"held by coordinator run {_COORD}" in capsys.readouterr().err
 
 
+def test_clean_keeps_a_held_worker_of_an_unfinished_sweep_coordinator(project, capsys):
+    """A parallel sweep's bundle worker is held by its coordinator as a tickets
+    worker is: `clean` leaves the finished worker run of an unfinished sweep
+    coordinator whole (the BUILT worktree the coordinator integrates from
+    included) and says why on stderr.
+
+    Ablation (performed): drop the `elif runs.worker_held(run_dir):` arm in
+    `cmd_clean` -> the "held by coordinator run" line was never printed and
+    this FAILED."""
+    install_bmad_config(project)
+    repo = project.project
+    _state_run(repo, _COORD, run_type="sweep")
+    worker = _state_run(repo, _WORKER, run_type="sweep", finished=True, worker_of=_COORD)
+    wt = worker / "worktrees" / "dw-fix-a"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "wb", "main")
+
+    rc = cli.cmd_clean(_clean_args(repo))
+
+    assert rc == 0
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert worker.is_dir()
+    assert f"held by coordinator run {_COORD}" in capsys.readouterr().err
+
+
 # --------------------------------------------------------------- mount leases
 
 _LENDER, _BORROWER = "20260101-000000-1e2d", "20260101-000001-b0b0"

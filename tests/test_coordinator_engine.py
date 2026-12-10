@@ -35,7 +35,9 @@ from conftest import FakeTicketTree, V7Layout, git, ticket_row
 from test_coordinator_io import _add_submodule
 from test_tickets_engine import _builds, _gate_ledger, _MountTree, _policy, _v6_keys
 
-from bmad_loop import childrun, cli, coordinator_io, runs
+from bmad_loop import childrun, cli
+from bmad_loop import coordinator_flow as coordinator_flow_mod
+from bmad_loop import coordinator_io, runs
 from bmad_loop import tickets_engine as tickets_engine_mod
 from bmad_loop import verify, workerrun
 from bmad_loop.adapters.mock import MockAdapter
@@ -405,7 +407,7 @@ def make_coordinator(
     )
     # the grant set the run launched with, as `compose_run` stamps it
     runs.write_trusted_grants_digest(
-        main, state.run_id, tickets_engine_mod._live_grants_digest(main)
+        main, state.run_id, coordinator_flow_mod._live_grants_digest(main)
     )
     return engine, adapter, holder
 
@@ -2176,7 +2178,7 @@ def test_coordinator_journals_an_adoption_whose_worker_journal_was_unread(projec
 
     Ablation (performed): drop the engine's ``on_degrade`` argument — the
     wrapper finds no callback and the one-row unpack FAILS."""
-    real = tickets_engine_mod.adopt_worker_unit
+    real = coordinator_flow_mod.adopt_worker_unit
 
     def adopt(**kw: Any) -> StoryTask:
         task = real(**kw)
@@ -2184,7 +2186,7 @@ def test_coordinator_journals_an_adoption_whose_worker_journal_was_unread(projec
             kw["on_degrade"]("simulated unread journal")
         return task
 
-    monkeypatch.setattr(tickets_engine_mod, "adopt_worker_unit", adopt)
+    monkeypatch.setattr(coordinator_flow_mod, "adopt_worker_unit", adopt)
     tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
     spawner = FakeWorkerSpawner()
 
@@ -2210,7 +2212,7 @@ def test_coordinator_journals_an_adoption_whose_worker_journal_was_unread(projec
 
 def _fault_adoption_of(monkeypatch, key: str) -> dict[str, bool]:
     """Make `adopt_worker_unit` refuse ``key`` while the returned flag is on."""
-    real = tickets_engine_mod.adopt_worker_unit
+    real = coordinator_flow_mod.adopt_worker_unit
     on = {"on": True}
 
     def adopt(**kw: Any) -> StoryTask:
@@ -2218,7 +2220,7 @@ def _fault_adoption_of(monkeypatch, key: str) -> dict[str, bool]:
             raise WorkerAdoptionError("its worktree could not be adopted (simulated)")
         return real(**kw)
 
-    monkeypatch.setattr(tickets_engine_mod, "adopt_worker_unit", adopt)
+    monkeypatch.setattr(coordinator_flow_mod, "adopt_worker_unit", adopt)
     return on
 
 
@@ -3166,14 +3168,14 @@ def test_a_stop_signal_while_reading_a_worker_state_on_resume_stops_the_run(
     holder: dict[str, TicketsEngine] = {}
     fire = _stop_once(lambda: holder["engine"])
     worker_dir = runs.run_dir_for(project_v7.project, spawner.request("1.1").run_id)
-    real = tickets_engine_mod.load_state
+    real = coordinator_flow_mod.load_state
 
     def reading(run_dir: Path) -> RunState:
         if run_dir == worker_dir:
             fire()
         return real(run_dir)
 
-    monkeypatch.setattr(tickets_engine_mod, "load_state", reading)
+    monkeypatch.setattr(coordinator_flow_mod, "load_state", reading)
     engine, _, _ = make_coordinator(
         project_v7, tree, spawner=spawner, clock=TickClock(), state=_resumed(first)
     )
@@ -3261,7 +3263,7 @@ def test_a_stop_signal_while_republishing_a_worker_outcome_stops_every_worker(
         fire()
         return None
 
-    monkeypatch.setattr(tickets_engine_mod, "republish_worker_outcome", republishing)
+    monkeypatch.setattr(coordinator_flow_mod, "republish_worker_outcome", republishing)
 
     def resumed_tick(n: int) -> None:
         if n == 2:  # under the ablation: let the drain settle
@@ -3296,14 +3298,14 @@ def test_a_stop_signal_while_reading_a_paused_worker_spec_hint_stops_the_run(
     spawner = FakeWorkerSpawner()
     holder: dict[str, TicketsEngine] = {}
     fire = _stop_once(lambda: holder["engine"])
-    real = tickets_engine_mod.load_state
+    real = coordinator_flow_mod.load_state
 
     def reading(run_dir: Path) -> RunState:
         if run_dir != holder["engine"].run_dir:
             fire()
         return real(run_dir)
 
-    monkeypatch.setattr(tickets_engine_mod, "load_state", reading)
+    monkeypatch.setattr(coordinator_flow_mod, "load_state", reading)
 
     def on_tick(n: int) -> None:
         if n == 2:

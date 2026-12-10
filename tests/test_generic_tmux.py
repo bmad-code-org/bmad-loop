@@ -1433,7 +1433,7 @@ def test_generic_dev_result_json_polls_until_artifact_flushed(tmp_path, monkeypa
     spec_file = impl / "spec-3-1-foo.md"
     calls = {"n": 0}
 
-    def delayed_find(artifacts, *, since_ns):
+    def delayed_find(artifacts, *, since_ns, name_pattern=None):
         calls["n"] += 1
         if calls["n"] < 3:
             return None  # not yet flushed to disk
@@ -1620,7 +1620,7 @@ def test_generic_dev_result_json_no_wait_reads_once(tmp_path, monkeypatch):
     adapter, _ = make_dev_adapter(tmp_path)
     calls = {"n": 0}
 
-    def find(artifacts, *, since_ns):
+    def find(artifacts, *, since_ns, name_pattern=None):
         calls["n"] += 1
         return None
 
@@ -14329,6 +14329,68 @@ def test_known_plan_readback_on_attempt_one(tmp_path, monkeypatch):
     assert sr.result_json["escalations"] == []
 
     assert adapter._synth_result(_v7_handle(), v6, wait=False, dead_window=True) is None
+
+
+# What `SweepEngine._result_name_pattern_for` hands a parallel worker of bundle
+# `dw-a`: its plan slug is `dw-a-bundle`.
+_WORKER_A_PATTERN = r"(?:plan-|bmad-build-auto-result-)dw-a-bundle(?:-[0-9]+)?\.md"
+
+
+def test_result_name_pattern_binds_the_scan_to_the_named_plan(tmp_path, monkeypatch):
+    """A parallel sweep worker's first-attempt read-back scans the initiative
+    folder its sibling workers also write their plans to. Bound by
+    `result_name_pattern`, the scan passes over a sibling's newer plan
+    (`dw-a-2`'s, whose key extends this bundle's) and reads back this session's
+    own; with no plan of its own the read is empty, never the sibling's. The
+    marker-less frontmatter rescue is bound the same way. Unbound, the scan takes
+    the newest plan, the sibling's: the hazard the bind closes.
+    Ablation (performed): drop the `name_pattern=` argument from the marker
+    scan in `_synth_result` -> FAILED (the sibling's plan is read back); drop it
+    from `_frontmatter_fallback` -> FAILED (the sibling's marker-less plan is
+    synthesized)."""
+    adapter, _ = make_dev_adapter(tmp_path)
+    monkeypatch.setattr(generic, "RESULT_GRACE_S", 0.0)
+    folder = tmp_path / "impl"
+    own = _v7_write(folder / "plan-dw-a-bundle.md", _BUILT_PLAN)
+    sibling = _v7_write(folder / "plan-dw-a-2-bundle.md", _BUILT_PLAN)
+    newer = _V7_LAUNCH_NS + 2 * 10**9
+    os.utime(sibling, ns=(newer, newer))
+    unbound = dataclasses.replace(_dev_spec(tmp_path), success_statuses=("built",))
+    bound = dataclasses.replace(unbound, result_name_pattern=_WORKER_A_PATTERN)
+
+    rj = adapter._result_json(_v7_handle(), bound, wait=False)
+    assert rj is not None and rj["spec_file"] == str(own)
+    rj = adapter._result_json(_v7_handle(), unbound, wait=False)
+    assert rj is not None and rj["spec_file"] == str(sibling)
+
+    own.unlink()
+    assert adapter._result_json(_v7_handle(), bound, wait=False) is None
+
+    _v7_write(sibling, _MARKERLESS_BUILT_PLAN)
+    assert adapter._synth_result(_v7_handle(), bound, wait=False, dead_window=True) is None
+    sr = adapter._synth_result(_v7_handle(), unbound, wait=False, dead_window=True)
+    assert sr is not None and sr.result_json is not None
+    assert sr.result_json["spec_file"] == str(sibling)
+
+
+def test_result_name_pattern_accepts_the_collision_suffix_and_fallback(tmp_path, monkeypatch):
+    """The bind accepts build-auto's own names for the slug it was told: the
+    `-<n>` collision suffix of the plan and the no-plan fallback result."""
+    adapter, _ = make_dev_adapter(tmp_path)
+    monkeypatch.setattr(generic, "RESULT_GRACE_S", 0.0)
+    folder = tmp_path / "impl"
+    bound = dataclasses.replace(
+        _dev_spec(tmp_path), success_statuses=("built",), result_name_pattern=_WORKER_A_PATTERN
+    )
+    suffixed = _v7_write(folder / "plan-dw-a-bundle-2.md", _BUILT_PLAN)
+    rj = adapter._result_json(_v7_handle(), bound, wait=False)
+    assert rj is not None and rj["spec_file"] == str(suffixed)
+
+    suffixed.unlink()
+    fallback = _v7_write(folder / "bmad-build-auto-result-dw-a-bundle.md", _FALLBACK_BLOCKED)
+    rj = adapter._result_json(_v7_handle(), bound, wait=False)
+    assert rj is not None and rj["status"] == "blocked"
+    assert fallback.exists()
 
 
 def test_fallback_dirs_only_prefixed_files(tmp_path, monkeypatch):

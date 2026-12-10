@@ -1866,11 +1866,15 @@ class _AcceptedSpecEnds:
 class _Candidate:
     """A composed integration candidate: the detached worktree at ``path`` whose
     HEAD ``sha`` is the unit's commit composed onto ``target_before``, the target
-    head it was composed on. The target advances to ``sha`` by fast-forward only."""
+    head it was composed on. The target advances to ``sha`` by fast-forward only.
+    ``config`` holds the ``-c`` settings the compose merged with (the
+    ``[parallel] shared_append`` union attributes; ``()`` when none), so a
+    receipt-bound direct merge pre-checked on this candidate merges alike."""
 
     path: Path
     sha: str
     target_before: str
+    config: tuple[str, ...] = ()
 
 
 class WorktreeFlow:
@@ -3858,10 +3862,13 @@ class WorktreeFlow:
         source: str,
         strategy: str,
         replay: bool,
+        record: bool = True,
     ) -> _Candidate:
         """Compose ``source`` onto the target's current head in a fresh detached
         candidate worktree with the configured ``strategy``, and record the result
-        on the task (write-ahead: saved before the target moves).
+        on the task (write-ahead: saved before the target moves). With ``record``
+        False (a receipt pre-check, `_receipt_precheck`) nothing is recorded or
+        saved: ``task.integration_candidate`` is never read or written.
 
         Refused in a worker run (`WorkerIntegrationRefused`).
 
@@ -3897,14 +3904,15 @@ class WorktreeFlow:
                 config=config,
             )
             sha = verify.rev_parse_head(path)
-            task.integration_candidate = {
-                "target_before": target_before,
-                "candidate_sha": sha,
-                "composed_at": time.time(),
-                "verify": "skipped",
-                "verify_ok": None,
-            }
-            self._save()
+            if record:
+                task.integration_candidate = {
+                    "target_before": target_before,
+                    "candidate_sha": sha,
+                    "composed_at": time.time(),
+                    "verify": "skipped",
+                    "verify_ok": None,
+                }
+                self._save()
             composed: dict[str, Any] = {}
             if config:
                 composed["shared_append"] = list(self.policy.parallel.shared_append)
@@ -3921,9 +3929,15 @@ class WorktreeFlow:
                 **composed,
             )
             self._verify_candidate_or_escalate(
-                task, unit, path=path, sha=sha, source=source, target_before=target_before
+                task,
+                unit,
+                path=path,
+                sha=sha,
+                source=source,
+                target_before=target_before,
+                record=record,
             )
-            return _Candidate(path=path, sha=sha, target_before=target_before)
+            return _Candidate(path=path, sha=sha, target_before=target_before, config=config)
         except (verify.GitError, OSError) as e:
             self._escalate_candidate_failure(task, unit, e, path, target_before, strategy=strategy)
 
@@ -3990,10 +4004,13 @@ class WorktreeFlow:
         sha: str,
         source: str,
         target_before: str,
+        record: bool = True,
     ) -> None:
         """Decide whether the composed candidate runs ``[verify]`` before the target
         advances to it (``[scm] verify_candidate``), record the decision on the task
-        and journal it (``candidate-verify``).
+        and journal it (``candidate-verify``). With ``record`` False (a receipt
+        pre-check) the decision is journaled only: the task is neither written nor
+        saved.
 
         ``if-moved`` reuses the unit's own post-session verify when the target is
         still the unit's dispatch base AND the candidate's tree equals the unit
@@ -4057,11 +4074,12 @@ class WorktreeFlow:
                 )
                 outcome = self._verify_candidate(task, path)
                 mode, ok = "ran", outcome.ok
-        record = task.integration_candidate
-        if isinstance(record, dict):
-            record["verify"] = mode
-            record["verify_ok"] = ok
-        self._save()
+        if record:
+            recorded = task.integration_candidate
+            if isinstance(recorded, dict):
+                recorded["verify"] = mode
+                recorded["verify_ok"] = ok
+            self._save()
         self.journal.append(
             "candidate-verify",
             story_key=task.story_key,
@@ -4080,10 +4098,17 @@ class WorktreeFlow:
             f"({cause}: dispatch base {(task.dispatch_base or '?')[:12]}, target "
             f"{target_before[:12]}): {outcome.reason}. Nothing was merged: the target is "
             "unchanged, the unit branch is kept, and the failing candidate is preserved "
-            f"at {path}. Fix the incompatibility on the kept branch, then `bmad-loop "
-            f"resolve {run_id} --adopt-branch` re-composes and re-verifies it, or "
-            f"`bmad-loop resolve {run_id}` re-drives the story"
+            f"at {path}. "
         )
+        if task.dw_ids:
+            # Sweep units cannot adopt a branch (`runs.adopt_refusal`).
+            reason += f"Fix the incompatibility, then {self.escalated_merge_remedy(task)}"
+        else:
+            reason += (
+                "Fix the incompatibility on the kept branch, then `bmad-loop "
+                f"resolve {run_id} --adopt-branch` re-composes and re-verifies it, or "
+                f"`bmad-loop resolve {run_id}` re-drives the story"
+            )
         if outcome.env_fault:
             reason = (
                 "an environment fault stopped [verify] on the integration candidate — " + reason
@@ -4182,8 +4207,11 @@ class WorktreeFlow:
         source: str,
         strategy: str,
         replay: bool,
+        record: bool = True,
     ) -> _Candidate:
         """Compose the candidate and check the target did not move meanwhile.
+        ``record`` passes through to `_prepare_candidate` (False: a receipt
+        pre-check that persists nothing).
 
         A compare-and-swap pre-check: after each compose the target head is re-read,
         and a head other than the compose base recomposes once on the new head
@@ -4199,7 +4227,7 @@ class WorktreeFlow:
         head = ""
         for _round in range(2):
             cand = self._prepare_candidate(
-                task, unit, source=source, strategy=strategy, replay=replay
+                task, unit, source=source, strategy=strategy, replay=replay, record=record
             )
             try:
                 head = verify.ref_revision(repo, f"refs/heads/{target}")
@@ -4230,6 +4258,47 @@ class WorktreeFlow:
         )  # always raises RunPaused
         raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
 
+    def _receipt_precheck(
+        self,
+        task: StoryTask,
+        unit: UnitWorkspace,
+        *,
+        source: str,
+        strategy: str,
+        allow_empty_squash: bool,
+    ) -> _Candidate | None:
+        """Compose (and, per ``[scm] verify_candidate``, verify) a receipt-carrying
+        (``dw_ids``) unit's merge on a throwaway candidate before its receipt-bound
+        direct merge, or return None when none is owed.
+
+        One is owed under ``verify_candidate = "always"``, or when the target head
+        is not the unit's ``dispatch_base`` (missing, or moved since dispatch): an
+        unmoved target composes nothing and the direct merge runs as it always has.
+        Under ``never`` the candidate is still composed and its verify step
+        journals ``skipped``/``never``, so the ``shared_append`` union and the
+        post-merge tree assertion still apply. The pre-check persists nothing
+        (``record=False``): no ``integration_candidate``, and never a receipt — it
+        runs before the first `_arm_integration_attempt`. A compose or verify
+        failure escalates with the target untouched. ``allow_empty_squash`` is the
+        direct merge's own value, passed as the compose's ``replay`` (which feeds
+        nothing else here)."""
+        head = verify.ref_revision(self.paths.repo_root, f"refs/heads/{self.state.target_branch}")
+        owed = (
+            self.policy.scm.verify_candidate == "always"
+            or not task.dispatch_base
+            or task.dispatch_base != head
+        )
+        if not owed:
+            return None
+        return self._integration_candidate(
+            task,
+            unit,
+            source=source,
+            strategy=strategy,
+            replay=allow_empty_squash,
+            record=False,
+        )
+
     def _refuse_worker_integration(self, task: StoryTask) -> None:
         """Raise `WorkerIntegrationRefused` when this is a worker run
         (`workerrun`): every compose, advance and merge belongs to its
@@ -4259,7 +4328,12 @@ class WorktreeFlow:
         composed candidate, and a compose failure never touches the main checkout.
         A ``dw_ids`` (sweep bundle) unit merges its commit directly with the
         configured strategy, as its integration receipt binds that strategy and
-        source to the target's reflog transition. Runs inside the caller's
+        source to the target's reflog transition. When its target moved since
+        dispatch (or always, under ``verify_candidate = "always"``) that merge is
+        first pre-checked on a composed, verified candidate (`_receipt_precheck`)
+        before any receipt is armed; the direct merge then takes the candidate's
+        ``shared_append`` config, and a landed tree other than the candidate's is
+        restored through the receipt and pauses the run. Runs inside the caller's
         `integration_guard`. A worker run never reaches it
         (`WorkerIntegrationRefused`)."""
         self._refuse_worker_integration(task)
@@ -4412,6 +4486,20 @@ class WorktreeFlow:
                 self._pause_integration_evidence(
                     task, exc, prefix="target integration evidence is unsafe"
                 )
+        # A receipt-carrying unit whose target moved since dispatch (or any, under
+        # `verify_candidate = "always"`) is first composed and verified on a
+        # throwaway candidate (`_receipt_precheck`). It must run before the first
+        # `_arm_integration_attempt` below: the pre-check never writes a receipt.
+        precheck: _Candidate | None = None
+        if task.dw_ids and receipt_required and not landed and target:
+            allow_empty = replay or source == task.baseline_commit
+            precheck = self._receipt_precheck(
+                task,
+                unit,
+                source=merge_ref,
+                strategy=merge_strategy,
+                allow_empty_squash=allow_empty,
+            )
         tolerated: list[str] = []
         planned_target_revision = (
             verify.ref_revision(repo, target_ref)
@@ -4422,6 +4510,19 @@ class WorktreeFlow:
                 else verify.ref_revision(repo, target_ref) if receipt_required else target
             )
         )
+        if precheck is not None and planned_target_revision != precheck.target_before:
+            self._retire_unmoved_integration_attempt(task, merged=None)
+            self.keep_branch_and_escalate(
+                task,
+                unit,
+                f"the target {target} moved again after the integration pre-check of "
+                f"{unit.branch} (candidate composed on {precheck.target_before[:12]}, "
+                f"target now at {str(planned_target_revision)[:12]}): nothing was "
+                f"merged, the unit branch is kept and the pre-check candidate is "
+                f"preserved at {precheck.path}; stop committing to {target} while a run "
+                f"integrates, then {self.escalated_merge_remedy(task)}",
+            )  # always raises RunPaused
+            return
 
         def note_tolerated(paths: list[str]) -> None:
             """Journal the guard's decision AND keep the paths for the arms below.
@@ -4945,6 +5046,11 @@ class WorktreeFlow:
                         if attempt is not None
                         else None
                     ),
+                    **(
+                        {"config": precheck.config}
+                        if precheck is not None and precheck.config
+                        else {}
+                    ),
                 )
         except verify.MergeForeignStateError as e:
             # Subclass of MergePreflightError, so it must precede that arm. A merge
@@ -5230,6 +5336,24 @@ class WorktreeFlow:
                             "target commit hook changed the squash result after the merge "
                             "resolved it"
                         )
+                # A pre-checked merge must land exactly the tree the pre-check
+                # composed (and verified): any other tree is restored through the
+                # receipt and the run pauses (never escalates — a resolve re-arm
+                # would clear the receipt that is the restore authority).
+                if precheck is not None and verify.revision_tree_oid(
+                    repo, expected_revision
+                ) != verify.revision_tree_oid(repo, precheck.sha):
+                    self.journal.append(
+                        "candidate-precheck-mismatch",
+                        story_key=task.story_key,
+                        branch=unit.branch,
+                        target=target,
+                        candidate=precheck.sha,
+                        head=expected_revision,
+                    )
+                    raise verify.IntegrationEvidenceError(
+                        "target tree differs from the verified integration pre-check candidate"
+                    )
                 # The submodule reading goes first: a populated checkout git
                 # left behind when the commit deleted its gitlink is git's, not
                 # a hook's, and only that reading can say so to the probe.
@@ -5425,6 +5549,8 @@ class WorktreeFlow:
             task.integration_attempt = None
             self._save()
             verify.discard_integration_state(self.run_dir, completed_attempt)
+            if precheck is not None:
+                discard_candidate_worktree(repo, precheck.path, self.run_dir)
         else:
             if candidate is not None:
                 self.journal.append(
@@ -6005,7 +6131,8 @@ class WorktreeFlow:
         ordinary unit, whose ``dw_ids`` is empty) while composing its integration
         candidate, which is then left in place for inspection
         (`_escalate_candidate_failure`), as is the candidate of a target that moved
-        twice during integration. Its ``changes.patch`` records
+        twice during integration, and a receipt-carrying unit's pre-check candidate
+        that failed to compose or verify or whose target moved again after it. Its ``changes.patch`` records
         pinned-config edits as the DEFERRED arm's does (DW-501); the worktree is kept,
         so the pinned-config record stays."""
         close_unit_workspace(

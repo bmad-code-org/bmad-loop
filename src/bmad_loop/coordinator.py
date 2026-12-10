@@ -84,6 +84,10 @@ HOLD_MAX_STORIES: Final = "max-stories"
 HOLD_POLICY_DRIFT: Final = "policy-drift"
 """The coordinator's config digest no longer matches the run's trusted digest:
 a new worker would refuse it."""
+HOLD_LEDGER_IN_CHECKOUT: Final = "ledger-in-checkout"
+"""A sweep's deferred-work ledger is tracked by the code repository, so each
+bundle's ledger close rides that bundle's own landing: bundles are admitted one
+at a time, only while nothing is pending."""
 
 _SETTLED: Final[frozenset[str]] = frozenset({"built", "deferred"})
 

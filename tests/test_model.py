@@ -66,6 +66,14 @@ def test_run_state_sweep_options_version_round_trips_and_defaults_legacy():
     assert RunState.from_dict(legacy).sweep_options_digest == ""
 
 
+def test_run_state_sweep_ledger_store_publish_owed_round_trips_and_defaults_legacy():
+    state = _state(run_type="sweep", sweep_ledger_store_publish_owed=True)
+    assert RunState.from_dict(state.to_dict()).sweep_ledger_store_publish_owed is True
+    legacy = state.to_dict()
+    del legacy["sweep_ledger_store_publish_owed"]
+    assert RunState.from_dict(legacy).sweep_ledger_store_publish_owed is False
+
+
 def test_dispatch_seq_round_trips_and_is_omitted_when_unset():
     """`dispatch_seq` is present-only, so legacy-shaped state round-trips
     byte-stable, and only a positive non-bool int reads back as a sequence."""

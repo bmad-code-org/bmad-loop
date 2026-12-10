@@ -2,7 +2,10 @@
 
 A worker is an ordinary tickets run — its own run id, dir, journal, state,
 adapters, signal watcher and mux session — spawned by a COORDINATOR run to build
-exactly one ticket unit while the coordinator keeps integrating. The contract:
+exactly one ticket unit while the coordinator keeps integrating. A v7 sweep
+coordinates the same way: its worker is a sweep run that builds one bundle the
+coordinator registered, from the intent document of the coordinator's placeholder
+task. The contract:
 
 * **Seeded, never re-derived.** The worker is launched as the hidden
   ``bmad-loop run --worker-of <coordinator-run> --worker-unit <ref>
@@ -21,8 +24,10 @@ exactly one ticket unit while the coordinator keeps integrating. The contract:
   merges, never enqueues into the integration lane and never assigns a
   ``dispatch_seq``: every landing is the coordinator's. An integration attempt
   inside a worker is an invariant violation and raises `WorkerIntegrationRefused`.
-  The one main-checkout write a worker can make is a DEFERRED unit's ledger carry,
-  which the cross-run integration lock serializes.
+  The one main-checkout write a tickets worker can make is a DEFERRED unit's
+  ledger carry, which the cross-run integration lock serializes. A sweep worker
+  makes none: it leaves that carry, like every ledger publication, to its
+  coordinator.
 * **No run-level work.** No pick loop, epic boundary, run-end retrospective,
   auto-sweep, preserve-ref prune or run-summary notification. Pick-time admission
   (hitl, refine, plan checkpoint, dependencies, a dirty initiative, the ledger
@@ -114,10 +119,18 @@ class WorkerSeed:
 
 
 def parent_refusal(parent: RunState) -> str | None:
-    """Why ``parent`` cannot coordinate a worker, or None when it can."""
-    if parent.run_type != "story":
-        return f"run {parent.run_id} is a {parent.run_type} run, not a story run"
-    if parent.source != "tickets":
+    """Why ``parent`` cannot coordinate a worker, or None when it can: a tickets
+    story run, or a v7 sweep (one that recorded its initiative and store
+    topology), that is unfinished, not itself a worker, a replay or a chained
+    child, and holds a pinned target branch."""
+    if parent.run_type == "sweep":
+        # A v7 sweep records its initiative and store topology at launch
+        # (`runsetup.compose_sweep`); its bundles are the units a worker builds.
+        if not (parent.store_topology and parent.initiative):
+            return f"run {parent.run_id}: a v6 sweep cannot coordinate workers"
+    elif parent.run_type != "story":
+        return f"run {parent.run_id} is a {parent.run_type} run, not a story or sweep run"
+    elif parent.source != "tickets":
         return f"run {parent.run_id} builds from {parent.source}; workers build tickets only"
     if parent.finished:
         return f"run {parent.run_id} is finished"

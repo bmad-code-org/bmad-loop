@@ -1840,7 +1840,16 @@ class Engine:
         """Stamp ``task``'s dispatch order once (`StoryTask.dispatch_seq` = 1 +
         the highest in the run) and, under worktree isolation, queue it for
         integration. Idempotent; no save (the caller's persists it) and no
-        journal row."""
+        journal row.
+
+        A worker run (`workerrun`) never stamps an order or enqueues: its
+        coordinator assigns both, so reaching here in a worker raises
+        `WorkerIntegrationRefused`."""
+        if self.state.worker_of:
+            raise workerrun.WorkerIntegrationRefused(
+                f"worker run {self.state.run_id} must not stamp a dispatch order "
+                f"for {task.story_key}"
+            )
         if task.dispatch_seq is None:
             task.dispatch_seq = 1 + max(
                 (t.dispatch_seq or 0 for t in self.state.tasks.values()), default=0
@@ -1873,9 +1882,10 @@ class Engine:
         mounted unit in ``built`` when the caller holds it, else a reopened one)
         and so reaches its landing phase. A head that is then terminal, or names
         no task, is retired: popped, `integration_cursor` raised to its
-        `dispatch_seq`, saved. Any other head (still building) stops the step:
-        nothing behind it integrates first. A RunPaused out of the merge-back (an
-        escalation) propagates with the entry still queued; the next step
+        `dispatch_seq`, saved. A DEFERRED head is first settled
+        (`_settle_deferred_head`), still queued. Any other head (still building)
+        stops the step: nothing behind it integrates first. A RunPaused out of
+        the merge-back (an escalation) propagates with the entry still queued; the next step
         retires it as terminal. Never calls `_after_story`: callers do.
         ``limit`` caps the heads retired by this call (None: until the lane
         holds or empties), so a caller can run `_after_story` for one head
@@ -1893,6 +1903,8 @@ class Engine:
             elif task is not None and not task.terminal:
                 self._journal_lane_hold(key, task, queue)
                 return retired
+            elif task is not None and task.phase is Phase.DEFERRED:
+                self._settle_deferred_head(task)
             queue.pop(0)
             retired.append(key)
             self._lane_held_last = None
@@ -1902,6 +1914,12 @@ class Engine:
                 )
             self._save()
         return retired
+
+    def _settle_deferred_head(self, task: StoryTask) -> None:
+        """Settle a DEFERRED lane head before the lane retires it. It runs while
+        the head is still queued, so a crash before the retirement is saved runs
+        it again on the next step: an override must be idempotent. Base: nothing
+        to settle."""
 
     def _journal_lane_hold(self, head: str, task: StoryTask, queue: list[str]) -> None:
         """Journal `integration-held` when built units wait behind an unfinished
@@ -2164,20 +2182,28 @@ class Engine:
             self.state.tasks[key] = task
             self._work_clock_open(task, restart=True)
             self.journal.append("story-start", story_key=key)
-            self.journal.append(
-                "worker-start",
-                story_key=key,
-                worker_of=self.state.worker_of,
-                slot=self.state.worker_slot,
-                slots=self.state.worker_slots,
-                dispatch_base=self.state.worker_base,
-            )
+            self._journal_worker_start(key)
             self._save()
             self._run_story(task)
+        self._journal_worker_built(task)
+
+    def _journal_worker_start(self, key: str) -> None:
+        """The ``worker-start`` row a worker run writes once it registers its unit."""
+        self.journal.append(
+            "worker-start",
+            story_key=key,
+            worker_of=self.state.worker_of,
+            slot=self.state.worker_slot,
+            slots=self.state.worker_slots,
+            dispatch_base=self.state.worker_base,
+        )
+
+    def _journal_worker_built(self, task: StoryTask) -> None:
+        """The ``worker-built`` row, when the worker's unit stands at BUILT."""
         if task.phase == Phase.BUILT:
             self.journal.append(
                 "worker-built",
-                story_key=key,
+                story_key=task.story_key,
                 commit_sha=task.commit_sha,
                 branch=task.branch,
                 worktree=task.worktree_path,
@@ -2196,10 +2222,11 @@ class Engine:
         return key
 
     def _bind_worker_unit(self, key: str) -> None:
-        """Bind a worker run's seeded unit before its task is registered. Workers
-        build tickets only (the CLI refuses every other source), so the base engine
-        refuses; `TicketsEngine` overrides it."""
-        raise RuntimeError("worker runs build tickets only")
+        """Bind a worker run's seeded unit before its task is registered. Worker
+        runs build tickets or sweep bundles (the CLI refuses every other
+        coordinator), so the base engine refuses; `TicketsEngine` and `SweepEngine`
+        override it."""
+        raise RuntimeError("worker runs build tickets or sweep bundles")
 
     def _worker_slot_env(self) -> dict[str, str]:
         """A worker run's slot pair for its sessions' env (`envvars.slot_env`);
@@ -4091,6 +4118,16 @@ class Engine:
             and self._prompt_names_recorded_spec(task, prompt)
         ):
             return task.spec_file
+        return None
+
+    def _result_name_pattern_for(
+        self, task: StoryTask, prompt: str, label: str | None
+    ) -> str | None:
+        """The basename regex a session's unpinned read-back scan is bound to
+        (``SessionSpec.result_name_pattern``), or None to scan every spec. Base:
+        None. ``SweepEngine`` binds a parallel worker's bundle session to the plan
+        slug its prompt names."""
+        del task, prompt, label
         return None
 
     def _session_success_statuses(self, role: str, label: str | None) -> tuple[str, ...]:
@@ -10351,6 +10388,9 @@ class Engine:
             # the v6 defaults (`done`, none) for every base and stories session.
             success_statuses=self._session_success_statuses(role, label),
             fallback_result_dirs=self._session_fallback_dirs(role, label),
+            # Read from the post-gate prompt, as `expected_spec` is: the bind
+            # holds only when the prompt named the plan slug it binds to.
+            result_name_pattern=self._result_name_pattern_for(task, prompt, label),
             skill_dir=skill_dir,
             user_skill_ids=user_skill_ids,
         )
@@ -11552,6 +11592,18 @@ class Engine:
         )
         self._save()
 
+    def _carry_harvest_before_defer(self, task: StoryTask) -> None:
+        """The isolated defer's harvest carry, ahead of its terminal advance. That
+        carry commits into the main checkout, so it holds the cross-run integration
+        lock and checks the checkout is on the target with no foreign merge — only
+        when there is a harvest to carry (the carry is a no-op without one, and
+        must not wait on another run). `SweepEngine` leaves it to the coordinator
+        in a worker run."""
+        if task.harvested_deferrals:
+            with self._worktree_flow.integration_guard(task):
+                self._worktree_flow.require_integration_target(task)
+                self._carry_harvested_deferrals(task)
+
     def _defer(self, task: StoryTask, reason: str) -> None:
         task.defer_reason = reason
         # `self._isolated` is LIVE policy (`_worktree_flow.isolated` reads
@@ -11590,10 +11642,7 @@ class Engine:
             # cross-run integration lock and checks the checkout is on the target
             # with no foreign merge — only when there is a harvest to carry (the
             # carry is a no-op without one, and must not wait on another run).
-            if task.harvested_deferrals:
-                with self._worktree_flow.integration_guard(task):
-                    self._worktree_flow.require_integration_target(task)
-                    self._carry_harvested_deferrals(task)
+            self._carry_harvest_before_defer(task)
             advance(task, Phase.DEFERRED)
             self._record_defer(task, reason)
             return

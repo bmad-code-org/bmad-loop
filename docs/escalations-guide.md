@@ -340,7 +340,7 @@ A sweep triage session that timed out on a silent channel may still have written
 
 ## Worktree merge-back failures
 
-Under `[scm] isolation = "worktree"`, each story is first composed onto the latest target in a detached candidate worktree (`.bmad-loop/runs/<run-id>/candidates/<unit>/`), and the main checkout then fast-forwards to that candidate. A failure while composing the candidate therefore leaves the main checkout untouched, and the candidate is kept for inspection. Sweep bundles merge directly in the main checkout. When the merge fails, the unit escalates: its branch `bmad-loop/<run-id>[/<story>]` and worktree are kept, the diff is saved to `.bmad-loop/runs/<run-id>/failed/<unit>/changes.patch`, and the run pauses at `escalation`.
+Under `[scm] isolation = "worktree"`, each story is first composed onto the latest target in a detached candidate worktree (`.bmad-loop/runs/<run-id>/candidates/<unit>/`), and the main checkout then fast-forwards to that candidate. A failure while composing the candidate therefore leaves the main checkout untouched, and the candidate is kept for inspection. Sweep bundles merge directly in the main checkout; when the target moved since a bundle's dispatch, its merge is first composed and verified in a candidate the same way. When the merge fails, the unit escalates: its branch `bmad-loop/<run-id>[/<story>]` and worktree are kept, the diff is saved to `.bmad-loop/runs/<run-id>/failed/<unit>/changes.patch`, and the run pauses at `escalation`.
 
 To recover:
 

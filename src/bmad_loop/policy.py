@@ -792,7 +792,8 @@ class ParallelPolicy:
     # other path still escalates a content conflict. No effect under
     # `merge_strategy = "ff"`, which never merges content. The attribute reaches only the candidate composition,
     # through a per-invocation `core.attributesFile`. A sweep bundle merges
-    # directly and is not covered. Empty = no union composition.
+    # directly; when the target moved since its dispatch, its pre-check
+    # candidate and direct merge both use the union. Empty = no union composition.
     shared_append: tuple[str, ...] = ()
 
 
@@ -1926,7 +1927,8 @@ worktree_seed = []           # extra gitignored files to copy into each worktree
 # merge=union driver in a merge or squash integration candidate: both sides'
 # lines are kept, in git's union order. Every other path still escalates a content
 # conflict. No effect under merge_strategy = "ff" (it never merges content).
-# Literal paths only (no globs); sweep bundles merge directly and are not covered.
+# Literal paths only (no globs). A sweep bundle merges directly; when the target
+# moved since its dispatch, its pre-check candidate and direct merge use the union.
 shared_append = []           # e.g. ["CHANGELOG.md"]
 
 [plugins]

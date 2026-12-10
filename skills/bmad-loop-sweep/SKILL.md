@@ -84,7 +84,13 @@ Classify each entry in the triage universe into exactly ONE category:
   bundles sized for one dev session; an entry that stands alone is a
   one-entry bundle. `name` matches `^[a-z0-9][a-z0-9-]{1,39}\Z` (kebab-case,
   at most 40 characters; e.g. `unicode-string-hardening`), and `intent` is
-  2–6 sentences describing the one cohesive goal.
+  2–6 sentences describing the one cohesive goal. Name a bundle in `after`
+  only when this bundle's fix builds on that one's result (calls a helper it
+  adds, extends a type it introduces, its tests assume that behavior), and
+  list it after that bundle. Entries that touch the same file still belong in
+  ONE bundle, never two bundles joined by `after`. Independent bundles omit
+  `after`: an unneeded one costs parallelism and skips the dependent whenever
+  its prerequisite fails.
 - **blocked** — the fix is only meaningful (or meaningfully easier) after a
   named future story/epic lands. Name the blocker verbatim.
 - **skip** — superseded, moot, or tied to a scenario the project explicitly

@@ -660,7 +660,18 @@ def synthesize_result(
     return SynthResult(result_json=result, status_consistent=consistent)
 
 
-def find_result_artifact(impl_artifacts: Path, *, since_ns: int) -> Path | None:
+def result_name_allowed(path: Path, name_pattern: str | None) -> bool:
+    """Whether ``path``'s basename may be a session's result under
+    ``name_pattern`` (``SessionSpec.result_name_pattern``): always when the
+    pattern is None, else only on a full match. The bind a parallel sweep worker
+    puts on its first-attempt scan of a directory its sibling workers also write
+    to, so a sibling's plan is never a candidate."""
+    return name_pattern is None or re.fullmatch(name_pattern, path.name) is not None
+
+
+def find_result_artifact(
+    impl_artifacts: Path, *, since_ns: int, name_pattern: str | None = None
+) -> Path | None:
     """Spec-watch fallback: locate THIS session's output artifact.
 
     This is how the GenericDevAdapter acquires its result: the generic skill
@@ -674,13 +685,16 @@ def find_result_artifact(impl_artifacts: Path, *, since_ns: int) -> Path | None:
     spellings match: see `FALLBACK_RESULT_PREFIXES`. Scans `impl_artifacts` for
     the most-recently-modified qualifying markdown modified at/after `since_ns`
     (the session launch floor, so a stale prior artifact can't be mistaken for
-    this run's output).
+    this run's output). ``name_pattern`` narrows the scan to the basenames it
+    fully matches (`result_name_allowed`).
     Returns None when nothing qualifies.
     """
     if not impl_artifacts.is_dir():
         return None
     best: tuple[int, Path] | None = None
     for path in impl_artifacts.glob("*.md"):
+        if not result_name_allowed(path, name_pattern):
+            continue
         try:
             mtime_ns = path.stat().st_mtime_ns
         except OSError:
@@ -748,7 +762,11 @@ def find_fallback_result_artifact(directory: Path, *, since_ns: int) -> Path | N
 
 
 def find_frontmatter_candidates(
-    impl_artifacts: Path, *, since_ns: int, terminal: frozenset[str] = DEFAULT_TERMINAL
+    impl_artifacts: Path,
+    *,
+    since_ns: int,
+    terminal: frozenset[str] = DEFAULT_TERMINAL,
+    name_pattern: str | None = None,
 ) -> list[Path]:
     """Missing-marker fallback scan (#224): specs this session finalized to a
     terminal frontmatter ``status:`` WITHOUT appending the ``## Auto Run Result``
@@ -764,12 +782,15 @@ def find_frontmatter_candidates(
     ``awaiting-operator``). Returns ALL matches, most-recent first — the caller refuses to guess between several
     and must apply its own stability fingerprint before synthesizing, because a
     terminal frontmatter under a live window is weaker evidence than the marker.
-    ``terminal`` is the status set that qualifies, as for `is_frontmatter_candidate`.
+    ``terminal`` is the status set that qualifies, as for `is_frontmatter_candidate`;
+    ``name_pattern`` narrows the scan as for `find_result_artifact`.
     """
     if not impl_artifacts.is_dir():
         return []
     found: list[tuple[int, Path]] = []
     for path in impl_artifacts.glob("*.md"):
+        if not result_name_allowed(path, name_pattern):
+            continue
         try:
             mtime_ns = path.stat().st_mtime_ns
         except OSError:

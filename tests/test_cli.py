@@ -4989,6 +4989,48 @@ def test_cmd_stop_fans_out_to_live_workers_of_a_dead_parent(tmp_path, monkeypatc
     assert f"run {parent} stopped" in out
 
 
+def test_cmd_stop_fans_out_to_a_live_worker_of_a_sweep_parent(tmp_path, monkeypatch, capsys):
+    """A parallel sweep fans its bundles out to worker runs as a tickets run
+    does, so a hard stop of a sweep coordinator that already died reaches its
+    live bundle worker the same way: the worker is stopped and gets its stdout
+    line.
+
+    Ablation (performed): comment out the `_stop_live_workers(project, run_dir)`
+    call in `cmd_stop` -> only the parent was stopped and this FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, w1 = "20260101-000000-aaaa", "20260101-000001-bbbb"
+    _make_run_with_state(
+        tmp_path,
+        parent,
+        run_type="sweep",
+        workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+    )
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = cli.cmd_stop(
+        argparse.Namespace(
+            project=str(tmp_path), run_id=parent, graceful=False, cancel_graceful=False
+        )
+    )
+
+    assert rc == 0
+    assert stopped == [parent, w1]
+    out = capsys.readouterr().out
+    worker_lines = [line for line in out.splitlines() if line.startswith("worker run ")]
+    assert worker_lines == [f"worker run {w1} (dw-fix-a): stopped"]
+
+
 def _worker_rec(run_id, slot, state, *, pid=0):
     return {
         "run_id": run_id,

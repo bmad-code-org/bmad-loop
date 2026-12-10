@@ -36,6 +36,10 @@ _UNIT = "1.1"
 _WORKER_POLICY = TICKETS_POLICY + '\n[scm]\nisolation = "worktree"\n'
 
 
+_TOPO: dict = {"tier": "T2", "store_repo": None}
+_V7_SWEEP: dict = {"run_type": "sweep", "initiative": "init-a", "store_topology": _TOPO}
+
+
 def _coord_state(**kw) -> RunState:
     """A coordinator that can coordinate: a tickets story run with a target."""
     fields: dict = dict(
@@ -180,7 +184,15 @@ def test_build_outcome_with_a_pause():
 @pytest.mark.parametrize(
     "change,fragment",
     [
-        ({"run_type": "sweep"}, "not a story run"),
+        ({"run_type": "migrate"}, "not a story or sweep run"),
+        ({"run_type": "sweep"}, "a v6 sweep cannot coordinate workers"),
+        ({"run_type": "sweep", "initiative": "init-a"}, "a v6 sweep cannot coordinate workers"),
+        ({"run_type": "sweep", "store_topology": _TOPO}, "a v6 sweep cannot coordinate workers"),
+        ({**_V7_SWEEP, "finished": True}, "is finished"),
+        ({**_V7_SWEEP, "parent_initiative": "initiative-parent"}, "chained child run"),
+        ({**_V7_SWEEP, "worker_of": "20990101-000009-aaaa"}, "itself a worker"),
+        ({**_V7_SWEEP, "target_branch": ""}, "no pinned target branch"),
+        (_V7_SWEEP, None),
         ({"source": "sprint-status"}, "workers build tickets only"),
         ({"finished": True}, "is finished"),
         ({"worker_of": "20990101-000009-aaaa"}, "itself a worker"),
@@ -190,7 +202,15 @@ def test_build_outcome_with_a_pause():
         ({}, None),
     ],
     ids=[
-        "sweep",
+        "other-run-type",
+        "v6-sweep",
+        "sweep-no-topology",
+        "sweep-no-initiative",
+        "v7-sweep-finished",
+        "v7-sweep-chained",
+        "v7-sweep-worker",
+        "v7-sweep-no-target",
+        "v7-sweep-accepted",
         "not-tickets",
         "finished",
         "worker",
@@ -202,7 +222,13 @@ def test_build_outcome_with_a_pause():
 )
 def test_parent_refusal_cases(change, fragment):
     """Each disqualifying coordinator state refuses on its own, and a tickets
-    story run with a target is accepted.
+    story run or a v7 sweep (initiative and store topology recorded) with a
+    target is accepted. A sweep's launch-default ``source`` is never asked.
+
+    Ablation (performed): drop the v6-sweep refusal -> the three v6 rows returned
+    None and FAILED; drop the `if parent.finished:` refusal -> `v7-sweep-finished`
+    returned None and FAILED; drop the `if parent.parent_initiative:` refusal ->
+    `v7-sweep-chained` returned None and FAILED.
 
     Ablation (performed): drop the `if parent.worker_of:` refusal -> the
     `worker` row returned None and FAILED; drop the `if not parent.target_branch:`
@@ -688,3 +714,108 @@ def test_worker_resume_approves_its_plan_while_its_coordinator_is_paused(
     assert resumed.paused_stage is None
     assert not resumed.paused
     assert load_state(coord_dir).paused_stage == "worker-drain"
+
+
+# ------------------------------------------------------- v7 sweep coordinator
+
+_BUNDLE = "dw-fix-things"
+
+
+def _sweep_worker_argv(project, *, base: str) -> list[str]:
+    argv = _worker_argv(project, base=base)
+    argv[argv.index("--worker-unit") + 1] = _BUNDLE
+    return argv
+
+
+def test_sweep_worker_launch_composes_a_seeded_sweep_run(project, capsys, monkeypatch):
+    """A worker of a v7 sweep coordinator composes `cli.SweepEngine` (never the
+    tickets engine) on a sweep state seeded from its coordinator: the bundle key
+    as the only scope, the dispatch base, the slot pair, and the coordinator's
+    target and tree pins copied verbatim (the topology is one no classification
+    would produce). Its options are forced to one unprompted, non-repeating cycle
+    of one bundle under the trigger ``worker`` and frozen in ``sweep.json``; a
+    ``resume`` of that worker rebuilds a `SweepEngine` from them.
+
+    Ablation (performed): delete the `parent.run_type == "sweep"` dispatch to
+    `_cmd_run_sweep_worker` in `_cmd_run_worker` -> the launch built the tickets
+    engine and this FAILED."""
+    root, head = _worker_project(
+        project,
+        monkeypatch,
+        capsys,
+        coord={"run_type": "sweep", "target_branch": "integration/main"},
+    )
+    _set_slot(monkeypatch, "2", "3")
+    built: list[dict] = []
+
+    class _Recording(_StubEngine):
+        def __init__(self, **kw):
+            built.append(kw)
+
+    class _NotTickets(_StubEngine):
+        def __init__(self, **_kw):
+            raise AssertionError("a sweep coordinator's worker built the tickets engine")
+
+    monkeypatch.setattr(cli, "SweepEngine", _Recording)
+    monkeypatch.setattr(cli, "TicketsEngine", _NotTickets)
+    monkeypatch.setattr(cli, "_make_adapters", lambda *a, **k: {r: None for r in cli.ROLES})
+
+    assert cli.main(_sweep_worker_argv(root, base=head)) == ExitCode.OK, capsys.readouterr().err
+
+    assert len(built) == 1
+    kw = built[0]
+    assert (kw["prompting"], kw["decisions_only"], kw["repeat"]) == (False, False, False)
+    assert (kw["max_bundles"], kw["max_cycles"]) == (1, 1)
+    worker_dir = runs.run_dir_for(root, _WORKER)
+    options = json.loads((worker_dir / "sweep.json").read_text(encoding="utf-8"))
+    assert options["trigger"] == "worker"
+    assert (options["prompting"], options["decisions_only"], options["repeat"]) == (
+        False,
+        False,
+        False,
+    )
+    assert (options["max_bundles"], options["max_cycles"]) == (1, 1)
+    state = load_state(worker_dir)
+    assert state.run_type == "sweep"
+    assert kw["state"].worker_of == _COORD
+    assert (state.worker_of, state.worker_slot, state.worker_slots) == (_COORD, 2, 3)
+    assert state.worker_base == head
+    assert (state.story_filter, state.max_stories) == (_BUNDLE, 1)
+    assert state.target_branch == "integration/main"
+    coord = load_state(runs.run_dir_for(root, _COORD))
+    assert state.initiative == coord.initiative == V7_DEFAULT_INITIATIVE
+    assert state.initiative_folder == coord.initiative_folder
+    assert state.store_topology == {"layout": "T1", "pinned": "by-the-coordinator"}
+    out = capsys.readouterr().out
+    assert f"sweep {_WORKER} starting (worker of {_COORD}, slot 2/3)" in out
+    assert "stub summary" in out
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "dead")
+    # The sandbox coordinator pins a placeholder store topology; pass that gate.
+    monkeypatch.setattr(cli, "_reject_store_topology", lambda *_a, **_k: None)
+
+    rc = cli.main(["resume", "--project", str(root), _WORKER])
+
+    assert rc == ExitCode.OK, capsys.readouterr().err
+    assert len(built) == 2
+    resumed = built[1]
+    assert resumed["state"].run_id == _WORKER and resumed["state"].worker_of == _COORD
+    assert resumed["state"].run_type == "sweep"
+    assert (resumed["max_bundles"], resumed["max_cycles"]) == (1, 1)
+    assert (resumed["prompting"], resumed["repeat"]) == (False, False)
+
+
+def test_sweep_worker_refuses_a_v6_sweep_coordinator(project, capsys, monkeypatch):
+    """A sweep that recorded no initiative and no store topology (a v6 sweep)
+    cannot coordinate a worker: the launch refuses before any run dir is minted.
+
+    Ablation (performed): drop the v6-sweep refusal in `workerrun.parent_refusal`
+    -> the refusal line was absent and this FAILED."""
+    _set_slot(monkeypatch)
+    _save_coord(project.project, run_type="sweep")
+
+    rc = cli.main(_sweep_worker_argv(project.project, base="a" * 40))
+
+    assert rc == ExitCode.FAILURE
+    assert "a v6 sweep cannot coordinate workers" in capsys.readouterr().err
+    assert _run_ids(project.project) == [_COORD]
