@@ -2926,9 +2926,19 @@ def _restore_receipt_snapshots(
 
 
 def _receipt_snapshots_complete(
-    repo: Path, run_dir: Path, snapshots: list[dict[str, object]]
+    repo: Path,
+    run_dir: Path,
+    snapshots: list[dict[str, object]],
+    *,
+    links: frozenset[str] | None = None,
 ) -> bool:
-    links = _captured_links(snapshots)
+    """Whether every entry in ``snapshots`` reads as captured: index and worktree.
+
+    ``links`` names the receipt's captured symlinks when ``snapshots`` is a
+    subset of the receipt (default: the ones ``snapshots`` itself captures).
+    """
+    if links is None:
+        links = _captured_links(snapshots)
     for entry in snapshots:
         rel, target = _confined_repo_operand(repo, entry["path"])
         if _index_state(repo, rel) != _validated_index_state(entry["index"]):
@@ -4327,6 +4337,76 @@ def integration_cleanup_state_recoverable(
         worktree = git_bytes(repo, "diff", "--quiet", revision, "--", rel)
         index = git_bytes(repo, "diff", "--cached", "--quiet", revision, "--", rel)
         if worktree.returncode != 0 or index.returncode != 0:
+            return False
+    return True
+
+
+def foreign_merge_in_progress(repo: Path, merged: str | None) -> bool:
+    """Whether a merge that is not ``merged``'s is mid-flight in ``repo``.
+
+    MERGE_HEAD names the revision a ``--no-ff`` merge brings in; this run's own
+    merge leaves ``merged`` there when its abort fails, and a squash leaves no
+    MERGE_HEAD at all, so anything else is a merge this run did not start.
+    ``merged=None`` says the caller's refusal left no MERGE_HEAD of its own, so
+    any is foreign. A failed reading raises: a caller gating a restore on it
+    must not read "unmeasured" as "no foreign merge".
+    """
+    if not merge_in_progress(repo):
+        return False
+    return merged is None or ref_revision(repo, "MERGE_HEAD") != merged
+
+
+def integration_retire_state_recoverable(
+    repo: Path,
+    run_dir: Path,
+    snapshots: object,
+    submodules: object,
+    *,
+    cleaned: Iterable[str],
+    untracked: Iterable[str],
+    revision: str,
+    operation_identity: str,
+) -> bool:
+    """Prove a merge this run did not start left the receipt's paths alone.
+
+    Asked by a typed merge refusal's retire while such a merge is in progress
+    (`foreign_merge_in_progress`): with MERGE_HEAD standing git refuses this
+    run's own merge before it begins, so a change on a receipt path is that
+    merge's — or, when it began after this run's refusal, cannot be told from
+    it — and the restore must not run over it. The retire writes back EVERY
+    receipt path, not only the cleanup's operands, so it asks two questions.
+    The operands must be pre-clean or the planned result
+    (`integration_cleanup_state_recoverable`). Every other receipt path must
+    still read exactly as captured — its index entry and its worktree shape
+    and bytes — and a submodule must carry its captured gitlink: a merge
+    stages its result or its conflict stages on each path it touches, an
+    operator resolving it may stage one side and edit the resolution without
+    staging it, and the restore would flatten all of them. As with the
+    operands, drift there is that merge's or cannot be told from it.
+    """
+    if not integration_cleanup_state_recoverable(
+        repo,
+        run_dir,
+        snapshots,
+        cleaned=cleaned,
+        untracked=untracked,
+        revision=revision,
+        operation_identity=operation_identity,
+    ):
+        return False
+    validated, validated_submodules = validate_integration_state_schema(
+        run_dir, snapshots, submodules, operation_identity
+    )
+    operands = set(preflight_integration_paths(cleaned))
+    retained = [entry for entry in validated if str(entry["path"]) not in operands]
+    if not _receipt_snapshots_complete(repo, run_dir, retained, links=_captured_links(validated)):
+        return False
+    for entry in validated_submodules:
+        # the reading the restore pre-validates with, asked of the index's
+        # gitlink rather than the old revision's
+        try:
+            _validated_submodule_checkout(repo, entry, verify_head=False, allow_missing=True)
+        except IntegrationEvidenceError:
             return False
     return True
 
@@ -7937,6 +8017,7 @@ def merge_branch(
     message: str | None = None,
     allow_empty_squash: bool = False,
     reflog_action: str | None = None,
+    config: Sequence[str] = (),
 ) -> str | None:
     """Merge `branch` into the branch currently checked out in `repo`.
 
@@ -8047,13 +8128,20 @@ def merge_branch(
     before a host loss stages nothing because the target already has the merged
     tree. That clean result confirms the replay without manufacturing an empty
     commit; ordinary squash calls keep commit failures strict.
+
+    ``config`` holds ``key=value`` settings passed as ``-c`` in front of the merge
+    and the squash leg's commit, and nowhere else: the candidate composition's
+    ``[parallel] shared_append`` hands its per-invocation ``core.attributesFile``
+    here, so the union attributes never reach the repository's own config.
     """
+    config_args = tuple(arg for setting in config for arg in ("-c", setting))
 
     def run_git(*args: str) -> tuple[int, str]:
         if reflog_action is None:
-            return _git(repo, *args)
+            return _git(repo, *config_args, *args)
         return _git_env(
             repo,
+            *config_args,
             *args,
             env={**os.environ, "GIT_REFLOG_ACTION": reflog_action},
         )
@@ -8313,6 +8401,133 @@ def merge_branch(
             raise MergeCommitRefusedError(detail, restored=restored, staged=not restored)
         return staged_tree
     raise GitError(f"unknown merge strategy: {strategy!r}")
+
+
+# `git var GIT_ATTR_GLOBAL` landed in git 2.42.0 (RelNotes): the global attributes
+# path exactly as git itself resolves it.
+_GIT_VAR_ATTR_GLOBAL = (2, 42)
+
+
+def _global_attributes_path(repo: Path) -> Path | None:
+    """The global attributes file git applies in ``repo``, or None when disabled.
+
+    Asked of git (`git var GIT_ATTR_GLOBAL`), never derived here: git's own answer
+    already folds in ``core.attributesFile``, the XDG fallback, git's notion of
+    ``HOME`` (which differs from ``Path.home()`` on Windows) and Git for Windows'
+    ``%APPDATA%/Git/attributes`` preference. stdout is read raw and only its one
+    trailing newline is dropped, so a path with surrounding whitespace survives;
+    empty output means the file is disabled. A relative answer resolves against
+    ``repo``, the directory git runs in.
+
+    Below 2.42 `git var` does not know the variable, so the fallback reads
+    ``core.attributesFile`` raw (``-z``), then ``$XDG_CONFIG_HOME/git/attributes``
+    when that is non-empty, else ``~/.config/git/attributes`` expanded by git
+    through a command-scope ``-c`` probe (as ``install._shield_home_git_ignore``
+    does). At 2.42 or newer a failing `git var` raises `GitError`, as does any
+    failing fallback probe."""
+    var = git_bytes(repo, "var", "GIT_ATTR_GLOBAL")
+    if var.returncode == 0:
+        raw = os.fsdecode(var.stdout)
+        value = raw[:-1] if raw.endswith("\n") else raw
+        return (repo / value) if value else None
+    version = git_bytes(repo, "version")
+    if version.returncode == 0 and git_version_at_least(
+        os.fsdecode(version.stdout), _GIT_VAR_ATTR_GLOBAL
+    ):
+        detail = os.fsdecode(var.stderr).strip() or f"git exited {var.returncode}"
+        raise GitError(f"git var GIT_ATTR_GLOBAL failed in {repo}: {detail}")
+    configured = git_bytes(repo, "config", "-z", "--path", "--get", "core.attributesFile")
+    if configured.returncode == 0:
+        value = os.fsdecode(configured.stdout.split(b"\0", 1)[0])
+        return (repo / value) if value else None
+    if configured.returncode != 1:
+        detail = os.fsdecode(configured.stderr).strip() or f"git exited {configured.returncode}"
+        raise GitError(f"git config --get core.attributesFile failed in {repo}: {detail}")
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    if xdg:
+        return repo / xdg / "git" / "attributes"
+    key = "bmadloop.attrhomeprobe"
+    probe = git_bytes(
+        repo, "-c", f"{key}=~/.config/git/attributes", "config", "-z", "--type=path", "--get", key
+    )
+    if probe.returncode != 0:
+        detail = os.fsdecode(probe.stderr).strip() or f"git exited {probe.returncode}"
+        raise GitError(f"git could not resolve its own home directory: {detail}")
+    return Path(os.fsdecode(probe.stdout.split(b"\0", 1)[0]))
+
+
+def global_attributes_bytes(repo: Path) -> bytes:
+    """The bytes of the global attributes file git applies in ``repo``, at the
+    path `_global_attributes_path` asks git for.
+
+    A disabled, missing or not-a-directory-on-the-way file reads ``b""``, as git
+    treats it. Any other read failure raises its ``OSError``, and a git probe
+    that fails raises `GitError`.
+
+    Exists because a ``-c core.attributesFile=<file>`` override REPLACES the
+    global file rather than adding to it: a caller writing its own attributes
+    file through that override copies these bytes in first, so the operator's
+    global attributes keep applying."""
+    source = _global_attributes_path(repo)
+    if source is None:
+        return b""
+    try:
+        return source.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return b""
+
+
+# wildmatch metacharacters a literal attributes pattern escapes with a backslash.
+_ATTR_PATTERN_SPECIAL = frozenset("*?[]\\")
+
+
+def attributes_literal_pattern(rel: str) -> bytes:
+    """The anchored attributes-file pattern that matches exactly the POSIX path
+    ``rel`` (relative to the work tree's top level) and nothing else.
+
+    Each wildmatch metacharacter (``*``, ``?``, ``[``, ``]``, ``\\``) is escaped
+    with a backslash, so a directory named ``x[1]`` does not also select ``x1``.
+    A pattern holding whitespace, a double quote or a control byte is written in
+    git's C-quoted form (git unquotes a pattern that begins with ``"``), since a
+    bare space or tab would end the pattern and a newline the line."""
+    escaped = "".join(f"\\{c}" if c in _ATTR_PATTERN_SPECIAL else c for c in rel)
+    raw = b"/" + os.fsencode(escaped)
+    if not any(b <= 0x20 or b in (0x22, 0x7F) for b in raw):
+        return raw
+    quoted = _c_quote_path(raw, quote_fully=False)
+    return quoted if quoted.startswith(b'"') else b'"' + quoted + b'"'
+
+
+def merge_attr_values(
+    repo: Path, paths: Sequence[str], *, config: Sequence[str] = ()
+) -> dict[str, str]:
+    """The ``merge`` attribute value git resolves for each of ``paths`` in
+    ``repo``, under the same ``-c`` ``config`` a merge would run with.
+
+    The value is git's ``check-attr`` answer verbatim: ``unspecified``, ``set``,
+    ``unset``, or the driver name (``union``, ``binary``). A caller that wrote
+    ``merge=union`` for a path through a low-precedence ``core.attributesFile``
+    reads any other value as a higher-precedence source (a tracked
+    ``.gitattributes``, ``info/attributes``) overriding it. Raises `GitError`
+    when git fails or answers in a shape this parser does not read."""
+    if not paths:
+        return {}
+    config_args = tuple(arg for setting in config for arg in ("-c", setting))
+    rc, raw, diag = _git_raw_out(repo, *config_args, "check-attr", "-z", "merge", "--", *paths)
+    if rc != 0:
+        raise GitError(f"git check-attr merge failed in {repo}: {diag}")
+    fields = raw.split("\0")
+    if fields and fields[-1] == "":
+        fields.pop()
+    if len(fields) % 3 != 0:
+        raise GitError(f"git check-attr -z merge answered an unreadable record in {repo}: {raw!r}")
+    values: dict[str, str] = {}
+    for i in range(0, len(fields), 3):
+        path, attr, value = fields[i : i + 3]
+        if attr != "merge":
+            raise GitError(f"git check-attr -z merge answered attribute {attr!r} in {repo}")
+        values[path] = value
+    return values
 
 
 def capture_diff(repo: Path, baseline: str, *, max_file_bytes: int | None = None) -> str:

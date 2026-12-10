@@ -57,6 +57,19 @@ class Phase(StrEnum):
 # and ESCALATED do not.
 TERMINAL_PHASES = frozenset({Phase.DONE, Phase.DEFERRED, Phase.ESCALATED, Phase.AWAITING_OPERATOR})
 
+# Operator-facing labels for phases whose value would mislead on screen. `built`
+# is also a v7 plan status (the build skill's verified-implementation mark) shown
+# beside the task phase in tickets mode, so the run phase reads `awaiting-merge`.
+# Display only: state.json and the `--json` documents keep the Phase value.
+_PHASE_LABELS: dict[Phase, str] = {Phase.BUILT: "awaiting-merge"}
+
+
+def phase_label(phase: Phase) -> str:
+    """The text `status` and TUI label for ``phase``: its value, except where
+    `_PHASE_LABELS` gives an unambiguous operator-facing word."""
+    return _PHASE_LABELS.get(phase, phase.value)
+
+
 # Pause stages recorded in RunState.paused_stage
 PAUSE_SPEC_APPROVAL = "spec-approval"
 PAUSE_EPIC_BOUNDARY = "epic-boundary"
@@ -1629,14 +1642,14 @@ def _optional_str(raw: object) -> str | None:
     return str(raw)
 
 
-def _optional_int(raw: object) -> int | None:
-    """Rehydrate a present-only `RunState` worker slot: absent is None. A present
-    value that is not an int fails loud, like every other persisted numeric
-    field."""
+def _optional_int(raw: object, what: str = "worker slot") -> int | None:
+    """Rehydrate a present-only optional `RunState` int (a worker slot, the owed
+    retro epic): absent is None. A present value that is not an int fails loud,
+    like every other persisted numeric field; ``what`` names it in the error."""
     if raw is None:
         return None
     if isinstance(raw, bool) or not isinstance(raw, int):
-        raise ValueError(f"worker slot field is not an int: {raw!r}")
+        raise ValueError(f"{what} field is not an int: {raw!r}")
     return raw
 
 
@@ -1814,6 +1827,14 @@ class RunState:
     # which no session can reach.
     trusted_config_digest: str = ""
     current_epic: int | None = None
+    # epic-number runs under worktree isolation only: the epic whose auto-retro
+    # commit this run started and has not yet landed. Latched (and saved) BEFORE
+    # `_settle_retro_tree` waits on the integration lock, cleared once the commit
+    # lands or no retro doc is left dirty. A resume re-settles an `already-done`
+    # retro only for the epic named here (`_resettle_owed_retro`), so a retro doc
+    # or board edited during a pause is never committed as this run's retro. A
+    # pre-latch `state.json` loads None: nothing is owed.
+    retro_commit_owed: int | None = None
     # the run's story scope + cap, as passed on the launching CLI (`--epic`,
     # `--story`, `--max-stories`). Persisted so `resume` rebuilds the Engine with
     # the SAME selector — otherwise a resumed `--epic N` run silently widens to
@@ -1863,8 +1884,8 @@ class RunState:
     # from the worker process env (`envvars.worker_slot_env`), exported to every
     # session the worker starts. `worker_base` is the full dispatch-base sha the
     # coordinator pinned: the unit's worktree opens on it, never on the target
-    # ref. All four deliberately absent from `documents.py`'s `--json`
-    # projection (schema 1) for now.
+    # ref. `documents.py`'s `--json` projection (schema 1) carries `worker_of`
+    # and `worker_slot`; `worker_slots` and `worker_base` are deliberately absent.
     worker_of: str | None = None
     worker_slot: int | None = None
     worker_slots: int | None = None
@@ -2178,6 +2199,7 @@ class RunState:
             "policy_snapshot": self.policy_snapshot,
             "trusted_config_digest": self.trusted_config_digest,
             "current_epic": self.current_epic,
+            "retro_commit_owed": self.retro_commit_owed,
             "epic_filter": self.epic_filter,
             "story_filter": self.story_filter,
             "max_stories": self.max_stories,
@@ -2239,6 +2261,7 @@ class RunState:
             policy_snapshot=d.get("policy_snapshot", {}),
             trusted_config_digest=str(d.get("trusted_config_digest", "")),
             current_epic=d.get("current_epic"),
+            retro_commit_owed=_optional_int(d.get("retro_commit_owed"), "retro_commit_owed"),
             epic_filter=d.get("epic_filter"),
             story_filter=d.get("story_filter"),
             max_stories=d.get("max_stories"),

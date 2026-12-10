@@ -25,6 +25,8 @@ from bmad_loop.coordinator import (
     stranded_parallel_reason,
     unsettled_parallel_state,
     unsettled_parallel_units,
+    usage_limit_drain,
+    usage_limited_workers,
     worker_state_from_observation,
 )
 from bmad_loop.escalation import USAGE_LIMIT_REASON_PREFIX
@@ -474,6 +476,87 @@ def test_drain_pause_policy_drift_leads_with_its_cause():
     assert reason.startswith("policy changed; ")
     assert "restore them, then bmad-loop resume P" in reason
     assert (stage, key) == (model.PAUSE_WORKER_DRAIN, "")
+
+
+_USAGE = f"{USAGE_LIMIT_REASON_PREFIX}dev session failed (limit hit)"
+
+
+def test_usage_limited_workers_are_the_paused_escalated_prefix_records_in_dispatch_order():
+    """Only a ``paused`` record at the escalation stage whose detail carries the
+    usage-limit prefix is usage-limited — the coordinator's own drain
+    classification — and they come back in dispatch order, not insertion order.
+    Ablation (performed): drop the prefix (or the stage) clause of
+    `is_usage_limited` — "plain" (or "approval") is selected and this FAILS."""
+    workers = {
+        "C": _w("C", 3, "paused", _USAGE, model.PAUSE_ESCALATION),
+        "plain": _w("plain", 4, "paused", "escalated: spec gap", model.PAUSE_ESCALATION),
+        "approval": _w("approval", 5, "paused", _USAGE, model.PAUSE_PLAN_CHECKPOINT),
+        "dead": _w("dead", 6, "dead", _USAGE, model.PAUSE_ESCALATION),
+        "built": _w("built", 7, "built"),
+        "A": _w("A", 1, "paused", _USAGE, model.PAUSE_ESCALATION),
+    }
+    assert [r.story_key for r in usage_limited_workers(workers)] == ["A", "C"]
+    assert usage_limited_workers({}) == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param(Drain("usage-limit", "A").to_dict(), True, id="usage-limit"),
+        pytest.param(Drain("pause", "A").to_dict(), False, id="pause"),
+        pytest.param(Drain("policy-drift", "").to_dict(), False, id="policy-drift"),
+        pytest.param(Drain("stop", "").to_dict(), False, id="stop"),
+        pytest.param(Drain("usage-limit", "A", lane=_LANE).to_dict(), False, id="lane"),
+        pytest.param(None, False, id="no-drain"),
+    ],
+)
+def test_usage_limit_drain_is_a_usage_limit_cause_with_no_lane_pause(raw, expected):
+    """Ablation (performed): drop the `lane is None` clause — `lane` FAILS."""
+    assert usage_limit_drain(raw) is expected
+
+
+def test_drain_pause_usage_limit_tail_names_the_one_gesture_parent_resolve():
+    """A usage-limit drain with no lane pause ends with the parent resume and the
+    one-gesture alternative, ``bmad-loop resolve <parent>``; the per-worker
+    remedies stay.
+    Ablation (performed): drop the usage-limit tail arm — this FAILS."""
+    workers = {
+        "A": _w("A", 1, "paused", _USAGE, model.PAUSE_ESCALATION),
+        "B": _w("B", 2, "paused", _USAGE, model.PAUSE_ESCALATION),
+    }
+    reason, stage, _ = drain_pause(Drain("usage-limit", "A"), workers, parent_run_id="P")
+    assert stage == model.PAUSE_WORKER_DRAIN
+    assert reason.startswith(USAGE_LIMIT_REASON_PREFIX)
+    assert f"bmad-loop resolve {workers['A'].run_id}" in reason
+    assert reason.endswith(
+        "; then bmad-loop resume P, or bmad-loop resolve P to re-arm every "
+        "usage-limited worker run and resume"
+    )
+
+
+@pytest.mark.parametrize(
+    "drain",
+    [
+        pytest.param(Drain("pause", "A"), id="pause-drain"),
+        pytest.param(Drain("usage-limit", "A", lane=_LANE), id="lane"),
+    ],
+)
+def test_drain_pause_other_drains_do_not_name_the_parent_resolve(drain):
+    """A ``pause`` drain (even over a usage-limited record) and a lane pause keep
+    their wording: ``resolve <parent>`` answers only the usage-limit drain."""
+    workers = {"A": _w("A", 1, "paused", _USAGE, model.PAUSE_ESCALATION)}
+    reason, _, _ = drain_pause(drain, workers, parent_run_id="P")
+    assert "resolve P" not in reason
+    assert reason.endswith("then bmad-loop resume P")
+
+
+def test_drain_pause_usage_limit_tail_needs_a_usage_limited_worker():
+    """With no usage-limited worker record left, there is nothing for the parent
+    resolve to re-arm, so the tail names only the parent resume."""
+    workers = {"A": _w("A", 1, "dead")}
+    reason, _, _ = drain_pause(Drain("usage-limit", "A"), workers, parent_run_id="P")
+    assert "resolve P" not in reason
+    assert reason.endswith("then bmad-loop resume P")
 
 
 # ------------------------------------------------ leftover parallel state

@@ -33,7 +33,9 @@ consuming a hard request stays with the engine's hard-stop arm.
 
 An ambient env overlay rides the same way (:func:`install_env_overlay`): a
 worker run's persisted slot pair, merged on top of every :func:`run_child`
-child's env, so a resumed worker's commands see the slot it was launched with.
+child's env, so a resumed worker's commands see the slot it was launched with;
+and a coordinator's reserved slot pair for the length of one candidate
+``[verify]`` pass.
 
 A caller may also bound what it HOLDS of each stream while the child runs
 (``max_stream_bytes``, DW-549): the streams then feed rolling tail buffers as
@@ -116,7 +118,9 @@ _stop_probe: contextvars.ContextVar[StopProbe | None] = contextvars.ContextVar(
 
 # Env entries every `run_child` child gets on top of its own env: a worker run's
 # slot pair (`Engine._worker_slot_env`), installed by the outermost
-# ``Engine.run()`` beside the stop probe. Empty everywhere else.
+# ``Engine.run()`` beside the stop probe; a coordinator's reserved candidate-pass
+# pair (`Engine._candidate_verify_env`), installed by
+# `Engine._verify_integration_candidate` for that pass only. Empty everywhere else.
 _env_overlay: contextvars.ContextVar[Mapping[str, str]] = contextvars.ContextVar(
     "bmad_loop_child_env_overlay", default={}
 )
@@ -171,7 +175,9 @@ def install_env_overlay(
     The engine installs a worker run's persisted slot pair here, so the
     operator commands it runs (verify commands, ``[environment]`` probes,
     declarative plugin hooks) see the pair the run was launched with even when
-    the process resuming it carries none, or a different one."""
+    the process resuming it carries none, or a different one. A coordinator
+    installs its reserved candidate-pass pair here around one candidate
+    ``[verify]`` pass."""
     return _env_overlay.set(dict(overlay))
 
 

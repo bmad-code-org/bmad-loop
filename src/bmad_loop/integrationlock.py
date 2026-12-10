@@ -5,7 +5,10 @@ Two `bmad-loop run` processes over the same project are permitted, and in
 worktree mode each one merges its finished units back into the ONE shared main
 checkout. Without serialization their merge-back steps — collision reconcile,
 the merge itself, the ledger carry, post-landing writes — interleave in that
-checkout. `integration_lock` is the mutex they meet on.
+checkout. `integration_lock` is the mutex they meet on. An isolated run's
+run-level commits into that checkout — the epic auto-retro commit and the
+sweep's ledger and pre-answer-store publishes — take it too
+(`Engine._main_checkout_commit_guard`).
 
 The lock file lives in the repository's git COMMON directory
 (`verify.git_common_dir`), so every linked worktree of the repository and every

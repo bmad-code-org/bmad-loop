@@ -102,7 +102,8 @@ def detach_kwargs() -> dict[str, object]:
     """``Popen`` kwargs that detach a child so it outlives its launcher.
 
     POSIX uses ``start_new_session``; Windows uses a new process group via
-    ``creationflags`` (not exercised yet)."""
+    ``creationflags``. The parallel coordinator launches its worker runs with
+    these kwargs (``coordinator_io.ProcessWorkerSpawner``)."""
     if sys.platform == "win32":
         # portability: start_new_session is POSIX-only; CREATE_NEW_PROCESS_GROUP
         # is the Windows analogue.

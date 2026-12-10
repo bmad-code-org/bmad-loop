@@ -19,9 +19,22 @@ breaking changes may land in a minor release.
   lowered to 1 lands the workers' tickets, then builds the rest one at a time. Worker
   sessions, `[verify]` commands, probes and plugin hooks get `BMAD_LOOP_SLOT` /
   `BMAD_LOOP_SLOTS`, and run only the plugin grants the run was launched or resumed with.
+  The parent's candidate `[verify]` commands and probes get a reserved slot past every
+  worker's.
+- Compose append-only files listed in `[parallel] shared_append` (a changelog, an index)
+  with git's `union` merge driver in the integration candidate, so two units appending to
+  the same file land with the target's lines first instead of escalating a conflict. The
+  attribute reaches only the candidate merge; a repository attributes source that
+  overrides it is journaled `shared-append-overridden`. Applies to `merge` and `squash`
+  compositions; no effect under `ff` or on sweep bundles.
+- Answer a parallel run's usage-limit `worker-drain` pause in one gesture:
+  `bmad-loop resolve <run-id>` on the parent re-arms every usage-limited worker run through
+  its own resolve, then resumes the parent; the pause reason names it.
 - Show parallel workers: `status --json` `max_parallel`, `in_flight`, `draining`,
   `worker_of`, `worker_slot` and a per-task `worker`; `list` nests worker runs under their
-  run; `attach --story KEY`; the TUI lists every live agent and follows a worker's log.
+  run; `attach --story KEY`; the TUI lists every live agent, badges a `worker-drain` pause
+  (`p` shows its reason), and follows a worker's log: a task row picked with `enter`, else
+  a parked agent, else the first, with `Y`/`N` and `a` on the same worker.
 - Add `[scm] verify_candidate` (`if-moved` default, `always`, `never`): re-run `[verify]`
   on a unit's composed candidate before the target advances. `if-moved` runs it when the
   target moved since the unit was cut or the composed tree differs from the unit's commit.
@@ -105,8 +118,9 @@ breaking changes may land in a minor release.
   `logs/<task-id>.provider-errors.log`, where outages pause as environment faults and
   quota failures as usage limits (#847).
 - Add `bmad-loop resolve <replay-run> --abandon`: close a replay run that escalated
-  because its story was finished meanwhile, keeping its branch and parking uncommitted
-  work on a preserve ref.
+  because its story was finished meanwhile, keeping its branch, parking uncommitted
+  work on a preserve ref and discarding an integration candidate kept from a failed
+  compose.
 - Add `bmad-loop plugins [list|enable|accept|revoke] [name]` (and `--json`) to list
   plugins and grant, re-pin or revoke a project plugin, and the `plugins.trust` validate
   check (#496, #497).
@@ -202,7 +216,7 @@ breaking changes may land in a minor release.
   candidate and never touches the main checkout. Sweep bundles merge directly.
 - Hold a worktree unit at a new `built` phase between its commit and its merge-back: a
   resume lands it first (`resume-integrate`), and a clean finish pauses rather than leave
-  one unmerged.
+  one unmerged. Text `status` and the TUI show the phase as `awaiting-merge`.
 - Leave a bus-owned `BMAD_LOOP_*` declarative-hook variable with no value unset in the
   hook env, rather than inherited from the orchestrator's environment.
 - Name the project hook config in `validate`'s `hooks.registered` problem and
@@ -268,13 +282,16 @@ breaking changes may land in a minor release.
   holds the kept worktree is held from cleanup until the replay finishes.
 - Serialize worktree merge-back across concurrent runs on one repository with a lock in
   the git common dir; a run that waits longer than `[scm] integration_lock_timeout_min`
-  (default 30) pauses naming the other run; a hard `stop` during the wait stops it.
+  (default 30) pauses naming the other run; a hard `stop` during the wait stops it. An
+  isolated run's epic retrospective commits and sweep ledger and pre-answer-store commits
+  take the same lock.
 - Merge back, on resume, a worktree unit whose run crashed between its commit and its
   merge-back, instead of stranding it.
 - Pause instead of writing when the main checkout has a merge this run did not start
   (`merge-target-mid-merge`) or is off the target: merge-back never aborts that merge,
-  and a deferred unit's harvest carry or a resume's replay of a landed unit's writes
-  never commits there.
+  a sweep bundle's refused merge-back never restores its receipt over paths that merge
+  staged, and a deferred unit's harvest carry or a resume's replay of a landed unit's
+  writes never commits there.
 - Name `resolve <run> --adopt-branch`, or `resolve <run>` to re-drive (the only remedy for
   a sweep), when a worktree merge-back escalates, instead of a `resume` that skips the
   escalated story.

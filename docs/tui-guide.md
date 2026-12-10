@@ -246,13 +246,11 @@ Situational banners below that:
   run stopped at a checkpoint, gate or escalation. Stage labels are
   `plan checkpoint`, `story checkpoint`, `spec-approval gate`, `epic gate`,
   `story gate`, `escalation` and `environment fault`, plus the tickets-mode
-  `hitl ticket`, `ticket needs refining`, `ticket tree` and `epic closure`
-  (see [Tickets mode](#tickets-mode)). A parallel run's `worker-drain` pause
-  shows its raw stage name and has no `p` viewer: follow the remedies its reason
-  names per worker run, then `e`. At an escalation, `e`
-  skips the escalated story; press `R` to resolve it instead. At an environment
-  fault an `[environment]` probe failed; fix the environment and press `e` to
-  re-probe and continue.
+  `hitl ticket`, `ticket needs refining`, `ticket tree`, `epic closure` and a
+  parallel run's `worker drain` (see [Tickets mode](#tickets-mode)). At an
+  escalation, `e` skips the escalated story; press `R` to resolve it instead.
+  At an environment fault an `[environment]` probe failed; fix the environment
+  and press `e` to re-probe and continue.
 - `⏹ graceful stop pending — will stop after the current item`: a stop request
   is on disk. A graceful stop finishes the in-flight item through commit, then
   stops (resumable). A hard stop's request shows the same line until the engine
@@ -286,17 +284,17 @@ Situational banners below that:
 
 One row per story (or sweep bundle and triage task) in the selected run:
 
-| Column   | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `story`  | story key, or the sweep task id                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `phase`  | `pending` → `dev-running` → `dev-verify` → `review-running` → `review-verify` → `committing` → `done`, or `deferred` / `escalated` / `awaiting-operator` (committed, human action owed); under worktree isolation a unit passes through `built` (committed in its worktree, awaiting merge-back) between `committing` and `done` / `awaiting-operator` (or `escalated` when the merge-back fails); in a parallel run a unit reads `pending` until the parent adopts it from its worker run; sweep triage shows `triage-running` / `triage-verify` |
-| `agent`  | `<name·model>` of the adapter driving or last driving this row (while a session drives it, the model its CLI reported, as on the agent line, else the configured model; `·model` dropped only when neither is known); `-` if none recorded                                                                                                                                                                                                                                                                                                        |
-| `dev`    | dev attempt counter, `×N`; `↻M` follows when M of them were uncharged usage-limit relaunches                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `review` | review cycle counter, `×N`; `↻M` follows when M of them were uncharged usage-limit relaunches                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `tokens` | cost-weighted token total (cache reads at `limits.cache_read_weight`), the total budgets judge; `-` until known                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `time`   | worked time the engine records: the total over every attempt, then the time since the work last started over once they differ (`12:04:05 (12:03)`); leaves out pauses, usage-limit waits and parked prompts; ticks only while the run is `running`; wall clock, so host sleep during a live session counts; `-` for runs recorded before worked time was kept                                                                                                                                                                                     |
-| `info`   | defer reason, or the first 12 characters of the commit SHA once committed                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `raw`    | unweighted token total, cache reads at full price                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Column   | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `story`  | story key, or the sweep task id                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `phase`  | `pending` → `dev-running` → `dev-verify` → `review-running` → `review-verify` → `committing` → `done`, or `deferred` / `escalated` / `awaiting-operator` (committed, human action owed); under worktree isolation a unit passes through `awaiting-merge` (committed in its worktree, awaiting merge-back; `built` in `state.json` and `--json`) between `committing` and `done` / `awaiting-operator` (or `escalated` when the merge-back fails); in a parallel run a unit reads `pending` until the parent adopts it from its worker run; sweep triage shows `triage-running` / `triage-verify` |
+| `agent`  | `<name·model>` of the adapter driving or last driving this row (while a session drives it, the model its CLI reported, as on the agent line, else the configured model; `·model` dropped only when neither is known); `-` if none recorded                                                                                                                                                                                                                                                                                                                                                       |
+| `dev`    | dev attempt counter, `×N`; `↻M` follows when M of them were uncharged usage-limit relaunches                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `review` | review cycle counter, `×N`; `↻M` follows when M of them were uncharged usage-limit relaunches                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `tokens` | cost-weighted token total (cache reads at `limits.cache_read_weight`), the total budgets judge; `-` until known                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `time`   | worked time the engine records: the total over every attempt, then the time since the work last started over once they differ (`12:04:05 (12:03)`); leaves out pauses, usage-limit waits and parked prompts; ticks only while the run is `running`; wall clock, so host sleep during a live session counts; `-` for runs recorded before worked time was kept                                                                                                                                                                                                                                    |
+| `info`   | defer reason, or the first 12 characters of the commit SHA once committed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `raw`    | unweighted token total, cache reads at full price                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 ### Tabs (bottom right)
 
@@ -309,10 +307,7 @@ One row per story (or sweep bundle and triage task) in the selected run:
   ANSI colors, under a dim `— <task-id>.log —` header (suffixed
   `(pinned — esc to follow)` after a journal jump). The active task is the last
   `session-start` without a matching `session-end` (else the newest log), and
-  the tab follows the engine to the next session. When the run has no open
-  session of its own, the tab follows the first worker on the agent line (the
-  lowest slot with an open session) instead, unless that worker's identity is
-  unreadable. Only the last 256 KB of a
+  the tab follows the engine to the next session. Only the last 256 KB of a
   large log is read on first open. A session that ran a fullscreen
   (alt-screen) TUI shows a yellow note that the pane holds only the final
   frame, with the full transcript's path when known. When the log's session is
@@ -320,12 +315,14 @@ One row per story (or sweep bundle and triage task) in the selected run:
   `⚠ parked on a permission prompt — Y approve · N deny · a attach`, or
   `— a attach to answer` when its profile offers no answer keys.
 
-  Only the first agent on the agent line is reachable from the dashboard: while
-  the run has an open session of its own, or a lower-slot worker has one, a
-  worker's log, its parked prompt (`Y`/`N`) and `a` are out of reach (its parked
-  note still shows on its agent line). Answer such a prompt with
-  `bmad-loop attach <run-id> --story KEY`, or
-  `tmux attach -t bmad-loop-<worker-run-id>`.
+  A parallel run's tab follows one agent on the agent line, and `Y`/`N` and `a`
+  target the same one: the story picked with `enter` (or a click on the
+  highlighted row) on its task-table row, while that story has an open
+  session; else the first agent parked on a permission prompt; else the first
+  agent (the run's own session, then the workers in slot order), unless its
+  identity is unreadable. A worker's log comes
+  from its own run. A pick follows its story across sessions and waits for one
+  to open; `escape` or selecting another run drops it.
 
 - **Attention**: the run's `ATTENTION` file (escalations, gate notices). New
   lines after the first poll also raise a warning toast.
@@ -378,30 +375,30 @@ Journal kinds are colored by the first matching substring:
 
 ## Key bindings
 
-| Key       | Action                                                                                        |
-| --------- | --------------------------------------------------------------------------------------------- |
-| `r`       | start a run (modal)                                                                           |
-| `s`       | start a deferred-work sweep (modal)                                                           |
-| `e`       | resume the selected paused/interrupted run (confirm modal)                                    |
-| `p`       | review the selected paused run in its HITL viewer                                             |
-| `R`       | resolve a run paused at an escalation, then re-arm; close a tickets epic                      |
-| `V`       | re-verify a story's kept work (pick target)                                                   |
-| `d`       | answer deferred-work decisions sweeps left open (modal walk)                                  |
-| `a`       | attach to the selected run's live session or window                                           |
-| `Y` / `N` | approve / deny a parked permission prompt (only while one is live and answerable)             |
-| `x`       | stop the selected live run, abandoning the in-flight item (confirm modal)                     |
-| `S`       | graceful stop: finish the in-flight item, then finalize and stop (confirm modal)              |
-| `D`       | delete the selected run's directory (confirm modal)                                           |
-| `A`       | archive the selected run to `.bmad-loop/archive` (confirm modal)                              |
-| `c`       | clean up multiplexer sessions of finished runs (confirm modal)                                |
-| `v`       | run `bmad-loop validate`, findings in a modal (`d` toggles detail)                            |
-| `g`       | settings editor for `.bmad-loop/policy.toml`                                                  |
-| `M`       | toggle light/dark mode                                                                        |
-| `y`       | copy the active Log/Attention pane to the clipboard                                           |
-| `escape`  | unpin the log view and follow new output                                                      |
-| `ctrl+w`  | enter/leave pane resize mode                                                                  |
-| `q`       | quit (running engines are unaffected)                                                         |
-| `ctrl+p`  | command palette: every command above, filtered to what is live on the current screen or modal |
+| Key       | Action                                                                                                  |
+| --------- | ------------------------------------------------------------------------------------------------------- |
+| `r`       | start a run (modal)                                                                                     |
+| `s`       | start a deferred-work sweep (modal)                                                                     |
+| `e`       | resume the selected paused/interrupted run (confirm modal)                                              |
+| `p`       | review the selected paused run in its HITL viewer                                                       |
+| `R`       | resolve a run paused at an escalation, then re-arm; close a tickets epic                                |
+| `V`       | re-verify a story's kept work (pick target)                                                             |
+| `d`       | answer deferred-work decisions sweeps left open (modal walk)                                            |
+| `a`       | attach to the selected run's live session or window, or the worker its Log follows                      |
+| `Y` / `N` | approve / deny a parked permission prompt (only while one is live and answerable)                       |
+| `x`       | stop the selected live run, abandoning in-flight work (a live parent stops its workers) (confirm modal) |
+| `S`       | graceful stop: finish in-flight work through commit (a parallel run drains), then stop (confirm modal)  |
+| `D`       | delete the selected run's directory (confirm modal)                                                     |
+| `A`       | archive the selected run to `.bmad-loop/archive` (confirm modal)                                        |
+| `c`       | clean up multiplexer sessions of finished runs (confirm modal)                                          |
+| `v`       | run `bmad-loop validate`, findings in a modal (`d` toggles detail)                                      |
+| `g`       | settings editor for `.bmad-loop/policy.toml`                                                            |
+| `M`       | toggle light/dark mode                                                                                  |
+| `y`       | copy the active Log/Attention pane to the clipboard                                                     |
+| `escape`  | unpin the log view, drop a task row picked with `enter` or a click, and follow new output               |
+| `ctrl+w`  | enter/leave pane resize mode                                                                            |
+| `q`       | quit (running engines are unaffected)                                                                   |
+| `ctrl+p`  | command palette: every command above, filtered to what is live on the current screen or modal           |
 
 In the settings editor: `ctrl+s` saves, `ctrl+e` expands or collapses all
 sections, `escape` goes back without saving. In any modal, `escape` cancels.
@@ -608,6 +605,7 @@ run `tickets.py`, always off the UI thread.
 | `ticket-tree`     | `tree`   | The pause reason: the pinned initiative changed, `tickets.py` failed, the initiative folder is dirty, or only other tickets block progress.                                                                                                                                                                                                                  |
 | `epic-boundary`   | `epic`   | The epic-closure viewer: the retrospective verdict the run recorded, the retrospective's path, and the closure steer. **Close with bmad-agent-po** launches the same epic-close resolve as `R`; it is absent when `R` would show a step instead.                                                                                                             |
 | `plan-checkpoint` | `plan`   | The plan viewer. **Request replan** marks the plan `draft` through `tickets.py mark` (reason `replan`), never by editing frontmatter, then resumes. The run stays paused on a refused or no-op mark, a changed ticket store, an isolation layout resume would refuse, a swapped worktree mount, or a run another controller moved to a different checkpoint. |
+| `worker-drain`    | `drain`  | The pause reason of a parallel run's drain: each worker run that blocks it, with its remedy (resolve or resume that worker run, or what the parent resume does for it), then the built units waiting behind them. Follow each worker's remedy, then **Resume**.                                                                                              |
 
 The run header labels an `epic-boundary` pause `epic closure` in tickets mode.
 A ticket's title and description come from the task the run recorded, so a
@@ -617,10 +615,10 @@ pick-time pause shows only the ref.
 
 `a` picks its target in this order:
 
-1. **A parallel run that has no `bmad-loop-<run-id>` session, whose Log tab
-   follows a worker**: that worker run's `bmad-loop-<worker-run-id>` session,
-   when it is live. Once the run has opened a session of its own, that session
-   stays until the run ends, and `a` goes there (step 3).
+1. **A parallel run whose Log tab follows a worker** (see the **Log** tab): that
+   worker run's `bmad-loop-<worker-run-id>` session, when it is live, whether or
+   not the run has a session of its own. A dead worker session falls through to
+   the steps below.
 2. **A sweep waiting on a decision, or no live agent session**: the run's
    orchestrator window in the control session (only runs launched from the TUI
    have one).

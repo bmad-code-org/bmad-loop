@@ -43,7 +43,7 @@ from ... import sprintstatus, stories
 from ...adapters import multiplexer
 from ...adapters.multiplexer import MultiplexerError
 from ...adapters.profile import ProfileError, get_profile
-from ...model import RunState, StoryTask
+from ...model import RunState, StoryTask, phase_label
 from ...runs import RUNS_DIR
 from .. import data, launch
 from ..widgets import (
@@ -144,6 +144,27 @@ def _story_agent(
     """The first live agent driving story `key`, or None: a parallel run (#229)
     has one per in-flight worker, each on its own story."""
     return next((a for a in agents if isinstance(a, data.ActiveAgent) and a.story_key == key), None)
+
+
+def _followed_agent(
+    agents: tuple[data.ActiveAgent | data.UnreadableAgent, ...], pick: str | None
+) -> data.ActiveAgent | None:
+    """The live agent the Log pane follows (and `Y`/`N` and `a` target with it):
+    the picked task row's (`pick` is a story key, so the follow survives the
+    worker re-opening sessions on that story), else the first parked one (the
+    one state that needs the human), else the first agent — the run's own before
+    its workers' (#229). A pick with no live agent falls through rather than
+    blanking the Log; an unreadable first agent follows none."""
+    if pick is not None and (picked := _story_agent(agents, pick)) is not None:
+        return picked
+    parked = next(
+        (a for a in agents if isinstance(a, data.ActiveAgent) and a.parked_since is not None),
+        None,
+    )
+    if parked is not None:
+        return parked
+    first = agents[0] if agents else None
+    return first if isinstance(first, data.ActiveAgent) else None
 
 
 def _counter_cell(count: int, usage_relaunches: int) -> str:
@@ -312,6 +333,10 @@ class DashboardScreen(Screen[None]):
         self._log_index: data.LogIndex | None = None
         self._displayed_log_task: str | None = None
         self._pin_task: str | None = None  # show this task's log instead of the active one
+        # the story whose live agent the Log follows: an `enter` on a task row (#229)
+        self._follow_story: str | None = None
+        # the selected run's live agents as of the last applied poll (UI thread)
+        self._agents: tuple[data.ActiveAgent | data.UnreadableAgent, ...] = ()
         self._log_run_id = ""  # the run whose log the Log pane shows (#229)
         self._pending_jump: tuple[str, int] | None = None  # (task_id, log_pos)
         self._log_follow_tail = True  # stick to newest log lines until a jump pins us
@@ -408,6 +433,28 @@ class DashboardScreen(Screen[None]):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.data_table.id == "runs" and event.row_key is not None:
             self._select_run(str(event.row_key.value))
+        elif event.data_table.id == "tasks" and event.row_key is not None:
+            self._follow_task(str(event.row_key.value))
+
+    def _follow_task(self, key: str) -> None:
+        """Point the Log pane (and with it `Y`/`N` and `a`) at the live agent of
+        task row `key` — one of a parallel run's workers (#229). The pick drops a
+        journal-jump pin and resumes tail-follow; `escape` clears it. A row with
+        no live agent keeps the default follow until a session opens on it."""
+        self._follow_story = key
+        self._pin_task = None
+        self._pending_jump = None
+        self._log_follow_tail = True
+        agent = _story_agent(self._agents, key)
+        if agent is not None:
+            self.notify(f"Log follows {key} (run {agent.run_id}) — esc to unfollow", markup=False)
+        else:
+            self.notify(
+                f"{key} has no live session — the Log follows it once one opens"
+                " (esc to unfollow)",
+                markup=False,
+            )
+        self._tick(force_rescan=False)
 
     @property
     def selected_run_id(self) -> str | None:
@@ -437,6 +484,8 @@ class DashboardScreen(Screen[None]):
         self._log_index = None
         self._displayed_log_task = None
         self._pin_task = None
+        self._follow_story = None
+        self._agents = ()
         self._pending_jump = None
         self._log_follow_tail = True
         tasks = self.query_one("#tasks", DataTable)
@@ -558,9 +607,15 @@ class DashboardScreen(Screen[None]):
         if self._resize_mode:  # Escape leaves resize mode before it unpins the log
             self._exit_resize_mode()
             return
-        if self._pin_task is None and self._pending_jump is None and self._log_follow_tail:
-            return  # nothing to unpin and already following the tail
+        if (
+            self._pin_task is None
+            and self._pending_jump is None
+            and self._follow_story is None
+            and self._log_follow_tail
+        ):
+            return  # nothing to unpin, no picked task row, and already following the tail
         self._pin_task = None
+        self._follow_story = None  # a picked task row too: back to the default follow
         self._pending_jump = None
         self._log_follow_tail = True
         self._tick(force_rescan=False)
@@ -906,15 +961,20 @@ class DashboardScreen(Screen[None]):
         if force_rescan is None:
             force_rescan = self._tick_count % _RESCAN_EVERY == 0
             self._tick_count += 1
-        # the pin is read here on the UI thread; ctx stays worker-owned. If a
-        # worker is still mid-flight _poll bails on the lock; _pin_task and
-        # _pending_jump persist on the screen, so the next interval tick (≤1s)
-        # re-applies them — no extra rescheduling needed.
-        self._poll(self._ctx, self._generation, force_rescan, self._pin_task)
+        # the pin and the picked task row are read here on the UI thread; ctx
+        # stays worker-owned. If a worker is still mid-flight _poll bails on the
+        # lock; _pin_task, _follow_story and _pending_jump persist on the screen,
+        # so the next interval tick (≤1s) re-applies them — no extra rescheduling.
+        self._poll(self._ctx, self._generation, force_rescan, self._pin_task, self._follow_story)
 
     @work(thread=True, exclusive=True, group="poll")
     def _poll(
-        self, ctx: _PollContext | None, generation: int, rescan: bool, pin: str | None
+        self,
+        ctx: _PollContext | None,
+        generation: int,
+        rescan: bool,
+        pin: str | None,
+        follow: str | None,
     ) -> None:
         # A superseded thread worker keeps running until it returns, so guard
         # the whole body: only one poll may touch ctx (and ctx.log's pyte
@@ -988,13 +1048,16 @@ class DashboardScreen(Screen[None]):
                     polls,
                 )
                 snap.agent = snap.agents[0] if snap.agents else None
+                # The followed agent (`_followed_agent`): a picked task row's, else a
+                # parked one's, else the first — the run's own while it has one open.
+                followed = _followed_agent(snap.agents, follow)
                 parent_id = ctx.run_dir.name
                 log_run = parent_id
                 if pin:
                     task = pin
-                elif isinstance(snap.agent, data.ActiveAgent) and snap.agent.run_id != parent_id:
-                    # the run's own engine has no session open: follow a worker's
-                    log_run, task = snap.agent.run_id, snap.agent.task_id
+                elif followed is not None and followed.run_id != parent_id:
+                    # a worker's session (#229): its run's log
+                    log_run, task = followed.run_id, followed.task_id
                 else:
                     task = data.active_task_id(ctx.run_dir, ctx.entries)
                 log_state = snap.state
@@ -1013,7 +1076,9 @@ class DashboardScreen(Screen[None]):
                     snap.log_reset = True
                 snap.log_task = task
                 snap.log_run_id = log_run
-                live = snap.agent if isinstance(snap.agent, data.ActiveAgent) else None
+                # Only the agent whose run the Log shows: under a journal-jump pin
+                # that is the parent, so a followed worker's park offers no Y/N.
+                live = followed if followed is not None and followed.run_id == log_run else None
                 snap.log_parked = (
                     live is not None
                     and live.parked_since is not None
@@ -1109,6 +1174,7 @@ class DashboardScreen(Screen[None]):
 
         self._decision = snap.decision
         self._log_run_id = snap.log_run_id
+        self._agents = snap.agents
         header = self.query_one("#runheader", RunHeader)
         if snap.run_id == self._pending_run and snap.state is None:
             header.show_starting(snap.run_id)  # launched, state.json not yet written
@@ -1295,7 +1361,7 @@ class DashboardScreen(Screen[None]):
                 None if task.restart_worked_s is None else task.restart_worked_s + live,
             )
             cells = {
-                "phase": str(task.phase),
+                "phase": phase_label(task.phase),
                 "agent": self._agent_cell(task, key, agents),
                 "dev": _counter_cell(task.attempt, task.dev_usage_relaunches),
                 "review": _counter_cell(task.review_cycle, task.review_usage_relaunches),

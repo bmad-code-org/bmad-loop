@@ -36,6 +36,7 @@ from conftest import (
     fault_read_text,
     git,
     grant_plugin,
+    hold_integration_lock,
     ignore_before_commit,
     install_bmad_config,
     install_build_auto_skill,
@@ -51,7 +52,6 @@ from conftest import (
 
 from bmad_loop import (
     deferredwork,
-    integrationlock,
     platform_util,
     runs,
     sprintstatus,
@@ -75,6 +75,7 @@ from bmad_loop.policy import (
     LimitsPolicy,
     NotifyPolicy,
     OperatorPolicy,
+    ParallelPolicy,
     Policy,
     ScmPolicy,
     SkillsPolicy,
@@ -5537,14 +5538,6 @@ def test_configured_target_branch_created_and_checked_out(project):
     assert "change for 1-1-a" in (project.project / "src.txt").read_text()
 
 
-def _hold_integration_lock(project):
-    """Another run's integration, as the OS lock sees it: a raw in-process hold on
-    the integration lock file. It conflicts with the engine's non-blocking acquire
-    on both flock and msvcrt (two descriptors), and bypasses the lock's per-thread
-    re-entrancy map, which only tracks `integration_lock` holds."""
-    return platform_util.file_lock(integrationlock.lock_path(project.project))
-
-
 def test_integration_waits_for_another_runs_lock_then_pauses_and_resume_merges(
     project, monkeypatch
 ):
@@ -5560,7 +5553,7 @@ def test_integration_waits_for_another_runs_lock_then_pauses_and_resume_merges(
     engine, _ = make_engine(project, [wt_dev_effect(project, "1-1-a", followup_review=False)])
     monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     task = engine.state.tasks["1-1-a"]
@@ -5645,7 +5638,7 @@ def test_configured_target_checkout_waits_for_the_integration_lock(project, monk
     )
     monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     assert summary.paused and not summary.crashed
@@ -5690,7 +5683,7 @@ def test_hard_stop_while_waiting_for_the_integration_lock_stops_the_run(project,
         engine._worktree_flow, "_integration_lock_timeout_s", stop_lands_as_the_wait_begins
     )
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     assert lodged == ["hard"]  # premise: the only wait was the merge-back's
@@ -5907,7 +5900,7 @@ def test_isolated_defer_without_a_harvest_never_waits_on_the_integration_lock(pr
     )
     monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     assert summary.deferred == 1 and not summary.paused and not summary.crashed
@@ -5951,7 +5944,7 @@ def test_no_payload_unit_paused_before_its_merge_lands_on_resume(project, monkey
     )
     monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
 
-    with _hold_integration_lock(project):
+    with hold_integration_lock(project):
         summary = engine.run()
 
     assert summary.paused and not summary.crashed
@@ -6019,6 +6012,235 @@ def test_worktree_merge_conflict_escalates_and_keeps_branch(project):
     assert task.phase == Phase.ESCALATED
     # the unit branch is kept for manual merge
     assert branch_exists(project.project, "bmad-loop/test-run/1-1-a")
+
+
+def _run_with_target_append(project, policy):
+    """Run one unit whose dev session appends to `src.txt` while the target, right
+    after the worktree is cut, appends its own line to the same file — the
+    `test_worktree_merge_conflict_escalates_and_keeps_branch` divergence, on the
+    one path both sides touch."""
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=policy,
+    )
+    import bmad_loop.engine as eng
+
+    real_open = eng.open_unit_workspace
+
+    def diverging_open(*a, **k):
+        unit = real_open(*a, **k)
+        src = project.project / "src.txt"
+        src.write_text(src.read_text() + "target line\n")
+        git(project.project, "add", "-A")
+        git(project.project, "commit", "-q", "-m", "target appends")
+        return unit
+
+    eng.open_unit_workspace = diverging_open
+    try:
+        summary = engine.run()
+    finally:
+        eng.open_unit_workspace = real_open
+    return engine, summary
+
+
+def _shared_append_policy(strategy: str, shared_append: tuple[str, ...]) -> Policy:
+    return replace(
+        wt_policy(merge_strategy=strategy), parallel=ParallelPolicy(shared_append=shared_append)
+    )
+
+
+@pytest.mark.parametrize("strategy", ["merge", "squash"])
+def test_shared_append_path_appended_on_both_sides_lands(project, strategy):
+    """R1: a `[parallel] shared_append` path appended on both the target and the
+    unit composes with git's union driver in the candidate, so the unit lands and
+    the file holds the target's line, then the unit's. `candidate-composed` names
+    the list, and the attributes file lives in the run dir.
+
+    Ablation, performed: drop the `config=` argument from `_prepare_candidate`'s
+    `merge_branch` call and both rows escalate the content conflict instead."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(
+        project, _shared_append_policy(strategy, ("src.txt",))
+    )
+
+    assert summary.done == 1 and not summary.paused and summary.escalated == 0
+    assert (project.project / "src.txt").read_text() == (
+        "original\ntarget line\nchange for 1-1-a\n"
+    )
+    composed = [e for e in engine.journal.entries() if e["kind"] == "candidate-composed"]
+    assert [e.get("shared_append") for e in composed] == [["src.txt"]]
+    assert "shared-append-overridden" not in journal_kinds(engine)
+    assert (engine.run_dir / "shared-append.attributes").read_bytes() == (b"/src.txt merge=union\n")
+    assert not (project.project / ".gitattributes").exists()
+
+
+def test_shared_append_leaves_an_unlisted_conflict_escalating(project):
+    """R2: only listed paths compose by union; a conflict on any other path
+    escalates exactly as before."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(
+        project, _shared_append_policy("merge", ("CHANGELOG.md",))
+    )
+
+    assert summary.paused and summary.escalated == 1
+    assert engine.state.tasks["1-1-a"].phase == Phase.ESCALATED
+    assert "candidate-composed" not in journal_kinds(engine)
+    assert branch_exists(project.project, "bmad-loop/test-run/1-1-a")
+
+
+def test_shared_append_unset_composes_with_no_attributes_override(project, monkeypatch):
+    """R3: the default empty list writes no attributes file and the merge argv
+    carries no `-c core.attributesFile`; the conflict escalates as today."""
+    seen: list[list[str]] = []
+    real_run_git = verify._run_git
+
+    def spy(argv, *a, **k):
+        seen.append(list(argv))
+        return real_run_git(argv, *a, **k)
+
+    monkeypatch.setattr(verify, "_run_git", spy)
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(project, wt_policy(merge_strategy="merge"))
+
+    assert summary.paused and summary.escalated == 1
+    merges = [argv for argv in seen if "merge" in argv and "--no-ff" in argv]
+    assert merges, "the candidate merge never ran"
+    assert not any(arg.startswith("core.attributesFile=") for argv in merges for arg in argv)
+    assert not (engine.run_dir / "shared-append.attributes").exists()
+    assert "shared-append-overridden" not in journal_kinds(engine)
+
+
+def test_shared_append_overridden_by_repo_attributes_is_journaled(project):
+    """R4: a tracked `.gitattributes` outranks the run's `core.attributesFile`, so a
+    listed path it gives `merge=binary` keeps that driver. The override is journaled
+    (`shared-append-overridden`, path -> value) and the compose runs normally: the
+    conflict escalates.
+
+    Ablation: drop the journal row in `_shared_append_config` and this reddens."""
+    (project.project / ".gitattributes").write_text("src.txt merge=binary\n")
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(project, _shared_append_policy("merge", ("src.txt",)))
+
+    assert summary.paused and summary.escalated == 1
+    rows = [e for e in engine.journal.entries() if e["kind"] == "shared-append-overridden"]
+    assert [(r["story_key"], r["overridden"]) for r in rows] == [("1-1-a", {"src.txt": "binary"})]
+
+
+def test_shared_append_unreadable_global_attributes_escalates(project):
+    """R6: a global attributes file that exists but cannot be read is a compose
+    failure, escalated with the git-or-filesystem class, never an empty copy."""
+    unreadable = project.project.parent / "global-attrs-dir"
+    unreadable.mkdir()
+    git(project.project, "config", "core.attributesFile", unreadable.as_posix())
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, summary = _run_with_target_append(project, _shared_append_policy("merge", ("src.txt",)))
+
+    assert summary.paused and summary.escalated == 1
+    reason = next(e for e in engine.journal.entries() if e["kind"] == "story-escalated")["reason"]
+    assert "git or the filesystem failed" in reason
+    assert "candidate-composed" not in journal_kinds(engine)
+    assert not (engine.run_dir / "shared-append.attributes").exists()
+
+
+def _run_nested_with_target_append(project, shared_append, *, tracked_attributes=None):
+    """`_run_with_target_append` under nested roots (the project at `<repo>/app`):
+    the target and the unit each append to the PROJECT's `app/src.txt`, while the
+    checkout root's own `src.txt` stays untouched on both sides."""
+    paths = nested_repo_root_paths(project)
+    if tracked_attributes is not None:
+        (paths.project / ".gitattributes").write_text(tracked_attributes)
+    commit_sprint(paths, {"1-1-a": "ready-for-dev"})
+    base = wt_dev_effect(paths, "1-1-a", write_src=False, followup_review=False)
+
+    def dev(spec):
+        src = spec.cwd / "src.txt"  # the mount project's file: `<mount>/app/src.txt`
+        src.write_text(src.read_text() + "change for 1-1-a\n")
+        return base(spec)
+
+    engine, _ = make_engine(
+        paths,
+        [dev],
+        policy=_shared_append_policy("merge", shared_append),
+    )
+    engine.state.repo_root = str(paths.repo_root)  # as runsetup stamps it at run start
+    import bmad_loop.engine as eng
+
+    real_open = eng.open_unit_workspace
+
+    def diverging_open(*a, **k):
+        unit = real_open(*a, **k)
+        src = paths.project / "src.txt"
+        src.write_text(src.read_text() + "target line\n")
+        git(paths.repo_root, "add", "-A")
+        git(paths.repo_root, "commit", "-q", "-m", "target appends")
+        return unit
+
+    eng.open_unit_workspace = diverging_open
+    try:
+        summary = engine.run()
+    finally:
+        eng.open_unit_workspace = real_open
+    return paths, engine, summary
+
+
+def test_shared_append_nested_project_anchors_on_the_project_offset(project):
+    """A project nested at `<repo>/app`: a listed project-relative `src.txt` names
+    `app/src.txt` in the whole-repository candidate, so the rule is
+    `/app/src.txt merge=union` and the unit lands; the checkout root's `src.txt`
+    gets no rule.
+
+    Ablation, performed: drop the offset prefix in `_shared_append_config` and the
+    rule reads `/src.txt`, so `app/src.txt` conflicts and the unit escalates."""
+    paths, engine, summary = _run_nested_with_target_append(project, ("src.txt",))
+
+    assert summary.done == 1 and not summary.paused and summary.escalated == 0, journal_kinds(
+        engine
+    )
+    assert (paths.project / "src.txt").read_text() == "original\ntarget line\nchange for 1-1-a\n"
+    assert (engine.run_dir / "shared-append.attributes").read_bytes() == (
+        b"/app/src.txt merge=union\n"
+    )
+    composed = [e for e in engine.journal.entries() if e["kind"] == "candidate-composed"]
+    assert [e.get("shared_append") for e in composed] == [["src.txt"]]
+    assert "shared-append-overridden" not in journal_kinds(engine)
+
+
+def test_shared_append_nested_override_is_journaled_by_the_listed_path(project):
+    """Under nested roots the `check-attr` probe asks about `app/src.txt`, and the
+    `shared-append-overridden` row names the path as the policy lists it."""
+    _paths, engine, summary = _run_nested_with_target_append(
+        project, ("src.txt",), tracked_attributes="src.txt merge=binary\n"
+    )
+
+    assert summary.paused and summary.escalated == 1
+    rows = [e for e in engine.journal.entries() if e["kind"] == "shared-append-overridden"]
+    assert [(r["story_key"], r["overridden"]) for r in rows] == [("1-1-a", {"src.txt": "binary"})]
+
+
+def test_shared_append_has_no_effect_under_ff(project):
+    """Under `merge_strategy = "ff"`, which never content-merges, `shared_append`
+    is inert: the compose neither reads the global attributes file nor writes
+    the run's, and `candidate-composed` does not name the list. The unreadable
+    global attributes file (an R6 fault under `merge`) proves the step never ran.
+
+    Ablation, performed: drop the `strategy == "ff"` guard in `_prepare_candidate`
+    and this unit escalates on the unreadable file instead of landing."""
+    unreadable = project.project.parent / "global-attrs-dir"
+    unreadable.mkdir()
+    git(project.project, "config", "core.attributesFile", unreadable.as_posix())
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=_shared_append_policy("ff", ("src.txt",)),
+    )
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused and summary.escalated == 0
+    composed = [e for e in engine.journal.entries() if e["kind"] == "candidate-composed"]
+    assert len(composed) == 1 and "shared_append" not in composed[0]
+    assert not (engine.run_dir / "shared-append.attributes").exists()
 
 
 def test_host_loss_in_unit_escalation_notify_leaves_escalated_on_disk(project, monkeypatch):
@@ -14360,6 +14582,194 @@ def test_abandon_closes_an_escalated_replay_run_and_keeps_its_branch(
     assert _state_bytes(engine.run_dir) == origin_before
 
 
+def test_abandon_discards_the_preserved_integration_candidate(
+    project, tmp_path, monkeypatch, capsys
+):
+    """DW-659: the target takes a conflicting commit while a replay of the kept unit
+    waits, so the resume's candidate compose conflicts and escalates with the
+    candidate preserved under the replay run's `candidates/`. `--abandon` discards
+    that candidate before the teardown and closes the run: rc 0, `replay-abandoned`
+    naming the candidate, the candidate off disk and unregistered, the branch kept.
+
+    Ablation, performed: drop the `_discard_own_candidate` call in
+    `abandon_replay_run` and abandon exits 1 at the under-run-dir guard."""
+    engine, marker = _finished_kept_unit(project, tmp_path)
+
+    def conflicting_target_commit():
+        src = project.project / "src.txt"
+        src.write_text(src.read_text() + "the operator's line\n")
+
+    replay_dir = _mint_replay_then_resume(
+        project, engine, marker, monkeypatch, conflicting_target_commit
+    )
+    replay = load_state(replay_dir)
+    task = replay.tasks["1-1-a"]
+    assert replay.paused_stage == PAUSE_ESCALATION and task.phase == Phase.ESCALATED
+    cand = candidate_worktree_path(replay_dir, "1-1-a").resolve()
+    assert cand in [p.resolve() for p in worktree_list(project.project)]
+    assert "content conflict" in (replay.paused_reason or "")
+    unit, branch = Path(task.worktree_path), task.branch
+    sha = _branch_sha(project, branch)
+    monkeypatch.setattr(runs, "engine_liveness", lambda _run_dir: "dead")
+    monkeypatch.setattr(runs, "mux_sessions", lambda *, on_fault=None: [])
+    capsys.readouterr()
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 0, capsys.readouterr().err
+
+    assert not cand.exists() and not candidate_worktrees_dir(replay_dir).exists()
+    assert _registered_under(project, replay_dir) == []
+    assert not unit.exists() and _registered_under(project, unit.parent) == []
+    assert _branch_sha(project, branch) == sha
+    closed = load_state(replay_dir)
+    assert closed.finished and not closed.paused
+    row = Journal(replay_dir).entries()[-1]
+    assert row["kind"] == "replay-abandoned" and row["story_key"] == "1-1-a"
+    assert row["candidate_worktree"] is not None
+    assert Path(row["candidate_worktree"]).resolve() == cand
+
+
+@pytest.mark.parametrize("head", ["branch", "detached", "copied", "unpinned"])
+def test_abandon_refuses_a_kept_unit_moved_into_the_candidate_path(
+    project, tmp_path, monkeypatch, capsys, head
+):
+    """DW-659's discard is for a candidate only: with the recorded unit path gone,
+    a tree at the run's candidate path is refused, not removed, and the run stays as
+    it was — ``branch``: the kept unit moved there with its branch checked out;
+    ``detached``: moved and detached at the inode the mint recorded; ``copied``:
+    detached with the recorded inode made stale, as a copy-and-`git worktree
+    repair` move would, so neither the branch nor the identity can tell it from a
+    candidate; ``unpinned``: detached with no identity on record.
+
+    Ablation (performed): drop the gone-unit-path refusal in `_discard_own_candidate`
+    and ``detached``, ``copied`` and ``unpinned`` FAIL, the moved tree removed with
+    its uncommitted notes (``branch`` FAILS on its message: the branch-checkout match
+    still refuses it)."""
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    state = load_state(replay_dir)
+    task = state.tasks["1-1-a"]
+    unit = Path(task.worktree_path)
+    if head == "copied":
+        assert task.worktree_identity is not None
+        task.worktree_identity = (task.worktree_identity[0], task.worktree_identity[1] + 1)
+    elif head == "unpinned":
+        task.worktree_identity = None
+    save_state(replay_dir, state)
+    moved = candidate_worktree_path(replay_dir, "1-1-a")
+    moved.parent.mkdir()
+    git(project.project, "worktree", "move", str(unit), str(moved))
+    if head != "branch":
+        git(moved, "checkout", "-q", "--detach")
+    (moved / "extra-notes.txt").write_text("unsaved operator notes\n", encoding="utf-8")
+    before = _state_bytes(replay_dir)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    err = capsys.readouterr().err
+    assert str(moved) in err and "may hold this unit" in err
+    assert (moved / "extra-notes.txt").is_file()
+    assert _state_bytes(replay_dir) == before
+    assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
+
+
+def test_abandon_refuses_the_unit_branch_checked_out_at_the_candidate_path(
+    project, tmp_path, monkeypatch, capsys
+):
+    """With the kept unit standing (detached), a worktree holding the unit's branch
+    at the run's candidate path is not a candidate: abandon refuses, and the tree,
+    its uncommitted notes and the unit are left as they were.
+
+    Ablation (performed): drop the branch-checkout match in `_discard_own_candidate`
+    and the tree at the candidate path is removed with its notes."""
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    task = load_state(replay_dir).tasks["1-1-a"]
+    unit = Path(task.worktree_path)
+    git(unit, "checkout", "-q", "--detach")
+    cand = candidate_worktree_path(replay_dir, "1-1-a")
+    cand.parent.mkdir()
+    git(project.project, "worktree", "add", "-q", str(cand), task.branch)
+    (cand / "extra-notes.txt").write_text("unsaved operator notes\n", encoding="utf-8")
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    err = capsys.readouterr().err
+    assert str(cand) in err and "has this unit's branch" in err
+    assert (cand / "extra-notes.txt").is_file() and unit.is_dir()
+    assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
+
+
+def test_abandon_keeps_the_candidate_when_the_unit_snapshot_fails(
+    project, tmp_path, monkeypatch, capsys
+):
+    """The candidate is discarded only once the unit's own refusals and snapshot have
+    passed: a failed snapshot ("nothing was abandoned") leaves it registered for
+    inspection.
+
+    Ablation, performed: move the `_discard_own_candidate` call back above the unit's
+    preflight block and the candidate is gone after the refusal."""
+    from bmad_loop import unitreplay
+
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    cand = candidate_worktree_path(replay_dir, "1-1-a")
+    cand.parent.mkdir()
+    git(project.project, "worktree", "add", "-q", "--detach", str(cand), "HEAD")
+
+    def refuse(*_a, **_k):
+        raise verify.GitError("snapshot refused")
+
+    monkeypatch.setattr(unitreplay, "preserve_abandoned_unit", refuse)
+    untouched = _snapshot_untouched(project, replay_dir)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    assert "nothing was abandoned" in capsys.readouterr().err
+    assert cand.resolve() in [p.resolve() for p in worktree_list(project.project)]
+    assert _snapshot_untouched(project, replay_dir) == untouched
+
+
+def test_abandon_refuses_a_link_at_the_candidate_path(project, tmp_path, monkeypatch, capsys):
+    """A link at the run's candidate path is not a candidate this run composed: git
+    and the rmtree fallback would act on its target, so abandon refuses and the
+    target and the unit are left as they were.
+
+    Ablation, performed: drop the link refusal in `_discard_own_candidate` and the
+    message assertion FAILS (the removal then fails on the link instead)."""
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("not the run's\n", encoding="utf-8")
+    link = candidate_worktree_path(replay_dir, "1-1-a")
+    link.parent.mkdir()
+    link.symlink_to(outside, target_is_directory=True)
+    untouched = _snapshot_untouched(project, replay_dir)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    assert "is a link, not a candidate" in capsys.readouterr().err
+    assert (outside / "keep.txt").is_file()
+    assert _snapshot_untouched(project, replay_dir) == untouched
+
+
+def test_abandon_refuses_a_stray_worktree_under_the_run_before_any_teardown(
+    project, tmp_path, monkeypatch, capsys
+):
+    """A worktree other than the unit and its candidate registered under the replay
+    run dir refuses abandon BEFORE the unit worktree is torn down (DW-659: the guard
+    used to run after it, leaving a paused run with no unit worktree).
+
+    Ablation, performed: move the `_refuse_worktrees_left_under_run` call back after
+    `_verify_worktree_gone` and the unit worktree is gone after the refusal."""
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    stray = replay_dir / "stray"
+    git(project.project, "worktree", "add", "-q", "--detach", str(stray), "HEAD")
+    untouched = _snapshot_untouched(project, replay_dir)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    assert str(stray) in capsys.readouterr().err
+    assert _snapshot_untouched(project, replay_dir) == untouched
+    assert stray.is_dir()
+
+
 def test_abandon_admits_cleared_escalation_pause(project, tmp_path, monkeypatch, capsys):
     """#958: a resume clears the pause before its engine starts, so an engine exit
     before run end leaves the replay run unpaused with its unit still ESCALATED.
@@ -16132,6 +16542,50 @@ def test_candidate_verify_is_reused_when_the_target_is_unmoved(project, monkeypa
     assert task.integration_candidate is not None
     assert task.integration_candidate["verify"] == "reused"
     assert task.integration_candidate["verify_ok"] is True
+
+
+def test_candidate_verify_runs_when_the_composed_tree_differs_on_an_unmoved_target(
+    project, monkeypatch
+):
+    """`if-moved` with an unmoved target still runs `[verify]` in the candidate when
+    the composed tree differs from the unit commit's (a hook-rewritten compose):
+    the reused verify would vouch for bytes it never saw. The compose is faulted
+    by committing one extra file in the candidate right after the real merge.
+
+    Ablation (performed): make the tree comparison in
+    `_verify_candidate_or_escalate` always equal and the row reads
+    `reused`/`unmoved` with no candidate pass in `ran`: FAILS."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=_verified_wt_policy(merge_strategy="merge", verify_candidate="if-moved"),
+    )
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    real_merge = verify.merge_branch
+
+    def merge_then_rewrite(repo, *a, **k):
+        staged = real_merge(repo, *a, **k)
+        if Path(repo).resolve().is_relative_to(candidates):
+            (Path(repo) / "hook-added.txt").write_text("rewritten by a hook\n")
+            git(Path(repo), "add", "--", "hook-added.txt")
+            git(Path(repo), "commit", "-q", "-m", "hook rewrites the compose")
+        return staged
+
+    monkeypatch.setattr(verify, "merge_branch", merge_then_rewrite)
+    ran = _spy_candidate_verify(engine, monkeypatch)
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused
+    task = engine.state.tasks["1-1-a"]
+    assert task.phase == Phase.DONE
+    assert candidate_worktree_path(engine.run_dir, "1-1-a").resolve() in ran
+    row = _candidate_verify_row(engine)
+    assert (row["verify"], row["cause"], row["verify_ok"]) == ("ran", "tree-differs", True)
+    assert task.integration_candidate is not None
+    assert task.integration_candidate["verify"] == "ran"
+    assert (project.project / "hook-added.txt").read_text() == "rewritten by a hook\n"
+    assert "change for 1-1-a" in (project.project / "src.txt").read_text()
 
 
 def _target_commit(project, subject: str) -> str:

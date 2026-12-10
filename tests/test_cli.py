@@ -1,6 +1,7 @@
 """CLI command tests — init policy-derived profiles and per-stage dry-run."""
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import io
@@ -2002,6 +2003,24 @@ def test_status_sprint_prints_backlog_remaining(project, capsys):
     assert err == ""
 
 
+def test_status_task_line_labels_built_awaiting_merge(project, capsys):
+    """DW-673: a unit committed in its worktree (phase `built`) reads
+    `awaiting-merge` in the text task row, while `--json` keeps `built`.
+    Ablation (performed): print `task.phase` raw and this FAILS."""
+    from bmad_loop.model import Phase, StoryTask
+
+    task = StoryTask(story_key="1-1-login", epic=1, phase=Phase.BUILT)
+    _make_run_with_tokens(project, {"1-1-login": task}, weight=0.1)
+
+    assert cli.main(["status", "--project", str(project.project)]) == 0
+    assert _story_row(capsys.readouterr().out)[1] == "awaiting-merge"
+
+    assert cli.main(["status", "--project", str(project.project), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    (task_doc,) = doc["tasks"]
+    assert task_doc["phase"] == "built"
+
+
 def test_status_task_line_omits_relaunch_count_when_zero(project, capsys):
     """No uncharged usage-limit relaunch → the plain task line is unchanged:
     no `↻` marker, `review×N` followed directly by the token cell."""
@@ -3546,6 +3565,30 @@ def test_status_text_tickets_board_groups_by_epic(project, capsys, monkeypatch):
     assert body[2][-2:] == ["[run:", "awaiting-operator]"]
     assert "[hitl]" in board[7] and "[run:" not in board[7]
     assert board[8] == "  epic-loose  1/1 done  (not in the initiative table)"
+
+
+def test_status_text_tickets_board_labels_a_built_run_phase_awaiting_merge(
+    project, capsys, monkeypatch
+):
+    """DW-673: on the board, a ticket whose plan is `built` and whose run phase is
+    `built` (committed in its worktree, awaiting merge-back) reads the run phase as
+    `awaiting-merge`, so the two `built`s no longer share a word. Ablation
+    (performed): print `task.phase` raw in the `[run: …]` tag and this FAILS."""
+    from bmad_loop.model import Phase, StoryTask
+
+    tree = FakeTicketTree(
+        project.project,
+        status_view=fake_status_view((ticket_row("1.1", status="built", title="Cart model"),)),
+    )
+    _board_tree(monkeypatch, tree)
+    built = StoryTask(story_key="1.1", epic=0, phase=Phase.BUILT, ticket=_binding("1.1"))
+    _make_tickets_status_run(project.project, tasks={"1.1": built})
+
+    assert cli.main(["status", "--project", str(project.project)]) == 0
+
+    out = capsys.readouterr().out
+    (row,) = [line.split() for line in out.splitlines() if line.startswith("    1.1 ")]
+    assert row[2] == "built" and row[-2:] == ["[run:", "awaiting-merge]"]
 
 
 def test_status_text_tickets_board_names_an_unsliced_epic(project, capsys, monkeypatch):
@@ -5841,6 +5884,761 @@ def test_resolve_refuses_environment_pause_with_resume_hint(tmp_path, capsys):
     assert "bmad-loop resume" not in err
 
 
+# ----------------------------------------- resolve <parent> on a usage-limit drain
+
+_USAGE_REASON = "usage limit: dev session failed (limit hit; resets 05:00)"
+
+
+def _usage_drain_parent(project, monkeypatch, *, workers, drain_reason="usage-limit", lane=None):
+    """A tickets coordinator ``parent`` paused at ``worker-drain`` with a ``drain_reason``
+    drain, plus one real escalated worker run per ``(run_id, story, detail)`` in
+    ``workers`` (dispatch order as listed). ``detail`` is the parent's record of the
+    worker's pause and the worker run's own pause reason. The parent resume is
+    recorded, never run; the parallel-source refusal is stubbed (the default policy
+    cannot coordinate the unlanded units these records hold)."""
+    from bmad_loop.coordinator import Drain, WorkerRecord
+    from bmad_loop.journal import save_state
+    from bmad_loop.model import PAUSE_ESCALATION
+
+    _write_bmad_config(project)
+    records = {}
+    for seq, (run_id, story, detail) in enumerate(workers, start=1):
+        worker = escalated_run(
+            project, run_id, story_key=story, paused_reason=detail, source="tickets"
+        )
+        worker.state.worker_of = "parent"
+        save_state(worker.run_dir, worker.state)
+        records[story] = WorkerRecord(
+            story, run_id, seq, 0, seq, "base", "paused", detail, PAUSE_ESCALATION
+        ).to_dict()
+    _make_run_with_state(
+        project,
+        "parent",
+        source="tickets",
+        paused_stage="worker-drain",
+        paused_reason=f"{_USAGE_REASON}; then bmad-loop resume parent",
+        paused_story_key=workers[0][1],
+        draining=Drain(drain_reason, workers[0][1], lane=lane).to_dict(),
+        workers=records,
+    )
+    # the parent only: each nested worker resolve keeps the real gate
+    real_reject = cli._reject_parallel_source
+    monkeypatch.setattr(
+        cli,
+        "_reject_parallel_source",
+        lambda pol, state: None if state.run_id == "parent" else real_reject(pol, state),
+    )
+    resumed = []
+    monkeypatch.setattr(
+        cli,
+        "_resume_paused_run",
+        lambda _project, run_dir, **_kw: resumed.append(run_dir.name) or 0,
+    )
+    return resumed
+
+
+def _worker_phase(project, run_id, story):
+    from bmad_loop.journal import load_state
+
+    return load_state(project / ".bmad-loop" / "runs" / run_id).tasks[story].phase
+
+
+def test_resolve_parent_usage_drain_rearms_every_worker_then_resumes(tmp_path, monkeypatch, capsys):
+    """One `resolve <parent>` on a usage-limit worker-drain re-arms each usage-limited
+    worker run through its own resolve and resumes the parent once.
+
+    Ablation: drop the `_resolve_worker_drain` route in `cmd_resolve` — the parent is
+    refused "not paused at an escalation (stage: worker-drain)" and this FAILS."""
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(
+        tmp_path,
+        monkeypatch,
+        workers=[("w1", "s1", _USAGE_REASON), ("w2", "s2", _USAGE_REASON)],
+    )
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
+    assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
+    assert resumed == ["parent"]
+    assert out.out.index("re-armed s1") < out.out.index("re-armed s2")
+
+
+def test_resolve_parent_usage_drain_no_resume_rearms_only(tmp_path, monkeypatch, capsys):
+    """`--no-resume` re-arms the workers and names the parent resume; each worker's own
+    `resume <worker>` hint is suppressed (the parent resume resumes it).
+
+    Ablation: drop the `_worker_drain_rearm` check in `cmd_resolve` — the worker hint
+    `bmad-loop resume w1` is printed and this FAILS."""
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(
+        tmp_path,
+        monkeypatch,
+        workers=[("w1", "s1", _USAGE_REASON), ("w2", "s2", _USAGE_REASON)],
+    )
+    rc = cli.main(
+        ["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--no-resume"]
+    )
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
+    assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
+    assert resumed == []
+    assert "resume when ready: bmad-loop resume parent" in out.out
+    assert "bmad-loop resume w1" not in out.out
+    assert "bmad-loop resume w2" not in out.out
+
+
+def test_resolve_parent_usage_drain_declined_confirm_writes_nothing(tmp_path, monkeypatch, capsys):
+    """Without `--resume` the gesture confirms first; a no re-arms nothing.
+
+    Ablation: skip the `_confirm` in `_resolve_worker_drain` — w1 is re-armed and this
+    FAILS."""
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    asked = []
+    monkeypatch.setattr(cli, "_confirm", lambda q: asked.append(q) or False)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive"])
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert len(asked) == 1
+    assert "cancelled" in out.out
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.ESCALATED
+    assert resumed == []
+
+
+def test_resolve_parent_usage_drain_stops_on_a_live_worker_and_reruns(
+    tmp_path, monkeypatch, capsys
+):
+    """A worker whose engine is live is refused by its own liveness gate: the gesture
+    stops with its rc, the parent is not resumed, and the message names both ways on.
+    Re-running `resolve <parent>` then skips the worker already re-armed and finishes.
+
+    Ablation: drop the `_worker_still_escalated` skip — the re-run re-resolves w1, which
+    is refused "no escalated story to resolve in run w1", and this FAILS."""
+    from bmad_loop import runs
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(
+        tmp_path,
+        monkeypatch,
+        workers=[("w1", "s1", _USAGE_REASON), ("w2", "s2", _USAGE_REASON)],
+    )
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == "w2" else "dead"
+    )
+    args = ["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"]
+    assert cli.main(args) == 1
+    err = capsys.readouterr().err
+    assert "run w2 is still live" in err
+    assert "`bmad-loop resolve parent`" in err
+    assert "`bmad-loop resolve w2`" in err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
+    assert _worker_phase(tmp_path, "w2", "s2") == Phase.ESCALATED
+    assert resumed == []
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "dead")
+    rc = cli.main(args)
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert "worker run w1 for s1 is no longer escalated — skipped" in out.out
+    assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
+    assert resumed == ["parent"]
+
+
+def test_resolve_parent_usage_drain_refuses_when_the_pause_changed_after_confirm(
+    tmp_path, monkeypatch, capsys
+):
+    """The parent's pause is re-checked under its lock after the confirm: a pause that
+    is no longer the usage-limit drain re-arms no worker.
+
+    Ablation: drop the `usage_limit_drain(fresh.draining)` re-check in
+    `_resolve_worker_drain` — w1 is re-armed and this FAILS."""
+    from bmad_loop.journal import load_state, save_state
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    parent_dir = tmp_path / ".bmad-loop" / "runs" / "parent"
+
+    def confirm_after_a_rival_resume(_q):
+        state = load_state(parent_dir)
+        state.draining = None
+        save_state(parent_dir, state)
+        return True
+
+    monkeypatch.setattr(cli, "_confirm", confirm_after_a_rival_resume)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "the pause on run parent changed while resolve was in progress" in err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.ESCALATED
+    assert resumed == []
+
+
+def test_resolve_parent_usage_drain_holds_the_parent_resume_on_a_held_worker(
+    tmp_path, monkeypatch, capsys
+):
+    """A worker re-arm that holds the resume (`runs.rearm_holds_the_resume`) still lets
+    the other workers re-arm, then leaves the parent paused: its resume would resume
+    the held worker.
+
+    Ablation: drop the `held` stop in `_resolve_worker_drain` — the parent is resumed
+    and this FAILS."""
+    from bmad_loop import runs
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(
+        tmp_path,
+        monkeypatch,
+        workers=[("w1", "s1", _USAGE_REASON), ("w2", "s2", _USAGE_REASON)],
+    )
+    real_rearm = runs.rearm_escalation
+
+    def rearm(run_dir, *a, **kw):
+        outcome = real_rearm(run_dir, *a, **kw)
+        return dataclasses.replace(outcome, hold_resume=run_dir.name == "w1")
+
+    monkeypatch.setattr(runs, "rearm_escalation", rearm)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
+    assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
+    assert resumed == []
+    assert "NOT resuming run parent — worker w1's re-arm warned" in out.out
+    # A worker re-drives from its pinned dispatch base, so the line must not send the
+    # operator to land the correction on the target branch.
+    assert "re-drives from its pinned dispatch base base, not from the target branch" in (out.out)
+    assert "`bmad-loop resume parent` re-drives s1 from that base as it stands" in out.out
+
+
+def test_resolve_parent_usage_drain_rerun_keeps_an_earlier_workers_hold(
+    tmp_path, monkeypatch, capsys
+):
+    """A re-arm that held the resume, then a later worker refused: the re-run skips
+    the worker already re-armed but still reads its hold from its journal and leaves
+    the parent paused, rather than resuming a re-drive the hold was raised against.
+
+    Ablation: drop the `_rearmed_worker_holds` check in `_resolve_worker_drain` — the
+    re-run resumes the parent and this FAILS."""
+    from bmad_loop import runs
+    from bmad_loop.journal import Journal
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(
+        tmp_path,
+        monkeypatch,
+        workers=[("w1", "s1", _USAGE_REASON), ("w2", "s2", _USAGE_REASON)],
+    )
+    real_rearm = runs.rearm_escalation
+
+    def rearm(run_dir, *a, **kw):
+        if run_dir.name == "w1":
+            # the holding record a real re-arm journals before its close
+            Journal(run_dir).append(
+                "rearm-spec-write-unreachable", story_key="s1", spec_file="s1.md"
+            )
+        outcome = real_rearm(run_dir, *a, **kw)
+        return dataclasses.replace(outcome, hold_resume=run_dir.name == "w1")
+
+    monkeypatch.setattr(runs, "rearm_escalation", rearm)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == "w2" else "dead"
+    )
+    args = ["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"]
+    assert cli.main(args) == 1
+    assert "run w2 is still live" in capsys.readouterr().err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "dead")
+    rc = cli.main(args)
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert "worker run w1 for s1 is no longer escalated — skipped" in out.out
+    assert "worker run w1 for s1: its re-arm held the resume" in out.out
+    assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
+    assert "NOT resuming run parent — worker w1's re-arm warned" in out.out
+    assert resumed == []
+
+
+def test_worker_rearm_held_reads_only_the_latest_rearm(tmp_path):
+    """The hold window is the latest re-arm's records: a holding record closed by an
+    earlier `story-escalation-resolved` does not hold a later re-arm, and an
+    unreadable journal answers None, never False.
+
+    Ablation: drop the `_REARM_CLOSES` break in `_worker_rearm_held` — the earlier
+    re-arm's record holds and this FAILS."""
+    from bmad_loop.journal import Journal
+
+    run_dir = tmp_path / "w1"
+    run_dir.mkdir()
+    j = Journal(run_dir)
+    j.append("rearm-spec-write-unreachable", story_key="s1", spec_file="s1.md")
+    j.append("story-escalation-resolved", story_key="s1")
+    assert cli._worker_rearm_held(run_dir, "s1") is True
+    assert cli._worker_rearm_held(run_dir, "s2") is False
+    j.append("rearm-baseline-restamped", story_key="s1")
+    j.append("story-escalation-resolved", story_key="s1")
+    assert cli._worker_rearm_held(run_dir, "s1") is False
+    (run_dir / "journal.jsonl").write_bytes(b"\xff\xfe not utf-8\n")
+    assert cli._worker_rearm_held(run_dir, "s1") is None
+
+
+def test_worker_rearm_held_holds_a_torn_rearm(tmp_path):
+    """A re-arm saves the worker PENDING before it journals its close, so a holding
+    record with no close after it is a torn re-arm (the close append failed) whose hold
+    must survive into the re-run, not read as settled.
+
+    Ablation: drop the trailing-window check in `_worker_rearm_held` — both torn rows
+    read False and this FAILS."""
+    from bmad_loop.journal import Journal
+
+    run_dir = tmp_path / "w1"
+    run_dir.mkdir()
+    j = Journal(run_dir)
+    j.append("rearm-spec-write-unreachable", story_key="s1", spec_file="s1.md")
+    assert cli._worker_rearm_held(run_dir, "s1") is True  # the first re-arm, torn
+    j.append("story-escalation-resolved", story_key="s1")
+    j.append("rearm-baseline-restamped", story_key="s1")
+    j.append("story-escalation-resolved", story_key="s1")
+    assert cli._worker_rearm_held(run_dir, "s1") is False
+    j.append("rearm-spec-write-unreachable", story_key="s1", spec_file="s1.md")
+    assert cli._worker_rearm_held(run_dir, "s1") is True  # a later re-arm, torn
+    j.append("rearm-aborted", story_key="s1")
+    assert cli._worker_rearm_held(run_dir, "s1") is False  # aborted: nothing re-armed
+
+
+def test_resolve_parent_usage_drain_skips_a_worker_escalated_again_for_another_reason(
+    tmp_path, monkeypatch, capsys
+):
+    """The parent still records a usage limit, but the worker was resolved and resumed
+    on its own since and now pauses on a CRITICAL escalation: it is skipped and named
+    with its own resolve, never re-armed by the parent's unattended gesture.
+
+    Ablation: drop the `_worker_usage_limit_pause` skip in `_resolve_worker_drain` —
+    the nested resolve's locked re-check refuses w2, rc is 1, and this FAILS; drop
+    that locked re-check too — w2 is re-armed and this FAILS."""
+    from bmad_loop.journal import load_state, save_state
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(
+        tmp_path,
+        monkeypatch,
+        workers=[("w1", "s1", _USAGE_REASON), ("w2", "s2", _USAGE_REASON)],
+    )
+    w2_dir = tmp_path / ".bmad-loop" / "runs" / "w2"
+    w2 = load_state(w2_dir)
+    w2.paused_reason = "CRITICAL escalation"
+    save_state(w2_dir, w2)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
+    assert _worker_phase(tmp_path, "w2", "s2") == Phase.ESCALATED
+    assert "worker run w2 for s2 is escalated for another reason" in out.out
+    assert "resolve it alone: bmad-loop resolve w2" in out.out
+    assert resumed == ["parent"]
+
+
+def test_resolve_parent_usage_drain_rechecks_the_worker_pause_under_its_lock(
+    tmp_path, monkeypatch, capsys
+):
+    """A worker whose pause turns into another escalation between the parent's check
+    and the nested resolve's write is refused at the write, under the worker's lock.
+
+    The change lands at the worker's lock, after the nested resolve's initial read, so
+    a check made on that initial snapshot passes it.
+
+    Ablation: drop the `_worker_drain_rearm` usage-limit re-check in `cmd_resolve`, or
+    move it onto the initial snapshot — w1 is re-armed and this FAILS."""
+    from bmad_loop.journal import load_state, save_state
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    w1_dir = tmp_path / ".bmad-loop" / "runs" / "w1"
+    real_lock = cli.state_lock
+
+    @contextlib.contextmanager
+    def lock(run_dir, *a, **kw):
+        if Path(run_dir).name == "w1":
+            # a rival resolve + resume of w1 that escalated again, landing after the
+            # nested resolve's initial read and before its locked one
+            state = load_state(w1_dir)
+            state.paused_reason = "CRITICAL escalation"
+            save_state(w1_dir, state)
+        with real_lock(run_dir, *a, **kw) as held:
+            yield held
+
+    monkeypatch.setattr(cli, "state_lock", lock)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "run w1 is no longer paused on a usage limit" in err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.ESCALATED
+    assert resumed == []
+
+
+def test_resolve_parent_usage_drain_refuses_when_the_workers_changed_after_confirm(
+    tmp_path, monkeypatch, capsys
+):
+    """The confirm lists the usage-limited workers; a different set under the parent's
+    lock re-arms nothing, even though the pause is still a usage-limit drain.
+
+    Ablation: drop the worker-identity comparison in `_resolve_worker_drain` — w2 is
+    re-armed and this FAILS."""
+    from bmad_loop.journal import load_state, save_state
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(
+        tmp_path,
+        monkeypatch,
+        workers=[("w1", "s1", _USAGE_REASON), ("w2", "s2", _USAGE_REASON)],
+    )
+    parent_dir = tmp_path / ".bmad-loop" / "runs" / "parent"
+
+    def confirm_after_w1_recovered(_q):
+        state = load_state(parent_dir)
+        state.workers["s1"] = {**state.workers["s1"], "state": "running", "detail": ""}
+        save_state(parent_dir, state)
+        return True
+
+    monkeypatch.setattr(cli, "_confirm", confirm_after_w1_recovered)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "the usage-limit drain of run parent changed" in err
+    assert "(usage-limited worker runs now: w2)" in err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.ESCALATED
+    assert _worker_phase(tmp_path, "w2", "s2") == Phase.ESCALATED
+    assert resumed == []
+
+
+def test_resolve_parent_usage_drain_refuses_a_drain_replaced_under_the_same_workers(
+    tmp_path, monkeypatch, capsys
+):
+    """A drain that ended and began again for the same worker run (re-adopted, so a new
+    pid, then limited again) is not the drain the operator confirmed, though the worker
+    run ids match.
+
+    Ablation: compare only the worker run ids in `_resolve_worker_drain` — w1 is
+    re-armed and this FAILS."""
+    from bmad_loop.journal import load_state, save_state
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    parent_dir = tmp_path / ".bmad-loop" / "runs" / "parent"
+
+    def confirm_after_a_new_drain(_q):
+        state = load_state(parent_dir)
+        state.workers["s1"] = {**state.workers["s1"], "pid": 4242}
+        save_state(parent_dir, state)
+        return True
+
+    monkeypatch.setattr(cli, "_confirm", confirm_after_a_new_drain)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "the usage-limit drain of run parent changed" in err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.ESCALATED
+    assert resumed == []
+
+
+def test_resolve_parent_usage_drain_binds_the_resume_to_the_confirmed_drain(
+    tmp_path, monkeypatch, capsys
+):
+    """The parent's lock is released for the worker re-arms; a drain that changed in
+    that window (another resume settled the parent on a new pause) is refused by the
+    resume under the lock that clears the pause, and the terminal of a TUI-launched
+    command is handed back only after the resume accepted the run.
+
+    Ablation: drop `expect=same_drain` from the resume in `_resolve_worker_drain` —
+    the parent is resumed on the changed drain and this FAILS. Ablation: detach
+    before `_resume_paused_run` again — the refused command has already detached and
+    this FAILS."""
+    from bmad_loop.journal import load_state, save_state
+    from bmad_loop.tui import launch
+
+    real_resume = cli._resume_paused_run
+    _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    parent_dir = tmp_path / ".bmad-loop" / "runs" / "parent"
+    real_resolve = cli.cmd_resolve
+    events = []
+    monkeypatch.setattr(launch, "in_ctl_session", lambda: True)
+    monkeypatch.setattr(launch, "detach_client", lambda: events.append("detach") or True)
+    prepared = []
+    monkeypatch.setattr(
+        cli, "_prepare_resume_locked", lambda *a, **kw: prepared.append(a[1].name) or 1
+    )
+
+    def resolve(args):
+        rc = real_resolve(args)
+        if getattr(args, "_worker_drain_rearm", False):
+            # another resume settled the parent on a new pause after this re-arm
+            state = load_state(parent_dir)
+            state.paused_reason = "CRITICAL escalation on s9"
+            save_state(parent_dir, state)
+        return rc
+
+    monkeypatch.setattr(cli, "cmd_resolve", resolve)
+    # the real resume, whose locked `expect` read refuses the changed drain
+    monkeypatch.setattr(cli, "_resume_paused_run", real_resume)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    out = capsys.readouterr()
+    assert rc == 1
+    assert "the usage-limit drain of run parent changed" in out.err
+    assert "not resuming" in out.err
+    assert prepared == []
+    assert events == []
+    assert "resuming run parent in the background" not in out.out
+
+    # an unchanged drain reaches the resume with the check bound to it; the terminal
+    # is handed back once the resume accepts the run
+    calls = []
+
+    def resume(_project, run_dir, **kw):
+        calls.append((run_dir.name, kw))
+        events.append("accepted")
+        kw["on_accepted"]()
+        return 0
+
+    monkeypatch.setattr(cli, "_resume_paused_run", resume)
+    monkeypatch.setattr(cli, "cmd_resolve", real_resolve)
+    state = load_state(parent_dir)
+    state.paused_reason = f"{_USAGE_REASON}; then bmad-loop resume parent"
+    save_state(parent_dir, state)
+    assert (
+        cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+        == 0
+    )
+    assert "resuming run parent in the background" in capsys.readouterr().out
+    assert events == ["accepted", "detach"]
+    assert [name for name, _ in calls] == ["parent"]
+    expect = calls[0][1]["expect"]
+    assert expect(load_state(parent_dir)) is None
+    state = load_state(parent_dir)
+    state.paused_reason = "CRITICAL escalation on s9"
+    assert "changed while resolve was in progress" in expect(state)
+
+
+def test_resume_paused_run_refuses_when_the_expected_pause_changed(tmp_path, capsys):
+    """`expect` is read under the lock that clears the pause: a refusal exits 1 and
+    leaves the run as it was.
+
+    Ablation: drop the `expect` check in `_resume_paused_run` — the refusal is never
+    printed and this FAILS."""
+    from bmad_loop.journal import load_state
+
+    run_dir = _escalated_run(tmp_path, "r1")
+    seen = []
+
+    def expect(state):
+        seen.append(state.paused_stage)
+        return "the pause changed — not resuming"
+
+    accepted = []
+    assert (
+        cli._resume_paused_run(
+            tmp_path, run_dir, expect=expect, on_accepted=lambda: accepted.append(True)
+        )
+        == 1
+    )
+    assert "the pause changed — not resuming" in capsys.readouterr().err
+    assert seen == ["escalation"]
+    assert accepted == []
+    assert load_state(run_dir).paused_stage == "escalation"
+
+
+def test_resolve_parent_usage_drain_refuses_an_unreadable_config_before_any_worker_write(
+    tmp_path, monkeypatch, capsys
+):
+    """With a resume to follow, a project config the resume would refuse stops the
+    gesture before the first worker is re-armed; `--no-resume` resumes nothing, so it
+    keeps the warning and re-arms.
+
+    Ablation: restore the warn-and-continue arm for a resuming resolve — w1 is
+    re-armed and this FAILS."""
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    (tmp_path / "_bmad" / "bmm" / "config.yaml").unlink()
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "cannot resolve parent: cannot read the project config" in err
+    assert "nothing was re-armed" in err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.ESCALATED
+    assert resumed == []
+
+    rc = cli.main(
+        ["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--no-resume"]
+    )
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert "warning: run parent: cannot read the project config" in out.err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
+
+
+def test_resolve_parent_usage_drain_refuses_a_worker_with_no_run_directory(
+    tmp_path, monkeypatch, capsys
+):
+    """A recorded worker whose run directory is gone stops the gesture: its id is
+    never handed to the nested resolve, whose lookup could fall back to a partial
+    match — here an unrelated usage-limited run whose id ends with it.
+
+    Ablation: drop the missing-directory refusal in `_resolve_worker_drain` — the
+    nested resolve refuses "no such run: w1" instead and this FAILS on the message."""
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    escalated_run(tmp_path, "old-w1", story_key="s1", paused_reason=_USAGE_REASON, source="tickets")
+    shutil.rmtree(tmp_path / ".bmad-loop" / "runs" / "w1")
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "worker run w1 for s1 has no run directory — not re-arming" in err
+    assert _worker_phase(tmp_path, "old-w1", "s1") == Phase.ESCALATED
+    assert resumed == []
+
+
+def test_resolve_parent_usage_drain_nested_resolve_takes_only_the_exact_worker_id(
+    tmp_path, monkeypatch, capsys
+):
+    """The nested resolve of a recorded worker resolves its id exactly: a worker that
+    vanished after the parent's check never re-arms another run its id is a suffix of.
+
+    Ablation: drop the exact-id check in `cmd_resolve` — `old-w1` is re-armed and this
+    FAILS."""
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    escalated_run(tmp_path, "old-w1", story_key="s1", paused_reason=_USAGE_REASON, source="tickets")
+    real_resolve = cli.cmd_resolve
+
+    def resolve(args):
+        if getattr(args, "_worker_drain_rearm", False):
+            shutil.rmtree(tmp_path / ".bmad-loop" / "runs" / "w1")
+        return real_resolve(args)
+
+    monkeypatch.setattr(cli, "cmd_resolve", resolve)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "no such run: w1" in err
+    assert _worker_phase(tmp_path, "old-w1", "s1") == Phase.ESCALATED
+    assert resumed == []
+
+
+def test_resolve_parent_usage_drain_refuses_a_worker_of_another_coordinator(
+    tmp_path, monkeypatch, capsys
+):
+    """Under the worker's lock the nested resolve checks it is still this coordinator's
+    worker for the recorded ticket.
+
+    Ablation: drop the `_worker_drain_of` check in `cmd_resolve` — w1 is re-armed and
+    this FAILS."""
+    from bmad_loop.journal import load_state, save_state
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    w1_dir = tmp_path / ".bmad-loop" / "runs" / "w1"
+    state = load_state(w1_dir)
+    state.worker_of = "other-parent"
+    save_state(w1_dir, state)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "run w1 is not run parent's worker for s1 (worker of: other-parent" in err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.ESCALATED
+    assert resumed == []
+
+
+def test_resolve_parent_usage_drain_no_resume_names_a_held_workers_dispatch_base(
+    tmp_path, monkeypatch, capsys
+):
+    """`--no-resume` with a held worker shows the dispatch-base warning instead of the
+    bare resume hint: committing the correction on the target branch and resuming would
+    not reach the worker's re-drive.
+
+    Ablation: restore the `args.resume is not False` guard on the hold message — the
+    bare `resume when ready` hint prints and this FAILS."""
+    from bmad_loop import runs
+
+    resumed = _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
+    real_rearm = runs.rearm_escalation
+    monkeypatch.setattr(
+        runs,
+        "rearm_escalation",
+        lambda run_dir, *a, **kw: dataclasses.replace(
+            real_rearm(run_dir, *a, **kw), hold_resume=True
+        ),
+    )
+    rc = cli.main(
+        ["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--no-resume"]
+    )
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert "run parent left paused (--no-resume) — worker w1's re-arm warned" in out.out
+    assert "re-drives from its pinned dispatch base base, not from the target branch" in out.out
+    assert "resume when ready" not in out.out
+    assert resumed == []
+
+
+def test_resolve_parent_usage_drain_leaves_a_non_usage_worker_alone(tmp_path, monkeypatch, capsys):
+    """Beside the usage-limited worker, a worker escalated for another reason is not
+    re-armed: it still needs its own `resolve <worker>`.
+
+    Ablation: drop the prefix clause of `coordinator.is_usage_limited` — w2 is re-armed
+    and this FAILS."""
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(
+        tmp_path,
+        monkeypatch,
+        workers=[("w1", "s1", _USAGE_REASON), ("w2", "s2", "CRITICAL escalation")],
+    )
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
+    assert _worker_phase(tmp_path, "w2", "s2") == Phase.ESCALATED
+    assert resumed == ["parent"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param([], id="pause-drain"),
+        pytest.param(["--story", "s1"], id="story"),
+        pytest.param(["--abandon"], id="abandon"),
+        pytest.param(["--reverify"], id="reverify"),
+    ],
+)
+def test_resolve_parent_worker_drain_refusals_unchanged(tmp_path, monkeypatch, capsys, extra):
+    """Any other drain cause, and a usage-limit drain under `--story` or a mode flag,
+    keep today's refusal and touch no worker.
+
+    Ablation: drop the `usage_limit_drain` clause of `_usage_limit_worker_drain` —
+    `pause-drain` re-arms w1 and this FAILS; drop the `not args.story` guard —
+    `story` FAILS."""
+    from bmad_loop.model import Phase
+
+    resumed = _usage_drain_parent(
+        tmp_path,
+        monkeypatch,
+        workers=[("w1", "s1", _USAGE_REASON)],
+        drain_reason="pause" if not extra else "usage-limit",
+    )
+    rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", *extra])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "run parent is not paused at an escalation (stage: worker-drain)" in err
+    assert _worker_phase(tmp_path, "w1", "s1") == Phase.ESCALATED
+    assert resumed == []
+
+
 def _cleared_escalated_run(project, run_id="r1", **kw):
     """`_escalated_run` after a resume cleared its pause and the engine exited before
     run end: unpaused, the task still ESCALATED (#958)."""
@@ -6114,6 +6912,31 @@ def test_resume_restore_keeps_stopped_crashed_flags(project, monkeypatch):
     after = load_state(run_dir)
     assert (after.stopped, after.crashed, after.crash_error) == (True, True, "RuntimeError: boom")
     assert after.paused_stage == "escalation"
+
+
+def test_resume_restores_pause_when_the_accept_callback_fails(project, monkeypatch):
+    """`on_accepted` runs after the pause is cleared and published; one that raises
+    (resolve's hand-back printing to a strict-encoding stdout) aborts the resume
+    like a failed adapter build: the pause is put back and `resume-aborted` lands.
+
+    Ablation: call `on_accepted` before the `try` in `_resume_paused_run` — the
+    pause stays cleared and this FAILS."""
+    from bmad_loop.journal import load_state
+
+    run_dir = _failing_resume_run(project, monkeypatch)
+    monkeypatch.setattr(
+        cli, "_make_adapters", lambda *_a, **_k: pytest.fail("built past the callback")
+    )
+
+    def hand_back():
+        raise UnicodeEncodeError("charmap", "\u2713", 0, 1, "character maps to <undefined>")
+
+    with pytest.raises(UnicodeEncodeError):
+        cli._resume_paused_run(project.project, run_dir, on_accepted=hand_back)
+    after = load_state(run_dir)
+    assert after.paused_stage == "escalation"
+    assert after.paused_reason is not None
+    assert "resume-aborted" in _journal_kinds(run_dir)
 
 
 @pytest.mark.parametrize("change", ["re-paused", "finished"])
@@ -18594,8 +19417,20 @@ def test_run_builds_a_drained_child_whose_epics_are_still_open(project, monkeypa
     assert _initiative_status(project, CHAIN_AUTH) and _initiative_status(project, CHAIN_BILLING)
 
 
-def _record_child_run(root, run_id, *, run_type="story", paused=False):
-    """A recorded, unfinished run of AUTH under the parent."""
+def _record_child_run(
+    root,
+    run_id,
+    *,
+    run_type="story",
+    paused=False,
+    finished=False,
+    stopped=False,
+    worker_of=None,
+    chained=True,
+):
+    """A recorded run of AUTH: unfinished unless ``finished``, a child run of the
+    parent while ``chained`` (else a direct run of AUTH, as a parallel run is), and a
+    parallel worker run of the coordinator ``worker_of`` when it is given."""
     from bmad_loop.journal import save_state
     from bmad_loop.model import RunState
 
@@ -18605,7 +19440,11 @@ def _record_child_run(root, run_id, *, run_type="story", paused=False):
         started_at="2099-01-01T00:00:00",
         run_type=run_type,
         initiative=CHAIN_AUTH,
-        parent_initiative=CHAIN_PARENT,
+        parent_initiative=CHAIN_PARENT if chained else None,
+        finished=finished,
+        stopped=stopped,
+        worker_of=worker_of,
+        worker_slot=1 if worker_of else None,
     )
     if paused:
         state.record_pause("scripted pause", "ticket-tree", None)
@@ -18671,6 +19510,74 @@ def test_run_closes_a_drained_child_whose_only_unfinished_run_is_a_dead_sweep(
 
     assert [s.initiative for _, s, _ in built] == [CHAIN_BILLING]
     assert _initiative_status(project, CHAIN_AUTH)
+
+
+@pytest.mark.parametrize("coordinator", ["finished", "paused", "gone"])
+def test_a_stopped_worker_run_defers_its_hold_on_a_drained_child_to_its_coordinator(
+    project, monkeypatch, capsys, coordinator
+):
+    """A parallel worker run of AUTH (a direct parallel run: chained runs refuse
+    `max_parallel` > 1) carries its coordinator's initiative. A stopped worker left
+    behind a finished coordinator defers to it and holds nothing, so AUTH is closed
+    and BILLING built; behind a paused coordinator the coordinator itself holds AUTH;
+    an orphan worker, whose coordinator run dir is gone, holds AUTH by its own
+    status. Ablation (performed): drop the `worker_of` deferral in
+    `_child_runs_holding` and the stopped worker holds AUTH behind its finished
+    coordinator, BILLING never launching — the `finished` case FAILS."""
+    built = _chain_project(project, monkeypatch, capsys, ["drain"])
+    root = project.project
+    _drain_child(root, CHAIN_AUTH)
+    coord, worker = "20990101-000000-0001", "20990101-000000-0002"
+    if coordinator != "gone":
+        _record_child_run(
+            root,
+            coord,
+            chained=False,
+            finished=coordinator == "finished",
+            paused=coordinator == "paused",
+        )
+    _record_child_run(root, worker, chained=False, stopped=True, worker_of=coord)
+    monkeypatch.setattr(runs, "liveness", lambda _run_dir: "dead")
+
+    assert cli.main(["run", "--project", str(root)]) == 0
+
+    out = capsys.readouterr().out
+    if coordinator == "finished":
+        assert [s.initiative for _, s, _ in built] == [CHAIN_BILLING]
+        assert f"initiative chain {CHAIN_PARENT}: closed {CHAIN_AUTH} (drained)" in out
+        assert _initiative_status(project, CHAIN_AUTH)
+    else:
+        holder, status = (coord, "paused") if coordinator == "paused" else (worker, "stopped")
+        assert built == [] and not _initiative_status(project, CHAIN_AUTH)
+        assert (
+            f"initiative chain {CHAIN_PARENT}: leaves {CHAIN_AUTH} open (run-unfinished: "
+            f"run {holder} is {status})"
+        ) in out
+
+
+def test_a_live_worker_run_holds_a_drained_child_behind_a_finished_coordinator(
+    project, monkeypatch, capsys
+):
+    """A worker run that is still live holds AUTH (`run-live`) even though its
+    coordinator is finished: the deferral spares only a worker that is not running.
+    Ablation (performed): skip every worker with a listed coordinator, live or not,
+    and AUTH is closed under the live worker — this FAILS."""
+    built = _chain_project(project, monkeypatch, capsys, [])
+    root = project.project
+    _drain_child(root, CHAIN_AUTH)
+    coord, worker = "20990101-000000-0001", "20990101-000000-0002"
+    _record_child_run(root, coord, chained=False, finished=True)
+    _record_child_run(root, worker, chained=False, worker_of=coord)
+    monkeypatch.setattr(runs, "liveness", lambda _run_dir: "alive")
+
+    assert cli.main(["run", "--project", str(root)]) == 0
+
+    out = capsys.readouterr().out
+    assert built == [] and not _initiative_status(project, CHAIN_AUTH)
+    assert (
+        f"initiative chain {CHAIN_PARENT}: leaves {CHAIN_AUTH} open (run-live: run {worker} "
+        "is running)"
+    ) in out
 
 
 def test_pre_pick_close_skips_a_drained_child_whose_store_is_refused(project, monkeypatch, capsys):

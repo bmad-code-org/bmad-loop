@@ -89,8 +89,9 @@ from .install import (
     strip_relay_hooks,
 )
 from .model import Phase
-from .mountpaths import rebased_project
+from .mountpaths import project_offset, rebased_project
 from .platform_util import (
+    atomic_write_bytes_confined,
     atomic_write_text,
     comparable_path,
     filesystem_type,
@@ -2012,7 +2013,10 @@ class WorktreeFlow:
         (`integrationlock.integration_lock`) for the body.
 
         Wraps every main-checkout write of the merge-back so two runs over one
-        repository never interleave them. Re-entrant on one thread, so an outer
+        repository never interleave them, and — task-less, through
+        `Engine._main_checkout_commit_guard` — an isolated run's epic auto-retro
+        commit and its sweep ledger and pre-answer-store publishes, which write
+        the same checkout. Re-entrant on one thread, so an outer
         wrap (the engine's replay pass) may contain an inner one
         (`integrate_unit`). The body must never dispatch a coding-CLI session or
         wait on the operator: the lock spans git subprocesses and the merge's
@@ -3642,8 +3646,19 @@ class WorktreeFlow:
             return ()
         return artifact_publication.integrated_artifact_repo_paths(task, self.paths)
 
-    def _retire_unmoved_integration_attempt(self, task: StoryTask) -> None:
-        """Restore receipt cleanup, then retire a proven no-ref typed refusal."""
+    def _retire_unmoved_integration_attempt(self, task: StoryTask, *, merged: str | None) -> None:
+        """Restore receipt cleanup, then retire a proven no-ref typed refusal.
+
+        While a merge this run did not start is in progress (MERGE_HEAD names
+        anything but ``merged``, the revision this run merged — None from the
+        arms whose refusal can leave no MERGE_HEAD of its own), the restore runs
+        only behind `verify.integration_retire_state_recoverable`: a foreign
+        merge on a receipt path keeps the receipt live and journaled rather than
+        losing that merge's content and conflict stages, or an operator's
+        unstaged resolution. Without that evidence
+        every divergence is this refusal's own residue (a squash conflict's
+        stages and staged adds, a failed abort or rollback, a half-applied
+        file), which the restore clears as before."""
         if not task.dw_ids or task.integration_attempt is None:
             return
         try:
@@ -3661,6 +3676,29 @@ class WorktreeFlow:
             ):
                 raise verify.IntegrationEvidenceError(
                     "typed Git refusal did not prove the target ref remained unchanged"
+                )
+            plan = attempt.get("cleanup_plan") or {}
+            if verify.foreign_merge_in_progress(
+                self.paths.repo_root, merged
+            ) and not verify.integration_retire_state_recoverable(
+                self.paths.repo_root,
+                self.run_dir,
+                attempt["snapshots"],
+                attempt["submodules"],
+                cleaned=plan.get("cleaned", ()),
+                untracked=plan.get("untracked", ()),
+                revision=pre,
+                operation_identity=str(attempt["operation_identity"]),
+            ):
+                # A receipt path no longer reads as the receipt allows while a
+                # merge this run did not start is in progress — most often that
+                # merge's staged result or conflict stages, which the restore
+                # would flatten. Nothing is written: the receipt and its
+                # snapshots stay live, and this run's escalation names the remedy.
+                raise verify.IntegrationEvidenceError(
+                    "a merge this run did not start is in progress and a receipt path "
+                    "no longer matches the receipt; the receipt was kept and nothing "
+                    "was restored"
                 )
             verify.restore_integration_nonref_state(
                 self.paths.repo_root,
@@ -3847,12 +3885,16 @@ class WorktreeFlow:
                     at="compose",
                 )
             path = open_candidate_worktree(repo, self.run_dir, task.story_key, target_before)
+            # `ff` never content-merges, so `shared_append` has no effect there:
+            # nothing is read, written, checked or journaled for it.
+            config = () if strategy == "ff" else self._shared_append_config(task, path)
             verify.merge_branch(
                 path,
                 source,
                 strategy=strategy,
                 message=self.merge_message(task),
                 allow_empty_squash=replay,
+                config=config,
             )
             sha = verify.rev_parse_head(path)
             task.integration_candidate = {
@@ -3863,6 +3905,9 @@ class WorktreeFlow:
                 "verify_ok": None,
             }
             self._save()
+            composed: dict[str, Any] = {}
+            if config:
+                composed["shared_append"] = list(self.policy.parallel.shared_append)
             self.journal.append(
                 "candidate-composed",
                 story_key=task.story_key,
@@ -3873,6 +3918,7 @@ class WorktreeFlow:
                 candidate=sha,
                 dispatch_base=task.dispatch_base,
                 path=str(path),
+                **composed,
             )
             self._verify_candidate_or_escalate(
                 task, unit, path=path, sha=sha, source=source, target_before=target_before
@@ -3880,6 +3926,60 @@ class WorktreeFlow:
             return _Candidate(path=path, sha=sha, target_before=target_before)
         except (verify.GitError, OSError) as e:
             self._escalate_candidate_failure(task, unit, e, path, target_before, strategy=strategy)
+
+    def _shared_append_config(self, task: StoryTask, candidate: Path) -> tuple[str, ...]:
+        """The ``-c`` settings that compose ``[parallel] shared_append`` paths with
+        git's built-in ``merge=union`` driver in ``candidate``; ``()`` when the list
+        is empty, with nothing written and nothing journaled.
+
+        The attributes file lives in the run dir, never in the candidate (whose
+        tree `merge_branch`'s preflight expects clean), the main checkout,
+        ``info/attributes`` or a tracked ``.gitattributes``: it reaches git only
+        through the merge's own ``-c core.attributesFile``. That override REPLACES
+        the operator's global attributes file, so its bytes are copied in first
+        and the ``/<path> merge=union`` lines follow. Each listed path is
+        project-relative, while those lines (and the ``check-attr`` probe) are
+        anchored at the candidate's top level, a checkout of the whole
+        repository: a project nested in ``repo_root`` gets its offset prefixed
+        (``/app/CHANGELOG.md``), escaped as a literal pattern
+        (`verify.attributes_literal_pattern`). ``core.attributesFile`` is
+        the lowest-precedence source, so a listed path a tracked
+        ``.gitattributes`` or ``info/attributes`` gives another ``merge`` value
+        keeps that value: it is journaled ``shared-append-overridden``, keyed by
+        the listed spelling, and composes normally. A read or write fault raises
+        into the caller's compose-failure escalation."""
+        listed = self.policy.parallel.shared_append
+        if not listed:
+            return ()
+        offset = project_offset(self.paths.project, self.paths.repo_root)
+        if offset is None:
+            # worktree isolation refuses this layout before any candidate exists
+            raise verify.GitError(
+                f"shared_append: project {self.paths.project} lies outside repo_root "
+                f"{self.paths.repo_root}"
+            )
+        in_repo = {rel: rel if offset == "." else f"{offset}/{rel}" for rel in listed}
+        body = verify.global_attributes_bytes(candidate)
+        if body and not body.endswith(b"\n"):
+            body += b"\n"
+        body += b"".join(
+            verify.attributes_literal_pattern(in_repo[rel]) + b" merge=union\n" for rel in listed
+        )
+        attributes = self.run_dir / "shared-append.attributes"
+        atomic_write_bytes_confined(attributes, body, confine_root=self.run_dir)
+        config = (f"core.attributesFile={attributes.as_posix()}",)
+        values = verify.merge_attr_values(candidate, list(in_repo.values()), config=config)
+        missing = [rel for rel in listed if in_repo[rel] not in values]
+        if missing:
+            raise verify.GitError(f"git check-attr merge answered no value for {missing!r}")
+        overridden = {
+            rel: values[in_repo[rel]] for rel in listed if values[in_repo[rel]] != "union"
+        }
+        if overridden:
+            self.journal.append(
+                "shared-append-overridden", story_key=task.story_key, overridden=overridden
+            )
+        return config
 
     def _verify_candidate_or_escalate(
         self,
@@ -4857,7 +4957,7 @@ class WorktreeFlow:
                 "left untouched — finish (`git commit`) or abort (`git merge --abort`) "
                 f"it there, then {self.escalated_merge_remedy(task)}. {e}"
             )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=None)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.MergePreflightError as e:
@@ -4902,7 +5002,7 @@ class WorktreeFlow:
                     tolerated=tolerated,
                     error=str(e),
                 )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=None)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.MergeHalfAppliedError as e:
@@ -4975,7 +5075,7 @@ class WorktreeFlow:
                 f"required clean/smudge filter that cannot run is the measured cause — "
                 f"and then {self.escalated_merge_remedy(task)}. {e}"
             )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=None)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.MergeResidueUnreadError as e:
@@ -5050,7 +5150,7 @@ class WorktreeFlow:
                     f"names both failures. Then {self.escalated_merge_remedy(task)}. "
                     f"{e}"
                 )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=merge_ref)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.MergeConflictError as e:
@@ -5063,7 +5163,7 @@ class WorktreeFlow:
                 f"(content conflict against the target): resolve it by hand, then "
                 f"{self.escalated_merge_remedy(task)}. {e}"
             )
-            self._retire_unmoved_integration_attempt(task)
+            self._retire_unmoved_integration_attempt(task, merged=merge_ref)
             self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
             return  # defensive: never fall through to the success teardown below
         except verify.GitError as e:
@@ -5713,7 +5813,7 @@ class WorktreeFlow:
             task.story_key,
         )
 
-    def require_target_checked_out(self, task: StoryTask) -> None:
+    def require_target_checked_out(self, task: StoryTask | None) -> None:
         """Pause unless the main checkout is on the run's pinned target branch.
 
         `verify.merge_branch` merges into whatever the main checkout has checked out,
@@ -5723,35 +5823,57 @@ class WorktreeFlow:
         there. Asked before any hook, write-ahead record or target mutation, so the
         pause leaves nothing to undo: check the target out and a plain
         `bmad-loop resume` replays the merge. A run with no pinned target (persisted
-        before target_branch existed) keeps merging into the checkout as it did."""
+        before target_branch existed) keeps merging into the checkout as it did.
+
+        Task-less (``task`` None) for a run-level commit into the main checkout
+        (`commit_guard`): the row then carries no ``branch`` and an empty
+        ``story_key``, and the pause says nothing was committed."""
         target = self.state.target_branch
         if not target:
             return
         repo = self.paths.repo_root
+        key = task.story_key if task else ""
+        what = f"merging {task.branch} into {target}" if task else f"committing to {target}"
         try:
             on = verify.current_branch(repo)
         except verify.GitError as e:
             self._pause(
-                f"cannot read the main checkout's branch before merging {task.branch} "
-                f"into {target}: {e}",
-                task.story_key,
+                f"cannot read the main checkout's branch before {what}: {e}",
+                key,
                 cause=e,
             )
         if on == target:
             return
+        unit = {} if task is None else {"branch": task.branch}
         self.journal.append(
             "merge-target-not-checked-out",
-            story_key=task.story_key,
-            branch=task.branch,
+            story_key=key,
+            **unit,
             target_branch=target,
             checked_out_branch=on,
         )
+        outcome = f"unit {task.branch} was not merged" if task else "nothing was committed there"
         self._pause(
             f"the main checkout {repo} is on {on!r}, not this run's target branch "
-            f"{target!r}, so unit {task.branch} was not merged; `git checkout {target}` "
+            f"{target!r}, so {outcome}; `git checkout {target}` "
             "there, then `bmad-loop resume`",
-            task.story_key,
+            key,
         )
+
+    @contextmanager
+    def commit_guard(self) -> Iterator[None]:
+        """`integration_guard` for a run-level commit into the main checkout (the
+        epic auto-retro commit, the sweep ledger and pre-answer-store publishes),
+        through `Engine._main_checkout_commit_guard`.
+
+        The branch is re-read UNDER the lock, before the body: while this run waited,
+        another run's `ensure_target_branch` may have checked out its own target, and
+        `verify.commit_paths` commits onto whatever HEAD names. Off the pinned target
+        the run pauses (`merge-target-not-checked-out`) with nothing committed, as
+        the lock's own pauses do, so the site's resume settle retries the commit."""
+        with self.integration_guard(None):
+            self.require_target_checked_out(None)
+            yield
 
     def require_integration_target(self, task: StoryTask) -> None:
         """Pause unless the main checkout is on the run's pinned target with no

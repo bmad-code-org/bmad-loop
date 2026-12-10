@@ -728,11 +728,18 @@ def test_decide_ready_epic_barrier_holds_another_epics_row():
     [
         pytest.param(ticket_row("1.2", hitl=True), ts.HALT_HITL, id="hitl"),
         pytest.param(ticket_row("1.2", type="bug", refine=True), ts.HALT_REFINE, id="refine"),
+        pytest.param(
+            ticket_row("1.2", refined=True, plan_checkpoint=True),
+            ts.HALT_PLAN_CHECKPOINT,
+            id="plan-checkpoint",
+        ),
     ],
 )
 def test_decide_ready_stops_at_the_first_halt(row, cause):
     """A halting candidate after one dispatch ends the pick at that halt; nothing
-    past it is admitted though the limit has room."""
+    past it is admitted though the limit has room. Ablation (performed): make
+    `decide_ready` mark a halted row pending and continue — every row, the
+    plan-checkpoint one included, FAILS."""
     views = _views(start=(ticket_row("1.1"), row, ticket_row("1.3")))
     ready = _ready(views, limit=3)
     assert [d.ref for d in ready.dispatches] == ["1.1"]

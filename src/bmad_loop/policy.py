@@ -704,8 +704,10 @@ def adapter_policy_from_snapshot(snapshot: dict[str, Any] | None) -> AdapterPoli
 class ScmPolicy:
     # isolation = none  -> work happens in place on the checked-out branch
     #                      (today's behavior; no branches, no merge-back).
-    # isolation = worktree -> each unit runs in its own git worktree/branch and
-    #                      merges back into target_branch locally (Phase 3).
+    # isolation = worktree -> each unit runs in its own git worktree/branch; its
+    #                      merge-back composes it onto the latest target_branch in
+    #                      an integration candidate, then fast-forwards the target
+    #                      (a sweep bundle merges directly).
     isolation: str = "none"  # none | worktree
     branch_per: str = "story"  # story | run (worktree mode only)
     target_branch: str = ""  # "" = the branch checked out at run start
@@ -781,6 +783,20 @@ class ScmPolicy:
 
 
 @dataclass(frozen=True)
+class ParallelPolicy:
+    # shared_append: project-relative files that units only append to (a
+    # changelog, an index). Worktree mode composes each listed path with git's
+    # built-in `merge=union` driver in a `merge` or `squash` integration
+    # candidate, so both sides' added lines are kept in the order git's union
+    # merge composes them (no guaranteed target-then-unit order); every
+    # other path still escalates a content conflict. No effect under
+    # `merge_strategy = "ff"`, which never merges content. The attribute reaches only the candidate composition,
+    # through a per-invocation `core.attributesFile`. A sweep bundle merges
+    # directly and is not covered. Empty = no union composition.
+    shared_append: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class PluginsPolicy:
     # Trust allowlist for BUILTIN plugins: a shipped plugin's in-process
     # [python] module is imported only when its name appears here; an
@@ -814,6 +830,7 @@ class Policy:
     adapter: AdapterPolicy = field(default_factory=AdapterPolicy)
     sweep: SweepPolicy = field(default_factory=SweepPolicy)
     scm: ScmPolicy = field(default_factory=ScmPolicy)
+    parallel: ParallelPolicy = field(default_factory=ParallelPolicy)
     cleanup: CleanupPolicy = field(default_factory=CleanupPolicy)
     plugins: PluginsPolicy = field(default_factory=PluginsPolicy)
     tui: TuiPolicy = field(default_factory=TuiPolicy)
@@ -1045,6 +1062,7 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
     adapter_d = _section(doc, "adapter")
     sweep_d = _section(doc, "sweep")
     scm_d = _section(doc, "scm")
+    parallel_d = _section(doc, "parallel")
     cleanup_d = _section(doc, "cleanup")
     engine_d = _section(doc, "engine")  # removed; refused or ignored below, never read
     plugins_d = _section(doc, "plugins")
@@ -1535,6 +1553,7 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
                 "scm.worktree_seed entries must not name a Windows device or end a component "
                 f"in a period or space: got {seed!r}"
             )
+    parallel = ParallelPolicy(shared_append=_shared_append_paths(parallel_d))
     cleanup = CleanupPolicy(
         run_retention=_typed_int(
             cleanup_d, "cleanup", "run_retention", CleanupPolicy.run_retention
@@ -1619,6 +1638,7 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         adapter=adapter,
         sweep=sweep,
         scm=scm,
+        parallel=parallel,
         cleanup=cleanup,
         plugins=plugins,
         tui=tui,
@@ -1628,6 +1648,53 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
             user_roots=_typed_bool(skills_d, "skills", "user_roots", SkillsPolicy.user_roots),
         ),
     )
+
+
+# Characters that would make a `shared_append` entry something other than one
+# literal path in the `/<path> merge=union` line it becomes: glob metacharacters
+# (`*`, `?`, `[`, `]`), a backslash escape, a double quote (git reads a quoted
+# pattern C-style). Whitespace and control characters are refused separately: a
+# space or tab ends the pattern, a newline ends the line.
+_SHARED_APPEND_SPECIAL = frozenset('*?[]\\"')
+
+
+def _shared_append_paths(parallel_d: dict[str, Any]) -> tuple[str, ...]:
+    """`[parallel] shared_append`, validated: a list of literal project-relative
+    file paths, each written as one anchored `/<path> merge=union` attributes line.
+
+    Shape before entries, for `scm.worktree_seed`'s reason: a bare string would
+    explode into one-character entries. Each entry must name a file inside the
+    tree (the `names_tree_root` / `is_absolute_path` / `has_parent_ref` /
+    `names_win32_alias` family), in one spelling only (no `.` or empty component,
+    so no `./a`, `a//b` or trailing `/`), and as a literal (no glob, quote,
+    backslash, whitespace or control character), because an entry that globbed,
+    quoted or split would union paths nobody listed."""
+    raw = parallel_d.get("shared_append", ())
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise PolicyError(f"parallel.shared_append must be a list of paths: got {raw!r}")
+    if not all(isinstance(p, str) for p in raw):
+        raise PolicyError(f"parallel.shared_append entries must be strings: got {list(raw)!r}")
+    for entry in raw:
+        if names_tree_root(entry) or is_absolute_path(entry) or has_parent_ref(entry):
+            raise PolicyError(
+                f"parallel.shared_append entries must be project-relative file paths: got {entry!r}"
+            )
+        if any(part in ("", ".") for part in entry.split("/")):
+            raise PolicyError(
+                "parallel.shared_append entries must not hold an empty or `.` component "
+                f"(no `./`, `//` or trailing `/`): got {entry!r}"
+            )
+        if any(c in _SHARED_APPEND_SPECIAL or c.isspace() or not c.isprintable() for c in entry):
+            raise PolicyError(
+                "parallel.shared_append entries must be literal paths: no glob characters, "
+                f"quotes, backslashes, whitespace or control characters: got {entry!r}"
+            )
+        if names_win32_alias(entry):
+            raise PolicyError(
+                "parallel.shared_append entries must not name a Windows device or end a "
+                f"component in a period or space: got {entry!r}"
+            )
+    return tuple(raw)
 
 
 def _refuse_removed_engine(engine_d: dict[str, Any]) -> None:
@@ -1829,7 +1896,7 @@ clean_tmp = true             # let engine plugins clean their /tmp scratch on fi
 isolation = "none"           # none | worktree
 branch_per = "story"         # story | run (worktree mode only; "run" forces delete_branch = false)
 target_branch = ""           # "" = the branch checked out at run start
-merge_strategy = "merge"     # ff | merge | squash (worktree mode merges the unit branch into target locally)
+merge_strategy = "merge"     # ff | merge | squash (worktree mode: how a unit is composed onto the latest target in its integration candidate before the target fast-forwards; sweep bundles merge directly)
 verify_candidate = "if-moved"  # if-moved | always | never (worktree mode: run [verify] on the composed integration candidate; if-moved = only when the target moved since the unit was cut)
 delete_branch = true         # delete the unit branch after a successful merge
 keep_failed = true           # keep a failed unit's worktree+branch for inspection
@@ -1852,6 +1919,15 @@ integration_lock_timeout_min = 30 # worktree mode: minutes a run waits while ano
 # into the worktree; worktree_seed adds extra project-specific gitignored paths.
 seed_adapter_defaults = true # seed each loaded adapter's default gitignored configs into worktrees
 worktree_seed = []           # extra gitignored files to copy into each worktree, on top of adapter defaults
+
+[parallel]
+# shared_append: project-relative files units only append to (a changelog, an
+# index). Worktree mode composes each listed path with git's built-in
+# merge=union driver in a merge or squash integration candidate: both sides'
+# lines are kept, in git's union order. Every other path still escalates a content
+# conflict. No effect under merge_strategy = "ff" (it never merges content).
+# Literal paths only (no globs); sweep bundles merge directly and are not covered.
+shared_append = []           # e.g. ["CHANGELOG.md"]
 
 [plugins]
 # Trust allowlist for BUILTIN plugins: a shipped plugin's in-process [python]

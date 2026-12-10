@@ -295,6 +295,9 @@ RUN_STATE_TRANSACTIONS = {
     # the epic-close resolve: its verify journal row, then the locked re-check of
     # the epic-boundary pause before the resume
     ("cli.py", "_resolve_epic_close"),
+    # the usage-limit worker-drain resolve: the locked re-check of the parent's
+    # pause and liveness before its first worker re-arm (never held across one)
+    ("cli.py", "_resolve_worker_drain"),
     # #925: a refused TUI-launched child's journal row, under the hold cleanup
     # removes the run in, so the append never recreates a removed run dir
     ("cli.py", "_journal_unaccepted_launch"),
@@ -707,7 +710,8 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     "ticket-pick-halt": frozenset({"cause"}),
     # tickets_engine.py `_note_hold`: a held admission's pick-halt cause (the same
     # closed `tickets_source.HALT_*` token, or a `Skip`'s closed `SKIP_*` reason);
-    # `stage` rides the by-name benign row, `reason` is dropped by name.
+    # `stage` rides the by-name benign row, `reason` and `detail` are dropped by
+    # name.
     "admission-held": frozenset({"cause"}),
     # tickets_engine.py `_spec_status_write`: the plan status a refused engine write
     # targeted and the closed refusal token (`no-plan-reason` / `unbound` /
@@ -1893,7 +1897,8 @@ JOURNAL_KINDS = frozenset(
         # (`dispatch_base` kind-aliased as a commit), a worker observed finished
         # (`commit_sha` kind-aliased, `outcome` kind-benign), and a ticket the
         # admission pass held back (`story_key` routed, `reason` dropped by name,
-        # `cause`/`stage` resolved through `_note_hold`'s literal `extra` keys).
+        # `cause`/`stage`/`detail` resolved through `_note_hold`'s literal `extra`
+        # keys, `detail` then dropped by name).
         "worker-dispatched",
         "worker-finished",
         # tickets_engine.py `_poll_workers`: an adoption whose worker journal could
@@ -1945,6 +1950,7 @@ JOURNAL_KINDS = frozenset(
         "retro-auto-skipped",
         "retro-auto-start",
         "retro-auto-uncommitted",
+        "retro-commit-owed-unsettled",
         # DW-488: the retrospective gate fired (or refused) for the run's last
         # epic at run end. `epic` is benign; the closed `reason` and an unreadable
         # board's `error` are dropped like every other `reason` / `error`.
@@ -2634,6 +2640,9 @@ JOURNAL_KINDS = frozenset(
         "candidate-composed",
         "candidate-verify",
         "target-moved",
+        # `[parallel] shared_append`: a listed path a repository attributes source
+        # gives another `merge` value, composed normally.
+        "shared-append-overridden",
         "isolated-ledger-writes-uncarried",
         "isolation-flip-orphan-preserved",
         "merge-preflight-refused",

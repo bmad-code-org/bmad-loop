@@ -201,7 +201,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - A session that completed before the interruption is not re-run; its recorded result is used on resume.
   - `bmad-loop stop` signals the engine and kills the agent session; a wedged engine is force-killed after 10 s only while its process identity still matches.
   - `stop --graceful` lets the in-flight story or bundle finish through commit, suppresses pending auto-sweeps, then stops resumable.
-  - On a parallel tickets run, a graceful stop lets every running worker run finish and land, and a hard stop also stops every running worker run.
+  - On a parallel tickets run, a graceful stop lets every running worker run settle and lands what it can (a worker that pauses or fails leaves the run paused instead), and a hard stop also stops every running worker run.
   - `resume --accept-baseline` keeps commits above an in-place story's baseline instead of parking and resetting them, for that resume only.
   - `state.json` and `journal.jsonl` are written and re-read only in the run directory recorded at the run's creation; a directory swapped for a link or another directory is refused.
 - **Config:** `bmad-loop resume --accept-baseline`, `bmad-loop stop --graceful`, `bmad-loop stop --cancel-graceful`, `[adapter] cleanup_session_on_finish`
@@ -314,13 +314,14 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - A gitignored sprint board is seeded into the unit, and only the story's own status advance is carried back to the main board.
   - A ticket store the code checkout does not track is shared: the unit reads and marks the project's store in place, never a copy.
   - A finished story unit is composed onto the latest target (`ff`, `merge` or `squash`) in a separate candidate worktree, and the target only ever fast-forwards to that candidate; a sweep bundle merges into the target directly. On success the worktree is removed and, by default, the branch deleted.
-  - `[verify]` reruns on the candidate per `verify_candidate`: by default (`if-moved`) whenever the target moved since the unit was cut; `always` and `never` force it on or off. A failing candidate keeps the branch and the candidate and escalates; the target is untouched.
+  - `[verify]` reruns on the candidate per `verify_candidate`: by default (`if-moved`) whenever the target moved since the unit was cut or the candidate's tree differs from the unit's commit; `always` and `never` force it on or off. A failing candidate keeps the branch and the candidate and escalates; the target is untouched.
+  - Files listed in `[parallel] shared_append` are composed with git's `union` merge driver in a `merge` or `squash` candidate, so two units appending to one file both land, their lines kept in the order git's union merge composes them; under `ff` it has no effect, and a repository attributes source that overrides it is journaled.
   - A deferred unit's diff is saved to `.bmad-loop/runs/<run-id>/failed/<unit>/changes.patch`; its worktree and branch stay with `keep_failed`. An escalated unit's worktree stays mounted.
   - A failed merge-back keeps the unit's branch and worktree and escalates; if the main checkout is off the target branch, the run pauses (`merge-target-not-checked-out`).
-  - Merge-back is serialized across concurrent runs on one repository by a lock in the git common dir; a run that waits longer than `integration_lock_timeout_min` pauses, and resume retries. A merge already in progress in the main checkout pauses the run (`merge-target-mid-merge`) and is never aborted.
-- **Config:** `[scm] isolation`, `[scm] branch_per`, `[scm] target_branch`, `[scm] merge_strategy`, `[scm] verify_candidate`, `[scm] delete_branch`, `[scm] keep_failed`, `[scm] seed_adapter_defaults`, `[scm] worktree_seed`, `[scm] failed_diff_max_mb`, `[scm] failed_diff_unlimited`, `[scm] commit_message_template`, `[scm] integration_lock_timeout_min`; `bmad-loop resolve <run-id> --adopt-branch`
+  - Merge-back is serialized across concurrent runs on one repository by a lock in the git common dir, which an isolated run's epic retrospective commit and sweep ledger and pre-answer-store commits take too; a run that waits longer than `integration_lock_timeout_min` pauses, and resume retries the merge, the retrospective commit and the ledger commit (not a pre-answer-store commit, which a later prune or the operator commits). A merge already in progress in the main checkout pauses the run (`merge-target-mid-merge`) and is never aborted.
+- **Config:** `[scm] isolation`, `[scm] branch_per`, `[scm] target_branch`, `[scm] merge_strategy`, `[scm] verify_candidate`, `[scm] delete_branch`, `[scm] keep_failed`, `[scm] seed_adapter_defaults`, `[scm] worktree_seed`, `[scm] failed_diff_max_mb`, `[scm] failed_diff_unlimited`, `[scm] commit_message_template`, `[scm] integration_lock_timeout_min`, `[parallel] shared_append`; `bmad-loop resolve <run-id> --adopt-branch`
 - **Tested by:** `tests/test_engine_worktree.py`, `tests/test_integrationlock.py`, `tests/test_verify_worktree.py`, `tests/test_sweep.py`, `tests/test_policy.py`
-- **Docs:** [[scm] settings](reference/configuration.md#scm), [Worktree merge-back failures](escalations-guide.md#worktree-merge-back-failures), [Adopt the kept branch](escalations-guide.md#adopt-the-kept-branch), [Run directory](reference/run-state.md#run-directory)
+- **Docs:** [[scm] settings](reference/configuration.md#scm), [[parallel] settings](reference/configuration.md#parallel), [Worktree merge-back failures](escalations-guide.md#worktree-merge-back-failures), [Adopt the kept branch](escalations-guide.md#adopt-the-kept-branch), [Run directory](reference/run-state.md#run-directory)
 
 ### Parallel units
 
@@ -334,10 +335,11 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - Landing follows dispatch order, never completion order: a finished ticket waits behind an earlier one still building.
   - Each ticket lands through the candidate integration of [Worktree isolation](#worktree-isolation), one at a time under the repository's shared integration lock; a conflict or a failing candidate `[verify]` keeps the branch and the candidate and escalates.
   - A worker that pauses, dies or faults, a policy or profile change, or a graceful stop drains: nothing new is admitted, running tickets finish and land, then the run pauses (`worker-drain`, or the stage of a landing pause raised meanwhile) or stops. A hard stop stops every worker run.
-  - A worker run's sessions and the commands it runs (`[verify]`, `[environment]` probes, declarative plugin hooks) get `BMAD_LOOP_SLOT` (1-based) and `BMAD_LOOP_SLOTS`.
+  - A worker run's sessions and the commands it runs (`[verify]`, `[environment]` probes, declarative plugin hooks) get `BMAD_LOOP_SLOT` (1-based) and `BMAD_LOOP_SLOTS`; the parent's candidate `[verify]` gets a reserved slot one past every worker's.
   - `max_parallel = 1` (the default) builds one ticket at a time.
+  - Sweeps run one bundle at a time, whatever `max_parallel` says.
 - **Config:** `[scm] max_parallel`, `[scm] verify_candidate`, `[scm] integration_lock_timeout_min`; `bmad-loop attach <run-id> --story KEY`
-- **Tested by:** `tests/test_policy.py`, `tests/test_cli.py`, `tests/test_tickets_e2e.py`, `tests/test_coordinator.py`, `tests/test_coordinator_engine.py`, `tests/test_coordinator_io.py`, `tests/test_workerrun.py`, `tests/test_integrationlock.py`, `tests/test_engine_worktree.py`, `tests/test_tickets_engine.py`, `tests/test_tickets_source.py`, `tests/test_runs.py`, `tests/test_cleanup.py`, `tests/test_tui_data.py`, `tests/test_tui_app.py`
+- **Tested by:** `tests/test_policy.py`, `tests/test_cli.py`, `tests/test_tickets_e2e.py`, `tests/test_coordinator.py`, `tests/test_coordinator_engine.py`, `tests/test_coordinator_io.py`, `tests/test_workerrun.py`, `tests/test_integrationlock.py`, `tests/test_engine_worktree.py`, `tests/test_tickets_engine.py`, `tests/test_tickets_source.py`, `tests/test_sweep.py`, `tests/test_runs.py`, `tests/test_cleanup.py`, `tests/test_tui_data.py`, `tests/test_tui_app.py`
 - **Docs:** [Running tickets in parallel](tickets-guide.md#running-tickets-in-parallel), [[scm] settings](reference/configuration.md#scm)
 
 ## Agents & platforms
@@ -531,7 +533,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - The settings editor checks edits with the same policy parser a run uses, and will not save an invalid value.
   - Resized pane sizes are saved per project under `[tui]` in policy.toml and restored on the next launch.
   - In tickets mode the middle pane is a tickets board, and **Request replan** goes through `tickets.py mark`.
-  - In a parallel tickets run the header lists every live agent, worker runs have no row of their own, and the Log tab follows the first live worker while the run has no open session of its own.
+  - In a parallel tickets run the header lists every live agent, worker runs have no row of their own, and the Log tab follows one agent: a task row picked with `enter` (or a click on the highlighted row), else a parked agent, else the first; `Y`/`N` and `a` target the same worker. A `worker-drain` pause shows a `drain` badge, and `p` opens its pause reason.
   - A session parked on a permission prompt shows in the header with the CLI's auto-deny countdown. `Y` approves and `N` denies it only while a fresh pane capture still matches the profile's `[parked_answers]` guards.
   - The task table's `time` column shows the worked time the engine records in `state.json`: the total, plus the time since the last restart once the two differ. It leaves out pauses, usage-limit waits and parked prompts, ticks only while the run is `running`, and reads `-` for a run recorded before worked time was kept. `status` and `status --json` report the same figures.
 - **Config:** `bmad-loop tui --low-frame-rate`, `[tui] low_frame_rate`; profile keys `auto_deny_patterns`, `[parked_answers]`

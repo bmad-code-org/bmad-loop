@@ -33,9 +33,9 @@ from typing import Any
 import pytest
 from conftest import FakeTicketTree, V7Layout, git, ticket_row
 from test_coordinator_io import _add_submodule
-from test_tickets_engine import _builds, _MountTree, _policy
+from test_tickets_engine import _builds, _gate_ledger, _MountTree, _policy, _v6_keys
 
-from bmad_loop import cli, coordinator_io, runs
+from bmad_loop import childrun, cli, coordinator_io, runs
 from bmad_loop import tickets_engine as tickets_engine_mod
 from bmad_loop import verify, workerrun
 from bmad_loop.adapters.mock import MockAdapter
@@ -58,6 +58,8 @@ from bmad_loop.model import (
     PAUSE_PLAN_CHECKPOINT,
     PAUSE_SPEC_APPROVAL,
     PAUSE_STORY_CHECKPOINT,
+    PAUSE_STORY_GATE,
+    PAUSE_TICKET_TREE,
     PAUSE_WORKER_DRAIN,
     Phase,
     RunState,
@@ -66,10 +68,10 @@ from bmad_loop.model import (
     VerifyOutcome,
 )
 from bmad_loop.platform_util import root_identity_record, safe_segment
-from bmad_loop.policy import Policy, ScmPolicy, VerifyPolicy
+from bmad_loop.policy import EnvironmentPolicy, Policy, ScmPolicy, VerifyPolicy
 from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.tickets_engine import TicketsEngine
-from bmad_loop.tickettree import TicketsCrashed
+from bmad_loop.tickettree import TicketsCrashed, TicketsV6KeyUnreadable
 from bmad_loop.workspace import unit_branch_name, unit_worktrees_dir
 from bmad_loop.worktree_flow import WorktreeFlow
 
@@ -348,7 +350,8 @@ def _scm(max_parallel: int) -> ScmPolicy:
 
 
 def _coord_policy(max_parallel: int = 2) -> Policy:
-    # Built directly: `policy.loads` clamps max_parallel to 1.
+    # Built directly, like `_policy()`: no policy.toml round-trip, so none of
+    # `policy.loads`' max_parallel > 1 checks (they are tested in test_policy).
     return dataclasses.replace(_policy(), scm=_scm(max_parallel))
 
 
@@ -603,6 +606,103 @@ def test_coordinator_integrates_in_dispatch_order_when_completion_is_inverted(pr
     assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.2"]
 
 
+def test_candidate_verify_runs_in_a_reserved_slot_past_every_worker(
+    project_v7, tmp_path, monkeypatch
+):
+    """The coordinator's candidate `[verify]` pass, probes included, gets a slot
+    pair of its own, one past every worker's (`max_parallel` 2 → `3 3`), so a
+    suite partitioning ports by slot never shares one with a worker still
+    verifying. Outside the pass the coordinator's own env is back in force.
+    Ablation (performed): drop the `install_env_overlay` call from
+    `Engine._verify_integration_candidate` and both commands record the process
+    env's `- -` — this FAILS; drop its `reset_env_overlay` and the command run
+    after the run records `3 3` — this FAILS."""
+    record = tmp_path / "slot.txt"
+    script = tmp_path / "slot.py"
+    script.write_text(
+        "import os, sys\n"
+        "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
+        "    f.write(sys.argv[2] + ' ' + os.environ.get('BMAD_LOOP_SLOT', '-') + ' '"
+        " + os.environ.get('BMAD_LOOP_SLOTS', '-') + '\\n')\n",
+        encoding="utf-8",
+    )
+
+    def command(tag: str) -> str:
+        return f'"{sys.executable}" "{script}" "{record}" {tag}'
+
+    policy = dataclasses.replace(
+        _policy(),
+        scm=dataclasses.replace(_scm(2), verify_candidate="always"),
+        verify=VerifyPolicy(commands=(command("verify"),)),
+        environment=EnvironmentPolicy(probes=(command("probe"),)),
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_coord_policy", lambda max_parallel=2: policy)
+    monkeypatch.delenv("BMAD_LOOP_SLOT", raising=False)
+    monkeypatch.delenv("BMAD_LOOP_SLOTS", raising=False)
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.1")
+            spawner.complete("1.2")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [e["verify"] for e in _kinds(engine, "candidate-verify")] == ["ran", "ran"]
+    lines = record.read_text(encoding="utf-8").splitlines()
+    assert lines == ["probe 3 3", "verify 3 3"] * 2
+    after = childrun.run_child(command("after"), cwd=tmp_path, timeout=30)
+    assert after.returncode == 0
+    assert record.read_text(encoding="utf-8").splitlines()[-1] == "after - -"
+
+
+def test_serial_candidate_verify_carries_no_slot(project_v7, tmp_path, monkeypatch):
+    """At `max_parallel` 1 the run does not coordinate, and its candidate pass
+    runs on the process env: no reserved slot.
+    Ablation (performed): return the reserved pair from
+    `TicketsEngine._candidate_verify_env` regardless of `_coordinating` and the
+    command records `2 2` — this FAILS."""
+    record = tmp_path / "slot.txt"
+    script = tmp_path / "slot.py"
+    script.write_text(
+        "import os, sys\n"
+        "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
+        "    f.write(os.environ.get('BMAD_LOOP_SLOT', '-') + ' '"
+        " + os.environ.get('BMAD_LOOP_SLOTS', '-') + '\\n')\n",
+        encoding="utf-8",
+    )
+    command = f'"{sys.executable}" "{script}" "{record}"'
+    policy = dataclasses.replace(
+        _policy(),
+        scm=dataclasses.replace(_scm(1), verify_candidate="always"),
+        verify=VerifyPolicy(commands=(command,)),
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_coord_policy", lambda max_parallel=2: policy)
+    monkeypatch.delenv("BMAD_LOOP_SLOT", raising=False)
+    monkeypatch.delenv("BMAD_LOOP_SLOTS", raising=False)
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=FakeWorkerSpawner(),
+        clock=TickClock(),
+        max_parallel=1,
+        script=[_builds(project_v7, tree, plan)],
+    )
+    assert engine._coordinating is False
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [e["verify"] for e in _kinds(engine, "candidate-verify")] == ["ran"]
+    assert record.read_text(encoding="utf-8").splitlines()[-1] == "- -"
+
+
 def test_coordinator_holds_another_epic_while_units_are_pending(project_v7):
     """With an `epic-cart` unit pending, a ready `epic-checkout` ticket is held at
     the epic barrier (`admission-held`, `epic-barrier`) and dispatched only after
@@ -744,10 +844,10 @@ def test_coordinator_holds_admission_on_policy_drift(project_v7):
     assert "1.2" not in state.tasks
 
 
-def test_admission_held_carries_cause_and_stage_only_when_given(project_v7):
+def test_admission_held_carries_cause_stage_and_detail_only_when_given(project_v7):
     """`_note_hold` journals `admission-held` once per (ticket, reason), with
-    `cause` and `stage` present only on the holds that supply them.
-    Ablation (performed): write both fields unconditionally (None when not
+    `cause`, `stage` and `detail` present only on the holds that supply them.
+    Ablation (performed): write the fields unconditionally (None when not
     given) — the plain hold carries them and this FAILS."""
     tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
     engine, _, _ = make_coordinator(
@@ -757,17 +857,177 @@ def test_admission_held_carries_cause_and_stage_only_when_given(project_v7):
     engine._note_hold("", HOLD_POLICY_DRIFT)
     engine._note_hold("1.1", HOLD_PICK_HALT, cause="hitl")
     engine._note_hold("1.2", HOLD_PICK_PAUSE, stage=PAUSE_SPEC_APPROVAL)
+    engine._note_hold("1.3", HOLD_PICK_PAUSE, stage=PAUSE_STORY_GATE, detail="gated by DW-1")
     engine._note_hold("1.1", HOLD_PICK_HALT, cause="hitl")
 
     rows = [
-        {k: v for k, v in e.items() if k in ("story_key", "reason", "cause", "stage")}
+        {k: v for k, v in e.items() if k in ("story_key", "reason", "cause", "stage", "detail")}
         for e in _kinds(engine, "admission-held")
     ]
     assert rows == [
         {"story_key": None, "reason": HOLD_POLICY_DRIFT},
         {"story_key": "1.1", "reason": HOLD_PICK_HALT, "cause": "hitl"},
         {"story_key": "1.2", "reason": HOLD_PICK_PAUSE, "stage": PAUSE_SPEC_APPROVAL},
+        {
+            "story_key": "1.3",
+            "reason": HOLD_PICK_PAUSE,
+            "stage": PAUSE_STORY_GATE,
+            "detail": "gated by DW-1",
+        },
     ]
+
+
+# (journal kind of the gate's pause row, notify title, pause stage)
+_QUIET_GATES = {
+    "pick": ("ticket-pick-halt", "tickets run paused: tree-fault", PAUSE_TICKET_TREE),
+    "gated": ("story-gated", "story gated: 1.2", PAUSE_STORY_GATE),
+    "v6": ("story-gate-unreadable", "story gated: 1.2", PAUSE_STORY_GATE),
+}
+
+
+@pytest.mark.parametrize("gate", sorted(_QUIET_GATES))
+def test_admission_holds_a_pick_time_gate_quietly_until_nothing_is_pending(
+    project_v7, monkeypatch, gate
+):
+    """`1.1` runs while a pick-time gate refuses the ready `1.2`: a `find` fault
+    (`pick`, through `_pause_ticket_pick`), an open ledger `gate: 1.2`
+    (`gated`, the base story gate) or v6 claims that turn unreadable once `1.1`
+    has spawned (`v6`, the tickets story gate). While `1.1` is pending, every
+    admission round re-asks `1.2`, yet the gate journals no pause row and sends
+    no notice; one `admission-held` `pick-pause` row carries its stage and
+    reason. Once `1.1` lands, the sequential pick meets the same gate and pauses
+    on `1.2` with exactly one pause row and one notice, as before.
+    Ablation (performed): drop the `_quiet_pause_probe` wrapper in `_admit` —
+    the pending phase journals the pause row and notifies every round, and this
+    FAILS for every gate."""
+    kind, title, stage = _QUIET_GATES[gate]
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "bmad_loop.gates.notify", lambda _p, _r, t, msg, **_k: sent.append((t, msg))
+    )
+    if gate == "v6":
+        _v6_keys(project_v7, e1_2="3-2-invite-link")
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    if gate == "pick":
+        del tree.finds["1.2"]  # `find 1.2` raises: a tree-fault pick pause
+    armed = {"v6": False}
+    real_read = tickets_engine_mod.read_v6_key_entries
+
+    def read_v6(folder):
+        if armed["v6"]:
+            raise TicketsV6KeyUnreadable(Path(folder), "torn")
+        return real_read(folder)
+
+    monkeypatch.setattr(tickets_engine_mod, "read_v6_key_entries", read_v6)
+
+    def on_spawn(req: WorkerSpawnRequest) -> None:
+        if req.unit == "1.1" and gate == "v6":
+            armed["v6"] = True
+
+    spawner = FakeWorkerSpawner(on_spawn=on_spawn)
+    pending: dict[str, Any] = {}
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            pending["rows"] = _kinds(engine, kind)
+            pending["sent"] = list(sent)
+            pending["holds"] = [
+                e for e in _kinds(engine, "admission-held") if e["reason"] == HOLD_PICK_PAUSE
+            ]
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    if gate in ("gated", "v6"):
+        _gate_ledger(engine, project_v7, "gate: 1.2" if gate == "gated" else "gate: 3-2")
+
+    summary = engine.run()
+
+    # pending phase: held, quietly
+    assert pending["rows"] == [] and pending["sent"] == []
+    assert [(h["story_key"], h.get("stage")) for h in pending["holds"]] == [("1.2", stage)]
+    assert pending["holds"][0].get("detail")
+    # nothing pending: the real pause, journaled and notified once
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    state = load_state(engine.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == (stage, "1.2")
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert len(_kinds(engine, kind)) == 1
+    gate_sent = [(t, msg) for t, msg in sent if t != "bmad-loop run finished"]
+    assert [t for t, _ in gate_sent] == [title]
+    assert pending["holds"][0]["detail"] == state.paused_reason == gate_sent[0][1]
+    assert engine._quiet_pauses is False
+
+
+def test_a_refined_plan_checkpoint_halt_drains_running_workers_then_pauses(project_v7):
+    """`1.1` runs while the next ready ticket `1.2` is a refined, unapproved plan
+    checkpoint: admission stops at that halt instead of passing over it, so `1.3`
+    behind it never spawns. While `1.1` is pending the halt is journaled once as
+    an `admission-held` `pick-halt` row for `1.2` (cause `plan-checkpoint`), with
+    no pause; once `1.1` lands, the sequential pick meets the same halt and the run
+    pauses at `plan-checkpoint` on `1.2`, naming the story file to approve.
+    Ablation (performed): make `decide_ready` treat a halt as skip-and-continue —
+    `1.3` spawns while `1.1` runs and this FAILS."""
+    row = ticket_row("1.2", refined=True, plan_checkpoint=True, file="story-cart-model.md")
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), row, ticket_row("1.3")))
+    story_file = tree.finds["1.2"].story_file
+    assert story_file is not None
+    spawner = FakeWorkerSpawner()
+    pending: dict[str, Any] = {}
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            pending["spawned"] = [r.unit for r in spawner.requests]
+            pending["holds"] = [
+                e for e in _kinds(engine, "admission-held") if e["reason"] == HOLD_PICK_HALT
+            ]
+            pending["halts"] = list(_kinds(engine, "ticket-pick-halt"))
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(on_tick), max_parallel=3
+    )
+
+    summary = engine.run()
+
+    # pending phase: only `1.1` spawned, the halt held quietly
+    assert pending["spawned"] == ["1.1"]
+    assert [(h["story_key"], h.get("cause")) for h in pending["holds"]] == [
+        ("1.2", "plan-checkpoint")
+    ]
+    assert pending["halts"] == []
+    # nothing pending: `1.1` landed, then the real pause on `1.2`
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_PLAN_CHECKPOINT, "1.2")
+    assert (state.paused_reason or "").startswith(f"approve story file {story_file} ")
+    [halt] = _kinds(engine, "ticket-pick-halt")
+    assert (halt["ref"], halt["cause"]) == ("1.2", "plan-checkpoint")
+    assert "1.3" not in state.tasks
+
+
+def test_quiet_pause_probe_resets_the_flag_when_an_exception_escapes(project_v7):
+    """The probe turns `_quiet_pauses` on only inside its block and always back
+    off: a `RunStopped` (or any non-`RunPaused` exception) escaping it leaves the
+    sequential path's gates loud. Ablation (performed): reset the flag after the
+    `yield` instead of in a `finally` — the flag stays True and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    engine, _, _ = make_coordinator(
+        project_v7, tree, spawner=FakeWorkerSpawner(), clock=TickClock()
+    )
+    assert engine._quiet_pauses is False
+    inside: list[bool] = []
+
+    with pytest.raises(RunStopped):
+        with engine._quiet_pause_probe():
+            inside.append(engine._quiet_pauses)
+            raise RunStopped()
+
+    assert inside == [True]
+    assert engine._quiet_pauses is False
 
 
 def test_coordinator_rechecks_policy_drift_between_dispatches_of_one_round(project_v7):

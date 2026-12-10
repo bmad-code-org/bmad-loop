@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import replace
@@ -33,6 +34,7 @@ from conftest import (
     fault_metadata_probe,
     fault_read_text,
     git,
+    hold_integration_lock,
     ignore_before_commit,
     install_bmad_config,
     install_build_auto_skill,
@@ -50,7 +52,9 @@ from conftest import (
     write_sprint,
 )
 
-from bmad_loop import artifact_publication, deferredwork, platform_util, runs
+from bmad_loop import artifact_publication, deferredwork, platform_util
+from bmad_loop import policy as policy_mod
+from bmad_loop import runs, runsetup
 from bmad_loop import sweep as sweep_mod
 from bmad_loop import ticketstore, verify
 from bmad_loop import worktree_flow as worktree_flow_mod
@@ -3391,6 +3395,82 @@ def test_isolated_bundle_with_a_tracked_ledger_seeds_nothing(project):
     assert engine.state.tasks["dw-fix"].phase == Phase.DONE
     assert ledger_entries(project)["DW-1"].status.startswith("done")
     assert "worktree-seed-skipped" not in journal_kinds(engine)
+
+
+_PARALLEL_POLICY_TOML = """\
+[gates]
+mode = "none"
+
+[notify]
+desktop = false
+file = true
+
+[scm]
+isolation = "worktree"
+branch_per = "story"
+merge_strategy = "merge"
+max_parallel = 2
+
+[stories]
+source = "tickets"
+"""
+
+
+def test_sweep_under_max_parallel_runs_one_bundle_at_a_time(project):
+    """A sweep runs one bundle at a time whatever `[scm] max_parallel` says: under
+    a valid `max_parallel = 2` policy (parsed by `policy.loads`, as a user would
+    write it), bundle `second`'s worktree is cut after bundle `first` landed, so
+    it already holds `first`'s change — a parallel fan-out, cutting both from the
+    same target, could not. No worker runs, both ledger closes land, and the
+    parallel resume guard (`parallel_source_conflict`) never refuses the sweep.
+    The sweep path has no coordinator to delete, so the ablations are structural.
+    Ablations (performed): pin every unit cut in `WorktreeFlow` to the target head
+    of the first cut (a fan-out's shared base) — `second` no longer sees
+    `first`'s change, its merge content-conflicts and the run pauses: FAILS. Drop
+    `self.state.run_type = "sweep"` in `SweepEngine` — the state reads as a
+    sprint-status story run and the guard refuses it: FAILS."""
+    write_ledger(project, {"DW-1": "open", "DW-2": "open"})
+    policy = policy_mod.loads(_PARALLEL_POLICY_TOML)
+    assert policy.scm.max_parallel == 2
+    plan = triage_result(
+        ["DW-1", "DW-2"],
+        bundles=[
+            {"name": "first", "dw_ids": ["DW-1"], "intent": "fix one"},
+            {"name": "second", "dw_ids": ["DW-2"], "intent": "fix two"},
+        ],
+    )
+    seen: dict[str, str] = {}
+    dev_first = wt_bundle_dev(project, name="first", dw_ids=("DW-1",))
+    dev_second = wt_bundle_dev(project, name="second", dw_ids=("DW-2",))
+
+    def record_then(name, effect):
+        def run(spec):
+            seen[name] = (spec.cwd / "src.txt").read_text()
+            return effect(spec)
+
+        return run
+
+    engine, adapter = make_sweep(
+        project,
+        [triage_effect(plan), record_then("first", dev_first), record_then("second", dev_second)],
+        policy=policy,
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.paused_reason
+    assert len(adapter.sessions) == 3
+    assert "change for dw-second" not in seen["first"]
+    assert "change for dw-first" in seen["second"]
+    bundles = {k: t.phase for k, t in engine.state.tasks.items() if k.startswith("dw-")}
+    assert bundles == {"dw-first": Phase.DONE, "dw-second": Phase.DONE}
+    entries = ledger_entries(project)
+    assert entries["DW-1"].status.startswith("done")
+    assert entries["DW-2"].status.startswith("done")
+    landed = (project.project / "src.txt").read_text()
+    assert "change for dw-first" in landed and "change for dw-second" in landed
+    assert engine.state.workers == {}
+    assert runsetup.parallel_source_conflict(engine.state, policy.scm) is None
 
 
 def test_isolated_bundle_carries_its_gitignored_ledger_close_to_the_main_checkout(project):
@@ -10776,6 +10856,217 @@ def test_a_publication_that_becomes_clean_announces_no_commit(project, monkeypat
     [clean] = _records(engine, "sweep-ledger-commit-clean")
     assert clean["file"] == "deferred-work.md"
     assert git(project.project, "rev-parse", "HEAD") == head
+
+
+def _lock_sweep(project, monkeypatch, isolation: Literal["none", "worktree"]):
+    """A sweep engine under `isolation` with a sub-second integration-lock wait."""
+    engine, _ = make_sweep(
+        project,
+        [],
+        policy=Policy(
+            gates=GatesPolicy(mode="none"),
+            notify=QUIET,
+            scm=ScmPolicy(isolation=isolation, rollback_on_failure=True),
+        ),
+    )
+    engine.run_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(engine._worktree_flow, "_integration_lock_timeout_s", lambda: 0.2)
+    return engine
+
+
+def _dirty_the_ledger(project) -> None:
+    ledger = project.deferred_work
+    ledger.write_text(
+        ledger.read_text(encoding="utf-8") + "\n<!-- unpublished -->\n", encoding="utf-8"
+    )
+
+
+def test_an_isolated_ledger_publish_waits_for_another_runs_integration(project, monkeypatch):
+    """S1 (DW-658): under worktree isolation the ledger commit lands in the main
+    checkout other runs merge back into, so it takes the integration lock. Held
+    elsewhere past the timeout, the run pauses naming that integration — the
+    guard's `RunPaused` passes `_commit_ledger`'s `GitError` arm untouched — with
+    HEAD unchanged and the ledger still dirty. The debt is latched and persisted
+    before the guard, so `_loop`'s top settle republishes the ledger on resume.
+
+    Ablation: drop the `_main_checkout_commit_guard()` wrap around
+    `_commit_ledger`'s `commit_paths` and this reddens — the publish commits.
+    Drop the isolated `_owe_ledger_commit()` latch ahead of it and the
+    `sweep_ledger_commit_owed` assertion reddens."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    _dirty_the_ledger(project)
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project), pytest.raises(RunPaused) as exc:
+        engine._commit_ledger("chore(sweep): publish", path=project.deferred_work, family="ledger")
+
+    assert exc.value.stage == PAUSE_ESCALATION
+    assert "another run is integrating" in exc.value.reason
+    assert rev_parse_head(project.project) == head
+    ledger_rel = project.deferred_work.relative_to(project.project).as_posix()
+    assert ledger_rel in verify.dirty_paths(project.project)
+    assert len(_records(engine, "integration-lock-timeout")) == 1
+    assert _records(engine, "sweep-ledger-commit") == []
+    assert _records(engine, "sweep-ledger-commit-unavailable") == []
+    assert load_state(engine.run_dir).sweep_ledger_commit_owed is True
+
+
+def test_an_isolated_ledger_publish_lands_and_clears_its_latch(project, monkeypatch):
+    """S1's control (DW-658): uncontended, an isolated dirty publish commits as
+    a non-isolated one does, and the debt it latched ahead of the guard is
+    cleared by the success arm — no false debt outlives a landed publish.
+
+    Ablation: drop the success arm's debt clear and this reddens on the latch."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    _dirty_the_ledger(project)
+
+    outcome = engine._commit_ledger(
+        "chore(sweep): publish", path=project.deferred_work, family="ledger"
+    )
+
+    assert outcome == "committed"
+    [commit] = _records(engine, "sweep-ledger-commit")
+    assert commit["commit"] == rev_parse_head(project.project)
+    assert load_state(engine.run_dir).sweep_ledger_commit_owed is False
+
+
+def test_an_isolated_migration_publish_waits_for_another_runs_integration(project, monkeypatch):
+    """S1, migration branch (DW-658): `commit_path_bound` takes the same lock as
+    `commit_paths`; held elsewhere past the timeout the run pauses with HEAD
+    unchanged — not the branch's `unavailable` degrade.
+
+    Ablation: drop the `_main_checkout_commit_guard()` wrap around
+    `_commit_ledger`'s `commit_path_bound` and this reddens — the rewrite commits."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    baseline = project.deferred_work.read_text(encoding="utf-8")
+    _dirty_the_ledger(project)
+    accepted = project.deferred_work.read_text(encoding="utf-8")
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project), pytest.raises(RunPaused) as exc:
+        engine._commit_ledger(
+            "chore(sweep): migrate",
+            path=project.deferred_work,
+            family="ledger",
+            accepted_text=accepted,
+            accepted_baseline_text=baseline,
+            accepted_baseline_commit=head,
+        )
+
+    assert "another run is integrating" in exc.value.reason
+    assert rev_parse_head(project.project) == head
+    assert _records(engine, "sweep-ledger-commit-unavailable") == []
+
+
+def test_an_isolated_ledger_publish_pauses_off_the_pinned_target(project, monkeypatch):
+    """Under the integration lock the publish re-reads the main checkout's branch:
+    another run's `ensure_target_branch` may have checked out its own target while
+    this one waited, and `commit_paths` commits onto whatever HEAD names. Off the
+    pinned target the run pauses (`merge-target-not-checked-out`) with the foreign
+    branch's HEAD unchanged and the debt latched for the resume's settle.
+
+    Ablation: drop the `require_target_checked_out(None)` call in
+    `WorktreeFlow.commit_guard` and this reddens — the ledger commits on
+    `elsewhere`."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    engine.state.target_branch = "main"
+    _dirty_the_ledger(project)
+    git(project.project, "checkout", "-q", "-b", "elsewhere")
+    head = rev_parse_head(project.project)
+
+    with pytest.raises(RunPaused) as exc:
+        engine._commit_ledger("chore(sweep): publish", path=project.deferred_work, family="ledger")
+
+    assert exc.value.stage == PAUSE_ESCALATION
+    assert "nothing was committed there" in exc.value.reason
+    [row] = _records(engine, "merge-target-not-checked-out")
+    assert row["target_branch"] == "main" and row["checked_out_branch"] == "elsewhere"
+    assert rev_parse_head(project.project) == head
+    ledger_rel = project.deferred_work.relative_to(project.project).as_posix()
+    assert ledger_rel in verify.dirty_paths(project.project)
+    assert _records(engine, "sweep-ledger-commit") == []
+    assert load_state(engine.run_dir).sweep_ledger_commit_owed is True
+
+
+def test_an_isolated_ledger_removed_during_the_lock_wait_is_refused(project, monkeypatch):
+    """The lock wait can be long, so the publish validates its target AGAIN once
+    the lock is held: a dirty tracked ledger the operator deletes while the run
+    waits takes the refusal arm (`target-absent`) — no commit of its deletion, the
+    debt latch kept, the ledger doubt armed — instead of `commit_paths` staging the
+    deletion and the success arm clearing the debt.
+
+    Ablation: drop the re-probe inside the guard and this reddens — the deletion
+    commits and the outcome is `committed`."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    _dirty_the_ledger(project)
+    head = rev_parse_head(project.project)
+    real_guard = engine._main_checkout_commit_guard
+
+    @contextlib.contextmanager
+    def removed_while_waiting():
+        project.deferred_work.unlink()
+        with real_guard():
+            yield
+
+    monkeypatch.setattr(engine, "_main_checkout_commit_guard", removed_while_waiting)
+
+    outcome = engine._commit_ledger(
+        "chore(sweep): publish", path=project.deferred_work, family="ledger"
+    )
+
+    assert outcome == "refused"
+    [refused] = _records(engine, "sweep-ledger-commit-refused")
+    assert refused["refuse_cause"] == "target-absent"
+    assert rev_parse_head(project.project) == head
+    assert _records(engine, "sweep-ledger-commit") == []
+    state = load_state(engine.run_dir)
+    assert state.sweep_ledger_commit_owed is True
+
+
+def test_an_isolated_clean_ledger_publish_takes_no_lock(project, monkeypatch):
+    """S2 (DW-658): a publish with nothing to commit never waits on the
+    integration lock — the lock wraps the commit alone, after `path_clean`.
+
+    Ablation: hoist the guard above `path_clean` and this reddens — the clean
+    publish pauses on the held lock."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "worktree")
+    head = rev_parse_head(project.project)
+
+    with hold_integration_lock(project):
+        outcome = engine._commit_ledger(
+            "chore(sweep): publish", path=project.deferred_work, family="ledger"
+        )
+
+    assert outcome == "clean"
+    assert rev_parse_head(project.project) == head
+    assert _records(engine, "integration-lock-wait") == []
+
+
+def test_a_non_isolated_ledger_publish_ignores_the_integration_lock(project, monkeypatch):
+    """S3 (DW-658): a non-isolated sweep takes no integration lock — its dirty
+    ledger commits while another process holds the lock, with no wait row.
+
+    Ablation: make `_main_checkout_commit_guard` take the guard unconditionally
+    and this reddens — the publish pauses on the held lock."""
+    write_ledger(project, {"DW-1": "open"})
+    engine = _lock_sweep(project, monkeypatch, "none")
+    _dirty_the_ledger(project)
+
+    with hold_integration_lock(project):
+        outcome = engine._commit_ledger(
+            "chore(sweep): publish", path=project.deferred_work, family="ledger"
+        )
+
+    assert outcome == "committed"
+    [commit] = _records(engine, "sweep-ledger-commit")
+    assert commit["commit"] == rev_parse_head(project.project)
+    assert _records(engine, "integration-lock-wait") == []
 
 
 @pytest.mark.parametrize(
@@ -34030,6 +34321,170 @@ def test_typed_merge_refusal_retires_receipt_before_target_remedy(project, monke
     assert final.integration_attempt is None
     assert final.artifact_publication_complete
     assert not Path(final.worktree_path).exists()
+
+
+def _operator_side_commit(repo, rel, content):
+    """A commit off HEAD~1 holding ``rel`` = ``content``, built with plumbing so
+    the main checkout (dirty ledger and all) never switches branches."""
+    index = repo / ".git" / "operator-side.index"
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+
+    def plumb(*args, stdin=None):
+        return (
+            subprocess.run(
+                ["git", *args], cwd=repo, env=env, input=stdin, capture_output=True, check=True
+            )
+            .stdout.decode()
+            .strip()
+        )
+
+    blob = plumb("hash-object", "-w", "--stdin", stdin=content)
+    plumb("read-tree", "HEAD~1")
+    plumb("update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}")
+    tree = plumb("write-tree")
+    index.unlink()
+    commit = plumb("commit-tree", tree, "-p", "HEAD~1", "-m", "operator side")
+    git(repo, "update-ref", "refs/heads/operator-side", commit)
+
+
+@pytest.mark.parametrize(
+    "kind, touched",
+    [
+        # an incoming path the cleanup never touched: add/add conflict stages
+        ("tracked", "report"),
+        # the cleanup's own operand (a precleaned untracked collision): staged add
+        ("pending-tracked", "report"),
+        # no receipt path at all: the gate passes and the restore still runs
+        ("pending-tracked", "operator-only.txt"),
+    ],
+    ids=("incoming-path-conflict", "cleanup-operand", "unrelated-path"),
+)
+def test_typed_refusal_retire_keeps_a_foreign_merge_on_a_receipt_path(
+    project, monkeypatch, kind, touched
+):
+    """DW-682: an operator `git merge` begun after the receipt was armed — here
+    in the gap before `merge_branch`'s MERGE_HEAD probe, so the real merge
+    raises `MergeForeignStateError` — must keep its content and index stages
+    on a receipt path. The retire's restore wrote every receipt path back
+    unconditionally; now it stands behind `integration_retire_state_recoverable`
+    and the receipt stays live, journaled, when that proof fails.
+
+    Ablation: drop the gate in `_retire_unmoved_integration_attempt` and the
+    two receipt-path rows fail (content and stages flattened, receipt retired);
+    `unrelated-path` stays green either way — it pins that the gate is
+    path-scoped, not a blanket refusal whenever MERGE_HEAD exists: there the
+    restore runs and the receipt is kept by the restore's own completeness
+    reading of the foreign staged path."""
+    effect, destination, accepted = _git_bound_publication_bundle(project, kind)
+    if kind == "pending-tracked":
+        destination.write_bytes(accepted)  # an untracked collision the cleanup removes
+    repo = project.project
+    if touched == "report":
+        touched = destination.relative_to(repo).as_posix()
+    _operator_side_commit(repo, touched, b"operator side\n")
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), effect],
+        policy=isolated_policy(keep_failed=False, merge_strategy="merge"),
+    )
+    merge = verify.merge_branch
+    foreign: dict[str, object] = {}
+
+    def operator_merges_first(*args, **kwargs):
+        proc = subprocess.run(
+            ["git", "merge", "--no-commit", "--no-ff", "operator-side"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert verify.merge_in_progress(repo), proc.stdout + proc.stderr
+        foreign["bytes"] = (repo / touched).read_bytes()
+        foreign["stages"] = git(repo, "ls-files", "--stage", "--", touched)
+        return merge(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "merge_branch", operator_merges_first)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "a merge this run did not start" in summary.paused_reason
+    assert verify.merge_in_progress(repo)
+    assert (repo / touched).read_bytes() == foreign["bytes"]
+    assert git(repo, "ls-files", "--stage", "--", touched) == foreign["stages"]
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    [refusal] = _records(engine, "artifact-publication-refused")
+    assert "typed Git refusal target restoration failed" in refusal["error"]
+    if touched == "operator-only.txt":
+        # the gate passes and the restore runs: the precleaned collision is back;
+        # the receipt is still kept, by the restore's own completeness reading
+        # of the foreign staged path outside every receipt path
+        assert destination.read_bytes() == accepted
+        assert "restoration is incomplete" in refusal["error"]
+        assert "a merge this run did not start" not in refusal["error"]
+        assert task.integration_attempt is not None
+        return
+    if kind == "tracked":
+        assert " 2\t" in foreign["stages"] and " 3\t" in foreign["stages"]
+    assert task.integration_attempt is not None
+    assert task.integration_attempt["phase"] == "cleanup-applied"
+    assert "a merge this run did not start" in refusal["error"]
+
+
+def test_typed_refusal_retire_still_restores_the_runs_own_index_residue(project, monkeypatch):
+    """DW-682's gate reads a receipt path's index only while a merge this run
+    did not start is in progress. The run's own refusal can leave index
+    residue there too — a squash conflict that also adds a file keeps its
+    stages and staged add, since `checkout HEAD --` fails on a path HEAD
+    lacks — and with no foreign MERGE_HEAD the retire restores it and retires
+    the receipt, as before. Here the unit adds `report.bin`, which HEAD lacks,
+    and the synthetic squash leaves it as that staged add (stage 0, the
+    branch's bytes in the worktree).
+
+    Ablation: gate the restore on `integration_retire_state_recoverable`
+    alone and the receipt is kept, journaled as a foreign merge."""
+    effect, destination, _accepted = _git_bound_publication_bundle(project, "pending-tracked")
+    repo = project.project
+    rel = destination.relative_to(repo).as_posix()
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), effect],
+        policy=isolated_policy(keep_failed=False, merge_strategy="squash"),
+    )
+
+    def squash_conflict_residue(*_args, **_kwargs):
+        theirs = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=repo,
+                input=b"theirs\n",
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        subprocess.run(
+            ["git", "update-index", "--index-info"],
+            cwd=repo,
+            input=f"100644 {theirs} 0\t{rel}\n".encode(),
+            check=True,
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"theirs\n")
+        assert " 0\t" in git(repo, "ls-files", "--stage", "--", rel)
+        raise verify.MergeConflictError("synthetic squash conflict, residue left staged")
+
+    monkeypatch.setattr(verify, "merge_branch", squash_conflict_residue)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "content conflict" in summary.paused_reason
+    assert not verify.merge_in_progress(repo)
+    assert not destination.exists()
+    assert git(repo, "ls-files", "--stage", "--", rel) == ""
+    assert load_state(engine.run_dir).tasks["dw-fix"].integration_attempt is None
+    assert not _records(engine, "artifact-publication-refused")
 
 
 def test_same_parent_and_message_impostor_cannot_satisfy_integration_receipt(project, monkeypatch):

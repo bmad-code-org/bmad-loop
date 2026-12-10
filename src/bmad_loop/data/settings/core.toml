@@ -526,6 +526,15 @@ label = "uncap failed-diff size"
 description = "⚠ ON: capture failed-unit diffs with NO size limit (overrides the cap above) — may produce very large patches; a warning is logged when active"
 
 [[section]]
+name = "parallel"
+description = "composing units that touch the same files"
+[[section.field]]
+key = "shared_append"
+kind = "lines"
+label = "shared append-only files"
+description = "worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · sweep bundles merge directly and are not covered"
+
+[[section]]
 name = "cleanup"
 description = "disk reclamation for .bmad-loop/runs, plus each run's out-of-tree control-plane dir (terminal runs only)"
 [[section.field]]

@@ -1456,6 +1456,77 @@ def test_scm_worktree_seed_rejects_a_bad_entry_beside_good_ones(tmp_path, entry,
         policy.load(p)
 
 
+def test_parallel_shared_append_defaults_empty():
+    """Default `[parallel] shared_append` is empty: no union composition."""
+    assert policy.loads("").parallel.shared_append == ()
+    assert policy.loads("[parallel]\n").parallel == policy.ParallelPolicy()
+
+
+def test_parallel_shared_append_parses_literal_paths():
+    pol = policy.loads('[parallel]\nshared_append = ["CHANGELOG.md", "docs/index.md"]\n')
+    assert pol.parallel.shared_append == ("CHANGELOG.md", "docs/index.md")
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "",
+        ".",
+        "/abs",
+        "../x",
+        "a/../b",
+        "./a",
+        "a//b",
+        "dir/",
+        "a b",
+        "*.md",
+        "a?",
+        "[a]",
+        "a\\b",
+        '"q"',
+        "NUL",
+        "a\x00b",
+        "a\tb",
+        "a\nb",
+        "C:x",
+        "notes. ",
+    ],
+)
+def test_parallel_shared_append_rejects_entries_that_are_not_one_literal_path(entry):
+    """R5: each entry becomes one anchored `/<path> merge=union` attributes line, so
+    an entry that names the root, leaves the tree, spells a path two ways, globs,
+    quotes, escapes, splits on whitespace or names a Win32 alias is refused, naming
+    the key.
+
+    Ablation: drop `_shared_append_paths`' per-entry loop and every row loads."""
+    doc = f"[parallel]\nshared_append = [{json.dumps(entry)}]\n"
+    with pytest.raises(policy.PolicyError, match=r"parallel\.shared_append"):
+        policy.loads(doc)
+
+
+@pytest.mark.parametrize("value", ['"CHANGELOG.md"', '""', "5", "[1]", '["a.md", 2]'])
+def test_parallel_shared_append_rejects_shapes_that_are_not_a_list_of_strings(value):
+    """A scalar string would explode into one-character entries (the
+    `scm.worktree_seed` trap); a non-string entry is no path at all."""
+    with pytest.raises(policy.PolicyError, match=r"parallel\.shared_append"):
+        policy.loads(f"[parallel]\nshared_append = {value}\n")
+
+
+def test_parallel_shared_append_rejects_a_bad_entry_beside_good_ones():
+    with pytest.raises(policy.PolicyError, match=r"parallel\.shared_append.*'\*\.md'"):
+        policy.loads('[parallel]\nshared_append = ["CHANGELOG.md", "*.md"]\n')
+
+
+def test_parallel_shared_append_is_not_refused_at_max_parallel_one():
+    """It applies to every candidate composition, serial runs included."""
+    pol = policy.loads(
+        '[scm]\nisolation = "worktree"\nmax_parallel = 1\n'
+        '[parallel]\nshared_append = ["CHANGELOG.md"]\n'
+    )
+    assert pol.scm.max_parallel == 1
+    assert pol.parallel.shared_append == ("CHANGELOG.md",)
+
+
 def test_scm_override(tmp_path):
     p = tmp_path / "policy.toml"
     p.write_text(

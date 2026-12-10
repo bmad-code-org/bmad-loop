@@ -31,6 +31,7 @@ from bmad_loop import (
     documents,
     envvars,
     install,
+    integrationlock,
     platform_util,
     runs,
     skill_locate,
@@ -818,6 +819,14 @@ def git(repo: Path, *args: str) -> str:
         ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
     )
     return proc.stdout.strip()
+
+
+def hold_integration_lock(project: ProjectPaths) -> contextlib.AbstractContextManager[None]:
+    """Another run's integration, as the OS lock sees it: a raw in-process hold on
+    the integration lock file. It conflicts with the engine's non-blocking acquire
+    on both flock and msvcrt (two descriptors), and bypasses the lock's per-thread
+    re-entrancy map, which only tracks `integration_lock` holds."""
+    return platform_util.file_lock(integrationlock.lock_path(project.project))
 
 
 def submodule_source(path: Path, filename: str, content: str) -> Path:
