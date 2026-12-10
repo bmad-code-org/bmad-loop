@@ -27560,6 +27560,28 @@ def test_isolated_run_end_resume_commits_an_owed_retro(project, monkeypatch):
     assert worktree_clean(project.project)
 
 
+def test_isolated_resume_journals_an_owed_retro_whose_artifacts_changed(project, monkeypatch):
+    """An owed retro commit whose artifacts fail their checks on the resume (the doc
+    was deleted during the pause) commits nothing and does not pause, but the debt is
+    kept and journaled `retro-commit-owed-unsettled` with the errors, never dropped
+    silently.
+
+    Ablation: drop the `retro-commit-owed-unsettled` append in `_resettle_owed_retro`
+    and this reddens — no row records the debt."""
+    engine, retro = _owed_run_end_retro(project, monkeypatch, AUTO_RETRO_ISOLATED)
+    (project.implementation_artifacts / RETRO_DOC).unlink()
+    head = rev_parse_head(project.project)
+
+    engine._run_end_retrospective()
+
+    assert retro.sessions == []
+    assert rev_parse_head(project.project) == head
+    row = _only(engine, "retro-commit-owed-unsettled")
+    assert row["epic"] == 1
+    assert any("retrospective doc" in e for e in row["errors"])
+    assert engine.state.retro_commit_owed == 1
+
+
 def test_non_isolated_already_done_retro_is_not_resettled(project, monkeypatch):
     """A non-isolated run keeps today's `already-done` behavior (DW-658): it never
     took the lock, so it never owes a re-settle, and dirty retro files found at

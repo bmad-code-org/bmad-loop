@@ -1950,6 +1950,7 @@ JOURNAL_KINDS = frozenset(
         "retro-auto-skipped",
         "retro-auto-start",
         "retro-auto-uncommitted",
+        "retro-commit-owed-unsettled",
         # DW-488: the retrospective gate fired (or refused) for the run's last
         # epic at run end. `epic` is benign; the closed `reason` and an unreadable
         # board's `error` are dropped like every other `reason` / `error`.

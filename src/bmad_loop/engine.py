@@ -13369,12 +13369,19 @@ class Engine:
         no retro doc dirty the record is discharged. A dirty board alone
         is not owed — an operator's board edit is not the retro's to commit — but
         the settle commits the board beside an owed doc and, as at any boundary
-        settle, pauses on whatever else it finds dirty. Called under
+        settle, pauses on whatever else it finds dirty. When the artifact checks
+        fail the debt is kept and journaled ``retro-commit-owed-unsettled`` with the
+        errors, and the run goes on: a doc moved or deleted during the pause leaves
+        nothing to commit, and a pause on it would have no exit. Called under
         ``gates.retrospective = "auto"`` only."""
         if not self._isolated or self.state.retro_commit_owed != epic:
             return
         errors, docs = self.source.retro_artifact_errors(epic)
         if errors:
+            # The artifacts changed during the pause (a moved or deleted doc, an
+            # unreadable board): nothing proven to commit, so the run goes on, but the
+            # unsettled debt is journaled and kept, never dropped silently.
+            self.journal.append("retro-commit-owed-unsettled", epic=epic, errors=errors)
             return
         wanted = {rel for p in docs if (rel := self._repo_relpath(p)) is not None}
         try:
