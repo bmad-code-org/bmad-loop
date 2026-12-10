@@ -495,7 +495,13 @@ def test_merge_attr_values_reports_union_and_a_gitattributes_override(project, t
         ("x[1]/c.md", "x1/c.md"),
         ("q*/c.md", "qq/c.md"),
         ("w?/c.md", "wx/c.md"),
-        ("back\\slash/c.md", "backslash/c.md"),
+        pytest.param(
+            "back\\slash/c.md",
+            "backslash/c.md",
+            # Git for Windows reads a backslash in a queried path as a separator,
+            # and no Windows file name holds one: the literal cannot exist there
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="path separator"),
+        ),
         ("my app/c.md", "my"),
         ('say "hi"/c.md', "say"),
         ("tab\tdir/c.md", "tab"),
