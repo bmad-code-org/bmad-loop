@@ -7537,6 +7537,50 @@ def test_redrive_base_ref_degrades_to_head_without_a_pinned_target(tmp_path):
     assert runs.redrive_base_ref(run.state, isolated_redrive=True) == "HEAD"
 
 
+def test_redrive_base_ref_reads_a_workers_dispatch_base(tmp_path, monkeypatch):
+    """A parallel worker run's isolated re-drive is cut from the commit its coordinator
+    pinned at dispatch (`task.dispatch_base`), not from the target branch, so the
+    re-arm's readiness proof reads the spec there: a correction committed on the target
+    branch is not one the worker's re-drive will read. A non-worker run, an in-place
+    re-drive and a task with no recorded base keep their refs.
+
+    Ablation: drop the worker arm in `redrive_base_ref` and the first row reddens with
+    the target branch; drop `task=task` at `_redrive_spec_status`'s read and the wiring
+    row reddens the same way."""
+    worker = escalated_run(tmp_path, "w1", spec_file="specs/6-4.md")
+    worker.state.target_branch = "feat/the-pinned-one"
+    worker.state.worker_of = "parent"
+    worker.task.dispatch_base = "a" * 40
+
+    assert runs.redrive_base_ref(worker.state, isolated_redrive=True, task=worker.task) == "a" * 40
+    assert runs.redrive_base_ref(worker.state, isolated_redrive=False, task=worker.task) == "HEAD"
+    assert runs.redrive_base_ref(worker.state, isolated_redrive=True) == "feat/the-pinned-one"
+    worker.task.dispatch_base = None
+    assert (
+        runs.redrive_base_ref(worker.state, isolated_redrive=True, task=worker.task)
+        == "feat/the-pinned-one"
+    )
+    worker.task.dispatch_base = "a" * 40
+    worker.state.worker_of = None
+    assert (
+        runs.redrive_base_ref(worker.state, isolated_redrive=True, task=worker.task)
+        == "feat/the-pinned-one"
+    )
+
+    # wiring: the spec-status proof reads at that same ref
+    worker.state.worker_of = "parent"
+    refs = []
+    monkeypatch.setattr(
+        runs.verify,
+        "file_bytes_at_revision",
+        lambda _root, ref, _rel: refs.append(ref) or b"---\nstatus: ready-for-dev\n---\n",
+    )
+    assert runs._redrive_spec_status(worker.state, worker.task, isolated_redrive=True) == (
+        "ready-for-dev"
+    )
+    assert refs == ["a" * 40]
+
+
 def test_task_spec_root_stays_on_the_worktree_for_specs_it_can_confine(tmp_path):
     """The guard against an over-broad fix: only the out-of-mount shape moves.
 

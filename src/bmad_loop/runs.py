@@ -5993,10 +5993,17 @@ def _spec_is_inside_the_mount(task: StoryTask) -> bool:
         return True
 
 
-def redrive_base_ref(state: RunState, *, isolated_redrive: bool) -> str:
+def redrive_base_ref(
+    state: RunState, *, isolated_redrive: bool, task: StoryTask | None = None
+) -> str:
     """The ref whose committed tree the re-drive will actually read this unit's spec
     from: the run's PINNED `target_branch` when the re-drive will MOUNT, ``HEAD``
-    otherwise.
+    otherwise — and for a parallel WORKER run's ``task``, the commit its coordinator
+    pinned at dispatch (`task.dispatch_base`), since `worktree_flow.run_isolated` cuts
+    a worker's replacement worktree from that commit and not from the target branch.
+    A correction committed on the target branch is therefore not one the worker's
+    re-drive reads, and a re-arm that proved it there would resume a re-drive that
+    re-wedges.
 
     Not `HEAD` in both cases, because the isolated re-drive never reads the main
     checkout's working ref. `engine._finish_inflight` discards the escalated worktree
@@ -6016,7 +6023,8 @@ def redrive_base_ref(state: RunState, *, isolated_redrive: bool) -> str:
     re-drive will find it.
 
     `isolated_redrive` is the LIVE policy's isolation mode, injected by the caller, and
-    the task drops out of the signature entirely. It used to be inferred from
+    the task's recorded mount is never consulted (``task`` supplies only a worker's
+    dispatch base). It used to be inferred from
     `task.worktree_path` — a recorded mount — and that is the retrospective fact, not
     this one. `engine._run_story` selects on `self._isolated` OR a recorded mount, but a
     re-drive never reaches it still carrying one: the restart arm releases the mount
@@ -6043,6 +6051,8 @@ def redrive_base_ref(state: RunState, *, isolated_redrive: bool) -> str:
     root. Answering ``""`` instead would hold the resume on a per-configuration
     constant, the failure the record's narrowing exists to avoid.
     """
+    if isolated_redrive and state.worker_of and task is not None and task.dispatch_base:
+        return task.dispatch_base
     if isolated_redrive and state.target_branch:
         return state.target_branch
     return "HEAD"
@@ -6166,7 +6176,7 @@ def stories_reach_the_redrive(task: StoryTask, state: RunState, *, isolated_redr
 _UPSTREAM_ARTIFACTS = ("SPEC.md", "stories.yaml")
 
 
-def _redrive_reads_the_upstream_artifacts(state: RunState) -> bool:
+def _redrive_reads_the_upstream_artifacts(state: RunState, task: StoryTask) -> bool:
     """PROOF that the tree the re-drive re-plans from already carries this checkout's
     upstream artifacts byte-for-byte. ``False`` on every uncertainty.
 
@@ -6212,7 +6222,7 @@ def _redrive_reads_the_upstream_artifacts(state: RunState) -> bool:
     """
     base = _upstream_artifacts_folder(state)
     code_root = state.code_root
-    ref = redrive_base_ref(state, isolated_redrive=True)
+    ref = redrive_base_ref(state, isolated_redrive=True, task=task)
     for name in _UPSTREAM_ARTIFACTS:
         live = base / name
         try:
@@ -6725,7 +6735,7 @@ def _redrive_spec_status(state: RunState, task: StoryTask, *, isolated_redrive: 
     try:
         blob = verify.file_bytes_at_revision(
             state.code_root,
-            redrive_base_ref(state, isolated_redrive=isolated_redrive),
+            redrive_base_ref(state, isolated_redrive=isolated_redrive, task=task),
             raw.as_posix() if offset == "." else f"{offset}/{raw.as_posix()}",
         )
     except verify.GitError:
@@ -7367,7 +7377,7 @@ def _rearm_escalation_locked(
                 # reachable and no record is written for it at all.
                 if not stories_reach_the_redrive(
                     task, state, isolated_redrive=isolated_redrive
-                ) and not _redrive_reads_the_upstream_artifacts(state):
+                ) and not _redrive_reads_the_upstream_artifacts(state, task):
                     journal.append(
                         "rearm-upstream-write-unreachable",
                         story_key=key,
