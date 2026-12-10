@@ -6350,22 +6350,27 @@ def test_resolve_parent_usage_drain_binds_the_resume_to_the_confirmed_drain(
     tmp_path, monkeypatch, capsys
 ):
     """The parent's lock is released for the worker re-arms; a drain that changed in
-    that window (another resume settled the parent on a new pause) is refused before
-    the terminal is handed back, and the resume is handed the same check for the lock
-    that clears the pause.
+    that window (another resume settled the parent on a new pause) is refused by the
+    resume under the lock that clears the pause, and the terminal of a TUI-launched
+    command is handed back only after the resume accepted the run.
 
-    Ablation: drop the pre-resume `same_drain` check in `_resolve_worker_drain` — the
-    parent is resumed and this FAILS."""
+    Ablation: drop `expect=same_drain` from the resume in `_resolve_worker_drain` —
+    the parent is resumed on the changed drain and this FAILS. Ablation: detach
+    before `_resume_paused_run` again — the refused command has already detached and
+    this FAILS."""
     from bmad_loop.journal import load_state, save_state
+    from bmad_loop.tui import launch
 
+    real_resume = cli._resume_paused_run
     _usage_drain_parent(tmp_path, monkeypatch, workers=[("w1", "s1", _USAGE_REASON)])
     parent_dir = tmp_path / ".bmad-loop" / "runs" / "parent"
     real_resolve = cli.cmd_resolve
-    calls = []
+    events = []
+    monkeypatch.setattr(launch, "in_ctl_session", lambda: True)
+    monkeypatch.setattr(launch, "detach_client", lambda: events.append("detach") or True)
+    prepared = []
     monkeypatch.setattr(
-        cli,
-        "_resume_paused_run",
-        lambda _project, run_dir, **kw: calls.append((run_dir.name, kw)) or 0,
+        cli, "_prepare_resume_locked", lambda *a, **kw: prepared.append(a[1].name) or 1
     )
 
     def resolve(args):
@@ -6378,14 +6383,28 @@ def test_resolve_parent_usage_drain_binds_the_resume_to_the_confirmed_drain(
         return rc
 
     monkeypatch.setattr(cli, "cmd_resolve", resolve)
+    # the real resume, whose locked `expect` read refuses the changed drain
+    monkeypatch.setattr(cli, "_resume_paused_run", real_resume)
     rc = cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
-    err = capsys.readouterr().err
+    out = capsys.readouterr()
     assert rc == 1
-    assert "the usage-limit drain of run parent changed" in err
-    assert "not resuming" in err
-    assert calls == []
+    assert "the usage-limit drain of run parent changed" in out.err
+    assert "not resuming" in out.err
+    assert prepared == []
+    assert events == []
+    assert "resuming run parent in the background" not in out.out
 
-    # an unchanged drain reaches the resume with the check bound to it
+    # an unchanged drain reaches the resume with the check bound to it; the terminal
+    # is handed back once the resume accepts the run
+    calls = []
+
+    def resume(_project, run_dir, **kw):
+        calls.append((run_dir.name, kw))
+        events.append("accepted")
+        kw["on_accepted"]()
+        return 0
+
+    monkeypatch.setattr(cli, "_resume_paused_run", resume)
     monkeypatch.setattr(cli, "cmd_resolve", real_resolve)
     state = load_state(parent_dir)
     state.paused_reason = f"{_USAGE_REASON}; then bmad-loop resume parent"
@@ -6394,7 +6413,8 @@ def test_resolve_parent_usage_drain_binds_the_resume_to_the_confirmed_drain(
         cli.main(["resolve", "--project", str(tmp_path), "parent", "--no-interactive", "--resume"])
         == 0
     )
-    capsys.readouterr()
+    assert "resuming run parent in the background" in capsys.readouterr().out
+    assert events == ["accepted", "detach"]
     assert [name for name, _ in calls] == ["parent"]
     expect = calls[0][1]["expect"]
     assert expect(load_state(parent_dir)) is None
@@ -6418,9 +6438,16 @@ def test_resume_paused_run_refuses_when_the_expected_pause_changed(tmp_path, cap
         seen.append(state.paused_stage)
         return "the pause changed — not resuming"
 
-    assert cli._resume_paused_run(tmp_path, run_dir, expect=expect) == 1
+    accepted = []
+    assert (
+        cli._resume_paused_run(
+            tmp_path, run_dir, expect=expect, on_accepted=lambda: accepted.append(True)
+        )
+        == 1
+    )
     assert "the pause changed — not resuming" in capsys.readouterr().err
     assert seen == ["escalation"]
+    assert accepted == []
     assert load_state(run_dir).paused_stage == "escalation"
 
 

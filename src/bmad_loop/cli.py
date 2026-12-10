@@ -7526,6 +7526,7 @@ def _resume_paused_run(
     *,
     accept_baseline: bool = False,
     expect: Callable[[RunState], str | None] | None = None,
+    on_accepted: Callable[[], None] | None = None,
 ) -> int:
     """Resume a paused/interrupted run without holding its lock across execution.
 
@@ -7535,7 +7536,10 @@ def _resume_paused_run(
     resumed to finished continues its parent's chain here
     (:func:`_drive_initiative_chain`). ``expect`` binds the resume to the pause its
     caller confirmed: read under the lock that clears the pause, it answers a refusal
-    (exit 1, nothing written) or None to go on."""
+    (exit 1, nothing written) or None to go on. ``on_accepted`` runs once this process
+    has accepted the run (pid and resumed state published, the lock released), before
+    the engine is built: a caller that hands the terminal back does it there, so a
+    refusal is still printed to the operator who asked."""
     with state_lock(run_dir):
         # Cleanup removes the run under this same hold. A resume that resolved the
         # path before cleanup won must not let Journal/save_state recreate it after
@@ -7571,6 +7575,8 @@ def _resume_paused_run(
             loaded_paths,
         ) = prepared
         _claim_ctl_window(project, run_dir, state)
+    if on_accepted is not None:
+        on_accepted()
 
     # Adapter construction and the engine lifetime are deliberately outside the
     # state hold.  The pid/state publication above makes a rival control command
@@ -9021,10 +9027,11 @@ def _resolve_worker_drain(
         print(f"resume when ready: bmad-loop resume {run_id}")
         return 0
 
-    # Bound to the drain the operator confirmed: checked here, before the terminal is
-    # handed back, and again by the resume under the lock that clears the pause. The
-    # parent's lock was released for the worker re-arms, so another resume could have
-    # settled the parent on a new pause in between.
+    # Bound to the drain the operator confirmed, by the resume under the lock that
+    # clears the pause. The parent's lock was released for the worker re-arms, so
+    # another resume could have settled the parent on a new pause in between. The
+    # terminal is handed back only once the resume has accepted the run, so that
+    # refusal reaches the operator who asked.
     def same_drain(fresh: RunState) -> str | None:
         if _worker_drain_identity(fresh) == confirmed_drain:
             return None
@@ -9034,22 +9041,17 @@ def _resolve_worker_drain(
             f"`bmad-loop resolve {run_id}` to review it"
         )
 
-    with state_lock(run_dir):
-        if not runs.is_run(run_dir):
-            print(f"no such run: {run_id}", file=sys.stderr)
-            return 1
-        if (changed := same_drain(load_state(run_dir, pin=state))) is not None:
-            print(changed, file=sys.stderr)
-            return 1
     from .tui import launch  # import-safe: launch.py has no textual imports
 
-    if launch.in_ctl_session():
-        print(
-            f"✓ resuming run {run_id} in the background — "
-            f"watch it in the TUI, or: bmad-loop attach {run_id}"
-        )
-        launch.detach_client()
-    return _resume_paused_run(project, run_dir, expect=same_drain)
+    def hand_back() -> None:
+        if launch.in_ctl_session():
+            print(
+                f"✓ resuming run {run_id} in the background — "
+                f"watch it in the TUI, or: bmad-loop attach {run_id}"
+            )
+            launch.detach_client()
+
+    return _resume_paused_run(project, run_dir, expect=same_drain, on_accepted=hand_back)
 
 
 class _EpicCloseUnverifiable(Exception):
