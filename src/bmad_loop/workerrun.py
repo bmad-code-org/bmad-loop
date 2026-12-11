@@ -24,10 +24,10 @@ task. The contract:
   merges, never enqueues into the integration lane and never assigns a
   ``dispatch_seq``: every landing is the coordinator's. An integration attempt
   inside a worker is an invariant violation and raises `WorkerIntegrationRefused`.
-  The one main-checkout write a tickets worker can make is a DEFERRED unit's
-  ledger carry, which the cross-run integration lock serializes. A sweep worker
-  makes none: it leaves that carry, like every ledger publication, to its
-  coordinator.
+  A worker never commits to or advances the target (no carry commit, no
+  landing): a DEFERRED unit's harvested-findings carry, like every ledger
+  publication, is its coordinator's, made in the integration lane in dispatch
+  order (`Engine._settle_deferred_head`).
 * **No run-level work.** No pick loop, epic boundary, run-end retrospective,
   auto-sweep, preserve-ref prune or run-summary notification. Pick-time admission
   (hitl, refine, plan checkpoint, dependencies, a dirty initiative, the ledger

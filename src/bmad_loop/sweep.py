@@ -3049,20 +3049,6 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             )
         self._worker_bundle = (dw_ids, str(path))
 
-    def _replay_unlatched_ledger_carries(self) -> None:
-        """The base replay, except in a worker run: a sweep worker never carries
-        a harvest (its coordinator does, in its integration lane)."""
-        if self.state.worker_of:
-            return
-        super()._replay_unlatched_ledger_carries()
-
-    def _carry_harvest_before_defer(self, task: StoryTask) -> None:
-        """The base carry, except in a worker run: the coordinator carries a
-        deferred bundle's harvest in its integration lane."""
-        if self.state.worker_of:
-            return
-        super()._carry_harvest_before_defer(task)
-
     def _warn_stranded_bundles(self) -> None:
         """Invariant: _finish_inflight_bundles has driven every persisted bundle to
         a terminal phase before a cycle picks new work. A survivor means a bundle

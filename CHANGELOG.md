@@ -12,7 +12,8 @@ breaking changes may land in a minor release.
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
   admitted once its `after` prerequisites have landed, and lands on the target in dispatch
-  order; a ticket whose build initialized a submodule is adopted and landed in place. A
+  order, as does a deferred ticket's harvested-findings ledger carry; a ticket whose build
+  initialized a submodule is adopted and landed in place. A
   worker that pauses, dies or faults, a policy or plugin-grant change on disk, or
   `stop --graceful` drains the run: nothing new is admitted, running tickets finish and
   land, then the run pauses at `worker-drain` or stops. A resume with `max_parallel`

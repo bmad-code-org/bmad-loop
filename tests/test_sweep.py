@@ -42879,7 +42879,7 @@ def test_bundle_worker_defer_leaves_harvest_and_close_for_coordinator(
     reopened), and the store repository gets no commit. The reopen, the carry and the publish
     are the coordinator's, in dispatch order.
     Ablations (performed): (1) delete the `worker_of` early return in
-    `SweepEngine._carry_harvest_before_defer` -> FAILED (the worker carries the
+    `Engine._carry_harvest_before_defer` -> FAILED (the worker carries the
     harvest); (2) delete the `worker_of` arm in `SweepEngine._defer` -> FAILED
     (the close is reopened and the deferred ledger published)."""
     paths, store, ledger_rel, topology = _bw_store(project_v7_store_repo)
@@ -42919,7 +42919,7 @@ def test_bundle_worker_resume_replays_no_deferred_carry(project_v7_store_repo):
     `harvest-carried` row, the ledger and the store untouched, and the settled
     bundle runs no session.
     Ablation (performed): delete the `worker_of` early return in
-    `SweepEngine._replay_unlatched_ledger_carries` -> FAILED (the base replay
+    `Engine._replay_unlatched_ledger_carries` -> FAILED (the replay
     journals `resume-ledger-carry` and carries the harvest)."""
     paths, store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
     _bw_coordinator(paths, topology)

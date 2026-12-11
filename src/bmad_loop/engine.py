@@ -1451,9 +1451,10 @@ class Engine:
                 # A worker run (`workerrun`) skips the target checkout, the
                 # preserve-ref prune and the post-landing replay: repo-wide ref
                 # retention and every landing belong to its coordinator, and
-                # concurrent prunes from sibling workers would race. The carry
-                # replay still runs (a DEFERRED unit's harvest), minus its BUILT
-                # integration arm.
+                # concurrent prunes from sibling workers would race. It replays
+                # no ledger carry either (`_replay_unlatched_ledger_carries`
+                # returns at once): a DEFERRED unit's harvest is its
+                # coordinator's to carry, in its integration lane.
                 if not self.state.worker_of:
                     self._ensure_target_branch()
                     self._prune_preserve_refs()
@@ -1922,8 +1923,16 @@ class Engine:
     def _settle_deferred_head(self, task: StoryTask) -> None:
         """Settle a DEFERRED lane head before the lane retires it. It runs while
         the head is still queued, so a crash before the retirement is saved runs
-        it again on the next step: an override must be idempotent. Base: nothing
-        to settle."""
+        it again on the next step: an override must be idempotent. Base: a unit
+        a worker ran gets its harvest carry here (`_carry_harvest_before_defer`),
+        after every earlier-dispatched head has landed or retired — its worker
+        never carries — so the carry's ledger commit is one more dispatch-ordered
+        target advance. The carry dedupes and replays its own commit latch, so a
+        re-run is safe. A unit no worker ran carried in its own `_defer` and is
+        left alone."""
+        if task.story_key not in self.state.workers:
+            return
+        self._carry_harvest_before_defer(task)
 
     def _journal_lane_hold(self, head: str, task: StoryTask, queue: list[str]) -> None:
         """Journal `integration-held` when built units wait behind an unfinished
@@ -2679,7 +2688,13 @@ class Engine:
         is the only one both engines share — and a replayed bundle close has to
         leave the open set before ``_loop`` reads ``deferredwork.open_ids``, or the
         resumed sweep re-triages and re-drives work that already landed.
+
+        A worker run replays nothing: it never integrates, and a DEFERRED unit's
+        harvest carry is its coordinator's (`_settle_deferred_head`, in dispatch
+        order), as is every landing.
         """
+        if self.state.worker_of:
+            return
         entries = self.journal.entries()
         merged_units = {
             (
@@ -2717,9 +2732,6 @@ class Engine:
                     # The carry commits onto whatever the main checkout has out.
                     self._worktree_flow.require_integration_target(task)
                     self._carry_harvested_deferrals(task)
-                continue
-            if self.state.worker_of and task.phase is Phase.BUILT:
-                # A worker never integrates: its BUILT unit is the coordinator's.
                 continue
             if task.phase is Phase.BUILT and self._replay_defers_to_lane(
                 task,
@@ -11604,8 +11616,11 @@ class Engine:
         carry commits into the main checkout, so it holds the cross-run integration
         lock and checks the checkout is on the target with no foreign merge — only
         when there is a harvest to carry (the carry is a no-op without one, and
-        must not wait on another run). `SweepEngine` leaves it to the coordinator
-        in a worker run."""
+        must not wait on another run). A worker run never carries: its
+        coordinator does, in its integration lane (`_settle_deferred_head`), so
+        the ledger commit lands in dispatch order."""
+        if self.state.worker_of:
+            return
         if task.harvested_deferrals:
             with self._worktree_flow.integration_guard(task):
                 self._worktree_flow.require_integration_target(task)
