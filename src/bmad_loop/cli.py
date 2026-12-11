@@ -1153,7 +1153,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     # from running. A failed git probe stays silent rather than fabricating an OK.
     if git_answers:
         try:
-            if verify.path_tracked(project, install.RENDER_DIR_REL):
+            if verify.path_tracked(
+                project, install.RENDER_DIR_REL, except_rel=install.RENDER_GITIGNORE_REL
+            ):
                 report.warn(
                     "git.render-tracked",
                     f"{install.RENDER_DIR_REL}/ is tracked by git; run "

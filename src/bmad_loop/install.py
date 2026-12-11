@@ -183,6 +183,9 @@ SNAPSHOT_TOKEN_RE = re.compile(r"\[\[bmad-snapshot:([A-Za-z0-9_./-]+\.md)\]\]")
 RENDER_DIR_NAME = "render"
 BMAD_SEED_EXCLUDES = (RENDER_DIR_NAME,)
 RENDER_DIR_REL = f"{BMAD_DIR}/{RENDER_DIR_NAME}"
+# BMAD v7 `bmad setup` writes this stub (`*` + `!.gitignore`) and reports setup as needed
+# while it is missing, so a project may commit it; it is not rendered skill output.
+RENDER_GITIGNORE_REL = f"{RENDER_DIR_REL}/.gitignore"
 
 # Upstream skills the orchestrator invokes but does NOT bundle in the wheel — the
 # BMad Method (bmm) module installs them. Each must exist in every ``trees`` entry —

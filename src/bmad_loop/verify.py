@@ -5756,7 +5756,7 @@ def _created_untracked(repo: Path, baseline_untracked: list[str]) -> set[str]:
     }
 
 
-def path_tracked(repo: Path, rel: str) -> bool:
+def path_tracked(repo: Path, rel: str, *, except_rel: str | None = None) -> bool:
     """True when repo-relative posix ``rel`` has an index entry — i.e. git OWNS the
     path, so a `reset --hard` restores it and no caller should delete it by hand.
 
@@ -5807,10 +5807,18 @@ def path_tracked(repo: Path, rel: str) -> bool:
     never authorize a delete. The message keeps the BARE ``rel``: the operator's path is
     its informative half and the magic prefix is our own plumbing.
 
+    ``except_rel`` carves one literal path out of the answer in the SAME spawn, via
+    `:(exclude,literal)`: a ``rel`` whose only tracked entry is ``except_rel`` reads
+    untracked. `cmd_validate` uses it so BMad's own `_bmad/render/.gitignore` stub does
+    not trip the render-tracked warning; any other tracked path still does.
+
     Three live callers, all reached through this one chokepoint: `git.render-tracked`
     (`cmd_validate`), `_ledger_is_gits_to_restore` (the harvest revert) and
     `_harvest_carry_commit_may_degrade` (the isolation carry)."""
-    proc = _run_git(["git", "-C", str(repo), "ls-files", "--", *_literal_specs([rel])], repo)
+    specs = _literal_specs([rel])
+    if except_rel is not None:
+        specs.append(f":(exclude,literal){except_rel}")
+    proc = _run_git(["git", "-C", str(repo), "ls-files", "--", *specs], repo)
     if proc.returncode != 0:
         merged = (proc.stdout + proc.stderr).strip()
         raise GitError(f"git ls-files -- {rel} failed in {repo}: {merged}")

@@ -24672,7 +24672,7 @@ def test_validate_ledger_tracking_probe_skips_a_hung_git(project, monkeypatch, c
 
     probes = []
 
-    def counted_tracked(_repo, rel):
+    def counted_tracked(_repo, rel, **_kwargs):
         probes.append(rel)
         return False
 
