@@ -1,8 +1,9 @@
 """Drift guard: skills/ is the canonical source for the
 bmad-loop skills (bundled into the wheel; `bmad-loop init` installs them).
 
-The forked skills are plain copies (not symlinks) in .claude/skills/ (read by
-Claude Code) and .agents/skills/ (read by codex/gemini). Edits must flow
+The forked skills are copies in .claude/skills/ (read by Claude Code) and
+.agents/skills/ (read by codex/gemini); a BMAD-installed .claude fork may be a
+symlink to its .agents sibling, and the comparison follows it. Edits must flow
 skills/<skill> -> both trees.
 
 Documented limitation: CI-inert. Both fork trees are gitignored and absent in CI,
