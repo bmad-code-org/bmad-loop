@@ -329,7 +329,8 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** In tickets mode under worktree isolation, up to `[scm] max_parallel` tickets, or a v7 sweep's bundles, build at once, each in its own worker run, worktree and multiplexer session, and land on the target one at a time in dispatch order.
 - **Properties:**
   - Above 1, policy load refuses the value unless `isolation = "worktree"`, `branch_per = "story"`, `merge_strategy` is `merge` or `squash`, and `[stories] source = "tickets"`.
-  - Above 1, `run --spec` exits 2, `run` on a parent initiative exits 1, and `resume` or `resolve` of a sprint, stories or chained-child run exits 1.
+  - Above 1, `run --spec` exits 2, and `resume` or `resolve` of a sprint or stories run exits 1.
+  - `run` on a parent initiative fans each child's tickets out the same way, one child at a time; before closing a finished child it waits for that child run's worker runs to exit.
   - A ticket is admitted only once its `after` prerequisites have landed on the target; a ticket of another epic waits until nothing is pending integration.
   - Tickets are admitted in build order; a hitl, refine or refined plan-checkpoint ticket stops new admissions while running tickets finish, then pauses the run as a serial run would.
   - Landing follows dispatch order, never completion order: a finished ticket waits behind an earlier one still building.

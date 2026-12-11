@@ -3698,7 +3698,8 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         may: only a top-level v7 sweep coordinates. A v6 sweep has no worker run
         to hand a bundle to; a nested auto-sweep runs inside its parent's
         process, whose stop reaches only the parent's own workers; a chained
-        child's sweep and a replay stay sequential, as their story runs do."""
+        child's sweep stays sequential, though its chained story run fans out;
+        a replay stays sequential, as its story run does."""
         if not self.state.store_topology:
             return "v6-sweep"
         if self._is_nested:

@@ -121,8 +121,10 @@ class WorkerSeed:
 def parent_refusal(parent: RunState) -> str | None:
     """Why ``parent`` cannot coordinate a worker, or None when it can: a tickets
     story run, or a v7 sweep (one that recorded its initiative and store
-    topology), that is unfinished, not itself a worker, a replay or a chained
-    child, and holds a pinned target branch."""
+    topology), that is unfinished, not itself a worker or a replay, and holds a
+    pinned target branch. A chained initiative child's story run coordinates
+    its child's tickets; a chained child's sweep stays sequential
+    (``SweepEngine._coordination_unavailable_reason``), so it is refused."""
     if parent.run_type == "sweep":
         # A v7 sweep records its initiative and store topology at launch
         # (`runsetup.compose_sweep`); its bundles are the units a worker builds.
@@ -138,8 +140,8 @@ def parent_refusal(parent: RunState) -> str | None:
         return f"run {parent.run_id} is itself a worker; a worker run cannot coordinate workers"
     if parent.replay_of:
         return f"run {parent.run_id} is a kept-unit replay run; it cannot coordinate workers"
-    if parent.parent_initiative:
-        return f"run {parent.run_id} is a chained child run; it cannot coordinate workers"
+    if parent.run_type == "sweep" and parent.parent_initiative:
+        return f"run {parent.run_id} is a chained child run's sweep; it cannot coordinate workers"
     if not parent.target_branch:
         return f"run {parent.run_id} has no pinned target branch"
     return None

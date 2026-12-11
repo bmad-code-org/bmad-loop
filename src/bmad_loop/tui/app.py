@@ -1592,8 +1592,8 @@ class BmadLoopApp(App[None]):
                         severity="warning",
                     )
                     return
-                # The resume's parallel fan-out refusal (a chained child, or
-                # unlanded parallel units under a config that cannot coordinate them),
+                # The resume's parallel fan-out refusal (for a tickets run, unlanded
+                # parallel units under a config that cannot coordinate them),
                 # judged before the plan is re-opened, on the state the mark writes.
                 if refusal := runsetup.parallel_source_conflict(fresh, pol.scm):
                     self.call_from_thread(

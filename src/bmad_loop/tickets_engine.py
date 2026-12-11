@@ -46,7 +46,7 @@ holds uncommitted changes the run does not own pauses at ``ticket-tree``
 whole tree.
 
 With ``[scm] max_parallel > 1`` (worktree isolation, a branch per story, a non-ff
-merge; never in a worker, replay or chained run) the run is a parallel
+merge; never in a worker or replay run) the run is a parallel
 *coordinator* (:meth:`TicketsEngine._coordinate`): each admitted ticket is built
 by its own worker run (`workerrun`, spawned through `coordinator_io`), and the
 coordinator adopts each built unit and integrates it itself, in dispatch order,

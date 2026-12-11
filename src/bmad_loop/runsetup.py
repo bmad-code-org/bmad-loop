@@ -1035,10 +1035,10 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
     ``TuiApp._ticket_replan_worker``).
 
     Under ``max_parallel > 1`` a story run whose recorded work source is not
-    tickets (a sprint or stories run, including one ``run --spec`` started), or
-    a chained initiative child run (``parent_initiative`` set), which the
-    coordinator never engages for, would otherwise build one unit at a time
-    under a policy that asks for more, in silence. A run still holding parallel
+    tickets (a sprint or stories run, including one ``run --spec`` started)
+    would otherwise build one unit at a time under a policy that asks for more,
+    in silence; a chained initiative child run (``parent_initiative`` set) is a
+    tickets run, which the coordinator fans out. A run still holding parallel
     units not landed (`coordinator.unsettled_parallel_units`) needs its
     coordinator whatever max_parallel now says, so a config that cannot run one
     (`coordinator.coordination_config_ok`) is refused too.
@@ -1046,9 +1046,9 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
     A sweep takes only that last arm. It persists no source (its ``source``
     reads as the ``"sprint-status"`` default), and a sweep that cannot fan its
     bundles out runs them one at a time, journaling why
-    (``coordinator-unavailable``), so neither its source nor a chained parent's
-    ``parent_initiative`` refuses it; its stranded parallel units do, as a
-    story run's do. Any other run type is never refused."""
+    (``coordinator-unavailable``), so its source does not refuse it; its
+    stranded parallel units do, as a story run's do. Any other run type is
+    never refused."""
     if state.run_type not in ("story", "sweep"):
         return None
     n = scm.max_parallel
@@ -1057,12 +1057,6 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
         return (
             f"run {state.run_id}: [scm] max_parallel = {n} runs tickets only, and this "
             f"run's work source is {state.source!r}; set max_parallel = 1 to resume it"
-        )
-    if not sweep and n > 1 and state.parent_initiative:
-        return (
-            f"run {state.run_id}: [scm] max_parallel = {n} builds a single initiative's "
-            f"tickets in parallel, and this run is a child of initiative chain "
-            f"{state.parent_initiative}; set max_parallel = 1 to resume it"
         )
     units = unsettled_parallel_units(state.workers, state.integration_queue)
     if units and not coordination_config_ok(

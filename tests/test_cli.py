@@ -12087,11 +12087,12 @@ def test_parallel_source_conflict_leftover_units_arm():
         assert runsetup.parallel_source_conflict(landed, broken) is None
 
 
-def test_reject_parallel_source_refuses_a_chained_child_run_only(capsys):
-    """A chained initiative child run is a tickets run the coordinator never engages
-    for, so it is refused too; a plain tickets run and a serial policy are not.
-    Ablation (performed): drop the `parent_initiative` arm and the chained row
-    returns None — this FAILS."""
+def test_reject_parallel_source_accepts_a_chained_child_run(capsys):
+    """A chained initiative child run is a tickets run the coordinator fans out, so
+    resume, resolve and the TUI re-arm do not refuse it under `max_parallel > 1`,
+    as a plain tickets run is not refused; its sprint-sourced sibling still is.
+    Ablation (performed): restore a `parent_initiative` arm in
+    `parallel_source_conflict` and the chained run is refused — this FAILS."""
     from bmad_loop.model import RunState
 
     parallel = policy_mod.loads(PARALLEL_TICKETS_TABLES)
@@ -12099,11 +12100,13 @@ def test_reject_parallel_source_refuses_a_chained_child_run_only(capsys):
         run_id="r1", project="p", started_at="now", source="tickets", parent_initiative="shop"
     )
     plain = RunState(run_id="r2", project="p", started_at="now", source="tickets")
+    sprint = RunState(run_id="r3", project="p", started_at="now", source="sprint-status")
 
-    assert cli._reject_parallel_source(parallel, chained) == 1
-    assert "child of initiative chain shop" in capsys.readouterr().err
+    assert cli._reject_parallel_source(parallel, chained) is None
     assert cli._reject_parallel_source(parallel, plain) is None
-    assert cli._reject_parallel_source(policy_mod.loads(""), chained) is None
+    assert capsys.readouterr().err == ""
+    assert cli._reject_parallel_source(parallel, sprint) == 1
+    assert "runs tickets only" in capsys.readouterr().err
 
 
 def test_resume_rechecks_liveness_inside_the_state_lock(tmp_path, monkeypatch, capsys):
@@ -18648,36 +18651,46 @@ def test_dry_run_tickets_parent_refuses_epic_and_story(project, monkeypatch, cap
     assert out == ""
 
 
-def test_run_chained_initiative_refuses_max_parallel_above_one(project, monkeypatch, capsys):
-    """A chained child run never engages the coordinator, so a parent initiative run
-    under `max_parallel > 1` would build every child one ticket at a time: `run`
-    refuses it with exit 1 before any child launches or a run dir exists.
-    Ablation (performed): delete the check and the chain launches its first child
-    — this FAILS."""
+def test_run_chained_initiative_builds_each_child_under_max_parallel(project, monkeypatch, capsys):
+    """A chained child run coordinates its own child's tickets, so `run` on a parent
+    initiative under `max_parallel > 1` is not refused: it launches AUTH as a
+    chained child run, closes it once drained and goes on to BILLING, as at
+    `max_parallel = 1`. Ablation (performed): restore the launch-time refusal and
+    `run` exits 1 with no child built — this FAILS."""
     built = _chain_project(
-        project, monkeypatch, capsys, ["drain"], policy=CHAIN_POLICY + "max_parallel = 2\n"
+        project, monkeypatch, capsys, ["drain", "drain"], policy=CHAIN_POLICY + "max_parallel = 2\n"
     )
 
-    rc = cli.main(["run", "--project", str(project.project)])
+    assert cli.main(["run", "--project", str(project.project)]) == 0
 
-    assert rc == 1
-    assert cli._chain_parallel_refusal(CHAIN_PARENT, 2) + "\n" in capsys.readouterr().err
-    assert built == []
-    runs_dir = project.project / runs.RUNS_DIR
-    assert not runs_dir.exists() or not any(runs_dir.iterdir())
+    out = capsys.readouterr().out
+    assert [(s.initiative, s.parent_initiative) for _, s, _ in built] == [
+        (CHAIN_AUTH, CHAIN_PARENT),
+        (CHAIN_BILLING, CHAIN_PARENT),
+    ]
+    assert [s.max_parallel_snapshot() for _, s, _ in built] == [2, 2]
+    assert f"initiative chain {CHAIN_PARENT}: {CHAIN_AUTH} -> {CHAIN_BILLING}" in out
+    assert f"initiative chain {CHAIN_PARENT}: ends (all-done)" in out
+    assert _initiative_status(project, CHAIN_AUTH) and _initiative_status(project, CHAIN_BILLING)
 
 
-def test_dry_run_chained_initiative_refuses_max_parallel_above_one(project, monkeypatch, capsys):
-    """The chain's dry run refuses as `run` does, printing no preview. Ablation
-    (performed): drop the dry run's check and it previews the chain with exit 0
-    — this FAILS."""
+def test_dry_run_chained_initiative_previews_under_max_parallel(project, monkeypatch, capsys):
+    """The chain's dry run previews under `max_parallel > 1` as `run` launches:
+    the children in build order and the predicted line, exit 0, nothing written.
+    Ablation (performed): restore the dry run's refusal and it exits 1 with no
+    preview — this FAILS."""
     _chain_project(project, monkeypatch, capsys, [], policy=CHAIN_POLICY + "max_parallel = 2\n")
 
-    rc, out, err, _ = _chain_dry_run(project, monkeypatch, capsys)
+    rc, out, err, written = _chain_dry_run(project, monkeypatch, capsys)
 
-    assert rc == 1
-    assert cli._chain_parallel_refusal(CHAIN_PARENT, 2) + "\n" in err
-    assert out == ""
+    assert rc == 0, err
+    assert written == ""
+    assert out.splitlines()[0] == (
+        f"tickets mode: parent initiative {CHAIN_PARENT} — 2 children in build order:"
+    )
+    assert out.splitlines()[-1] == (
+        f"predicted: chain starts with {CHAIN_AUTH}; later children are chosen as each finishes"
+    )
 
 
 def test_dry_run_tickets_parent_with_nothing_to_build_prints_the_end(project, monkeypatch, capsys):
@@ -19471,8 +19484,8 @@ def _record_child_run(
     chained=True,
 ):
     """A recorded run of AUTH: unfinished unless ``finished``, a child run of the
-    parent while ``chained`` (else a direct run of AUTH, as a parallel run is), and a
-    parallel worker run of the coordinator ``worker_of`` when it is given."""
+    parent while ``chained`` (else a direct run of AUTH), and a parallel worker run
+    of the coordinator ``worker_of`` when it is given."""
     from bmad_loop.journal import save_state
     from bmad_loop.model import RunState
 
@@ -19558,11 +19571,11 @@ def test_run_closes_a_drained_child_whose_only_unfinished_run_is_a_dead_sweep(
 def test_a_stopped_worker_run_defers_its_hold_on_a_drained_child_to_its_coordinator(
     project, monkeypatch, capsys, coordinator
 ):
-    """A parallel worker run of AUTH (a direct parallel run: chained runs refuse
-    `max_parallel` > 1) carries its coordinator's initiative. A stopped worker left
-    behind a finished coordinator defers to it and holds nothing, so AUTH is closed
-    and BILLING built; behind a paused coordinator the coordinator itself holds AUTH;
-    an orphan worker, whose coordinator run dir is gone, holds AUTH by its own
+    """A parallel worker run of AUTH (here a direct parallel run's) carries its
+    coordinator's initiative. A stopped worker left behind a finished coordinator
+    defers to it and holds nothing, so AUTH is closed and BILLING built; behind a
+    paused coordinator the coordinator itself holds AUTH; an orphan worker, whose
+    coordinator run dir is gone, holds AUTH by its own
     status. Ablation (performed): drop the `worker_of` deferral in
     `_child_runs_holding` and the stopped worker holds AUTH behind its finished
     coordinator, BILLING never launching — the `finished` case FAILS."""
@@ -19838,6 +19851,170 @@ def test_chain_driver_ignores_a_finished_worker_run(project, monkeypatch):
     finished = types.SimpleNamespace(state=state)
 
     assert cli._drive_initiative_chain(project.project, None, None, finished) == 0
+
+
+_CHAIN_WORKER = "20990101-000000-00a1"
+
+
+def _chain_with_auth_workers(project, monkeypatch, capsys, outcomes, *, stranded=False):
+    """`_chain_project` under `max_parallel = 2` whose AUTH run, once it ran,
+    leaves a worker run of itself recorded (`_CHAIN_WORKER`, unfinished, chained)
+    — or, when ``stranded``, a parallel unit `1.2` its own state never landed
+    (a worker record `built`, still queued). Returns `_chain_project`'s list."""
+    from bmad_loop.journal import save_state
+
+    built = _chain_project(
+        project, monkeypatch, capsys, outcomes, policy=CHAIN_POLICY + "max_parallel = 2\n"
+    )
+    root = project.project
+
+    class Engine(cli.TicketsEngine):
+        def run(self):
+            summary = super().run()
+            if self.state.initiative == CHAIN_AUTH:
+                if stranded:
+                    self.state.workers = {
+                        "1.2": {
+                            "run_id": _CHAIN_WORKER,
+                            "slot": 1,
+                            "dispatch_seq": 1,
+                            "state": "built",
+                        }
+                    }
+                    self.state.integration_queue = ["1.2"]
+                    save_state(self.run_dir, self.state)
+                else:
+                    _record_child_run(root, _CHAIN_WORKER, worker_of=self.state.run_id)
+            return summary
+
+    monkeypatch.setattr(cli, "TicketsEngine", Engine)
+    return built
+
+
+def _chain_wait_seams(monkeypatch) -> list:
+    """The chain driver's sleep and clock on a fake clock each sleep advances.
+    Returns the list each sleep appends its seconds to; a wait past 50 sleeps
+    fails the test."""
+    clock = [0.0]
+    sleeps: list = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+        if len(sleeps) > 50:
+            raise AssertionError("the chain's wait for worker runs never ended")
+
+    monkeypatch.setattr(cli, "_chain_sleep", sleep)
+    monkeypatch.setattr(cli, "_chain_clock", lambda: clock[0])
+    return sleeps
+
+
+def test_chain_driver_waits_for_the_finished_runs_workers_before_closing(
+    project, monkeypatch, capsys
+):
+    """AUTH's run finished while a worker run of it still reads live for two
+    polls: the driver prints one waiting line, sleeps until the worker reads
+    dead, then closes AUTH and builds BILLING. Ablation (performed): drop the
+    driver's `_await_child_workers` call and the close finds the worker live,
+    leaves AUTH open (`run-live`) and the chain ends `waiting` — this FAILS."""
+    built = _chain_with_auth_workers(project, monkeypatch, capsys, ["drain", "drain"])
+    sleeps = _chain_wait_seams(monkeypatch)
+    polls = [0]
+
+    def liveness(run_dir):
+        if run_dir.name != _CHAIN_WORKER:
+            return "dead"
+        polls[0] += 1
+        return "alive" if polls[0] <= 2 else "dead"
+
+    monkeypatch.setattr(runs, "liveness", liveness)
+
+    assert cli.main(["run", "--project", str(project.project)]) == 0
+
+    out = capsys.readouterr().out
+    first = built[0][2].name
+    waiting = (
+        f"initiative chain {CHAIN_PARENT}: waiting for worker run(s) {_CHAIN_WORKER} of "
+        f"run {first} to exit"
+    )
+    assert out.count(waiting) == 1
+    assert sleeps == [cli._CHAIN_WORKER_TICK_S] * 2
+    assert out.index(waiting) < out.index(f"initiative chain {CHAIN_PARENT}: closed {CHAIN_AUTH}")
+    assert "stopped waiting" not in out
+    assert [s.initiative for _, s, _ in built] == [CHAIN_AUTH, CHAIN_BILLING]
+    assert _initiative_status(project, CHAIN_AUTH)
+
+
+def test_chain_driver_stops_waiting_and_leaves_the_child_open(project, monkeypatch, capsys):
+    """A worker run of AUTH's finished run stays live past the wait: the driver
+    prints that it stopped waiting and goes on, and the close skips AUTH as
+    `run-live` (journaled `initiative-close-skipped`), so AUTH is not marked done
+    and the chain ends `waiting`. Ablation (performed): drop the timeout's return
+    and the wait never ends — this FAILS."""
+    from bmad_loop.journal import Journal
+
+    built = _chain_with_auth_workers(project, monkeypatch, capsys, ["drain"])
+    monkeypatch.setattr(cli, "_CHAIN_WORKER_WAIT_S", 3.0)
+    sleeps = _chain_wait_seams(monkeypatch)
+    monkeypatch.setattr(
+        runs, "liveness", lambda run_dir: "alive" if run_dir.name == _CHAIN_WORKER else "dead"
+    )
+
+    assert cli.main(["run", "--project", str(project.project)]) == 0
+
+    out = capsys.readouterr().out
+    first = built[0][2]
+    assert sleeps == [cli._CHAIN_WORKER_TICK_S] * 3
+    assert (
+        f"initiative chain {CHAIN_PARENT}: stopped waiting for worker run(s) {_CHAIN_WORKER} "
+        f"of run {first.name} after 3s; {CHAIN_AUTH} is not closed while one is live"
+    ) in out
+    assert (
+        f"initiative chain {CHAIN_PARENT}: leaves {CHAIN_AUTH} open (run-live: run "
+        f"{_CHAIN_WORKER} is running)"
+    ) in out
+    skipped = [e for e in Journal(first).entries() if e["kind"] == "initiative-close-skipped"]
+    assert [_row(e, "slug", "why", "blocking_run") for e in skipped] == [
+        {
+            "kind": "initiative-close-skipped",
+            "slug": CHAIN_AUTH,
+            "why": "run-live",
+            "blocking_run": _CHAIN_WORKER,
+        }
+    ]
+    assert f"initiative chain {CHAIN_PARENT}: ends (waiting)" in out
+    assert [s.initiative for _, s, _ in built] == [CHAIN_AUTH]
+    assert not _initiative_status(project, CHAIN_AUTH)
+
+
+def test_chain_driver_ends_on_parallel_units_the_finished_run_did_not_land(
+    project, monkeypatch, capsys
+):
+    """AUTH's run finished still holding a parallel unit only a coordinator can
+    land (`1.2`, built and queued): the chain ends `fault` (journaled, exit 1)
+    naming the run and the unit, before anything is closed or waited on.
+    Ablation (performed): drop the unsettled-units check and AUTH is closed and
+    BILLING launched — an unscripted run — so this FAILS."""
+    from bmad_loop.journal import Journal
+
+    built = _chain_with_auth_workers(project, monkeypatch, capsys, ["drain"], stranded=True)
+    sleeps = _chain_wait_seams(monkeypatch)
+
+    assert cli.main(["run", "--project", str(project.project)]) == 1
+
+    first = built[0][2]
+    error = (
+        f"run {first.name} finished with parallel units not landed: 1.2; only a "
+        f"coordinator lands them, so {CHAIN_AUTH} is not closed"
+    )
+    assert f"initiative chain {CHAIN_PARENT}: ends (fault): {error}" in capsys.readouterr().err
+    ends = [e for e in Journal(first).entries() if e["kind"] == "initiative-chain-end"]
+    assert [_row(e, "end", "error") for e in ends] == [
+        {"kind": "initiative-chain-end", "end": "fault", "error": error}
+    ]
+    assert sleeps == []
+    assert [s.initiative for _, s, _ in built] == [CHAIN_AUTH]
+    assert not _initiative_status(project, CHAIN_AUTH)
 
 
 def test_initiative_chain_drained_reads_an_open_child_with_every_ticket_closed():

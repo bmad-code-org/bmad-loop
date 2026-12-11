@@ -21,8 +21,9 @@ breaking changes may land in a minor release.
   sessions, `[verify]` commands, probes and plugin hooks get `BMAD_LOOP_SLOT` /
   `BMAD_LOOP_SLOTS`, and run only the plugin grants the run was launched or resumed with.
   The parent's candidate `[verify]` commands and probes get a reserved slot past every
-  worker's. The Unity plugin refuses `editor_mode = "per_worktree"` with
-  `max_parallel` > 1.
+  worker's. `run` on a parent initiative fans each child's tickets out the same way, and
+  waits for a finished child run's worker runs to exit before closing the child. The
+  Unity plugin refuses `editor_mode = "per_worktree"` with `max_parallel` > 1.
 - Sweeps on v7 build up to `[scm] max_parallel` bundles at once, each in a worker run,
   landed in dispatch order. Triage may order bundles with `after`; a dependent of a
   bundle that did not land is skipped with its entries open. A bundle landing on a target
@@ -219,9 +220,9 @@ breaking changes may land in a minor release.
 
 - Refuse `[scm] max_parallel` above 1 at policy load unless `isolation = "worktree"`,
   `branch_per = "story"`, `merge_strategy` is `merge` or `squash` and
-  `[stories] source = "tickets"`; it was clamped to 1. Above 1, `run --spec`, `run` on a
-  chained initiative, and `resume` or `resolve` (except `--abandon`) of a sprint, stories
-  or chained-child run are refused before anything is written.
+  `[stories] source = "tickets"`; it was clamped to 1. Above 1, `run --spec`, and
+  `resume` or `resolve` (except `--abandon`) of a sprint or stories run, are refused
+  before anything is written.
 - Integrate a worktree story unit by composing it onto the latest target in a detached
   candidate worktree, then fast-forwarding the target to it, so a conflict stays in the
   candidate and never touches the main checkout. Sweep bundles merge directly.

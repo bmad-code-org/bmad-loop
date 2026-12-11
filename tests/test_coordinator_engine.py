@@ -893,6 +893,47 @@ def test_coordinator_never_engages_at_max_parallel_one(project_v7):
     assert other._coordinating is True
 
 
+def test_coordinator_engages_for_a_chained_child_run(project_v7):
+    """A chained initiative child run (`parent_initiative` set, its paths the
+    child's) at `max_parallel = 2` coordinates: its ticket is dispatched to a
+    worker run through the spawner, never built in-process, and lands DONE on
+    the target. Ablation (performed): re-add `not self.state.parent_initiative`
+    to `_coordinating` and it reads False, the ticket goes to the in-process dev
+    session — this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.1")
+
+    main = project_v7.project
+    state = RunState(
+        run_id="test-run",
+        project=str(main),
+        started_at="now",
+        initiative=project_v7.initiative,
+        initiative_folder=str(project_v7.initiative_folder),
+        parent_initiative="initiative-parent",
+        target_branch=verify.current_branch(main),
+    )
+    engine, adapter, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(on_tick), state=state
+    )
+    assert engine._coordinating is True
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    assert adapter.sessions == []
+    state = load_state(engine.run_dir)
+    assert state.finished and state.parent_initiative == "initiative-parent"
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert state.workers["1.1"]["state"] == "integrated"
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+
+
 def test_coordinator_holds_admission_on_policy_drift(project_v7):
     """The config digest drifts after the first dispatch: no second worker is
     admitted (`admission-held`, `policy-drift`), the running one is still

@@ -6494,11 +6494,16 @@ async def test_replan_of_a_chained_run_marks_the_child_through_the_parent(
     assert [(m.target, m.reason) for m in tree.marks] == [("draft", "replan")]
 
 
-async def test_replan_of_a_chained_run_refuses_under_max_parallel(project_tree, monkeypatch):
-    """A chained child run cannot be resumed under `max_parallel > 1`, so its
-    ticket replan refuses before the plan is re-opened: no mark, no resume.
-    Ablation (performed): drop the `parallel_source_conflict` check from
-    `_ticket_replan_worker` — the plan is marked to draft and this FAILS."""
+@pytest.mark.parametrize("stranded", [False, True], ids=["fans-out", "stranded-units"])
+async def test_replan_of_a_chained_run_under_max_parallel(project_tree, monkeypatch, stranded):
+    """A chained child run fans its tickets out under `max_parallel > 1`, so its
+    ticket replan re-opens the plan and resumes the run; one still holding
+    parallel units not landed, under a config that cannot coordinate them, is
+    refused before the plan is re-opened: no mark, no resume.
+    Ablation (performed): restore a `parent_initiative` arm in
+    `parallel_source_conflict` and `fans-out` is refused — it FAILS; drop the
+    `parallel_source_conflict` check from `_ticket_replan_worker` and
+    `stranded-units` marks the plan to draft — it FAILS."""
     from bmad_loop import bmadconfig
     from bmad_loop.tui import app as app_mod
 
@@ -6507,12 +6512,15 @@ async def test_replan_of_a_chained_run_refuses_under_max_parallel(project_tree, 
     monkeypatch.setattr(launch, "resume_detached", lambda proj, rid: calls.append(rid))
     monkeypatch.setattr(data, "liveness", lambda run_dir: "dead")
     root = project_tree.project
-    _write_policy(root, _PARALLEL_TICKETS_POLICY)
+    _write_policy(root, '[stories]\nsource = "tickets"\n' if stranded else _PARALLEL_TICKETS_POLICY)
     run_dir, plan = _tickets_paused_run(
         root, stage="plan-checkpoint", plan_status="ready-for-dev", initiative="init-child"
     )
     state = load_state(run_dir)
     state.parent_initiative = "init-a"
+    if stranded:
+        state.workers = {"1.2": {"run_id": "w2", "slot": 2, "dispatch_seq": 2, "state": "built"}}
+        state.integration_queue = ["1.2"]
     save_state(run_dir, state)
     parent = root / "_bmad-output" / "init-a"
     loaded = bmadconfig.ProjectPaths(
@@ -6531,8 +6539,17 @@ async def test_replan_of_a_chained_run_refuses_under_max_parallel(project_tree, 
     async with app.run_test() as pilot:
         await _open_review(app, pilot, SpecReviewModal)
         await click(pilot, await ready(pilot, "#act-replan"))
-        await until(pilot, lambda: any("initiative chain init-a" in m for m in notifications(app)))
-    assert tree.marks == [] and calls == []
+        if stranded:
+            await until(
+                pilot, lambda: any("its parallel units 1.2" in m for m in notifications(app))
+            )
+        else:
+            await until(pilot, lambda: calls == ["20260611-100000-aaaa"])
+    if stranded:
+        assert tree.marks == [] and calls == []
+    else:
+        assert [(m.target, m.reason) for m in tree.marks] == [("draft", "replan")]
+        assert not any("initiative chain" in m for m in notifications(app))
 
 
 async def test_replan_in_tickets_mode_refused_mark_does_not_resume(project_tree, monkeypatch):

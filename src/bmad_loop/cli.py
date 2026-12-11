@@ -62,7 +62,12 @@ from .adapters.base import USAGE_LIMIT_BLOCKED, USAGE_LIMIT_WAIT
 # moved to runsetup), so it needs the pin or ruff F401 autofix would drop it.
 from .checks import Finding  # noqa: F401 — re-export
 from .checks import ValidationReport
-from .coordinator import WorkerRecord, usage_limit_drain, usage_limited_workers
+from .coordinator import (
+    WorkerRecord,
+    unsettled_parallel_units,
+    usage_limit_drain,
+    usage_limited_workers,
+)
 
 # The --json document builders live in documents.py (the library-level projection
 # layer a non-CLI frontend imports). The schema constants are re-exported rather
@@ -4655,11 +4660,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     parent = _chain_parent(paths) if tickets else None
     if isinstance(parent, int):
         return parent
-    if parent is not None and (n := pol.scm.max_parallel) > 1:
-        # The coordinator never engages for a chained child run, so the chain would
-        # build every child one ticket at a time under a policy that asks for more.
-        print(_chain_parallel_refusal(parent, n), file=sys.stderr)
-        return 1
     scope = tickets_source.EVERYTHING
     launch_paths = paths
     plugin_grants: GrantSet | None = None
@@ -5180,17 +5180,6 @@ def _chain_selector_refusal(parent: str) -> str:
     )
 
 
-def _chain_parallel_refusal(parent: str, n: int) -> str:
-    """Why ``run`` (and its dry run) refuses ``[scm] max_parallel = n > 1`` on the
-    parent initiative ``parent``: the coordinator never engages for a chained child
-    run, so the chain would build each child one ticket at a time in silence."""
-    return (
-        f"error: initiative chain {parent}: [scm] max_parallel = {n} builds a single "
-        "initiative's tickets in parallel; a chained parent builds its children one "
-        "run each (set max_parallel = 1, or run a child initiative directly)"
-    )
-
-
 def _chain_ticket_tree(
     project: Path, parent: str, folder: Path | None = None
 ) -> tickettree.TicketTree:
@@ -5408,6 +5397,63 @@ def _child_runs_holding(project: Path) -> tuple[dict[str, tuple[str, str, str]],
     return held, "; ".join(faults) or None
 
 
+# How long the chain driver waits for a finished child run's worker runs to exit
+# before it closes the child, and how often it looks again (`_await_child_workers`).
+_CHAIN_WORKER_WAIT_S = 60.0
+_CHAIN_WORKER_TICK_S = 1.0
+_chain_sleep = time.sleep  # a test seam, beside `_chain_clock`
+_chain_clock = time.monotonic  # a test seam
+
+
+def _await_child_workers(project: Path, finished: RunState) -> str | None:
+    """Before the chain driver closes the child the run ``finished`` built, wait
+    for that run's parallel worker runs (``worker_of`` naming it) to exit, so
+    ``TicketTree.mark_initiative_done`` never runs while one is live.
+
+    Returns why the chain cannot go on, or None. A finished run that still holds
+    parallel units not landed (`coordinator.unsettled_parallel_units`) is a
+    fault: a coordinator finishes only once nothing is in flight and its
+    integration lane is empty, so nothing is waited on and nothing is closed.
+    Otherwise, while a worker run reads live (``runs.RUNNING`` or
+    ``runs.UNKNOWN``), one waiting line is printed and the driver sleeps
+    ``_CHAIN_WORKER_TICK_S`` at a time, up to ``_CHAIN_WORKER_WAIT_S``. A wait
+    that times out is printed and returns None: the close then skips the child
+    as ``run-live`` (:func:`_child_runs_holding`, journaled) while one is still
+    live, so it stays open.
+    A runs dir that cannot be read is not waited on either; the close reports it
+    as ``runs-unread``."""
+    units = unsettled_parallel_units(finished.workers, finished.integration_queue)
+    if units:
+        return (
+            f"run {finished.run_id} finished with parallel units not landed: "
+            f"{', '.join(units)}; only a coordinator lands them, so "
+            f"{finished.initiative} is not closed"
+        )
+    parent = finished.parent_initiative
+    deadline = _chain_clock() + _CHAIN_WORKER_WAIT_S
+    waited = False
+    while live := [
+        info.run_id
+        for info in runs.discover_runs(project)[0]
+        if info.worker_of == finished.run_id and info.status in (runs.RUNNING, runs.UNKNOWN)
+    ]:
+        if not waited:
+            print(
+                f"initiative chain {parent}: waiting for worker run(s) {', '.join(live)} "
+                f"of run {finished.run_id} to exit"
+            )
+            waited = True
+        if _chain_clock() >= deadline:
+            print(
+                f"initiative chain {parent}: stopped waiting for worker run(s) "
+                f"{', '.join(live)} of run {finished.run_id} after "
+                f"{_CHAIN_WORKER_WAIT_S:g}s; {finished.initiative} is not closed while one is live"
+            )
+            return None
+        _chain_sleep(_CHAIN_WORKER_TICK_S)
+    return None
+
+
 def _child_store(
     project: Path,
     paths: bmadconfig.ProjectPaths,
@@ -5586,11 +5632,16 @@ def _drive_initiative_chain(
     returns 0 at once.
 
     Per switch, in order: a stop asked of the finished run ends the chain
-    (:func:`_chain_stop_requested`); every drained child — the one just built, and
-    any other a stopped chain or a hand left open — is marked done
-    (:func:`_close_drained_children`, which ``run`` also calls before its first
-    pick) so its dependents become ready; the next child
-    is picked (:func:`_chain_pick`); a spent ``--max-stories`` budget
+    (:func:`_chain_stop_requested`); the finished run's parallel worker runs (a
+    chained child run fans its tickets out under ``[scm] max_parallel > 1``) are
+    waited on, up to ``_CHAIN_WORKER_WAIT_S``, after which the driver goes on and
+    the close skips the child as ``run-live`` while one is still live, and
+    parallel units it did not land end the chain as ``fault``
+    (:func:`_await_child_workers`); every drained child — the
+    one just built, and any other a stopped chain or a hand left open — is marked
+    done (:func:`_close_drained_children`, which ``run`` also calls before its
+    first pick) so its dependents become ready; the next child is picked
+    (:func:`_chain_pick`); a spent ``--max-stories`` budget
     (:func:`_chain_budget`) ends the chain as ``max-stories``; picking the child
     just built again when its run landed no ticket ends it as ``stalled``, since
     another run would do the same. The finished run's journal gets
@@ -5618,8 +5669,8 @@ def _drive_initiative_chain(
     probe gone unanswered at its switch is reported as a launched resume's is
     (#925), while an operator's shell still claims nothing in silence.
 
-    Returns 0, 1 for a tree fault or a close that could not be committed, or the
-    refusal rc of the next launch."""
+    Returns 0, 1 for a tree fault, parallel units not landed or a close that
+    could not be committed, or the refusal rc of the next launch."""
     while True:
         state = finished.state
         parent = state.parent_initiative
@@ -5638,6 +5689,8 @@ def _drive_initiative_chain(
             return 0
         if _chain_stop_requested(finished):
             return _chain_end(finished, parent, "stop-requested")
+        if (stranded := _await_child_workers(project, state)) is not None:
+            return _chain_end(finished, parent, "fault", error=stranded)
         try:
             owed = _close_drained_children(project, paths, pol, parent, finished.journal, state)
             if owed is not None:
@@ -6097,9 +6150,6 @@ def _dry_run_chain(
     listing; the cap's spend across later children is not predicted."""
     if args.epic is not None or args.story:
         print(_chain_selector_refusal(parent), file=sys.stderr)
-        return 1
-    if (n := pol.scm.max_parallel) > 1:
-        print(_chain_parallel_refusal(parent, n), file=sys.stderr)
         return 1
     project = paths.project
     folder = paths.initiative_folder
