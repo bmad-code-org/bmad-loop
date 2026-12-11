@@ -5375,6 +5375,82 @@ def test_stop_graceful_requests_and_names_current_item(tmp_path, monkeypatch, ca
     assert (run_dir / runs.STOP_REQUEST_FILE).is_file()
 
 
+def test_stop_graceful_on_a_coordinator_names_its_in_flight_workers(tmp_path, monkeypatch, capsys):
+    # A parallel coordinator's first non-terminal task can be a unit it never
+    # admitted; the acknowledgment names the running worker runs instead.
+    from bmad_loop import runs
+    from bmad_loop.model import Phase, StoryTask
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "alive")
+    _make_run_with_state(
+        tmp_path,
+        "r1",
+        policy_snapshot={"scm": {"max_parallel": 3}},
+        tasks={
+            "1-0-pending": StoryTask(story_key="1-0-pending", epic=1, phase=Phase.PENDING),
+            "1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.DEV_RUNNING),
+            "1-2-b": StoryTask(story_key="1-2-b", epic=1, phase=Phase.DEV_RUNNING),
+        },
+        workers={
+            "1-2-b": {"state": "running", "dispatch_seq": 1},
+            "1-1-a": {"state": "running", "dispatch_seq": 2},
+        },
+    )
+    assert cli.main(["stop", "--project", str(tmp_path), "r1", "--graceful"]) == 0
+    out = capsys.readouterr().out
+    assert "will stop after its in-flight work finishes (in flight: 1-2-b, 1-1-a)" in out
+    assert "current item" not in out
+    assert "1-0-pending" not in out
+    assert "bmad-loop resume r1" in out
+
+
+def test_stop_graceful_on_a_coordinator_with_no_worker_running_says_none(
+    tmp_path, monkeypatch, capsys
+):
+    from bmad_loop import runs
+    from bmad_loop.model import Phase, StoryTask
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "alive")
+    _make_run_with_state(
+        tmp_path,
+        "r1",
+        policy_snapshot={"scm": {"max_parallel": 2}},
+        tasks={
+            "1-0-pending": StoryTask(story_key="1-0-pending", epic=1, phase=Phase.PENDING),
+            "1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.BUILT),
+        },
+        workers={"1-1-a": {"state": "built", "dispatch_seq": 1}},  # landing, not running
+    )
+    assert cli.main(["stop", "--project", str(tmp_path), "r1", "--graceful"]) == 0
+    out = capsys.readouterr().out
+    assert "(in flight: none)" in out
+    assert "1-0-pending" not in out
+
+
+def test_stop_graceful_on_a_settled_parallel_run_keeps_the_current_item(
+    tmp_path, monkeypatch, capsys
+):
+    # A coordinator resumed at max_parallel 1 whose worker runs all landed builds
+    # one item at a time: the sequential wording, not an empty in-flight list.
+    from bmad_loop import runs
+    from bmad_loop.model import Phase, StoryTask
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "alive")
+    _make_run_with_state(
+        tmp_path,
+        "r1",
+        tasks={
+            "1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.DONE),
+            "1-2-b": StoryTask(story_key="1-2-b", epic=1, phase=Phase.DEV_RUNNING),
+        },
+        workers={"1-1-a": {"state": "integrated", "dispatch_seq": 1}},
+    )
+    assert cli.main(["stop", "--project", str(tmp_path), "r1", "--graceful"]) == 0
+    out = capsys.readouterr().out
+    assert "will stop after the current item completes (current item: 1-2-b)" in out
+    assert "in flight" not in out
+
+
 def test_stop_graceful_refuses_dead_engine(tmp_path, monkeypatch, capsys):
     from bmad_loop import runs
 
@@ -5512,7 +5588,29 @@ def test_status_text_flags_graceful_stop_pending(tmp_path, monkeypatch, capsys):
         tasks={"1-1-live": StoryTask(story_key="1-1-live", epic=1, phase=Phase.DEV_RUNNING)},
     )
     assert cli.main(["status", "--project", str(tmp_path), "r1"]) == 0
-    assert "graceful stop pending" in capsys.readouterr().out
+    assert (
+        "status: in progress — graceful stop pending (will stop after the current item)"
+        in capsys.readouterr().out
+    )
+
+
+def test_status_text_graceful_stop_pending_on_a_coordinator_says_in_flight_work(
+    tmp_path, monkeypatch, capsys
+):
+    from bmad_loop import runs
+    from bmad_loop.model import Phase, StoryTask
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "alive")
+    _pending_graceful_run(
+        tmp_path,
+        policy_snapshot={"scm": {"max_parallel": 2}},
+        tasks={"1-1-live": StoryTask(story_key="1-1-live", epic=1, phase=Phase.DEV_RUNNING)},
+        workers={"1-1-live": {"state": "running", "dispatch_seq": 1}},
+    )
+    assert cli.main(["status", "--project", str(tmp_path), "r1"]) == 0
+    out = capsys.readouterr().out
+    assert "status: in progress — graceful stop pending (will stop after in-flight work)" in out
+    assert "current item" not in out
 
 
 def test_status_json_graceful_stop_pending_true(tmp_path, monkeypatch, capsys):

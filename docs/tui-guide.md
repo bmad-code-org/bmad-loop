@@ -253,8 +253,10 @@ Situational banners below that:
   and press `e` to re-probe and continue.
 - `⏹ graceful stop pending — will stop after the current item`: a stop request
   is on disk. A graceful stop finishes the in-flight item through commit, then
-  stops (resumable). A hard stop's request shows the same line until the engine
-  honors it, usually within seconds.
+  stops (resumable). A parallel coordinator's line reads
+  `will stop after in-flight work`: it admits nothing new and its running
+  worker runs finish. A hard stop's request shows the same line until the
+  engine honors it, usually within seconds.
 - `✖ engine crashed — see crash.txt · press e to resume`: the engine recorded
   a crash; the error follows on the next line.
 - `✖ engine gone — run was interrupted · press e to resume`: the recorded

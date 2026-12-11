@@ -322,7 +322,7 @@ Shows a run's state: status line, token totals, one row per story (phase, dev an
 bmad-loop status [--project PROJECT] [--json] [run_id]
 ```
 
-- The status line (`status: …`) is `finished`, `PAUSED (<stage>) — <reason>`, `in progress — graceful stop pending (will stop after the current item)`, or `in progress (or interrupted)`.
+- The status line (`status: …`) is `finished`, `PAUSED (<stage>) — <reason>`, `in progress — graceful stop pending (will stop after the current item)` (`… (will stop after in-flight work)` on a parallel coordinator), or `in progress (or interrupted)`.
 - A parallel worker run adds `worker of run <id> (slot N)` under the run line. A parallel coordinator adds `parallel: <n>/<max> in flight — <keys>`, and while it drains `draining: <reason> (triggered by <unit>) — admitting no new units`.
 - A story row's tokens are followed by `worked <time>`, the worked time banked in `state.json`, in the TUI `time` cell's format (see `worked_s` below). Not shown for a task with no worked time recorded.
 - A story row's phase reads `awaiting-merge` for a unit committed in its worktree and awaiting merge-back, as does a ticket's `[run: …]` tag on the tickets board; `state.json` and `--json` keep the phase value `built`.
@@ -381,6 +381,7 @@ bmad-loop stop [--project PROJECT] [--graceful | --cancel-graceful] run_id
 - Hard stop: exits 0 once the engine is stopped, or marks a non-finished run with a dead engine `stopped`. A finished run prints `already finished` and exits 1. Exits 1 if the engine's process identity cannot be verified.
 - `--graceful` exits 0 when the request is lodged or one is already pending; exits 1 when the run is finished or its engine is provably dead (use `resume`).
 - On a parallel tickets run or sweep, a graceful stop admits nothing new, lets the running worker runs settle and lands what it can before stopping. A worker that pauses (a usage limit, an escalation, a gate), dies or faults, or a pause the integration lane raises, leaves the run paused (`worker-drain`, or that lane pause's stage) instead of stopped.
+- The `--graceful` confirmation names what the run finishes first: `current item: <key>` (or `current item: none in flight`) on a sequential run, `in flight: <keys>` (the running worker runs, or `none`) on a parallel coordinator.
 - On a parallel tickets run or sweep, a hard stop also stops every worker run that is still building: a live parent stops them itself (journaled `worker-stop`), and `stop` then stops any it still finds running, or all of them when the parent's engine is already dead, printing `worker run <id> (<ticket>): stopped` (or `already-finished`) for each one it stops. A worker that cannot be stopped (its run state cannot be read, among other causes) prints `could not be stopped: <why>`, and one whose pid file cannot be checked prints `could not be checked: <why>`; either makes the stop exit 1, and the others are still stopped. The stop also exits 1 when the parent's state cannot be read back to find its worker runs; stop each with `bmad-loop stop <worker-run-id>`.
 - `--cancel-graceful` exits 1 when nothing was pending.
 

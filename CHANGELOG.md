@@ -16,7 +16,9 @@ breaking changes may land in a minor release.
   initialized a submodule is adopted and landed in place. A
   worker that pauses, dies or faults, a policy or plugin-grant change on disk, or
   `stop --graceful` drains the run: nothing new is admitted, running tickets finish and
-  land, then the run pauses at `worker-drain` or stops. A resume with `max_parallel`
+  land, then the run pauses at `worker-drain` or stops; `status` and the TUI banner say
+  it stops after in-flight work, not a current item, and `stop --graceful` and the TUI
+  toast list the running units. A resume with `max_parallel`
   lowered to 1 lands the workers' tickets, then builds the rest one at a time. Worker
   sessions, `[verify]` commands, probes and plugin hooks get `BMAD_LOOP_SLOT` /
   `BMAD_LOOP_SLOTS`, and run only the plugin grants the run was launched or resumed with.

@@ -11323,6 +11323,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("status: finished")
     elif state.paused:
         print(f"status: PAUSED ({state.paused_stage}) — {display_pause_reason(state)}")
+    elif graceful_pending and state.is_coordinator():
+        # a coordinator finishes its running worker runs, not one "current item"
+        print("status: in progress — graceful stop pending (will stop after in-flight work)")
     elif graceful_pending:
         print("status: in progress — graceful stop pending (will stop after the current item)")
     else:
@@ -11749,10 +11752,21 @@ def _cmd_request_graceful(run_dir: Path, run_id: str) -> int:
             f"request stands and fires if one is running",
             file=sys.stderr,
         )
+    state = load_state(run_dir)
+    if state.is_coordinator():
+        # A parallel coordinator admits nothing new and lets its running worker
+        # runs finish and land; the first non-terminal task may be a unit it never
+        # admitted, so name the worker runs instead (DW-690).
+        in_flight = ", ".join(state.in_flight_keys()) or "none"
+        print(
+            f"graceful stop requested — run {run_id} will stop after its in-flight work "
+            f"finishes (in flight: {in_flight}); continue later with "
+            f"`bmad-loop resume {run_id}`"
+        )
+        return 0
     # The in-flight item the run will finish before stopping: the first task not yet
     # in a terminal phase. None when the request lands between items (it takes effect
     # at the next boundary regardless).
-    state = load_state(run_dir)
     current = next((key for key, task in state.tasks.items() if not task.terminal), None)
     item = current if current is not None else "none in flight"
     print(

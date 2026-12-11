@@ -2193,6 +2193,20 @@ class RunState:
                 return value
         return 1
 
+    def is_coordinator(self) -> bool:
+        """True for a run coordinating worker runs: one of its worker runs is
+        still running (:meth:`in_flight_keys`), or its snapshot allows
+        ``max_parallel`` above 1 and it holds a worker record. Its in-flight
+        work is then its running worker runs, not a "current item"; operator
+        surfaces pick their graceful-stop wording by it. Judged from the
+        records, not from the snapshot alone: a run that only *could* fan out
+        (a replay, a sweep that may not coordinate, a coordinator settled back
+        to ``max_parallel`` 1) builds one item at a time, and a worker run
+        holds no worker records."""
+        return bool(self.in_flight_keys()) or (
+            self.max_parallel_snapshot() > 1 and bool(self.workers)
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
