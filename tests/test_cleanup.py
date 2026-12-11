@@ -468,6 +468,23 @@ def test_trim_run_dir_reclaims_integration_candidates(tmp_path):
     assert run_dir / CANDIDATE_DIRNAME in runs.heavy_run_entries(run_dir)
 
 
+def test_trim_run_dir_reclaims_the_candidate_pool(tmp_path):
+    """The parked integration candidate (`candidate-pool/parked`, the worktree the
+    run's next compose re-points) is heavy scaffolding too, and the literal mirrors
+    `workspace.CANDIDATE_POOL_DIRNAME`. Ablation: drop "candidate-pool" from
+    `_HEAVY_RUN_ENTRIES` and it stays on disk."""
+    from bmad_loop.workspace import CANDIDATE_POOL_DIRNAME, candidate_pool_path
+
+    run_dir = _state_run(tmp_path, "20260101-000000-aaaa", finished=True)
+    candidate_pool_path(run_dir).mkdir(parents=True)
+
+    removed = runs.trim_run_dir(run_dir)
+
+    assert [p.name for p in removed] == [CANDIDATE_POOL_DIRNAME]
+    assert not (run_dir / CANDIDATE_POOL_DIRNAME).exists()
+    assert run_dir / CANDIDATE_POOL_DIRNAME in runs.heavy_run_entries(run_dir)
+
+
 def test_trim_run_dir_reclaims_the_verifier_stream_store(tmp_path):
     """The retained verifier stdout/stderr store is trimmed with the worktrees,
     and trimming it does not cost the run its place in the dashboard.

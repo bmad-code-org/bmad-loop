@@ -259,7 +259,7 @@ Disk reclamation for .bmad-loop/runs, plus each run's out-of-tree control-plane 
 | --- | --- | --- | --- | --- |
 | `run_retention` | integer | `10` | ≥ 0 | newest concluded runs kept whole · older ones are trimmed or archived by `bmad-loop clean` (0 = keep none by count) |
 | `retention_days` | integer | `0` | ≥ 0 | 0 = disabled · else also keep runs newer than N days regardless of the count above |
-| `trim_artifacts` | boolean | `true` |  | drop the heavy worktrees/, candidates/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs |
+| `trim_artifacts` | boolean | `true` |  | drop the heavy worktrees/, candidates/, candidate-pool/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs |
 | `archive_old` | boolean | `true` |  | archive (.bmad-loop/archive/&lt;id&gt;.tar.gz) rather than permanently delete runs beyond the retention window |
 | `auto_clean_on_finish` | boolean | `true` |  | reconcile worktrees leaked by a mid-flight stop + apply retention each time a run finishes cleanly |
 | `clean_tmp` | boolean | `true` |  | let engine plugins clean their /tmp scratch on finish (e.g. the Unity MCP server's downloaded zips) |

@@ -60,6 +60,27 @@ def candidate_worktree_path(run_dir: Path, unit_key: str) -> Path:
     return candidate_worktrees_dir(run_dir) / safe_segment(unit_key)
 
 
+# The candidate pool: at most one parked candidate worktree per run, which the
+# next compose re-points instead of checking the target out afresh
+# (`open_candidate_worktree`). It sits beside ``candidates/``, never under it: any
+# segment name there could collide with ``safe_segment(unit_key)``. Never stored in
+# run state; derived from the run dir like the candidate paths. The engine drops
+# it on leaving its run loop (`WorktreeFlow.drop_candidate_pool`); a killed
+# process skips that, and the next compose adopts it (it only ever held a landed
+# compose) or trim/abandon removes it.
+CANDIDATE_POOL_DIRNAME = "candidate-pool"
+
+
+def candidate_pool_dir(run_dir: Path) -> Path:
+    """The parent dir holding this run's parked integration candidate."""
+    return run_dir / CANDIDATE_POOL_DIRNAME
+
+
+def candidate_pool_path(run_dir: Path) -> Path:
+    """Where a successfully composed candidate is parked between integrations."""
+    return candidate_pool_dir(run_dir) / "parked"
+
+
 def _rmtree_confined(wt: Path, run_dir: Path, *, root: Path | None = None) -> bool:
     """rmtree `wt` only when it resolves to a strict descendant of ``root`` (by
     default this run's worktrees dir); returns whether deletion was attempted. The
@@ -940,14 +961,27 @@ def private_submodule_clone_degrades(repo_root: Path, wt: Path) -> list[str]:
         ]
 
 
-def open_candidate_worktree(repo_root: Path, run_dir: Path, unit_key: str, revision: str) -> Path:
-    """Mount a fresh DETACHED worktree at ``revision`` for `unit_key`'s integration
+def open_candidate_worktree(
+    repo_root: Path,
+    run_dir: Path,
+    unit_key: str,
+    revision: str,
+    *,
+    on_degraded: Callable[[str], None] | None = None,
+) -> Path:
+    """Mount a DETACHED worktree at ``revision`` for `unit_key`'s integration
     candidate and return its path.
 
     Detached so it never contends for the target branch the main checkout holds. A
     stale candidate at the same path (a crash, an earlier escalation's preserved
-    one, the first round of a recompose) is reclaimed first: candidates are
-    disposable, a compose always starts over. Faults raise `verify.GitError`."""
+    one) is reclaimed first: candidates are disposable, a compose always starts
+    over. The run's parked candidate (`release_candidate_worktree`), when there is
+    one, is moved into place and re-pointed at ``revision`` (forced checkout,
+    untracked and ignored files cleaned) instead of checking the target out afresh;
+    if any step of that fails, both it and the pool are discarded, ``on_degraded``
+    is handed one line, and a fresh worktree is added. Only a successful compose is
+    ever parked, so a preserved failure is never adopted. Faults raise
+    `verify.GitError`."""
     unresolved = candidate_worktree_path(run_dir, unit_key)
     try:
         path = unresolved.resolve()
@@ -957,6 +991,8 @@ def open_candidate_worktree(repo_root: Path, run_dir: Path, unit_key: str, revis
         ) from e
     if path.exists() or verify.worktree_is_registered(repo_root, path):
         discard_candidate_worktree(repo_root, path, run_dir)
+    if _adopt_candidate_pool(repo_root, run_dir, path, revision, on_degraded):
+        return path
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
@@ -965,6 +1001,102 @@ def open_candidate_worktree(repo_root: Path, run_dir: Path, unit_key: str, revis
         ) from e
     verify.worktree_add_detached(repo_root, path, revision)
     return path
+
+
+def _adopt_candidate_pool(
+    repo_root: Path,
+    run_dir: Path,
+    path: Path,
+    revision: str,
+    on_degraded: Callable[[str], None] | None,
+) -> bool:
+    """Move the run's parked candidate to ``path`` and re-point it at ``revision``;
+    True when ``path`` is then a clean worktree whose HEAD is ``revision``. False
+    silently only when no pool path exists; when reuse failed (an unregistered
+    pool path included) ``path`` and the pool are discarded and ``on_degraded``
+    (if given) is handed one line."""
+    if not os.path.lexists(candidate_pool_path(run_dir)):
+        return False
+    try:
+        pool = candidate_pool_path(run_dir).resolve()
+        if not verify.worktree_is_registered(repo_root, pool):
+            raise verify.GitError(f"{pool} is not a registered worktree")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        verify.worktree_move(repo_root, pool, path)
+        verify.checkout_detach_force(path, revision)
+        verify.clean_untracked_all(path)
+        head = verify.rev_parse_head(path)
+        if head != revision:
+            raise verify.GitError(f"HEAD of {path} is {head} after its re-point, not {revision}")
+    except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+        discard_candidate_worktree(repo_root, path, run_dir)
+        discard_candidate_pool(repo_root, run_dir)
+        if on_degraded is not None:
+            on_degraded(
+                f"cannot reuse the parked integration candidate for {path} ({e}); "
+                "composing in a fresh worktree"
+            )
+        return False
+    try:
+        candidate_pool_dir(run_dir).rmdir()
+    except OSError:
+        pass  # already gone, or holds something else the next release discards
+    return True
+
+
+def release_candidate_worktree(
+    repo_root: Path,
+    path: Path,
+    run_dir: Path,
+    *,
+    on_degraded: Callable[[str], None] | None = None,
+) -> None:
+    """Park an integration candidate that composed (and landed, or is about to be
+    recomposed) for the next compose to reuse (`open_candidate_worktree`).
+
+    Only success paths call this; a failed candidate stays preserved at
+    ``candidates/<unit>``. Any stale pool is discarded first, so the pool holds at
+    most one worktree, and the ``candidates/`` dir is removed once empty. When the
+    move fails (git refuses a locked worktree or one holding submodules) the
+    candidate is discarded as before and ``on_degraded`` (if given) is handed one
+    line. Never raises on its own; ``on_degraded``'s faults propagate."""
+    try:
+        pool = candidate_pool_path(run_dir)
+        if os.path.lexists(pool):
+            discard_candidate_pool(repo_root, run_dir)
+        candidate_pool_dir(run_dir).mkdir(parents=True, exist_ok=True)
+        verify.worktree_move(repo_root, path, pool)
+    except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+        discard_candidate_worktree(repo_root, path, run_dir)
+        discard_candidate_pool(repo_root, run_dir)
+        if on_degraded is not None:
+            on_degraded(
+                f"cannot park the integration candidate {path} for reuse ({e}); "
+                "it was discarded and the next compose checks the target out afresh"
+            )
+        return
+    try:
+        candidate_worktrees_dir(run_dir).rmdir()
+    except OSError:
+        pass  # not empty (another preserved candidate) or already gone
+
+
+def discard_candidate_pool(repo_root: Path, run_dir: Path) -> None:
+    """Best-effort teardown of the run's parked candidate; never raises.
+
+    The rmtree fallback is confined to this run's ``candidate-pool/`` dir, and that
+    dir is removed once empty."""
+    pool = candidate_pool_path(run_dir)
+    if os.path.lexists(pool):
+        try:
+            verify.worktree_remove(repo_root, pool, force=True)
+        except verify.GitError:
+            _rmtree_confined(pool, run_dir, root=candidate_pool_dir(run_dir))
+    verify.worktree_prune(repo_root)  # never raises
+    try:
+        candidate_pool_dir(run_dir).rmdir()
+    except OSError:
+        pass  # not empty or already gone
 
 
 def discard_candidate_worktree(repo_root: Path, path: Path, run_dir: Path) -> None:

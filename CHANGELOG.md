@@ -224,6 +224,11 @@ breaking changes may land in a minor release.
 - Integrate a worktree story unit by composing it onto the latest target in a detached
   candidate worktree, then fast-forwarding the target to it, so a conflict stays in the
   candidate and never touches the main checkout. Sweep bundles merge directly.
+- Reuse one parked integration-candidate worktree per run: a candidate that composed is
+  parked under `candidate-pool/` and the next compose re-points it at the target (forced
+  checkout, untracked and ignored files cleaned) instead of checking the target out
+  afresh. A failed candidate is never parked, and a paused or stopped run keeps none; a
+  reuse that fails falls back to a fresh worktree and journals `candidate-reuse-degraded`.
 - Hold a worktree unit at a new `built` phase between its commit and its merge-back: a
   resume lands it first (`resume-integrate`), and a clean finish pauses rather than leave
   one unmerged. Text `status` and the TUI show the phase as `awaiting-merge`.

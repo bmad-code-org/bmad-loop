@@ -2647,6 +2647,9 @@ JOURNAL_KINDS = frozenset(
         "candidate-advanced",
         "candidate-composed",
         "candidate-precheck-mismatch",
+        # the run's parked candidate could not be reused or parked: the compose
+        # fell back to a fresh worktree / the candidate was discarded.
+        "candidate-reuse-degraded",
         "candidate-verify",
         "target-moved",
         # `[parallel] shared_append`: a listed path a repository attributes source

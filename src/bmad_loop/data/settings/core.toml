@@ -556,7 +556,7 @@ key = "trim_artifacts"
 kind = "switch"
 default_ref = "CleanupPolicy.trim_artifacts"
 label = "trim heavy artifacts"
-description = "drop the heavy worktrees/, candidates/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs"
+description = "drop the heavy worktrees/, candidates/, candidate-pool/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs"
 [[section.field]]
 key = "archive_old"
 kind = "switch"

@@ -4314,8 +4314,10 @@ def _archive_run_locked(project: Path, run_dir: Path) -> Path:
 # Heavy per-run scaffolding trimmed from a concluded run dir while the
 # TUI-visible core (state.json, journal.jsonl, logs/, ATTENTION) is preserved,
 # so the run still lists and renders in the dashboard. "worktrees" mirrors
-# workspace.WORKTREE_DIRNAME and "candidates" workspace.CANDIDATE_DIRNAME (the
-# integration-candidate worktrees); kept literal here to avoid an import cycle
+# workspace.WORKTREE_DIRNAME, "candidates" workspace.CANDIDATE_DIRNAME (the
+# integration-candidate worktrees) and "candidate-pool"
+# workspace.CANDIDATE_POOL_DIRNAME (the parked candidate a later compose reuses);
+# kept literal here to avoid an import cycle
 # (workspace imports nothing from runs, but runs stays leaf-light on purpose).
 #
 # VERIFY_DIR is the retained verifier stdout/stderr store. It qualifies as heavy
@@ -4327,7 +4329,7 @@ def _archive_run_locked(project: Path, run_dir: Path) -> Path:
 # still see and resume, not one you can still re-read every artifact of. Imported
 # from the writer rather than re-spelled, so the reclaim cannot drift from the
 # directory `Journal.write_verify_stream` actually creates.
-_HEAVY_RUN_ENTRIES = ("worktrees", "candidates", VERIFY_DIR)
+_HEAVY_RUN_ENTRIES = ("worktrees", "candidates", "candidate-pool", VERIFY_DIR)
 
 
 def heavy_run_entries(run_dir: Path) -> list[Path]:

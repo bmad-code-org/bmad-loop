@@ -71,7 +71,8 @@ uncommitted state of the kept worktree (or a detached HEAD's commits the unit br
 lacks) on a ``refs/attempt-preserve-dirty/*-abandon`` ref
 (`workspace.preserve_abandoned_unit`) and journals it as ``replay-abandon-snapshot``,
 discards the integration candidate a failed compose preserved under the run's
-``candidates/`` (the ``replay-abandoned`` row's ``candidate_worktree``) and refuses
+``candidates/`` (the ``replay-abandoned`` row's ``candidate_worktree``) and the run's
+parked candidate under ``candidate-pool/``, and refuses
 while any other worktree is registered under the run dir (DW-659), then
 removes the worktree with
 `workspace.discard_worktree` passing no branch — the kept branch always survives;
@@ -109,6 +110,7 @@ from .policy import Policy
 from .workspace import (
     WORKTREE_DIRNAME,
     candidate_worktree_path,
+    discard_candidate_pool,
     discard_candidate_worktree,
     discard_worktree,
     preserve_abandoned_unit,
@@ -564,7 +566,8 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
 
     Order: re-check → registered and owned (`_foreign_worktree_refusal`) →
     snapshot → journal the snapshot → discard the run's own integration candidate
-    (`_discard_own_candidate`) → no other worktree under the run dir
+    (`_discard_own_candidate`) and its parked one (`discard_candidate_pool`) → no
+    other worktree under the run dir
     (`_refuse_worktrees_left_under_run`) → teardown → verify gone, with none
     holding the unit under its lender → journal → save state. The snapshot row is written BEFORE the teardown so the ref
     is durably on record while the worktree that held the work still stands. A crash
@@ -629,6 +632,9 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
         # preserved candidate is disposable scaffolding (DW-659), and any other tree
         # left under the run dir refuses here rather than after a partial teardown.
         candidate = _discard_own_candidate(repo_root, run_dir, story_key, task, wt)
+        # The run's parked candidate only ever held a landed compose; a pool still
+        # registered after this trips the guard below.
+        discard_candidate_pool(repo_root, run_dir)
         _refuse_worktrees_left_under_run(repo_root, run_dir, wt)
         try:
             if os.path.lexists(wt):

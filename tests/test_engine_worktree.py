@@ -14658,6 +14658,44 @@ def test_abandon_discards_the_preserved_integration_candidate(
     assert Path(row["candidate_worktree"]).resolve() == cand
 
 
+def test_abandon_discards_the_parked_candidate_pool(project, tmp_path, monkeypatch, capsys):
+    """DW-660: a replay run that integrated before escalating may hold a parked
+    candidate under `candidate-pool/`. `--abandon` discards it alongside the
+    preserved candidate, so the under-run-dir guard passes and nothing stays
+    registered under the run.
+
+    Ablation: drop the `discard_candidate_pool` call in `abandon_replay_run` and
+    abandon exits 1 at the under-run-dir guard."""
+    from bmad_loop.workspace import (
+        candidate_pool_dir,
+        open_candidate_worktree,
+        release_candidate_worktree,
+    )
+
+    engine, marker = _finished_kept_unit(project, tmp_path)
+
+    def conflicting_target_commit():
+        src = project.project / "src.txt"
+        src.write_text(src.read_text() + "the operator's line\n")
+
+    replay_dir = _mint_replay_then_resume(
+        project, engine, marker, monkeypatch, conflicting_target_commit
+    )
+    head = rev_parse_head(project.project)
+    parked = open_candidate_worktree(project.project, replay_dir, "0-0-earlier", head)
+    release_candidate_worktree(project.project, parked, replay_dir)
+    assert candidate_pool_dir(replay_dir).exists()
+    monkeypatch.setattr(runs, "engine_liveness", lambda _run_dir: "dead")
+    monkeypatch.setattr(runs, "mux_sessions", lambda *, on_fault=None: [])
+    capsys.readouterr()
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 0, capsys.readouterr().err
+
+    assert not candidate_pool_dir(replay_dir).exists()
+    assert _registered_under(project, replay_dir) == []
+    assert load_state(replay_dir).finished
+
+
 @pytest.mark.parametrize("head", ["branch", "detached", "copied", "unpinned"])
 def test_abandon_refuses_a_kept_unit_moved_into_the_candidate_path(
     project, tmp_path, monkeypatch, capsys, head
@@ -16537,6 +16575,264 @@ def test_candidate_content_conflict_escalates_and_preserves_the_candidate(projec
     reason = engine.state.paused_reason or ""
     assert "content conflict" in reason
     assert "target checkout was not touched" in reason
+
+
+# --- candidate reuse (DW-660): one parked candidate worktree per run
+
+
+def _admin_dir(wt: Path) -> str:
+    """The `.git/worktrees/<name>` admin dir a linked worktree's gitfile names."""
+    return (wt / ".git").read_text().strip().removeprefix("gitdir: ")
+
+
+def _spy_add_detached(monkeypatch) -> list[Path]:
+    """Record every fresh `git worktree add --detach` and delegate to the real one."""
+    added: list[Path] = []
+    real = verify.worktree_add_detached
+
+    def spy(repo, path, revision):
+        added.append(Path(path))
+        return real(repo, path, revision)
+
+    monkeypatch.setattr(verify, "worktree_add_detached", spy)
+    return added
+
+
+def _record_composed_admin_dirs(engine, monkeypatch) -> list[str]:
+    """The admin dir of every composed candidate, read when `candidate-composed`
+    is journaled (the candidate is in place at its `candidates/<unit>` path)."""
+    admin: list[str] = []
+    real_append = engine.journal.append
+
+    def record(kind, **fields):
+        if kind == "candidate-composed":
+            admin.append(_admin_dir(Path(fields["path"])))
+        return real_append(kind, **fields)
+
+    monkeypatch.setattr(engine.journal, "append", record)
+    return admin
+
+
+def _two_story_engine(project, **scm):
+    commit_sprint(project, {"1-1-a": "ready-for-dev", "1-2-b": "ready-for-dev"})
+    return make_engine(
+        project,
+        [
+            wt_dev_effect(project, "1-1-a"),
+            wt_review_effect(project, "1-1-a", clean=True),
+            wt_dev_effect(project, "1-2-b"),
+            wt_review_effect(project, "1-2-b", clean=True),
+        ],
+        policy=wt_policy(merge_strategy="merge", **scm),
+    )
+
+
+def test_second_integration_reuses_the_parked_candidate(project, monkeypatch):
+    """Two units landing one after another compose in ONE candidate worktree: the
+    first is parked under `candidate-pool/` after its advance, and the second's
+    compose moves it into `candidates/1-2-b` and re-points it, with no second
+    `git worktree add`. Between them the pool holds exactly that one worktree and
+    `candidates/` is gone; the clean finish leaves no pool behind.
+
+    Ablation: turn `release_candidate_worktree` in `merge_local`'s success arm back
+    into `discard_candidate_worktree` and the add count and admin-dir assertions
+    FAIL."""
+    from bmad_loop.workspace import candidate_pool_dir, candidate_pool_path
+
+    engine, _ = _two_story_engine(project)
+    added = _spy_add_detached(monkeypatch)
+    admin = _record_composed_admin_dirs(engine, monkeypatch)
+    real_append = engine.journal.append
+    between: list[tuple[bool, list[str], bool]] = []
+
+    def at_second_start(kind, **fields):
+        if kind == "story-start" and fields.get("story_key") == "1-2-b":
+            pool, pool_dir = candidate_pool_path(engine.run_dir), candidate_pool_dir(engine.run_dir)
+            between.append(
+                (
+                    pool.is_dir()
+                    and verify.worktree_is_registered(project.project, pool.resolve()),
+                    sorted(p.name for p in pool_dir.iterdir()) if pool_dir.is_dir() else [],
+                    candidate_worktrees_dir(engine.run_dir).exists(),
+                )
+            )
+        return real_append(kind, **fields)
+
+    monkeypatch.setattr(engine.journal, "append", at_second_start)
+    summary = engine.run()
+
+    assert summary.done == 2 and not summary.paused
+    assert between == [(True, ["parked"], False)]
+    assert len(added) == 1
+    assert added[0].name == "1-1-a"
+    assert len(admin) == 2 and admin[0] == admin[1]
+    src = (project.project / "src.txt").read_text()
+    assert "change for 1-1-a" in src and "change for 1-2-b" in src
+    assert "candidate-reuse-degraded" not in journal_kinds(engine)
+    assert not candidate_pool_dir(engine.run_dir).exists()
+    assert not candidate_worktrees_dir(engine.run_dir).exists()
+    assert [p.resolve() for p in worktree_list(project.project)] == [project.project.resolve()]
+
+
+def test_recompose_reopens_the_parked_first_round_candidate(project, monkeypatch):
+    """A target that moves once between compose and advance parks the first-round
+    candidate and the recompose re-points that same worktree at the new head: one
+    `git worktree add` for both rounds, and the unit lands on the moved target.
+
+    Ablation: drop the `release_candidate_worktree` call before the recompose round
+    in `_integration_candidate` and the add count FAILS (the stale first round is
+    reclaimed and a fresh worktree added)."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=wt_policy(merge_strategy="merge"),
+    )
+    added = _spy_add_detached(monkeypatch)
+    admin = _record_composed_admin_dirs(engine, monkeypatch)
+    flow = engine._worktree_flow
+    real_prepare = flow._prepare_candidate
+    calls: list[int] = []
+
+    def prepare_then_operator_commits(*a, **k):
+        cand = real_prepare(*a, **k)
+        calls.append(1)
+        if len(calls) == 1:
+            _commit_on_target(project, "operator.txt", "operator work\n")
+        return cand
+
+    flow._prepare_candidate = prepare_then_operator_commits
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused
+    assert len(_candidate_events(engine, "candidate-composed")) == 2
+    assert len(added) == 1
+    assert len(admin) == 2 and admin[0] == admin[1]
+    task = engine.state.tasks["1-1-a"]
+    assert task.integration_candidate is not None
+    assert verify.is_ancestor(project.project, task.integration_candidate["candidate_sha"], "main")
+    assert (project.project / "operator.txt").read_text() == "operator work\n"
+    assert "change for 1-1-a" in (project.project / "src.txt").read_text()
+    assert [p.resolve() for p in worktree_list(project.project)] == [project.project.resolve()]
+
+
+def test_failed_candidate_is_never_parked(project, monkeypatch):
+    """A compose conflict escalates with the candidate preserved at
+    `candidates/<unit>` (on the target head it failed to compose onto): it never
+    reaches the pool. That a preserved failure is never adopted is covered by
+    `test_a_preserved_failure_is_never_adopted` (tests/test_verify_worktree.py).
+
+    Ablation: release the candidate in `_escalate_candidate_failure` (park on
+    escalation) and the preserved-path assertion FAILS (the empty-pool assertion
+    does not: `Engine.run`'s exit drops the pool either way)."""
+    from bmad_loop.workspace import candidate_pool_dir
+
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=wt_policy(merge_strategy="merge"),
+    )
+    _diverge_after_open(project, monkeypatch, "src.txt", "original\nthe operator's line\n")
+    summary = engine.run()
+
+    assert summary.paused and summary.escalated == 1
+    cand = candidate_worktree_path(engine.run_dir, "1-1-a").resolve()
+    assert cand in [p.resolve() for p in worktree_list(project.project)]
+    assert rev_parse_head(cand) == rev_parse_head(project.project)
+    assert not candidate_pool_dir(engine.run_dir).exists()
+
+
+@pytest.mark.parametrize("step", ["checkout_detach_force", "clean_untracked_all"])
+def test_repoint_failure_falls_back_to_a_fresh_candidate(project, monkeypatch, step):
+    """A re-point that fails discards the parked worktree, journals
+    `candidate-reuse-degraded` for the unit being composed, and composes in a
+    fresh worktree as before: both units still land.
+
+    Ablation: drop the `on_degraded` report in `_adopt_candidate_pool` and the
+    journal assertion FAILS."""
+    from bmad_loop.workspace import candidate_pool_dir
+
+    engine, _ = _two_story_engine(project)
+    added = _spy_add_detached(monkeypatch)
+
+    def refuse(*_a, **_k):
+        raise verify.GitError(f"{step} refused")
+
+    monkeypatch.setattr(verify, step, refuse)
+    summary = engine.run()
+
+    assert summary.done == 2 and not summary.paused
+    rows = _candidate_events(engine, "candidate-reuse-degraded")
+    assert [r["story_key"] for r in rows] == ["1-2-b"]
+    assert f"{step} refused" in rows[0]["error"]
+    assert [p.name for p in added] == ["1-1-a", "1-2-b"]
+    src = (project.project / "src.txt").read_text()
+    assert "change for 1-1-a" in src and "change for 1-2-b" in src
+    assert not candidate_pool_dir(engine.run_dir).exists()
+    assert [p.resolve() for p in worktree_list(project.project)] == [project.project.resolve()]
+
+
+def test_park_failure_discards_the_candidate_and_journals(project, monkeypatch):
+    """A park that git refuses (a locked worktree, one holding submodules) discards
+    the candidate as before and journals `candidate-reuse-degraded`; it never
+    raises, the unit still lands, and the next compose adds a fresh worktree.
+
+    Ablation: drop the `on_degraded` report in `release_candidate_worktree` and the
+    journal assertion FAILS."""
+    from bmad_loop.workspace import candidate_pool_dir
+
+    engine, _ = _two_story_engine(project)
+    added = _spy_add_detached(monkeypatch)
+
+    def refuse(*_a, **_k):
+        raise verify.GitError("worktree move refused")
+
+    monkeypatch.setattr(verify, "worktree_move", refuse)
+    summary = engine.run()
+
+    assert summary.done == 2 and not summary.paused
+    rows = _candidate_events(engine, "candidate-reuse-degraded")
+    assert [r["story_key"] for r in rows] == ["1-1-a", "1-2-b"]
+    assert all("worktree move refused" in r["error"] for r in rows)
+    assert [p.name for p in added] == ["1-1-a", "1-2-b"]
+    assert not candidate_pool_dir(engine.run_dir).exists()
+    assert not candidate_worktrees_dir(engine.run_dir).exists()
+    assert [p.resolve() for p in worktree_list(project.project)] == [project.project.resolve()]
+
+
+def test_a_run_leaving_its_loop_paused_keeps_no_parked_candidate(project):
+    """Reuse spans one engine process: a run that pauses after a unit landed (here
+    a `post_merge` hook pauses it, with the candidate already parked) drops the
+    pool on its way out, so a paused run holds no extra checkout of the target.
+
+    Ablation: drop the `drop_candidate_pool` call in `Engine.run`'s exit and the
+    pool assertions FAIL."""
+    from bmad_loop.engine import RunPaused
+    from bmad_loop.workspace import candidate_pool_dir, candidate_pool_path
+
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+        policy=wt_policy(merge_strategy="merge"),
+    )
+    original_emit = engine._emit
+    parked_at_pause: list[bool] = []
+
+    def pausing_emit(stage, *args, **kwargs):
+        if stage == "post_merge":
+            parked_at_pause.append(candidate_pool_path(engine.run_dir).is_dir())
+            raise RunPaused("operator gate after the merge", "test-gate", "1-1-a")
+        return original_emit(stage, *args, **kwargs)
+
+    engine._emit = pausing_emit
+    summary = engine.run()
+
+    assert summary.paused and parked_at_pause == [True]
+    assert not candidate_pool_dir(engine.run_dir).exists()
+    pool = candidate_pool_path(engine.run_dir).resolve()
+    assert pool not in [p.resolve() for p in worktree_list(project.project)]
 
 
 def _spy_candidate_verify(engine, monkeypatch, *, candidate_cmd: str | None = None):

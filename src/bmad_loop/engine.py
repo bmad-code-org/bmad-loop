@@ -1668,6 +1668,10 @@ class Engine:
                 if clear_graceful_stop(self.run_dir):
                     with contextlib.suppress(Exception):
                         self.journal.append("stop-request-discarded")
+                # The parked integration candidate (DW-660) serves this process's
+                # next compose only; a paused or stopped run keeps no extra checkout.
+                with contextlib.suppress(Exception):
+                    self._worktree_flow.drop_candidate_pool()
                 self._save()
                 if self.state.worker_of:
                     self._write_worker_outcome()
