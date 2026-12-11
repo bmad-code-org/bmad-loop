@@ -636,7 +636,14 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
                 # to the lender's worktrees dir, which `_foreign_worktree_refusal`
                 # admitted; a legacy moved mount stays under this run's own.
                 discard_worktree(
-                    repo_root, str(wt), "", run_dir=run_dir, root=_leased_mount_root(run_dir, wt)
+                    repo_root,
+                    str(wt),
+                    "",
+                    run_dir=run_dir,
+                    root=_leased_mount_root(run_dir, wt),
+                    on_teardown_degraded=lambda msg: Journal(run_dir, pin=state).append(
+                        "worktree-teardown-degraded", story_key=story_key, error=msg
+                    ),
                 )
             else:
                 # Gone already (a crashed earlier abandon, or removed by hand): drop

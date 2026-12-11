@@ -2583,6 +2583,9 @@ class Engine:
             "",
             run_dir=self.run_dir,
             root=self._worktree_flow.mount_confinement_root(task),
+            on_teardown_degraded=lambda msg: self.journal.append(
+                "worktree-teardown-degraded", story_key=task.story_key, error=msg
+            ),
         )
         # A probe pass vouched for the discarded tree, not the replacement a later
         # mount may open at the same path (DW-523).

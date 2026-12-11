@@ -6653,6 +6653,36 @@ def test_restart_arm_anchors_spec_ownership_before_it_discards_the_mount(project
     assert seen["dispatched_spec_file"] == str(unit.path / "_bmad-output/dispatched.md")
 
 
+def _discard_reporting(line: str):
+    """A `discard_worktree` stand-in that reports ``line`` through the caller's
+    ``on_teardown_degraded`` — the seam the private-submodule-clone probe uses."""
+
+    def discard(*_args, on_teardown_degraded=None, **_kwargs):
+        assert on_teardown_degraded is not None, "caller passed no teardown callback"
+        on_teardown_degraded(line)
+
+    return discard
+
+
+def test_restart_discard_journals_what_the_teardown_degrades(project, monkeypatch):
+    """`_discard_unit_for_restart` wires `discard_worktree`'s teardown callback to the
+    journal, so a destroyed worktree-private submodule clone is recorded.
+
+    Ablation (performed): drop `on_teardown_degraded=` from the engine's
+    `discard_worktree` call and this FAILS."""
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(project, [])
+    task = StoryTask("1-1-a", 1, phase=Phase.DEV_RUNNING)
+    task.worktree_path = str(engine.run_dir / "worktrees" / "1-1-a")
+    engine.state.tasks["1-1-a"] = task
+    monkeypatch.setattr("bmad_loop.engine.discard_worktree", _discard_reporting("probe line"))
+
+    engine._discard_unit_for_restart(task)
+
+    rows = [e for e in engine.journal.entries() if e["kind"] == "worktree-teardown-degraded"]
+    assert [(r["story_key"], r["error"]) for r in rows] == [("1-1-a", "probe line")]
+
+
 def test_restart_arm_clears_the_baseline_it_measured_in_the_discarded_mount(project, monkeypatch):
     """`baseline_commit`/`baseline_untracked` describe the mount and must die with it.
 
@@ -15113,6 +15143,30 @@ def test_abandon_leaves_everything_when_the_snapshot_fails(project, tmp_path, mo
     assert (unit / "extra-notes.txt").is_file()
 
 
+def test_abandon_discard_journals_what_the_teardown_degrades(project, tmp_path, monkeypatch):
+    """`abandon_replay_run` wires `discard_worktree`'s teardown callback to the
+    replay run's journal, so a destroyed worktree-private submodule clone is recorded.
+
+    Ablation (performed): drop `on_teardown_degraded=` from abandon's
+    `discard_worktree` call and this FAILS."""
+    from bmad_loop import unitreplay
+    from bmad_loop.workspace import discard_worktree as real_discard
+
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+
+    def discard(*args, on_teardown_degraded=None, **kwargs):
+        assert on_teardown_degraded is not None, "abandon passed no teardown callback"
+        on_teardown_degraded("probe line")
+        real_discard(*args, **kwargs)
+
+    monkeypatch.setattr(unitreplay, "discard_worktree", discard)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 0
+
+    rows = [e for e in Journal(replay_dir).entries() if e["kind"] == "worktree-teardown-degraded"]
+    assert [(r["story_key"], r["error"]) for r in rows] == [("1-1-a", "probe line")]
+
+
 @pytest.mark.parametrize("leftover", ["on-disk", "registered"])
 def test_abandon_refuses_when_the_teardown_leaves_the_worktree(
     project, tmp_path, monkeypatch, capsys, leftover
@@ -15130,7 +15184,7 @@ def test_abandon_refuses_when_the_teardown_leaves_the_worktree(
     state_before = _state_bytes(replay_dir)
     rows = len(Journal(replay_dir).entries())
 
-    def partial(_repo, path, _branch, *, run_dir, root=None):
+    def partial(_repo, path, _branch, *, run_dir, root=None, on_teardown_degraded=None):
         if leftover == "registered":
             shutil.rmtree(path)  # the dir goes, git's admin entry stays
 

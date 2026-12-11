@@ -6277,6 +6277,9 @@ class WorktreeFlow:
                         task.branch,
                         run_dir=self.run_dir,
                         root=self.mount_confinement_root(task),
+                        on_teardown_degraded=lambda msg, key=task.story_key: self.journal.append(
+                            "worktree-teardown-degraded", story_key=key, error=msg
+                        ),
                     )
                 # also once the operator removed a refused worktree by hand
                 self._drop_pinned_config_record(task)
