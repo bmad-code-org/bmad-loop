@@ -318,8 +318,14 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
         "candidate": "commit",
     },
     # A receipt-bound merge whose tree differs from its pre-check candidate
-    # (`head`, the merged revision, is routed by name).
-    "candidate-precheck-mismatch": {"target": "branch", "candidate": "commit"},
+    # (`head`, the merged revision, is routed by name). `candidate_tree` is the
+    # candidate's tree oid the receipt recorded; `candidate` is absent when a
+    # resume finds the merge already landed.
+    "candidate-precheck-mismatch": {
+        "target": "branch",
+        "candidate": "commit",
+        "candidate_tree": "commit",
+    },
     "target-moved": {"target": "branch", "expected": "commit"},
     "candidate-verify": {
         "target_before": "commit",

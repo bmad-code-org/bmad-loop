@@ -771,7 +771,10 @@ class StoryTask:
     # of truth for crash replay.  This JSON-native receipt is saved atomically
     # before Git may move the target ref.  Its operation identity is coupled to
     # Git's reflog action; ``old_revision``/``new_revision`` are filled from that
-    # ref update after it is observed.  None is legacy/no active integration.
+    # ref update after it is observed.  An optional ``precheck_tree`` holds the
+    # tree oid of the verified pre-check candidate (sweep bundles on a moved
+    # target), asserted against the landed tree on live and replayed merges.
+    # None is legacy/no active integration.
     integration_attempt: dict[str, Any] | None = None
     # The target SHA the unit's worktree was cut from. Stamped once, only while
     # None, by `WorktreeFlow.run_isolated` and never re-stamped per attempt

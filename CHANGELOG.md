@@ -29,11 +29,12 @@ breaking changes may land in a minor release.
 - Sweeps on v7 build up to `[scm] max_parallel` bundles at once, each in a worker run,
   landed in dispatch order. Triage may order bundles with `after`; a dependent of a
   bundle that did not land is skipped with its entries open. A bundle landing on a target
-  that moved since its dispatch is first composed and verified in a pre-check candidate.
-  A ledger store commit waits until no bundle is in flight; a ledger the code repository
-  tracks runs one bundle at a time. A worker on a shared store names its exact plan slug
-  and reads back only that plan, never a sibling bundle's. The Unity plugin's
-  `per_worktree` refusal applies to sweeps too.
+  that moved since its dispatch is first composed and verified in a pre-check candidate,
+  and a landed tree other than the candidate's is restored and pauses the run, also when
+  a resume finds a crashed merge already landed. A ledger store commit waits until no
+  bundle is in flight; a ledger the code repository tracks runs one bundle at a time. A
+  worker on a shared store names its exact plan slug and reads back only that plan, never
+  a sibling bundle's. The Unity plugin's `per_worktree` refusal applies to sweeps too.
 - Compose append-only files listed in `[parallel] shared_append` (a changelog, an index)
   with git's `union` merge driver in the integration candidate, so two units appending to
   the same file land with the target's lines first instead of escalating a conflict. The

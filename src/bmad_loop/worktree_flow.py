@@ -3515,18 +3515,31 @@ class WorktreeFlow:
                 "persisted target integration receipt is missing or malformed"
             )
         # `index_flags`, `ignored`: optional — a receipt armed before either
-        # was recorded reads without that reading
+        # was recorded reads without that reading. `precheck_tree`: optional —
+        # present only when the merge was pre-checked on a candidate
+        # (`_receipt_precheck`); a legacy receipt asserts no candidate tree.
         allowed = set(required) | {
             "old_revision",
             "new_revision",
             "outcome",
             "index_flags",
             "ignored",
+            "precheck_tree",
         }
         if set(raw) - allowed or (outcome is not None and old is None):
             raise verify.IntegrationEvidenceError(
                 "persisted target integration receipt is missing or malformed"
             )
+        if "precheck_tree" in raw:
+            tree = raw["precheck_tree"]
+            if (
+                not isinstance(tree, str)
+                or len(tree) not in (40, 64)
+                or any(char not in "0123456789abcdef" for char in tree)
+            ):
+                raise verify.IntegrationEvidenceError(
+                    "persisted target integration receipt is missing or malformed"
+                )
         if "index_flags" in raw:
             verify.validate_index_flags_evidence(raw["index_flags"])
         if "ignored" in raw:
@@ -4308,10 +4321,13 @@ class WorktreeFlow:
         journals ``skipped``/``never``, so the ``shared_append`` union and the
         post-merge tree assertion still apply. The pre-check persists nothing
         (``record=False``): no ``integration_candidate``, and never a receipt — it
-        runs before the first `_arm_integration_attempt`. A compose or verify
-        failure escalates with the target untouched. ``allow_empty_squash`` is the
-        direct merge's own value, passed as the compose's ``replay`` (which feeds
-        nothing else here)."""
+        runs before the first `_arm_integration_attempt`. `merge_local` then
+        records the returned candidate's tree oid on the receipt as
+        ``precheck_tree`` at its last write before git runs, so the post-merge
+        tree assertion also holds on a replay that runs no pre-check. A compose or
+        verify failure escalates with the target untouched. ``allow_empty_squash``
+        is the direct merge's own value, passed as the compose's ``replay`` (which
+        feeds nothing else here)."""
         head = verify.ref_revision(self.paths.repo_root, f"refs/heads/{self.state.target_branch}")
         owed = (
             self.policy.scm.verify_candidate == "always"
@@ -4364,9 +4380,11 @@ class WorktreeFlow:
         dispatch (or always, under ``verify_candidate = "always"``) that merge is
         first pre-checked on a composed, verified candidate (`_receipt_precheck`)
         before any receipt is armed; the direct merge then takes the candidate's
-        ``shared_append`` config, and a landed tree other than the candidate's is
-        restored through the receipt and pauses the run. Runs inside the caller's
-        `integration_guard`. A worker run never reaches it
+        ``shared_append`` config, and the candidate's tree oid is recorded on the
+        receipt (``precheck_tree``) before git runs: a landed tree other than it
+        is restored through the receipt and pauses the run, on the live merge
+        and on a replay that finds the merge already landed. Runs inside the
+        caller's `integration_guard`. A worker run never reaches it
         (`WorkerIntegrationRefused`)."""
         self._refuse_worker_integration(task)
         self.require_target_checked_out(task)
@@ -4911,6 +4929,17 @@ class WorktreeFlow:
                         "target changed after collision planning and before cleanup"
                     )
                 attempt["cleanup_plan"] = plan_payload
+                # The pre-check candidate's tree, for the post-merge assertion on
+                # every leg: this is the last durable receipt write before git
+                # runs, so a replay that finds the merge landed (and runs no
+                # pre-check) still asserts the tree this session verified. Only
+                # the tree oid — the receipt stays bound to strategy, source and
+                # the reflog transition. Popped when no pre-check is owed, so a
+                # reused receipt never carries an earlier session's tree.
+                if precheck is not None:
+                    attempt["precheck_tree"] = verify.revision_tree_oid(repo, precheck.sha)
+                else:
+                    attempt.pop("precheck_tree", None)
                 attempt["phase"] = "cleanup-pending"
                 task.integration_attempt = attempt
                 self._save()
@@ -5371,18 +5400,36 @@ class WorktreeFlow:
                 # A pre-checked merge must land exactly the tree the pre-check
                 # composed (and verified): any other tree is restored through the
                 # receipt and the run pauses (never escalates — a resolve re-arm
-                # would clear the receipt that is the restore authority).
-                if precheck is not None and verify.revision_tree_oid(
-                    repo, expected_revision
-                ) != verify.revision_tree_oid(repo, precheck.sha):
-                    self.journal.append(
-                        "candidate-precheck-mismatch",
-                        story_key=task.story_key,
-                        branch=unit.branch,
-                        target=target,
-                        candidate=precheck.sha,
-                        head=expected_revision,
-                    )
+                # would clear the receipt that is the restore authority). The
+                # tree is read from the receipt, so a replay that found the merge
+                # already landed (no pre-check this session) asserts it too; a
+                # receipt without one (legacy, or no pre-check owed) asserts none.
+                precheck_tree = attempt.get("precheck_tree")
+                if (
+                    precheck_tree is not None
+                    and verify.revision_tree_oid(repo, expected_revision) != precheck_tree
+                ):
+                    # `candidate` (the composed commit) only when this session
+                    # pre-checked; a replay knows the tree alone.
+                    if precheck is not None:
+                        self.journal.append(
+                            "candidate-precheck-mismatch",
+                            story_key=task.story_key,
+                            branch=unit.branch,
+                            target=target,
+                            candidate=precheck.sha,
+                            candidate_tree=precheck_tree,
+                            head=expected_revision,
+                        )
+                    else:
+                        self.journal.append(
+                            "candidate-precheck-mismatch",
+                            story_key=task.story_key,
+                            branch=unit.branch,
+                            target=target,
+                            candidate_tree=precheck_tree,
+                            head=expected_revision,
+                        )
                     raise verify.IntegrationEvidenceError(
                         "target tree differs from the verified integration pre-check candidate"
                     )

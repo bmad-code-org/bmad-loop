@@ -42542,6 +42542,178 @@ def test_host_loss_after_precheck_reprechecks_on_resume(project, monkeypatch):
     assert "unit-merged" in journal_kinds(resumed)
 
 
+def _crash_after_git_merged(project, engine, monkeypatch, *, candidate_extra: bool):
+    """Drive a pre-checked bundle until git has merged it into the main checkout,
+    then lose the host before the post-merge receipt block reads it. With
+    ``candidate_extra`` the pre-check candidate gains a commit the direct merge
+    never sees, so the landed tree differs from the verified candidate's. Returns
+    the crashed run's persisted receipt; the real merge is restored."""
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    real_merge = verify.merge_branch
+
+    def merge_then_lose_host(repo, *a, **k):
+        out = real_merge(repo, *a, **k)
+        if Path(repo).resolve().is_relative_to(candidates):
+            if candidate_extra:
+                (Path(repo) / "candidate-only.txt").write_text("x\n", encoding="utf-8")
+                git(Path(repo), "add", "--", "candidate-only.txt")
+                git(Path(repo), "commit", "-q", "-m", "candidate-only")
+            return out
+        raise RuntimeError("host lost after git merged")
+
+    monkeypatch.setattr(verify, "merge_branch", merge_then_lose_host)
+    assert engine.run().crashed
+    monkeypatch.setattr(verify, "merge_branch", real_merge)
+    receipt = load_state(engine.run_dir).tasks["dw-fix"].integration_attempt
+    assert receipt is not None
+    return receipt
+
+
+@pytest.mark.parametrize("mismatch", [True, False], ids=["tree-mismatch", "tree-match"])
+def test_host_loss_after_git_merged_asserts_precheck_tree_on_replay(project, monkeypatch, mismatch):
+    """A host lost after git merged a pre-checked bundle replays as landed and runs
+    no pre-check, so the tree the crashed session verified must ride the receipt
+    (``precheck_tree``, recorded before git ran). A landed tree other than it is
+    restored through the receipt and PAUSES on resume; an equal one lands.
+
+    Ablation: delete the ``precheck_tree`` assertion in `merge_local`'s post-merge
+    receipt block and the tree-mismatch leg lands the unverified tree DONE with no
+    `candidate-precheck-mismatch` row (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    diverged = _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+
+    receipt = _crash_after_git_merged(project, engine, monkeypatch, candidate_extra=mismatch)
+
+    assert receipt["phase"] == "cleanup-applied"
+    [composed] = _records(engine, "candidate-composed")
+    landed_tree = verify.revision_tree_oid(project.project, "HEAD")
+    candidate_tree = verify.revision_tree_oid(project.project, composed["candidate"])
+    assert receipt["precheck_tree"] == candidate_tree
+    assert (candidate_tree != landed_tree) is mismatch
+    assert verify.rev_parse_head(project.project) != diverged[0]
+
+    resumed, adapter = resume_sweep(project, engine, [])
+    summary = resumed.run()
+
+    assert adapter.sessions == []
+    assert len(_records(resumed, "candidate-composed")) == 1
+    task = load_state(resumed.run_dir).tasks["dw-fix"]
+    if mismatch:
+        assert summary.paused and not summary.crashed
+        assert task.phase != Phase.ESCALATED and task.phase != Phase.DONE
+        assert task.integration_attempt is not None
+        assert task.integration_attempt["outcome"] == "refused-restored"
+        assert verify.rev_parse_head(project.project) == diverged[0]
+        [row] = _records(resumed, "candidate-precheck-mismatch")
+        assert row["story_key"] == "dw-fix"
+        assert row["candidate_tree"] == receipt["precheck_tree"]
+        assert "candidate" not in row
+        assert "unit-merged" not in journal_kinds(resumed)
+        assert "pre-check candidate" in (resumed.state.paused_reason or "")
+    else:
+        assert not summary.paused and not summary.crashed
+        assert task.phase == Phase.DONE
+        assert not _records(resumed, "candidate-precheck-mismatch")
+        assert "unit-merged" in journal_kinds(resumed)
+
+
+@pytest.mark.parametrize("bad", ["zz" * 20, "ab" * 10, 42], ids=["non-hex", "short", "non-str"])
+def test_malformed_precheck_tree_receipt_pauses_on_resume(project, monkeypatch, bad):
+    """A persisted ``precheck_tree`` that is not a 40/64-hex string makes the
+    receipt malformed: the resume pauses on the integration evidence rather than
+    asserting against (or skipping) a garbage tree.
+
+    Ablation: drop the ``precheck_tree`` shape check in
+    `_validated_integration_attempt` and the resume compares against the bad
+    value and refuses through the restore arm, so the "missing or malformed"
+    pause reason is absent (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    _crash_after_git_merged(project, engine, monkeypatch, candidate_extra=False)
+    state_path = engine.run_dir / "state.json"
+    raw = json.loads(state_path.read_text(encoding="utf-8"))
+    raw["tasks"]["dw-fix"]["integration_attempt"]["precheck_tree"] = bad
+    state_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    resumed, _adapter = resume_sweep(project, engine, [])
+    summary = resumed.run()
+
+    assert summary.paused and not summary.crashed
+    assert "receipt is missing or malformed" in (resumed.state.paused_reason or "")
+    assert load_state(resumed.run_dir).tasks["dw-fix"].phase != Phase.DONE
+    assert "unit-merged" not in journal_kinds(resumed)
+
+
+def test_target_moved_again_after_precheck_escalates_before_any_receipt(project, monkeypatch):
+    """A target that advances after the pre-check returns, before the merge reads
+    its planned target, escalates: nothing is armed or merged, the operator's
+    commit stays the target head, and no reflog row of this run's integration
+    exists. (A move during the candidate's own compose+verify is recomposed by
+    `_integration_candidate`, so the move is made in this window.)
+
+    Ablation: delete the "moved again after the integration pre-check" branch in
+    `merge_local` and the merge runs onto the new head, the post-merge tree
+    assertion restores it and the run pauses with the task BUILT, not ESCALATED
+    (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    flow = engine._worktree_flow
+    real_precheck = flow._receipt_precheck
+    moved: list[str] = []
+
+    def precheck_then_operator_commits(*a, **k):
+        out = real_precheck(*a, **k)
+        path = project.project / "operator-late.txt"
+        path.write_text("late\n", encoding="utf-8")
+        git(project.project, "add", "--", "operator-late.txt")
+        git(project.project, "commit", "-q", "-m", "operator commits late")
+        moved.append(verify.rev_parse_head(project.project))
+        return out
+
+    flow._receipt_precheck = precheck_then_operator_commits
+    real_arm = flow._arm_integration_attempt
+    armed: list[str] = []
+
+    def counting_arm(task, **k):
+        armed.append(task.story_key)
+        return real_arm(task, **k)
+
+    flow._arm_integration_attempt = counting_arm
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert len(moved) == 1
+    assert armed == []
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    assert task.phase == Phase.ESCALATED
+    assert task.integration_attempt is None
+    assert verify.rev_parse_head(project.project) == moved[0]
+    kinds = journal_kinds(engine)
+    assert "unit-merge-started" not in kinds and "unit-merged" not in kinds
+    branch = verify.current_branch(project.project)
+    reflog = git(project.project, "reflog", "show", "--format=%gs", f"refs/heads/{branch}")
+    assert "bmad-loop-integrate:" not in reflog
+    assert "moved again after the integration pre-check" in (engine.state.paused_reason or "")
+
+
 # ----------------------------------------------- v7 sweep bundle worker runs
 #
 # A sweep worker (`workerrun`) is a sweep run with `state.worker_of` set: it
