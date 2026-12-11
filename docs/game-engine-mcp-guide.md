@@ -263,6 +263,6 @@ Why an operator might reach for it **manually**: `GET /state` is a more authorit
 readiness/diagnostic signal than `wait-for-ready` (it reports what the Editor window
 actually shows), and the `/control/*` routes can drive the window if a CLI subcommand
 drifts in a future release. **Caveats:** it is dev-only and experimental (the surface
-may change without notice), and its default port **9922 is fixed** — so concurrent
-`per_worktree` Editors would collide on it, and anyone wiring it must assign a distinct
-`UNITY_MCP_DEV_CONTROL_PORT` per worktree.
+may change without notice), and its default port **9922 is fixed** — one reason
+`per_worktree` Editors run one at a time (the Unity plugin refuses
+`[scm] max_parallel` > 1 with `per_worktree`).

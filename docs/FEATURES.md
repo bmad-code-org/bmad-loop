@@ -470,11 +470,11 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** A bundled, opt-in plugin for Unity projects. It lets dev and sweep sessions drive a live Unity Editor through an Editor MCP (IvanMurzak or CoplayDev).
 - **Properties:**
   - The plugin is inert unless `"unity"` is in `[plugins] enabled`. Until then its hooks, workflows and seeds stay off.
-  - Startup refuses `editor_mode = "shared"` unless `[scm] isolation = "none"`, and `per_worktree` unless `isolation = "worktree"`. `bmad-loop validate` reports the same rejection as a `plugins.validate` problem.
+  - Startup refuses `editor_mode = "shared"` unless `[scm] isolation = "none"`, and `per_worktree` unless `isolation = "worktree"` and `[scm] max_parallel = 1`. `bmad-loop validate` reports the same rejection as a `plugins.validate` problem.
   - Before each unit, a readiness gate waits for the Editor and MCP. If they are not ready, the unit is deferred instead of started.
   - In `per_worktree` mode each worktree gets its own managed Editor. If setup fails, the unit is deferred.
   - Around a failed-attempt rollback, the plugin saves and closes open scenes on a best-effort basis. A failure never blocks the rollback.
-- **Config:** `[plugins] enabled`, `[plugins.unity] editor_mode`, `[plugins.unity] mcp`, `[scm] isolation`, `[cleanup] clean_tmp`
+- **Config:** `[plugins] enabled`, `[plugins.unity] editor_mode`, `[plugins.unity] mcp`, `[scm] isolation`, `[scm] max_parallel`, `[cleanup] clean_tmp`
 - **Tested by:** `tests/test_engine_plugin.py`, `tests/test_unity_quiesce.py`, `tests/test_unity_scene_guard.py`, `tests/test_unity_dialog_probe.py`
 - **Docs:** [Bundled Unity plugin reference](game-engine-plugin-guide.md#reference-the-bundled-unity-plugin), [editor_mode and isolation coupling](game-engine-plugin-guide.md#the-editor_mode--scm-isolation-coupling), [Editor MCP guide](game-engine-mcp-guide.md), [Roadmap: game-engine work](ROADMAP.md#integrate-bmad-gds-game-test-items)
 

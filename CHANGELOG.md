@@ -20,14 +20,16 @@ breaking changes may land in a minor release.
   sessions, `[verify]` commands, probes and plugin hooks get `BMAD_LOOP_SLOT` /
   `BMAD_LOOP_SLOTS`, and run only the plugin grants the run was launched or resumed with.
   The parent's candidate `[verify]` commands and probes get a reserved slot past every
-  worker's.
+  worker's. The Unity plugin refuses `editor_mode = "per_worktree"` with
+  `max_parallel` > 1.
 - Sweeps on v7 build up to `[scm] max_parallel` bundles at once, each in a worker run,
   landed in dispatch order. Triage may order bundles with `after`; a dependent of a
   bundle that did not land is skipped with its entries open. A bundle landing on a target
   that moved since its dispatch is first composed and verified in a pre-check candidate.
   A ledger store commit waits until no bundle is in flight; a ledger the code repository
   tracks runs one bundle at a time. A worker on a shared store names its exact plan slug
-  and reads back only that plan, never a sibling bundle's.
+  and reads back only that plan, never a sibling bundle's. The Unity plugin's
+  `per_worktree` refusal applies to sweeps too.
 - Compose append-only files listed in `[parallel] shared_append` (a changelog, an index)
   with git's `union` merge driver in the integration candidate, so two units appending to
   the same file land with the target's lines first instead of escalating a conflict. The
