@@ -12,11 +12,14 @@ from test_coordinator_engine import (
     _tree,
     make_coordinator,
 )
+from test_sweep import make_sweep
 
 from bmad_loop.checkpoints import CheckpointFlowMixin
 from bmad_loop.coordinator import Drain
 from bmad_loop.coordinator_flow import CoordinatorFlowMixin
 from bmad_loop.model import Phase, StoryTask
+from bmad_loop.runs import STOP_REQUEST_FILE
+from bmad_loop.sweep import SweepEngine
 from bmad_loop.tickets_engine import TicketsEngine
 
 
@@ -45,6 +48,27 @@ def test_graceful_stop_override_wins_over_checkpoint_mixin(project_v7):
     engine.state.draining = Drain(reason="pause", trigger_unit="1.1").to_dict()
     _lodge(engine, "graceful")
     assert not engine._graceful_stop_pending()
+
+
+def test_graceful_stop_fallthrough_on_an_engine_without_checkpoint_mixin(project):
+    """`SweepEngine` composes the coordinator mixin with no checkpoint mixin, so
+    with no drain standing the mixin's ``super()`` call reaches the base engine:
+    it answers the stop-request file check instead of raising AttributeError,
+    whether or not coordination has resumed.
+    Ablation (performed): delete `Engine._graceful_stop_pending` — the first call
+    raises AttributeError and this FAILS."""
+    assert CheckpointFlowMixin not in SweepEngine.__mro__
+    engine, _ = make_sweep(project, [])
+    engine.run_dir.mkdir(parents=True, exist_ok=True)
+    assert engine._drain() is None
+
+    for resumed in (False, True):
+        engine._coordination_resumed = resumed
+        assert not engine._graceful_stop_pending()
+        request = engine.run_dir / STOP_REQUEST_FILE
+        request.write_text('{"mode": "graceful"}', encoding="utf-8")
+        assert engine._graceful_stop_pending()
+        request.unlink()
 
 
 def test_lane_step_settles_a_deferred_head_before_popping(project_v7, monkeypatch):

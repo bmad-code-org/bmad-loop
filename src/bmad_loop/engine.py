@@ -2112,6 +2112,17 @@ class Engine:
             raise RunStopped(via="stop-request")
         raise RunStopped(graceful=True)
 
+    def _graceful_stop_pending(self) -> bool:
+        """Whether a graceful stop is pending: the stop-request file is still on
+        disk, not yet consumed by :meth:`_check_stop_request`. Mode-blind, like
+        :func:`runs.graceful_stop_requested`. The base answer for every engine.
+        :class:`~bmad_loop.checkpoints.CheckpointFlowMixin` overrides it with the
+        same check and no ``super()`` call;
+        :class:`~bmad_loop.coordinator_flow.CoordinatorFlowMixin` extends it, and
+        its ``super()`` fall-through reaches this one on an engine with no
+        checkpoint mixin (`SweepEngine`)."""
+        return graceful_stop_requested(self.run_dir)
+
     def _loop(self) -> None:
         if self.state.worker_of:
             # Ahead of `_finish_inflight`: its restart arm drives an unmounted unit

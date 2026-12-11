@@ -387,8 +387,9 @@ class CoordinatorFlowMixin(_MixinBase):
         drain = self._drain() if self._coordination_resumed else None
         if drain is not None:
             return drain.reason == "stop"
-        # the checkpoint mixin's, next in the MRO; only its `_after_story` asks
-        return super()._graceful_stop_pending()  # pyright: ignore[reportAttributeAccessIssue]
+        # the checkpoint mixin's when it is next in the MRO (`TicketsEngine`),
+        # else the base engine's request-file check (`SweepEngine`)
+        return super()._graceful_stop_pending()
 
     def _pending_work(self) -> bool:
         return bool(self.state.in_flight_keys() or self.state.integration_queue)
