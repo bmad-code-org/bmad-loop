@@ -41,7 +41,7 @@ from bmad_loop import artifact_publication, deferredwork, runs, ticketstore, ver
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.coordinator import HOLD_PREREQUISITE_PENDING
-from bmad_loop.engine import _run_depth
+from bmad_loop.engine import RunStopped, _run_depth
 from bmad_loop.journal import Journal, load_state, save_state
 from bmad_loop.model import Phase, RunState, StoryTask
 from bmad_loop.platform_util import root_identity_record, safe_segment
@@ -892,26 +892,25 @@ def test_ledger_doubt_withholds_remaining_bundles(project_v7_store_repo):
     assert ledger_entries(paths)["DW-2"].open
 
 
-def test_nested_auto_sweep_stays_sequential_and_journals_coordinator_unavailable(
-    project_v7_store_repo,
-):
-    """A v7 sweep running nested inside another run's `run()` frame (an auto-sweep)
-    never fans out, whatever `max_parallel` says: the spawner is never called,
-    the bundle is driven in-process by its own dev session, and exactly one
-    `coordinator-unavailable` row names `nested-sweep`.
-    Ablation (performed): drop the `_is_nested` arm of
-    `_coordination_unavailable_reason` -> FAILED (the bundle is dispatched to
-    the spawner and the coordinator waits on that worker until the tick
-    clock's guard raises "deadlock")."""
+def test_nested_auto_sweep_fans_out_bundles_to_worker_runs(project_v7_store_repo):
+    """A v7 sweep running nested inside another run's `run()` frame (an
+    auto-sweep) coordinates like a top-level one at `max_parallel = 2`: its
+    bundle is dispatched to a worker run, adopted and landed DONE on the target,
+    no session but the triage is driven in-process, and no
+    `coordinator-unavailable` row is journaled.
+    Ablation (performed): restore an `_is_nested` -> "nested-sweep" arm in
+    `_coordination_unavailable_reason` -> FAILED (the spawner is never called:
+    the bundle is driven in-process and the mock adapter, scripted with the
+    triage alone, has no dev session to give)."""
     paths, topology = _store_ledger(project_v7_store_repo, ("DW-1",))
     spawner = SweepBundleSpawner(paths)
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete_bundle(KA)
+
     engine = _coordinator(
-        paths,
-        topology,
-        [_bundle(A, "DW-1")],
-        spawner=spawner,
-        clock=TickClock(),
-        script=(_bw_dev_effect(paths, A),),
+        paths, topology, [_bundle(A, "DW-1")], spawner=spawner, clock=TickClock(on_tick)
     )
 
     token = _run_depth.set(1)  # an outer engine's run() frame
@@ -921,14 +920,58 @@ def test_nested_auto_sweep_stays_sequential_and_journals_coordinator_unavailable
         _run_depth.reset(token)
 
     assert not summary.paused and not summary.crashed, summary.crash_error
-    assert spawner.requests == []
-    assert _records(engine, "worker-dispatched") == []
-    assert [r["reason"] for r in _records(engine, "coordinator-unavailable")] == ["nested-sweep"]
+    assert [r.unit for r in spawner.requests] == [KA]
+    assert _dispatched(engine) == [KA]
+    assert _records(engine, "coordinator-unavailable") == []
     starts = [r["role"] for r in _records(engine, "session-start")]
-    assert starts == ["triage", "dev"]  # the bundle's own dev session, in-process
+    assert starts == ["triage"]  # the bundle was built by its worker run
     state = load_state(engine.run_dir)
     assert state.tasks[KA].phase == Phase.DONE
+    assert _on_target(paths, engine, spawner.commits[KA])
     assert not ledger_entries(paths)["DW-1"].open
+
+
+def test_nested_coordinator_honours_its_owners_hard_stop_request(project_v7_store_repo):
+    """A nested coordinating sweep whose owner run got a hard `stop-request.json`
+    (no signal: the file is the only channel) stops at its next tick: it fans
+    out to its in-flight worker run (`worker-stop`, record `stopped`) and
+    re-raises `RunStopped(via="stop-request")` for the owner to record. The
+    owner's file is only read, never consumed: it is still on disk for the
+    owner's own hard arm, and the nested sweep's own dir holds none.
+    Ablation (performed): drop the owner check in `Engine._check_stop_request`
+    -> FAILED (the coordinator keeps polling its worker until the tick clock's
+    guard raises "deadlock")."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1",))
+    spawner = SweepBundleSpawner(paths)
+    owner_dir = runs.run_dir_for(paths.project, "20261210-000000-owner")
+    owner_dir.mkdir(parents=True)
+    owner_request = owner_dir / STOP_REQUEST_FILE
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            owner_request.write_text(
+                '{"requested_at": "2026-12-10T00:00:00", "mode": "hard"}', encoding="utf-8"
+            )
+
+    engine = _coordinator(
+        paths, topology, [_bundle(A, "DW-1")], spawner=spawner, clock=TickClock(on_tick)
+    )
+
+    depth = _run_depth.set(1)  # an outer engine's run() frame
+    owner = runs.set_owner_run_dir(owner_dir)
+    try:
+        with pytest.raises(RunStopped) as raised:
+            engine.run()
+    finally:
+        runs.reset_owner_run_dir(owner)
+        _run_depth.reset(depth)
+
+    assert raised.value.via == "stop-request" and not raised.value.graceful
+    assert [d.name for d in spawner.stops] == [spawner.request(KA).run_id]
+    assert [r["story_key"] for r in _records(engine, "worker-stop")] == [KA]
+    assert load_state(engine.run_dir).workers[KA]["state"] == "stopped"
+    assert owner_request.is_file()  # left for the owner's own hard arm
+    assert not (engine.run_dir / STOP_REQUEST_FILE).exists()
 
 
 def test_v6_sweep_never_coordinates(project):

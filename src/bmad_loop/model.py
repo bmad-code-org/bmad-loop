@@ -1893,6 +1893,16 @@ class RunState:
     worker_slot: int | None = None
     worker_slots: int | None = None
     worker_base: str | None = None
+    # A NESTED auto-sweep's pin: the id of the run whose engine composed this
+    # sweep in its own process (`runsetup.compose_sweep`, from
+    # `runs.owner_run_dir()`), or None for a top-level `bmad-loop sweep`, a worker
+    # run and every story run. Pinned at compose like `worker_of` — resume never
+    # re-derives it. `runs.nested_sweep_runs` scans sweep runs for it, so `stop`
+    # of the owner reaches this sweep's worker runs and the owner's engine waits
+    # for them; the owner's own `state.json` never records the link (its engine
+    # stays that file's single writer). Deliberately absent from `documents.py`'s
+    # `--json` projection (schema 1).
+    owner_run: str | None = None
     # Version of the separately persisted sweep.json options format. Zero means
     # a pre-marker run, where a missing options file is the legacy unrestricted
     # shape. Selector-capable sweeps stamp the current nonzero version at launch,
@@ -2241,6 +2251,7 @@ class RunState:
             "worker_slot": self.worker_slot,
             "worker_slots": self.worker_slots,
             "worker_base": self.worker_base,
+            "owner_run": self.owner_run,
             "sweep_options_version": self.sweep_options_version,
             "sweep_options_digest": self.sweep_options_digest,
             "source": self.source,
@@ -2304,6 +2315,7 @@ class RunState:
             worker_slot=_optional_int(d.get("worker_slot")),
             worker_slots=_optional_int(d.get("worker_slots")),
             worker_base=_optional_str(d.get("worker_base")),
+            owner_run=_optional_str(d.get("owner_run")),
             sweep_options_version=int(d.get("sweep_options_version", 0)),
             sweep_options_digest=str(d.get("sweep_options_digest", "")),
             source=str(d.get("source", "sprint-status")),

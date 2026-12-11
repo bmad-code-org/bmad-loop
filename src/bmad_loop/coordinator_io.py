@@ -24,7 +24,9 @@ run reads ``dead`` while the process the record names still runs. A record
 whose launch was interrupted before its pid was saved names no process at
 all: :func:`fence_worker_launch` claims its run id first, so that launch can
 never compose it, before a resume re-dispatches the unit or a stop calls it
-finished.
+finished. :func:`workers_that_may_run` is the judgement built on it from
+outside the coordinator's process (no launch handles), shared by ``bmad-loop
+stop`` and a run's wait for the worker runs of a nested auto-sweep it composed.
 
 :func:`stop_worker_runs` is the hard-stop fan-out: a coordinator's own hard
 stop (`TicketsEngine._fan_out_hard_stop`, ahead of its session teardown) and
@@ -204,6 +206,54 @@ def composed_worker_engine(run_dir: Path) -> tuple[str, int | None, float | None
         if pid is None:
             return runs.engine_liveness(run_dir), None, None
     return runs.probe_liveness(pid, identity), pid, identity
+
+
+def workers_that_may_run(
+    project: Path, state: RunState
+) -> tuple[list[str], list[tuple[str, str, str]]]:
+    """The worker records of coordinator ``state`` whose runs may still run,
+    judged from outside the coordinator's process (no launch handles): the
+    keys to stop, and ``(story_key, run_id, error)`` for each record whose
+    liveness could not be checked (that worker may still run too).
+
+    The one judgement ``bmad-loop stop`` (`cli._stop_live_workers`) and an
+    owner run's wait for a nested sweep's workers
+    (`Engine._await_nested_sweep_workers`) share. A ``built``, ``deferred`` or
+    ``integrated`` record never runs. Otherwise a worker may still run when its
+    liveness (`worker_liveness`) is not ``dead``: ``unknown`` counts, and so
+    does a worker whose run has not published its pid file yet while the
+    process its record names is alive. So does a record with no pid and no
+    composed run (its launch was interrupted before the pid was saved): its
+    stop fences the run id against that launch (`fence_worker_launch`). Such a
+    record whose run is composed but reads dead is re-read once its composer's
+    publication under the worker's state lock is done
+    (`composed_worker_engine`), so a worker read between its ``state.json`` and
+    its ``engine.pid`` counts, not skipped; a fault of that re-read is the
+    record's check error."""
+    keys: list[str] = []
+    faults: list[tuple[str, str, str]] = []
+    for key, raw in state.workers.items():
+        record = WorkerRecord.from_dict(key, raw)
+        if record.state in ("built", "deferred", "integrated"):
+            continue
+        worker_dir = runs.run_dir_for(project, record.run_id)
+        liveness = worker_liveness(
+            runs.engine_liveness(worker_dir),
+            worker_dir,
+            pid=record.pid,
+            identity=record.pid_identity,
+        )
+        if liveness == "dead" and not record.pid and runs.is_run(worker_dir):
+            try:
+                liveness = composed_worker_engine(worker_dir)[0]
+            except RunStopped:
+                raise  # a hard stop landing mid-read is a stop, never a check fault
+            except Exception as e:  # noqa: BLE001 — the caller reports it
+                faults.append((key, record.run_id, str(e)))
+                continue
+        if liveness != "dead" or (not record.pid and not runs.is_run(worker_dir)):
+            keys.append(key)
+    return keys, faults
 
 
 WORKER_LAUNCH_FENCE: Final = "worker-launch-fence"

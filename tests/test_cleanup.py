@@ -1947,6 +1947,33 @@ def test_clean_keeps_a_held_worker_of_an_unfinished_sweep_coordinator(project, c
     assert f"held by coordinator run {_COORD}" in capsys.readouterr().err
 
 
+def test_clean_keeps_a_held_worker_of_an_unfinished_nested_sweep(project, capsys):
+    """A nested auto-sweep is its own run dir, so its bundle worker is held by
+    that sweep run, never by the run that launched it: `clean` leaves the
+    finished worker run of an unfinished nested sweep (`owner_run` naming a
+    finished parent) whole and names the nested sweep as its holder.
+
+    Ablation (performed): drop the `elif runs.worker_held(run_dir):` arm in
+    `cmd_clean` -> the "held by coordinator run" line was never printed and
+    this FAILED."""
+    install_bmad_config(project)
+    repo = project.project
+    parent, nested = "20260101-000000-0a0a", _COORD
+    _state_run(repo, parent, source="tickets", finished=True)
+    _state_run(repo, nested, run_type="sweep", owner_run=parent)
+    worker = _state_run(repo, _WORKER, run_type="sweep", finished=True, worker_of=nested)
+    wt = worker / "worktrees" / "dw-fix-a"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "wb", "main")
+
+    rc = cli.cmd_clean(_clean_args(repo))
+
+    assert rc == 0
+    assert wt.is_dir() and verify.worktree_is_registered(repo, wt)
+    assert worker.is_dir()
+    assert f"run {_WORKER}: held by coordinator run {nested}" in capsys.readouterr().err
+
+
 # --------------------------------------------------------------- mount leases
 
 _LENDER, _BORROWER = "20260101-000000-1e2d", "20260101-000001-b0b0"

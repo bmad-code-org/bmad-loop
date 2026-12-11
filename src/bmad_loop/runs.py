@@ -1865,6 +1865,53 @@ def discover_runs(project: Path) -> tuple[list[RunInfo], str | None]:
     return out, fault
 
 
+def nested_sweep_runs(project: Path, owner_dir: Path) -> tuple[list[Path], str | None]:
+    """``(run_dirs, fault)``: the dirs of the sweep runs of ``project`` whose
+    ``RunState.owner_run`` names the run at ``owner_dir`` — the auto-sweeps that
+    run's engine composed in its own process — oldest first, and what could not
+    be read, or None.
+
+    The one discovery path from a run to its nested sweeps, for ``bmad-loop
+    stop`` of that run and its engine's wait for their worker runs: the link
+    lives only on the nested sweep (the owner's engine stays the single writer
+    of the owner's ``state.json``). The owner itself and every worker run
+    (``worker_of`` set) are skipped; only sweep runs are loaded, plus any run
+    whose header does not parse, which may be one. A fault — an incomplete
+    listing (:func:`discover_runs`) or a candidate whose state cannot be read
+    — is joined into ``fault``, never folded into "no nested sweeps": a run it
+    names may be a nested sweep with worker runs still running. The scan is one
+    level deep, because a sweep never auto-sweeps.
+
+    "Nested" means the sweep still runs, or last ran, under its owner: composed
+    in the owner's process, its ``engine.pid`` is the owner's. A sweep whose
+    recorded pid differs from the owner's and whose engine is not ``dead`` runs
+    on its own (a standalone ``bmad-loop resume`` rewrote its pid file), and
+    its own engine stops its own workers: it is excluded. A dead one is kept
+    whatever its pid, because its worker runs may be orphans only the owner's
+    stop can name. Loads catch only read and parse faults, so a signal-raised
+    ``RunStopped`` is never swallowed in the engine."""
+    infos, listing_fault = discover_runs(project)
+    faults = [] if listing_fault is None else [listing_fault]
+    owner_id = owner_dir.name
+    owner_pid = read_pid(owner_dir)
+    out: list[Path] = []
+    for info in infos:
+        if info.run_type not in ("sweep", "?") or info.run_id == owner_id or info.worker_of:
+            continue
+        try:
+            state = load_state(info.run_dir)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            faults.append(f"run {info.run_id}: cannot read its state ({type(e).__name__}: {e})")
+            continue
+        if state.run_type != "sweep" or state.owner_run != owner_id or state.worker_of:
+            continue
+        pid = read_pid(info.run_dir)
+        if pid is not None and pid != owner_pid and engine_liveness(info.run_dir) != "dead":
+            continue  # resumed standalone: it runs on its own and stops its own workers
+        out.append(info.run_dir)
+    return out, "; ".join(faults) or None
+
+
 # ----------------------------------------------------------- stop / delete / archive
 
 

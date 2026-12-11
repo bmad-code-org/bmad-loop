@@ -126,6 +126,18 @@ class ProcessHost(ABC):
             return {}
         return _psutil_descendants(pid)
 
+    def reap_exited_child(self, pid: int) -> None:
+        """Collect ``pid`` if it is an exited child of this process, so the
+        liveness probe stops reading it ``'alive'``. A worker run a coordinator
+        spawned (`coordinator_io.ProcessWorkerSpawner`, ``Popen``) is this
+        process's child; once nothing ``poll()``s its dropped ``Popen`` — a
+        nested coordinator's engine has returned — its exit leaves a zombie
+        whose Linux ``/proc`` start time still matches its recorded identity.
+        NEVER raises: a pid that is not this process's child, a gone pid, or a
+        child still running are all no-ops. Not abstract: the default is a
+        no-op, since Windows keeps no zombies; the POSIX host overrides it."""
+        del pid
+
     def shell_quote(self, arg: str) -> str:
         """Quote ``arg`` for the shell that runs this host's hook commands, so the
         argument-quoting axis sits behind the same seam as ``hook_interpreter``. Not
@@ -192,6 +204,17 @@ class PosixProcessHost(ProcessHost):
         if sys.platform.startswith("linux"):
             return _linux_descendants(pid)  # psutil-free: keeps the Linux core dep-free
         return super().descendants(pid)  # macOS: psutil, guarded by the seam's never-raise
+
+    def reap_exited_child(self, pid: int) -> None:
+        if sys.platform == "win32":  # narrows for the Windows typecheck: no WNOHANG there
+            return
+        if pid <= 0:
+            # 0/negative wait on a process group, never one specific child.
+            return
+        try:
+            os.waitpid(pid, os.WNOHANG)  # a running child stays: WNOHANG never blocks
+        except OSError:  # ChildProcessError included: not this process's child, or gone
+            pass
 
     def hook_interpreter(self) -> str:
         return self.shell_quote(str(Path(sys.executable).absolute()))

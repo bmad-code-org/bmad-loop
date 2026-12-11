@@ -3709,15 +3709,14 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
 
     def _coordination_unavailable_reason(self) -> str | None:
         """Why this sweep may not fan bundles out to worker runs, or None when it
-        may: only a top-level v7 sweep coordinates. A v6 sweep has no worker run
-        to hand a bundle to; a nested auto-sweep runs inside its parent's
-        process, whose stop reaches only the parent's own workers; a chained
-        child's sweep stays sequential, though its chained story run fans out;
-        a replay stays sequential, as its story run does."""
+        may: a v7 sweep coordinates, a nested auto-sweep included (its owner's
+        ``stop`` reaches its worker runs through its ``owner_run`` pin, and the
+        owner waits for them before it goes on). A v6 sweep has no worker run to
+        hand a bundle to; a chained child's sweep stays sequential, though its
+        chained story run fans out; a replay stays sequential, as its story run
+        does."""
         if not self.state.store_topology:
             return "v6-sweep"
-        if self._is_nested:
-            return "nested-sweep"
         if self.state.parent_initiative:
             return "chained-sweep"
         if self.state.replay_of:

@@ -35,8 +35,10 @@ breaking changes may land in a minor release.
   bundle is in flight; under a ledger the code repository tracks, each worker leaves the
   ledger out of its unit commit and the sweep run carries each landed bundle's close and
   harvested deferrals onto the target in landing order. A worker on a shared store names
-  its exact plan slug and reads back only that plan, never a sibling bundle's. The Unity
-  plugin's `per_worktree` refusal applies to sweeps too.
+  its exact plan slug and reads back only that plan, never a sibling bundle's. An
+  auto-sweep started inside a run fans out too: a hard `stop` of that run reaches the
+  sweep's worker runs, and the run waits for any still running after the sweep returns
+  or crashes. The Unity plugin's `per_worktree` refusal applies to sweeps too.
 - Compose append-only files listed in `[parallel] shared_append` (a changelog, an index)
   with git's `union` merge driver in the integration candidate, so two units appending to
   the same file land with the target's lines first instead of escalating a conflict. The

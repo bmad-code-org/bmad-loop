@@ -6901,6 +6901,108 @@ def test_clear_sentinel_readable_row_is_unchanged(tmp_path):
 # split tests stay in test_tui_data.py.
 
 
+_OWNER = "20261210-000000-0a0a"
+
+
+def test_nested_sweep_runs_finds_the_sweeps_its_owner_composed(tmp_path):
+    """Only sweep runs whose `owner_run` names the owner match, oldest first: a
+    top-level sweep (no `owner_run`), a sweep owned by another run, a story run
+    and a worker run carrying the owner's id elsewhere never do.
+
+    Ablation (performed): drop the `state.owner_run != owner_id` test ->
+    the foreign and top-level sweeps matched and this FAILED; drop both
+    `run_type` checks (the candidates' and the loaded state's) -> the story run
+    naming the owner matched and this FAILED."""
+    _make_state_run(tmp_path, _OWNER, source="tickets")
+    first = _make_state_run(tmp_path, "20261210-000001-0b0b", run_type="sweep", owner_run=_OWNER)
+    _make_state_run(tmp_path, "20261210-000002-0c0c", run_type="sweep")
+    _make_state_run(
+        tmp_path, "20261210-000003-0d0d", run_type="sweep", owner_run="20261210-000009-0f0f"
+    )
+    _make_state_run(tmp_path, "20261210-000004-0e0e", owner_run=_OWNER)  # a story run
+    _make_state_run(tmp_path, "20261210-000005-1a1a", run_type="sweep", worker_of=_OWNER)
+    second = _make_state_run(tmp_path, "20261210-000006-1b1b", run_type="sweep", owner_run=_OWNER)
+
+    owner_dir = runs.run_dir_for(tmp_path, _OWNER)
+    assert runs.nested_sweep_runs(tmp_path, owner_dir) == ([first, second], None)
+    other_owner = runs.run_dir_for(tmp_path, "20261210-000009-1c1c")
+    assert runs.nested_sweep_runs(tmp_path, other_owner) == ([], None)
+    nowhere = tmp_path / "nowhere"
+    assert runs.nested_sweep_runs(nowhere, runs.run_dir_for(nowhere, _OWNER)) == ([], None)
+
+
+def test_nested_sweep_runs_reports_a_run_it_cannot_read(tmp_path):
+    """A run whose `state.json` does not parse, or parses with a sweep header
+    but cannot be loaded, may be a nested sweep of the owner: it is named in the
+    fault, never folded into "no nested sweeps", and every readable match is
+    still returned.
+
+    Ablation (performed): skip a run whose header does not parse (`run_type ==
+    "?"`) -> the torn run went unreported and this FAILED."""
+    match = _make_state_run(tmp_path, "20261210-000001-0b0b", run_type="sweep", owner_run=_OWNER)
+    torn = tmp_path / ".bmad-loop" / "runs" / "20261210-000002-0c0c"
+    torn.mkdir(parents=True)
+    (torn / "state.json").write_text("{", encoding="utf-8")
+    schema = tmp_path / ".bmad-loop" / "runs" / "20261210-000003-0d0d"
+    schema.mkdir(parents=True)
+    (schema / "state.json").write_text('{"run_type": "sweep"}', encoding="utf-8")
+
+    found, fault = runs.nested_sweep_runs(tmp_path, runs.run_dir_for(tmp_path, _OWNER))
+
+    assert found == [match]
+    assert fault is not None
+    assert "run 20261210-000002-0c0c: cannot read its state" in fault
+    assert "run 20261210-000003-0d0d: cannot read its state" in fault
+
+
+def test_nested_sweep_runs_never_loads_a_worker_run(tmp_path):
+    """A worker run is never a nested sweep (it never auto-sweeps): it is
+    skipped off its header, so even a worker run whose state cannot be loaded
+    adds no fault.
+
+    Ablation (performed): drop the `info.worker_of` skip -> the worker's load
+    fault joined `fault` and this FAILED."""
+    match = _make_state_run(tmp_path, "20261210-000001-0b0b", run_type="sweep", owner_run=_OWNER)
+    worker = tmp_path / ".bmad-loop" / "runs" / "20261210-000002-0c0c"
+    worker.mkdir(parents=True)
+    (worker / "state.json").write_text(
+        json.dumps({"run_type": "sweep", "worker_of": match.name, "owner_run": _OWNER}),
+        encoding="utf-8",
+    )
+
+    assert runs.nested_sweep_runs(tmp_path, runs.run_dir_for(tmp_path, _OWNER)) == ([match], None)
+
+
+def test_nested_sweep_runs_leaves_out_a_sweep_that_runs_on_its_own(tmp_path, monkeypatch):
+    """A nested sweep composed in its owner's process records the owner's pid.
+    One resumed standalone records another pid: while its engine is not dead it
+    runs on its own and stops its own workers, so it is left out. A dead one is
+    kept whatever its pid (its worker runs may be orphans), and so is one still
+    under the owner's pid.
+
+    Ablation (performed): drop the runs-on-its-own `continue` -> the live
+    standalone sweep matched and this FAILED; drop its `engine_liveness` test
+    -> the dead other-pid sweep was left out and this FAILED."""
+    owner = _make_state_run(tmp_path, _OWNER, source="tickets")
+    (owner / runs.PID_FILE).write_text("4100 1.0", encoding="utf-8")
+    under_owner = _make_state_run(
+        tmp_path, "20261210-000001-0b0b", run_type="sweep", owner_run=_OWNER
+    )
+    (under_owner / runs.PID_FILE).write_text("4100 1.0", encoding="utf-8")
+    standalone = _make_state_run(
+        tmp_path, "20261210-000002-0c0c", run_type="sweep", owner_run=_OWNER
+    )
+    (standalone / runs.PID_FILE).write_text("4200 2.0", encoding="utf-8")
+    dead = _make_state_run(tmp_path, "20261210-000003-0d0d", run_type="sweep", owner_run=_OWNER)
+    (dead / runs.PID_FILE).write_text("4300 3.0", encoding="utf-8")
+    alive = {under_owner.name, standalone.name}
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name in alive else "dead"
+    )
+
+    assert runs.nested_sweep_runs(tmp_path, owner) == ([under_owner, dead], None)
+
+
 def test_discover_runs_classification(tmp_path):
     _make_state_run(tmp_path, "20260611-100000-aaaa", finished=True)
     _make_state_run(tmp_path, "20260611-110000-bbbb", paused_reason="escalation")

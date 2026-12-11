@@ -1696,6 +1696,7 @@ def compose_sweep(
     plugin_grants: GrantSet = GrantSet.empty(),
     parent_initiative: str | None = None,
     worker: WorkerSeed | None = None,
+    owner_run: str | None = None,
 ) -> ComposedRun:
     """Stand up a sweep run: allocate the run dir, persist state + pid, record the
     sweep options, build the adapters, and wire the ``SweepEngine`` — everything
@@ -1779,7 +1780,12 @@ def compose_sweep(
     ``story_filter`` with ``max_stories = 1``, and the ``worker_*`` pins are
     stamped (as :func:`build_run_state` does for a tickets worker). The options are
     forced to one unprompted, non-repeating cycle of one bundle under the trigger
-    ``worker``, and that is what ``sweep.json`` freezes for a resume."""
+    ``worker``, and that is what ``sweep.json`` freezes for a resume.
+
+    ``owner_run`` is set only for an auto-sweep composed inside a running engine
+    (``cli._sweep_factory``, from ``runs.owner_run_dir()``): the id of that run,
+    pinned as ``RunState.owner_run`` so ``stop`` of the owner and the owner's
+    engine find this sweep's worker runs (`runs.nested_sweep_runs`)."""
     # Validate the typed seam as well as argparse callers: frontends and auto
     # sweeps call this composer directly, and an invalid or unresumably large
     # selector must fail before a run directory is published.
@@ -1851,6 +1857,9 @@ def compose_sweep(
             # a chained child's sweep: the parent its pin names (above: the child)
             parent_initiative=parent_initiative if v7 else None,
             store_topology=store_topology,
+            # a nested auto-sweep: the run whose engine composed it (`stop` and
+            # the owner's wait find this sweep's worker runs through it)
+            owner_run=owner_run,
         )
         if worker is not None:
             state.initiative = worker.initiative

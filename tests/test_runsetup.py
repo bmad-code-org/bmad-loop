@@ -628,6 +628,35 @@ def test_compose_sweep_persists_and_wires_selectors(tmp_path, only_ids, min_seve
     assert composed.engine.kwargs["min_severity"] == min_severity
 
 
+@pytest.mark.parametrize("owner_run", [None, "20261210-000000-0wner"])
+def test_compose_sweep_pins_its_owner_run(tmp_path, owner_run):
+    """An auto-sweep composed inside a running engine pins the launching run as
+    `owner_run`; a top-level `bmad-loop sweep` (no `owner_run`) persists None.
+
+    Ablation (performed): drop `owner_run=owner_run` from the composed
+    `RunState(...)` -> the pinned case FAILED (None read back)."""
+    composed = runsetup.compose_sweep(
+        project=tmp_path,
+        paths=_fake_paths(tmp_path),
+        policy=policy_mod.loads(""),
+        run_id=RUN_ID,
+        prompting=False,
+        decisions_only=False,
+        max_bundles=None,
+        repeat=None,
+        max_cycles=None,
+        trigger="cli",
+        make_adapters=_accepting_adapters,
+        sweep_engine_cls=_CapturingEngine,
+        trusted_config_digest="deadbeef",
+        **({} if owner_run is None else {"owner_run": owner_run}),
+    )
+
+    raw = json.loads((composed.run_dir / "state.json").read_text(encoding="utf-8"))
+    assert "owner_run" in raw and raw["owner_run"] == owner_run
+    assert load_state(composed.run_dir).owner_run == owner_run
+
+
 @pytest.mark.parametrize(
     ("only_ids", "min_severity"),
     [((), None), (("bad",), None), (("DW-1",), "high"), (None, "urgent")],
