@@ -11,10 +11,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from conftest import install_bmad_config, windows_relay_builder, write_script_launcher
+from conftest import git, install_bmad_config, windows_relay_builder, write_script_launcher
 
 from bmad_loop import cli, codex_trust, envvars, probe, runs, sanitize
 from bmad_loop.adapters.profile import ProfileError, get_profile
+from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.install import _hook_command, merge_hooks
 
 
@@ -105,6 +106,62 @@ def test_trust_reads_backslash_windows_relay_as_stale_and_forward_slash_as_curre
     monkeypatch.setattr(codex_trust, "resolved_codex_binary", lambda *_: "codex-stub")
     monkeypatch.setattr(codex_trust, "_hooks_list", lambda *_: _rpc(tmp_path, current))
     assert codex_trust.project_hook_trust(tmp_path, get_profile("codex")).status == "trusted"
+
+
+def _committed_hooks(project: ProjectPaths) -> tuple[Path, dict]:
+    root = project.project
+    data = _config(root)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "hooks")
+    return root, data
+
+
+def _stub_codex(monkeypatch, reply: dict, cwd: Path) -> None:
+    reply["data"][0]["cwd"] = str(cwd.resolve())
+    monkeypatch.setattr(codex_trust, "resolved_codex_binary", lambda *_: "codex-stub")
+    monkeypatch.setattr(codex_trust, "_hooks_list", lambda *_: reply)
+
+
+def test_trust_accepts_main_checkout_hook_path_in_linked_worktree(project, tmp_path, monkeypatch):
+    """Codex resolves a linked worktree to the main checkout and reports its hooks.json."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    assert (worktree / ".git").is_file()
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "trusted", result.reason
+
+
+def test_trust_rejects_unrelated_hook_path_in_linked_worktree(project, tmp_path, monkeypatch):
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(tmp_path / "elsewhere", data), worktree)
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
+
+
+def test_trust_rejects_parent_hook_path_in_bare_repository_worktree(project, tmp_path, monkeypatch):
+    """A bare repository's common dir is not a `.git`: its parent is no main checkout."""
+    main, data = _committed_hooks(project)
+    bare = tmp_path / "x" / "repo.git"
+    git(main, "clone", "-q", "--bare", str(main), str(bare))
+    worktree = tmp_path / "x" / "wt"
+    git(bare, "worktree", "add", "-q", str(worktree), "main")
+    _stub_codex(monkeypatch, _rpc(tmp_path / "x", data), worktree)
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
+
+
+def test_trust_is_unverifiable_when_git_layout_is_unreadable(project, monkeypatch):
+    main, data = _committed_hooks(project)
+
+    def fail(*_):
+        raise codex_trust.GitError("boom")
+
+    _stub_codex(monkeypatch, _rpc(main / "elsewhere", data), main)
+    monkeypatch.setattr(codex_trust, "git_common_dir", fail)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "unverifiable" and "git" in result.reason
 
 
 def test_trust_degrades_when_installed_relay_disappears(tmp_path, monkeypatch):
