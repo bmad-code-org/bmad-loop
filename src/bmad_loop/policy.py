@@ -1912,7 +1912,7 @@ failed_diff_unlimited = false # true = capture the failed-unit diff with no size
 # Empty = built-in default.
 commit_message_template = ""
 max_parallel = 1             # tickets in flight at once (tickets mode; > 1 needs isolation = "worktree", branch_per = "story", merge_strategy merge|squash)
-integration_lock_timeout_min = 30 # worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries)
+integration_lock_timeout_min = 30 # worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries); the integrating run holds the lock through its candidate [verify] (unless its verify_candidate = "never") and may retake it for several landings in a row, so set this well above that run's [verify] duration (each command can run up to [verify] command_timeout_min)
 # A git worktree checks out tracked files only, so gitignored MCP/CLI configs are
 # absent from every fresh worktree and isolated sessions can't reach their MCP
 # server. seed_adapter_defaults copies each loaded adapter's own config files

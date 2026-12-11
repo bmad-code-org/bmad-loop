@@ -130,6 +130,8 @@ Above 1, policy load refuses `isolation = "none"`, `branch_per = "run"`, `merge_
 
 **Landing.** Tickets land in dispatch order, never completion order: a ticket that finishes first waits behind an earlier one still building. Each is composed on the current target in a candidate worktree, and `[verify]` reruns there per `[scm] verify_candidate`: under the default `if-moved`, only when the target moved since the ticket was cut or the composed tree differs from the ticket's commit; `always` and `never` force it on or off. The target then fast-forwards to the candidate. A conflict or a failing candidate escalates; see [Worktree merge-back failures](escalations-guide.md#worktree-merge-back-failures).
 
+**Integration lock.** Each landing, its merge hooks and candidate `[verify]` included, holds the repository's integration lock, and a run landing several tickets in a row can retake the lock for each before a waiting run gets a turn. Another run landing into the same repository waits that whole time and pauses at `integration-lock-timeout` once its `[scm] integration_lock_timeout_min` elapses. Unless the landing run's `verify_candidate` is `never`, set that timeout well above its `[verify]` duration; each `[verify]` command can run up to `[verify] command_timeout_min`, which also defaults to 30.
+
 **Shared append-only files.** Two tickets that both append to one file, such as a changelog or an index, conflict when the second is composed. List such files in `[parallel] shared_append` to compose them with git's built-in `union` merge driver instead:
 
 ```toml
