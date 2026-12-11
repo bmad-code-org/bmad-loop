@@ -10,9 +10,9 @@ from pathlib import Path
 import pytest
 from conftest import git, install_bmad_config, machine_json, submodule_source
 
-from bmad_loop import cli, platform_util, runs, verify
+from bmad_loop import cli, platform_util, runs, verify, workspace
 from bmad_loop.journal import STATE_FILE, VERIFY_DIR, save_state
-from bmad_loop.model import RunState
+from bmad_loop.model import RunState, StoryTask
 
 
 @pytest.fixture(autouse=True)
@@ -182,13 +182,14 @@ def test_reconcile_orphan_worktrees_dry_run(project):
     assert wt.exists()  # dry run removes nothing
 
 
-def _run_worktree_with_committed_submodule(project, tmp_path):
-    """``(repo, run_dir, wt, clone, sha)``: a run worktree whose build added and
-    committed ``vendor/sub`` — a clone private to the worktree's admin dir."""
+def _run_worktree_with_committed_submodule(project, tmp_path, rel="worktrees/unit"):
+    """``(repo, run_dir, wt, clone, sha)``: a run worktree at ``run_dir / rel`` whose
+    build added and committed ``vendor/sub`` — a clone private to the worktree's
+    admin dir."""
     repo = project.project
     run_dir = _state_run(repo, "20260101-000000-aaaa")
-    wt = run_dir / "worktrees" / "unit"
-    wt.parent.mkdir(parents=True)
+    wt = run_dir / rel
+    wt.parent.mkdir(parents=True, exist_ok=True)
     verify.worktree_add(repo, wt, "feat", "main")
     source = submodule_source(tmp_path / "sub", "README", "sub\n")
     subprocess.run(
@@ -256,6 +257,112 @@ def test_reconcile_orphan_worktrees_dry_run_journals_no_clone(project, tmp_path)
     assert fault is None
     assert wt.exists() and clone.is_dir()
     assert _journal_records(run_dir, "worktree-teardown-degraded") == []
+
+
+def test_delete_run_warns_of_a_destroyed_submodule_clone(project, tmp_path):
+    """`bmad-loop delete` over a run whose kept unit worktree holds a private
+    submodule clone: the run is deleted, git's admin dir (and the clone) is
+    pruned, and one warning names the clone and the gitlink it held.
+
+    Ablation (performed): drop the `_kept_worktree_clone_degrades` call from
+    `delete_run` — `notes` is empty and this FAILS."""
+    repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert not clone.exists()  # the prune took the admin dir with the clone
+    (note,) = notes
+    assert note.startswith(f"run {run_dir.name} deleted; ")
+    assert str(clone) in note and f"gitlink commit {sha}" in note
+
+
+@pytest.mark.parametrize("rel", ["worktrees/unit", "kept-unit"])
+def test_delete_run_warns_once_for_a_recorded_worktree_path(project, tmp_path, rel):
+    """A mount recorded in state is inspected whether or not it lies under
+    ``worktrees/`` (the legacy kept shape sits elsewhere in the run dir), and one
+    also found under ``worktrees/`` is reported once, not twice.
+
+    Ablation (performed): drop the `state.tasks` branch of
+    `_kept_worktree_clone_degrades` — the ``kept-unit`` row has no note and FAILS;
+    drop the `seen` dedup — the ``worktrees/unit`` row has two notes and FAILS."""
+    repo, run_dir, wt, clone, _ = _run_worktree_with_committed_submodule(project, tmp_path, rel)
+    _state_run(
+        repo,
+        run_dir.name,
+        tasks={"1-1-a": StoryTask("1-1-a", 1, worktree_path=str(wt))},
+    )
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    (note,) = notes
+    assert str(clone) in note
+
+
+def test_delete_run_skips_a_kept_dir_without_its_own_git(project, tmp_path):
+    """A dir under ``worktrees/`` with no ``.git`` of its own is no worktree: git
+    would answer for the enclosing checkout. When the project is itself a linked
+    worktree with a private submodule clone, that clone is never claimed as one the
+    delete destroys.
+
+    Ablation (performed): drop the `.git` check — the project's own clone is
+    reported and this FAILS."""
+    main = project.project
+    linked = tmp_path / "linked"
+    verify.worktree_add(main, linked, "linked", "main")
+    source = submodule_source(tmp_path / "sub", "README", "sub\n")
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "-C", str(linked)]
+        + ["submodule", "add", "-q", str(source), "vendor/sub"],
+        check=True,
+        capture_output=True,
+    )
+    admin = Path(git(linked, "rev-parse", "--absolute-git-dir")).resolve()
+    assert (admin / "modules" / "vendor" / "sub").is_dir()  # premise: a private clone
+    run_dir = _state_run(linked, "20260101-000000-aaaa")
+    (run_dir / "worktrees" / "stray").mkdir(parents=True)
+    notes: list[str] = []
+
+    runs.delete_run(linked, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert notes == []
+
+
+def test_delete_run_without_worktrees_runs_no_probe(project, monkeypatch):
+    """No kept worktree, no inspection: the probe is not consulted at all.
+
+    Ablation (performed): call the probe unconditionally — this FAILS."""
+    run_dir = _state_run(project.project, "20260101-000000-aaaa")
+    monkeypatch.setattr(
+        runs,
+        "_kept_worktree_clone_degrades",
+        lambda *a: pytest.fail("probed a run with no worktrees"),
+    )
+    notes: list[str] = []
+
+    runs.delete_run(project.project, run_dir, warn=notes.append)
+
+    assert not run_dir.exists() and notes == []
+
+
+def test_delete_run_inspection_fault_still_deletes(project, tmp_path, monkeypatch):
+    """An enumeration fault is a line, never a refusal: the run is still deleted."""
+    repo, run_dir, _wt, _clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+
+    def boom(_run_dir):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(workspace, "unit_worktrees_dir", boom)
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert any("cannot inspect its kept worktrees" in n and "denied" in n for n in notes)
 
 
 def test_reconcile_orphan_worktrees_spawn_fault_degrades_to_noop(project, monkeypatch):
