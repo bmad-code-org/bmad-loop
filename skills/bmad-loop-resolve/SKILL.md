@@ -35,7 +35,8 @@ These environment variables are set:
   "code_root": "/abs/path/to/code-repository",
   "spec_file": "/abs/path/to/_bmad-output/implementation-artifacts/spec-<story>.md",
   "spec_reaches_the_redrive": true,
-  "redrive_base_ref": "<branch the re-drive reads, or HEAD>",
+  "redrive_base_ref": "<branch the re-drive reads, HEAD, or a worker's dispatch commit>",
+  "worker_of": null,
   "baseline_commit": "<sha>",
   "paused_reason": "CRITICAL escalation from review session: ...",
   "env_fault_site": null,
@@ -72,14 +73,17 @@ has no spec on record, or stories mode recorded a sentinel path instead. In both
 step 4 does not apply; follow the sentinel guidance below when that block is present.
 
 **`redrive_base_ref` tells you which of the two remedies applies.** Read it before you
-tell the human anything: a branch name and `HEAD` mean opposite things.
+tell the human anything: a branch name and `HEAD` mean opposite things, and on a
+parallel worker run (`worker_of` set) it is the commit the coordinator pinned at
+dispatch, which takes no correction at all — see the `worker_of` paragraph below.
 
 Do not skip the edit when it is `false` — the corrected spec is what gets carried
 over, and it is the clearest statement of what you and the human agreed. Do step 4 as
 usual, then tell the human, in the same breath as the resolution, **where the
 correction has to land to be read** — which the field decides: when `redrive_base_ref`
 names a branch, committed on `redrive_base_ref`; when it is `HEAD`, re-applied in the
-main checkout, uncommitted. The two paragraphs below carry each arm.
+main checkout, uncommitted. The two paragraphs below carry each arm; the third covers
+a parallel worker run (`worker_of` set), where no correction can land at all.
 
 Be precise about this, because the two obvious moves both fail silently:
 
@@ -102,6 +106,17 @@ using, because its isolation policy changed while the story sat escalated. The r
 is to make the same edit to the main checkout's copy of the spec — no commit, no
 branch. Telling them to commit here sends them to a tree the re-drive does not read,
 which is the same lost work in the other direction.
+
+**When `worker_of` is set and `redrive_base_ref` is not `HEAD`, do not tell them to
+commit anywhere — the target branch included.** `worker_of` names the coordinator run
+that dispatched this run as a parallel worker, and `redrive_base_ref` is then the
+commit that coordinator pinned at dispatch: the worker's re-drive mounts from that
+commit, and no commit on any branch moves it. So the correction cannot reach this
+worker's re-drive. Say so plainly, and name the worker's two exits: **resume the
+re-drive from that base as it stands** (`bmad-loop resume <run_id>`) — it re-drives
+without the correction and may escalate again on the same question — or **abandon the
+worker** by leaving it (and its coordinator run) un-resumed. Still make the edit in
+step 4 — it records what you and the human agreed.
 
 In **stories mode** (folder+id dispatch) the context also carries a `stories`
 block — the manifest intent for this story, so you can see WHAT it is meant to do
@@ -212,7 +227,10 @@ case below — omit it entirely for an ordinary resolution.
    `redrive_base_ref` selects: on a branch, the correction must be
    committed on `redrive_base_ref`; on `HEAD`, it must be re-applied in the main
    checkout, uncommitted** — an unflagged edit here is lost work, and a commit in the
-   wrong tree or on the wrong branch is lost work that looks done.
+   wrong tree or on the wrong branch is lost work that looks done. **When `worker_of`
+   is set and `redrive_base_ref` is not `HEAD`, there is no remedy to name:** say the
+   correction cannot reach this worker's re-drive, and name its two exits — resume
+   the re-drive from that base as it stands, or abandon the worker.
 5. **Write the resolution marker** at `resolution_path` (schema above), then tell
    the human the resolution is recorded and they can exit this session — the
    orchestrator will offer to **re-arm the story and resume the run** (a clean
@@ -317,7 +335,9 @@ the session's prose, is the evidence. `paused_reason` quotes the claim on its
   `spec_reaches_the_redrive` is `false` too: landing the corrected spec where the
   re-drive reads it is the HUMAN's step — committing it on `redrive_base_ref` when that
   names a branch, re-applying it in the main checkout when it is `HEAD`. Tell them it
-  is required, and which one; do not do it yourself.
+  is required, and which one; do not do it yourself. For a worker (`worker_of` set,
+  `redrive_base_ref` not `HEAD`) do not tell them to commit at all: no commit reaches
+  its re-drive, so name its two exits instead.
 - **Do NOT** widen scope. Resolve exactly the escalated ambiguity; if you notice
   unrelated problems, note them to the human but leave them alone.
 

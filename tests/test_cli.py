@@ -6248,11 +6248,13 @@ def test_resolve_parent_usage_drain_holds_the_parent_resume_on_a_held_worker(
     assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
     assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
     assert resumed == []
-    assert "NOT resuming run parent — worker w1's re-arm warned" in out.out
+    assert "NOT resuming run parent — worker w1's re-arm held the resume" in out.out
     # A worker re-drives from its pinned dispatch base, so the line must not send the
     # operator to land the correction on the target branch.
     assert "re-drives from its pinned dispatch base base, not from the target branch" in (out.out)
     assert "`bmad-loop resume parent` re-drives s1 from that base as it stands" in out.out
+    # ...and the second exit, abandoning the worker, is named beside it
+    assert "or abandon worker w1 by leaving run parent paused." in out.out
 
 
 def test_resolve_parent_usage_drain_rerun_keeps_an_earlier_workers_hold(
@@ -6300,7 +6302,7 @@ def test_resolve_parent_usage_drain_rerun_keeps_an_earlier_workers_hold(
     assert "worker run w1 for s1 is no longer escalated — skipped" in out.out
     assert "worker run w1 for s1: its re-arm held the resume" in out.out
     assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
-    assert "NOT resuming run parent — worker w1's re-arm warned" in out.out
+    assert "NOT resuming run parent — worker w1's re-arm held the resume" in out.out
     assert resumed == []
 
 
@@ -6720,8 +6722,10 @@ def test_resolve_parent_usage_drain_no_resume_names_a_held_workers_dispatch_base
     )
     out = capsys.readouterr()
     assert rc == 0, out.err
-    assert "run parent left paused (--no-resume) — worker w1's re-arm warned" in out.out
+    assert "run parent left paused (--no-resume) — worker w1's re-arm held the resume" in out.out
     assert "re-drives from its pinned dispatch base base, not from the target branch" in out.out
+    assert "`bmad-loop resume parent` re-drives s1 from that base as it stands" in out.out
+    assert "or abandon worker w1 by leaving run parent paused." in out.out
     assert "resume when ready" not in out.out
     assert resumed == []
 
@@ -9428,6 +9432,51 @@ def test_resolve_holds_the_resume_when_the_correction_cannot_reach_the_redrive(
     out, _err = capsys.readouterr()
     assert "NOT resuming in this gesture" in out
     assert resumed == ["r2"]  # a hold is authoritative even when it has no notice
+
+
+def test_resolve_alone_names_a_held_workers_two_exits(tmp_path, monkeypatch, capsys):
+    """`resolve <worker>` run alone: a worker's re-drive mounts from the commit its
+    coordinator pinned at dispatch, which no correction can reach, so the hold line
+    names its two exits — resume from that base as it stands, or abandon the worker —
+    instead of telling the operator to land the correction first. A non-worker run
+    under the same isolation keeps the old line.
+
+    Ablation: drop the worker arm of `cmd_resolve`'s hold print and the worker leg
+    reddens on the "re-drives s1 from that base" assertion (the old line prints).
+    """
+    from bmad_loop import runs
+    from bmad_loop.journal import load_state, save_state
+
+    _write_policy(tmp_path, '[scm]\nisolation = "worktree"\n')
+    resumed: list[str] = []
+    monkeypatch.setattr(cli, "_resume_paused_run", lambda proj, rd: resumed.append(rd.name) or 0)
+    monkeypatch.setattr(
+        runs, "rearm_escalation", lambda rd, key, **kwargs: runs.RearmOutcome(key, (), True)
+    )
+
+    worker_dir = _escalated_run(tmp_path, "w1")
+    state = load_state(worker_dir)
+    state.worker_of = "parent"
+    state.tasks["s1"].dispatch_base = "0123456789ab" + "c" * 28
+    save_state(worker_dir, state)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "w1", "--no-interactive", "--resume"])
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert resumed == []  # the hold still stands for a worker
+    assert "NOT resuming in this gesture" in out
+    assert "pinned at dispatch (0123456789ab)" in out
+    assert "`bmad-loop resume w1` re-drives s1 from that base as it stands" in out
+    assert "abandon the worker by leaving run w1 (and its coordinator run parent) un-resumed" in out
+    # negative: no "land the correction first" for a base no correction reaches
+    assert "the correction has to reach the re-drive" not in out
+
+    _escalated_run(tmp_path, "r2")
+    rc = cli.main(["resolve", "--project", str(tmp_path), "r2", "--no-interactive", "--resume"])
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert "the correction has to reach the re-drive first" in out
+    assert "abandon" not in out
+    assert resumed == []
 
 
 def test_resolve_appends_the_next_step_imperative(tmp_path, monkeypatch, capsys):

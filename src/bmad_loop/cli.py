@@ -8801,6 +8801,19 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         # that resuming now spends the escalation on a session that cannot route
         # (`runs.rearm_holds_the_resume`). The escape hatch is the command this prints,
         # which the operator reaches the moment their correction is committed.
+        if state.worker_of and pol.scm.isolation == "worktree":
+            # A parallel WORKER re-drives from the commit its coordinator pinned at
+            # dispatch, which no correction reaches: name its two exits, not a commit.
+            base = f" ({task.dispatch_base[:12]})" if task.dispatch_base else ""
+            print(
+                "NOT resuming in this gesture — this worker run re-drives from the "
+                f"commit its coordinator pinned at dispatch{base}, which no correction "
+                "can reach (see the warning above). Either `bmad-loop resume "
+                f"{args.run_id}` re-drives {story_key} from that base as it stands, or "
+                f"abandon the worker by leaving run {args.run_id} (and its coordinator "
+                f"run {state.worker_of}) un-resumed."
+            )
+            return 0
         print(
             "NOT resuming in this gesture — the correction has to reach the re-drive "
             f"first (see the warning above). Then: bmad-loop resume {args.run_id}"
@@ -9135,11 +9148,12 @@ def _resolve_worker_drain(
             else f"NOT resuming run {run_id}"
         )
         print(
-            f"{lead} — worker {held.run_id}'s re-arm warned that its "
-            "correction must reach the re-drive first (see above). A worker re-drives "
+            f"{lead} — worker {held.run_id}'s re-arm held the resume (see above). "
+            "A worker re-drives "
             f"from its pinned dispatch base{base}, not from the target branch, so a "
-            "correction committed on the target does not reach it. `bmad-loop resume "
-            f"{run_id}` re-drives {held.story_key} from that base as it stands."
+            "correction committed on the target does not reach it. Either `bmad-loop "
+            f"resume {run_id}` re-drives {held.story_key} from that base as it stands, "
+            f"or abandon worker {held.run_id} by leaving run {run_id} paused."
         )
         return 0
     if args.resume is False:

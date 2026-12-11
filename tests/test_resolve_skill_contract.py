@@ -262,3 +262,38 @@ def test_skill_forbids_tickets_mark(skill_md):
     assert "never run `tickets.py mark`" in must_not
     for field in ("`status`", "`blocked_at`", "`blocked_reason`"):
         assert field in must_not
+
+
+def test_skill_names_a_workers_exits_instead_of_a_commit(skill_md):
+    """A parallel WORKER's `redrive_base_ref` is the commit its coordinator pinned at
+    dispatch, and no commit on any branch moves it. Read with the branch remedy, the
+    skill would send the human to commit the correction on the target branch, where
+    the worker's re-drive never reads it. So the skill keys on `worker_of` and names
+    the two exits instead — at the same three sites that carry the other remedies:
+    the remedy paragraphs, step 4 and the commit prohibition.
+
+    Ablation: delete the "When `worker_of` is set" paragraph and the long
+    "do not tell them to commit anywhere — the target branch included." assertion
+    reddens (the two short exit substrings still match step 4); drop the step-4 or
+    MUST NOT sentence and its own verbatim row reddens.
+    """
+    normalized = " ".join(skill_md.split())
+
+    assert '"worker_of": null,' in skill_md  # schema block
+    assert (
+        "When `worker_of` is set and `redrive_base_ref` is not `HEAD`, do not tell them to "
+        "commit anywhere — the target branch included."
+    ) in normalized
+    assert "resume the re-drive from that base as it stands" in normalized
+    assert "abandon the worker" in normalized
+    assert "it re-drives without the correction and may escalate again" in normalized
+    # step 4
+    assert (
+        "When `worker_of` is set and `redrive_base_ref` is not `HEAD`, there is no remedy "
+        "to name:"
+    ) in normalized
+    # the prohibition
+    assert (
+        "For a worker (`worker_of` set, `redrive_base_ref` not `HEAD`) do not tell them to "
+        "commit at all"
+    ) in normalized
