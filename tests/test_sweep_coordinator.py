@@ -46,7 +46,7 @@ from bmad_loop.model import Phase, RunState, StoryTask
 from bmad_loop.platform_util import root_identity_record, safe_segment
 from bmad_loop.policy import DevPolicy, GatesPolicy, Policy, ReviewPolicy, ScmPolicy
 from bmad_loop.runs import STOP_REQUEST_FILE
-from bmad_loop.sweep import SweepEngine
+from bmad_loop.sweep import Bundle, SweepEngine
 from bmad_loop.workspace import unit_branch_name, unit_worktrees_dir
 
 _GRANTS = "grants-digest"
@@ -1234,3 +1234,144 @@ def test_finish_inflight_bundles_leaves_a_worker_owned_placeholder(project_v7_st
     assert "sweep-inflight-redrive" not in kinds
     assert adapter.sessions == []
     assert engine.state.tasks[KA].phase == state.tasks[KA].phase
+
+
+def _hard_stopped_dispatch(v7) -> tuple[ProjectPaths, SweepBundleSpawner, SweepEngine]:
+    """A coordinating sweep over one bundle (A, DW-1) hard-stopped at tick 2,
+    its worker dispatched and KA left an unsettled placeholder."""
+    paths, topology = _store_ledger(v7, ("DW-1",))
+    spawner = SweepBundleSpawner(paths)
+    holder: list[SweepEngine] = []
+
+    def first_tick(n: int) -> None:
+        if n == 2:
+            _lodge_hard_stop(holder[0])
+
+    first = _coordinator(
+        paths, topology, [_bundle(A, "DW-1")], spawner=spawner, clock=TickClock(first_tick)
+    )
+    holder.append(first)
+    first.run()
+    assert not load_state(first.run_dir).tasks[KA].settled  # premise: a placeholder
+    return paths, spawner, first
+
+
+def _orphaned_placeholder_state(first: SweepEngine) -> RunState:
+    """KA's persisted placeholder as a dispatch that crashed before saving its
+    worker record leaves it: no record, not queued, no dispatch stamp."""
+    state = load_state(first.run_dir)
+    del state.workers[KA]
+    state.integration_queue = [k for k in state.integration_queue if k != KA]
+    state.tasks[KA].dispatch_seq = None
+    state.tasks[KA].dispatch_base = ""
+    return state
+
+
+def _assert_settled_in_resume_pass(
+    paths: ProjectPaths,
+    spawner: SweepBundleSpawner,
+    resumed: SweepEngine,
+    adapter: MockAdapter,
+    offset: int,
+    *,
+    rearmed: bool,
+) -> None:
+    redrives = [
+        e for e in resumed.journal.entries()[offset:] if e["kind"] == "sweep-inflight-redrive"
+    ]
+    assert [(e["story_key"], e["rearmed"]) for e in redrives] == [(KA, rearmed)]
+    assert [r.unit for r in spawner.requests] == [KA]  # the first run's spawn only
+    final = load_state(resumed.run_dir)
+    task = final.tasks[KA]
+    assert task.phase is Phase.DONE
+    assert not task.rearmed
+    assert task.commit_sha and _on_target(paths, resumed, task.commit_sha)
+    assert not ledger_entries(paths)["DW-1"].open
+    assert [s.role for s in adapter.sessions] == ["dev"]
+
+
+def test_coordinated_resume_settles_a_rearmed_bundle_in_its_resume_pass(project_v7_store_repo):
+    """DW-697 shape (a): a bundle `resolve` re-armed (PENDING, ``rearmed``, the
+    next generation) whose worker record already reads ``integrated`` is driven
+    to DONE by the resumed coordinator's resume pass, in-process on the parent's
+    adapter with the re-arm latch read and then cleared, and no second worker
+    run is spawned for it.
+    Ablation (performed): replace `_loop`'s `self._finish_inflight_bundles()`
+    call with ``0`` -> FAILED (no `sweep-inflight-redrive` row: admission drops
+    the key its ``integrated`` record names, and the bundle is left stranded
+    PENDING, `sweep-inflight-stranded`, with DW-1 open)."""
+    paths, spawner, first = _hard_stopped_dispatch(project_v7_store_repo)
+    state = load_state(first.run_dir)
+    state.workers[KA]["state"] = "integrated"
+    state.integration_queue = [k for k in state.integration_queue if k != KA]
+    state.tasks[KA].rearmed = True
+    state.tasks[KA].generation += 1
+    offset = len(first.journal.entries())
+    resumed, adapter = _resume(
+        paths,
+        first,
+        spawner=spawner,
+        clock=TickClock(),
+        state=state,
+        script=(_bw_dev_effect(paths, A),),
+    )
+
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed
+    _assert_settled_in_resume_pass(paths, spawner, resumed, adapter, offset, rearmed=True)
+
+
+def test_coordinated_resume_settles_an_orphaned_placeholder_in_its_resume_pass(
+    project_v7_store_repo,
+):
+    """DW-697 shape (b): a dispatch that crashed before its worker record was
+    saved leaves a persisted placeholder no record holds. The resumed
+    coordinator's resume pass settles it in-process before any admission, and
+    no new worker run is spawned for it.
+    Ablation (performed): replace `_loop`'s `self._finish_inflight_bundles()`
+    call with ``0`` -> FAILED (admission meets the unsettled task and the
+    for_worker guard in `_prepare_bundle_task` crashes the run).
+    Ablation (performed): remove the ``elif for_worker`` raise AND replace
+    `_loop`'s `self._finish_inflight_bundles()` call with ``0`` -> FAILED
+    (admission recovers KA and re-dispatches it: `spawner.requests` reads
+    ``[KA, KA]`` and the run crashes with ``deadlock``)."""
+    paths, spawner, first = _hard_stopped_dispatch(project_v7_store_repo)
+    state = _orphaned_placeholder_state(first)
+    offset = len(first.journal.entries())
+    resumed, adapter = _resume(
+        paths,
+        first,
+        spawner=spawner,
+        clock=TickClock(),
+        state=state,
+        script=(_bw_dev_effect(paths, A),),
+    )
+
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed
+    _assert_settled_in_resume_pass(paths, spawner, resumed, adapter, offset, rearmed=False)
+
+
+def test_coordinated_admission_refuses_an_unsettled_bundle_task(project_v7_store_repo):
+    """DW-697 shape (c): coordinated admission (`_prepare_bundle_task` with
+    ``for_worker``) that meets an unsettled persisted bundle task no worker
+    holds raises naming the key and the resume pass, without running
+    `_recover_inflight_bundle`: no `resume-restart` row, the phase unchanged.
+    Ablation (performed): remove the ``elif for_worker`` raise in
+    `SweepEngine._prepare_bundle_task` -> FAILED (DID NOT RAISE: recovery journals
+    `resume-restart` and the call returns the task for dispatch)."""
+    paths, spawner, first = _hard_stopped_dispatch(project_v7_store_repo)
+    state = _orphaned_placeholder_state(first)
+    phase = state.tasks[KA].phase
+    offset = len(first.journal.entries())
+    engine, adapter = _resume(paths, first, spawner=spawner, clock=TickClock(), state=state)
+
+    with pytest.raises(RuntimeError, match=rf"{KA}.*_finish_inflight_bundles"):
+        engine._prepare_bundle_task(Bundle(A, ("DW-1",), "fix"), 1, landed=None, for_worker=True)
+
+    kinds = [e["kind"] for e in engine.journal.entries()[offset:]]
+    assert "resume-restart" not in kinds
+    assert engine.state.tasks[KA].phase == phase
+    assert adapter.sessions == []

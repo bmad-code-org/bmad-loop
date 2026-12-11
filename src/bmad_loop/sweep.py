@@ -2907,7 +2907,19 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         PENDING with its name, ids and attempt intact, the run stays un-finished,
         and `bmad-loop resume` after the repair re-enters this pass, recovers the
         same task, regenerates and re-drives it. Every refusal raises; a `True`
-        return from `_ensure_bundle_intent` is the only way out."""
+        return from `_ensure_bundle_intent` is the only way out.
+
+        In a coordinating sweep this is the pass that settles every unsettled
+        bundle no worker record holds (one `resolve` re-armed, a dispatch
+        placeholder a crash left without its worker record, a sequential-origin
+        receipt) in-process, before any admission: `_loop` runs it after
+        `_settle_parallel_units` with nothing in flight. Under ledger doubt
+        `_loop` skips this pass and leaves such bundles unsettled, and `_admit`'s
+        whole-queue withhold under the same verdict keeps them from admission.
+        Between the two guards, coordinated admission (`_prepare_bundle_task`
+        with ``for_worker``) never meets an unsettled task, and it refuses one
+        if it does (DW-697). A bundle a worker record still holds is skipped:
+        the coordinator lands it."""
         recovered = 0
         for task in list(self.state.tasks.values()):
             if task.settled or not BUNDLE_KEY_RE.match(task.story_key):
@@ -3926,7 +3938,10 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         and every dispatch after the first in a round re-probes the config
         digest (a drift starts the ``policy-drift`` drain); its task is prepared
         (`_prepare_bundle_task`) and dispatched to a worker run, which stamps its
-        dispatch order: the lane lands bundles in admission order."""
+        dispatch order: the lane lands bundles in admission order. A prepared
+        task is always new here: settled keys are dropped above, and an
+        unsettled one was settled by the resume pass (`_finish_inflight_bundles`)
+        or, under ledger doubt, withheld with the whole queue."""
         cycle = self._bundle_cycle
         if self._bundle_queue and self._ledger_unfit_to_publish():
             withheld = list(self._bundle_queue)
@@ -4017,7 +4032,14 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         task ready to dispatch, with its ``bundle_file`` written and nothing
         saved. ``landed`` None skips the ``after`` gate: the coordinator gates
         admission itself (`_admit`). ``for_worker`` leaves a new task's work
-        clock closed, since the worker run that builds it owns that clock."""
+        clock closed, since the worker run that builds it owns that clock, and
+        refuses a persisted unsettled task with `RuntimeError` instead of
+        recovering it: in a coordinating sweep the resume pass
+        (`_finish_inflight_bundles`) has already settled every bundle no worker
+        holds, or under ledger doubt `_admit` withholds its whole queue, so
+        admission never meets an unsettled task (DW-697).
+        Without ``for_worker`` an existing unsettled task takes
+        `_recover_inflight_bundle`, as the sequential paths need."""
         if resolved is None:
             resolved = self._bundle_name_for(bundle, cycle)
         if resolved is None:
@@ -4058,6 +4080,22 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             if not for_worker:
                 self._work_clock_open(task, restart=True)
             self.journal.append("bundle-start", story_key=key, dw_ids=list(bundle.dw_ids))
+        elif for_worker:
+            # DW-697: coordinated admission never recovers in-process. The resume
+            # pass (`_finish_inflight_bundles`) settles every unsettled bundle no
+            # worker record holds before any admission; under ledger doubt that
+            # pass is skipped and `_admit` withholds its whole queue instead; and
+            # `_admit` drops the worker-held and settled keys. Reaching here is an
+            # invariant breach. Recovery here would drive a PROCEED receipt (accepted
+            # DEV_VERIFY, COMMITTING, an env-review replay, an interrupted defer)
+            # through commit inside the coordinator, outside the worker lane, and
+            # routing it to a fresh worker would drop the human's resolution and
+            # the accepted work, since a worker binds only ids and intent.
+            raise RuntimeError(
+                f"sweep admission met unsettled bundle task {key}: the resume pass "
+                "(_finish_inflight_bundles) settles a bundle no worker holds, and "
+                "admission never recovers one in-process"
+            )
         elif self._recover_inflight_bundle(task):
             return key, None
         else:
