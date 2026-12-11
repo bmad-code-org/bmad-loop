@@ -3969,7 +3969,9 @@ def _validate_isolated_ledger_ignored(
         f'{ledger} is gitignored and scm.isolation is "worktree", so each unit works on a '
         "seeded copy and only the engine's own recorded ledger writes are carried back — "
         "entries a session writes to that copy itself are lost at teardown (journaled as "
-        "isolated-ledger-writes-uncarried); track the ledger in git to keep them",
+        "isolated-ledger-writes-uncarried); track the ledger in git to keep them, except in "
+        "a parallel v7 sweep, whose workers leave even a tracked ledger out of their unit "
+        "commits",
         {"ledger": str(ledger), "path": rel},
     )
 

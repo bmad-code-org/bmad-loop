@@ -7662,6 +7662,97 @@ def test_finalize_commit_only_uncommitted_bookkeeping(project):
     assert log.splitlines() == ["story: via bmad-loop"]
 
 
+def _commit_ledger_at_baseline(project, text: str = "# ledger\nDW-1 open\n") -> tuple[Path, str]:
+    """A tracked ledger committed at a fresh baseline; returns it and its rel."""
+    ledger = project.project / "_bmad-output" / "impl" / "deferred-work.md"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(text, encoding="utf-8")
+    git(project.project, "add", "-A")
+    git(project.project, "commit", "-q", "-m", "ledger")
+    return ledger, ledger.relative_to(project.project).as_posix()
+
+
+def test_finalize_commit_exclude_paths_leaves_the_path_at_baseline(project):
+    """`exclude_paths` (a T1 sweep worker's ledger, DW-692): the ledger, changed
+    both in a skill-chain commit and uncommitted, lands at its BASELINE blob in
+    the squashed commit, beside the code change, while the working tree keeps
+    every edit. The staged validator already sees the reset index.
+    Ablation (performed): drop the `reset <baseline> -- :(literal)<rel>` loop
+    from `finalize_commit` -> FAILED (the commit carries the chain's and the
+    uncommitted ledger bytes)."""
+    ledger, rel = _commit_ledger_at_baseline(project)
+    baseline = verify.rev_parse_head(project.project)
+    baseline_blob = git(project.project, "rev-parse", f"{baseline}:{rel}")
+    (project.project / "src.txt").write_text("dev work\n")
+    ledger.write_text("# ledger\nDW-1 done (chain)\n", encoding="utf-8")
+    git(project.project, "add", "-A")
+    git(project.project, "commit", "-q", "-m", "skill: implement")
+    ledger.write_text("# ledger\nDW-1 done (chain)\nDW-9 open (harvest)\n", encoding="utf-8")
+    staged: list[str] = []
+
+    def validate_staged() -> object:
+        staged.append(verify.staged_blob_oid(project.repo_root, rel))
+        return None
+
+    sha = verify.finalize_commit(
+        project.project,
+        baseline,
+        "sweep: via bmad-loop",
+        staged_validator=validate_staged,
+        exclude_paths=(rel,),
+    )
+
+    assert sha is not None and sha != baseline
+    log = git(project.project, "log", "--format=%s", f"{baseline}..HEAD")
+    assert log.splitlines() == ["sweep: via bmad-loop"]
+    assert git(project.project, "show", "HEAD:src.txt") == "dev work"
+    assert git(project.project, "rev-parse", f"HEAD:{rel}") == baseline_blob
+    assert staged == [baseline_blob]
+    assert ledger.read_text(encoding="utf-8") == (
+        "# ledger\nDW-1 done (chain)\nDW-9 open (harvest)\n"
+    )
+    # modified in the working tree, nothing staged
+    assert git(project.project, "diff", "--name-only", "--", rel) == rel
+    assert git(project.project, "diff", "--cached", "--name-only") == ""
+
+
+def test_finalize_commit_exclude_paths_drops_a_path_new_since_baseline(project):
+    """An excluded path absent at baseline leaves the index altogether: the
+    commit holds the code change only, and the file stays on disk untracked."""
+    baseline = verify.rev_parse_head(project.project)
+    (project.project / "src.txt").write_text("dev work\n")
+    ledger = project.project / "_bmad-output" / "impl" / "deferred-work.md"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text("# ledger\n", encoding="utf-8")
+    rel = ledger.relative_to(project.project).as_posix()
+
+    sha = verify.finalize_commit(project.project, baseline, "msg", exclude_paths=(rel,))
+
+    assert sha is not None
+    names = git(project.project, "show", "--name-only", "--format=", "HEAD").splitlines()
+    assert names == ["src.txt"]
+    assert ledger.read_text(encoding="utf-8") == "# ledger\n"
+    assert git(project.project, "status", "--porcelain", "--", rel).startswith("??")
+
+
+def test_finalize_commit_exclude_paths_only_change_is_the_no_op_arm(project):
+    """When the excluded ledger is the only change — even one a chain commit
+    already holds — there is nothing to finalize: None, HEAD at baseline, the
+    ledger edit still on disk.
+    Ablation (performed): drop the reset loop -> FAILED (a commit carrying the
+    ledger is made)."""
+    ledger, rel = _commit_ledger_at_baseline(project)
+    baseline = verify.rev_parse_head(project.project)
+    ledger.write_text("# ledger\nDW-1 done\n", encoding="utf-8")
+    git(project.project, "add", "-A")
+    git(project.project, "commit", "-q", "-m", "chore(deferred-work): engine bookkeeping")
+    ledger.write_text("# ledger\nDW-1 done\nDW-2 open\n", encoding="utf-8")
+
+    assert verify.finalize_commit(project.project, baseline, "msg", exclude_paths=(rel,)) is None
+    assert verify.rev_parse_head(project.project) == baseline
+    assert ledger.read_text(encoding="utf-8") == "# ledger\nDW-1 done\nDW-2 open\n"
+
+
 def test_finalize_commit_validates_once_after_add_and_never_restages(project):
     baseline = verify.rev_parse_head(project.project)
     path = project.project / "src.txt"

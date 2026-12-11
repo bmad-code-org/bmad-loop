@@ -1217,6 +1217,7 @@ class Engine:
             workspace_get=lambda: self.workspace,
             workspace_set=lambda ws: setattr(self, "workspace", ws),
             unit_branch_epic=lambda task: self._unit_branch_epic(task),
+            ledger_left_out_of_unit_commit=lambda: self._ledger_left_out_of_unit_commit(),
             sprint_board=lambda: self._has_sprint_board(),
             verify_candidate=lambda task, cwd: self._verify_integration_candidate(task, cwd),
         )
@@ -5827,6 +5828,7 @@ class Engine:
                     message,
                     staged_validator=staged_validator,
                     committed_validator=committed_validator,
+                    exclude_paths=self._unit_commit_excluded_paths(task),
                 )
             task.commit_sha = sha or task.baseline_commit
             # the corrected spec is now durable in HEAD; later attempts need no
@@ -8975,6 +8977,21 @@ class Engine:
                 error=str(e),
             )
             return False
+
+    def _unit_commit_excluded_paths(self, task: StoryTask) -> tuple[str, ...]:
+        """Paths (relative to ``self.workspace.root``) ``finalize_commit`` leaves
+        at their baseline content in ``task``'s unit commit, keeping their edits
+        on disk. Base: none — every write the unit made rides its commit.
+        ``SweepEngine`` names the ledger for a T1 worker unit, whose coordinator
+        carries the bundle's ledger writes after the merge instead."""
+        del task
+        return ()
+
+    def _ledger_left_out_of_unit_commit(self) -> bool:
+        """Whether this run's unit commits leave the ledger out
+        (:meth:`_unit_commit_excluded_paths`), so worktree provisioning snapshots
+        the unit's ledger for the uncarried-writes check. Base: False."""
+        return False
 
     def _ledger_rel(self) -> tuple[str | None, Exception | None]:
         """Name the active ledger relative to the workspace root, for a git probe.

@@ -291,12 +291,13 @@ def _shield_rel(worktree: Path, dst_root: Path, rel: str) -> str:
     return posixpath.normpath(f"{offset}/{rel}")
 
 
-def _normalized_ledger_lines(text: str) -> list[str]:
-    """Rstripped non-blank lines, engine ``seen-again:`` stamps dropped."""
+def _normalized_ledger_lines(text: str, *, drop_seen_again: bool = True) -> list[str]:
+    """Rstripped non-blank lines, engine ``seen-again:`` stamps dropped unless
+    ``drop_seen_again`` is False."""
     return [
         line
         for line in (raw.rstrip() for raw in text.splitlines())
-        if line and not line.startswith("seen-again:")
+        if line and not (drop_seen_again and line.startswith("seen-again:"))
     ]
 
 
@@ -306,6 +307,7 @@ def _uncarried_ledger_changes(
     *,
     harvested: Collection[tuple[str, str]],
     closed: Collection[str],
+    excuse_seen_again: bool = True,
 ) -> tuple[list[str], int]:
     """What differs between a seeded ledger and its worktree copy beyond engine writes.
 
@@ -315,10 +317,10 @@ def _uncarried_ledger_changes(
     NEW in ``current`` that carries a harvested pair (harvest ids minted in the
     worktree are not recorded, so the pair is the key, as it is the carry's).
     Entries compare by id over a normalized body (rstripped non-blank lines,
-    ``seen-again:`` dropped). Returns the unexplained ids — seed order, then
-    current order — and ``count``, the symmetric multiset difference of
-    normalized non-blank lines outside every canonical span (flat blocks and
-    other non-entry text).
+    ``seen-again:`` dropped while ``excuse_seen_again`` holds). Returns the
+    unexplained ids — seed order, then current order — and ``count``, the
+    symmetric multiset difference of normalized non-blank lines outside every
+    canonical span (flat blocks and other non-entry text).
     """
     seed_entries = deferredwork.parse_ledger(seed)
     current_entries = deferredwork.parse_ledger(current)
@@ -326,7 +328,9 @@ def _uncarried_ledger_changes(
     def bodies(entries: list[deferredwork.DWEntry]) -> dict[str, list[list[str]]]:
         by_id: dict[str, list[list[str]]] = {}
         for entry in entries:
-            by_id.setdefault(entry.id, []).append(_normalized_ledger_lines(entry.body))
+            by_id.setdefault(entry.id, []).append(
+                _normalized_ledger_lines(entry.body, drop_seen_again=excuse_seen_again)
+            )
         return by_id
 
     seed_bodies = bodies(seed_entries)
@@ -354,7 +358,11 @@ def _uncarried_ledger_changes(
             kept.append(text[cursor:start])
             cursor = max(cursor, end)
         kept.append(text[cursor:])
-        return Counter(line for chunk in kept for line in _normalized_ledger_lines(chunk))
+        return Counter(
+            line
+            for chunk in kept
+            for line in _normalized_ledger_lines(chunk, drop_seen_again=excuse_seen_again)
+        )
 
     before = outside(seed, seed_entries)
     after = outside(current, current_entries)
@@ -1919,6 +1927,7 @@ class WorktreeFlow:
         workspace_get: Callable[[], Workspace],
         workspace_set: Callable[[Workspace], None],
         unit_branch_epic: Callable[[StoryTask], str | None] = lambda task: None,
+        ledger_left_out_of_unit_commit: Callable[[], bool] = lambda: False,
         sprint_board: Callable[[], bool] | None = None,
         hard_stop: Callable[[], NoReturn] | None = None,
         verify_candidate: Callable[[StoryTask, Path], VerifyOutcome] | None = None,
@@ -1951,6 +1960,10 @@ class WorktreeFlow:
         # The unit branch's epic segment (`workspace.unit_branch_name`); None —
         # every mode but tickets — keeps the two-segment name.
         self._unit_branch_epic = unit_branch_epic
+        # Whether the unit commit leaves the ledger out for a post-merge carry
+        # (`Engine._ledger_left_out_of_unit_commit`: a T1 sweep worker), so
+        # provisioning snapshots the unit's ledger as it does a seeded one.
+        self._ledger_left_out_of_unit_commit = ledger_left_out_of_unit_commit
         # Runs `[verify] commands` on a composed integration candidate
         # (`Engine._verify_integration_candidate`); None skips the candidate verify.
         self._verify_candidate = verify_candidate
@@ -2943,11 +2956,14 @@ class WorktreeFlow:
         # The seeded ledger's text as it landed, for the success-path teardown
         # check (DW-375): the carry brings back only the writes the engine
         # recorded, so anything else a session appends to this copy vanishes with
-        # the worktree. A fresh open, so always overwritten — None when no ledger
-        # was nominated, the seed was undelivered, or the read degraded.
+        # the worktree. The same holds for a ledger the unit commit leaves out (a
+        # T1 sweep worker, whose coordinator carries the bundle's writes after the
+        # merge), so its checked-out copy is snapshotted too. A fresh open, so
+        # always overwritten — None when no ledger was nominated or left out, the
+        # seed was undelivered, or the read degraded.
         task.ledger_seed_text = (
             deferredwork.observe_ledger(unit.workspace.paths.deferred_work)[0]
-            if ledger_seed
+            if ledger_seed or self._ledger_left_out_of_unit_commit()
             else None
         )
         # Each tracked hook config provisioning rewrote and pinned, with the exact
@@ -3240,10 +3256,14 @@ class WorktreeFlow:
                 if task.phase is Phase.BUILT:
                     advance(task, task.landing_phase)
                 # Engine-authored ledger writes normally ride the unit commit, but a
-                # gitignored ledger is omitted by finalize_commit's `git add -A` and
-                # would otherwise disappear with successful teardown. Carry only after
-                # merge: a tracked ledger reaches the target through the merge first,
-                # where Engine's all-status provenance scan can deduplicate it.
+                # gitignored ledger is omitted by finalize_commit's `git add -A`, and
+                # a T1 sweep worker's unit commit leaves the tracked ledger out on
+                # purpose (`SweepEngine._unit_commit_excluded_paths`); either would
+                # otherwise disappear with successful teardown, so this carries them
+                # onto the target in lane order. Carry only after merge: a tracked
+                # ledger that rode the unit commit reaches the target through the
+                # merge first, where Engine's all-status provenance scan can
+                # deduplicate it.
                 self._carry_isolated_ledger_writes(task)
                 # The phase was persisted BUILT before integration and became the
                 # landing phase just above, so make it and the carry completion
@@ -3338,7 +3358,11 @@ class WorktreeFlow:
           ``_carry_harvested_deferrals`` returns early on an empty list), so it would
           protect the ledger with nothing to carry. NOT refiles either: they are
           written to the worktree ledger before the unit's commit and ride the branch
-          into the incoming set, never a post-merge carry.
+          into the incoming set, never a post-merge carry — except for a T1 sweep
+          worker, whose unit commit leaves the ledger out
+          (``SweepEngine._unit_commit_excluded_paths``), so a refile reaches neither
+          the branch nor a carry and is instead reported as uncarried
+          (``_warn_isolated_ledger_uncarried``).
         * The board is carried when ``task.board_advance_intended`` is set — the only
           guard ``_carry_board_advance`` checks ("the record IS the carry's guard").
           ``SweepEngine`` and ``StoriesEngine`` never record one, nor does a generic
@@ -5923,7 +5947,9 @@ class WorktreeFlow:
         on the task — harvested deferrals and story/bundle closes. Anything else
         the session wrote to that copy (a canonical entry of its own, an edit to a
         seeded entry, a flat block) is lost when teardown removes the worktree
-        (DW-375). The decision is warn-only: nothing is carried back.
+        (DW-375). A T1 sweep worker's unit commit leaves its tracked ledger out
+        for the same carry, so its checked-out copy is snapshotted and checked the
+        same way. The decision is warn-only: nothing is carried back.
 
         Runs here, before ``close_unit_workspace``, because ``merge_local`` has
         already consumed the merge but the worktree is still mounted; the carry
@@ -5933,8 +5959,11 @@ class WorktreeFlow:
         the record, so a replay after that save cannot record the same loss twice;
         a crash in the narrow window between the journal append and the save can
         still replay it once more. Engine
-        ``seen-again:`` stamps are excused (their loss is accepted); a
-        review-timeout salvage refile is not, since it is never carried.
+        ``seen-again:`` stamps are excused on a seeded, untracked ledger (their
+        loss is accepted, DW-375); a review-timeout salvage refile is not, since
+        it is never carried. On a TRACKED main ledger the snapshot means a T1
+        worker left the ledger out of its unit commit, so its stamps are lost too
+        and are reported (:meth:`_seen_again_stamps_excused`).
         """
         seed = task.ledger_seed_text
         if seed is None:
@@ -5964,7 +5993,11 @@ class WorktreeFlow:
             ]
             closed = [*task.story_closes_intended, *task.bundle_closes_intended]
             dw_ids, count = _uncarried_ledger_changes(
-                seed, current or "", harvested=harvested, closed=closed
+                seed,
+                current or "",
+                harvested=harvested,
+                closed=closed,
+                excuse_seen_again=self._seen_again_stamps_excused(),
             )
             if dw_ids or count:
                 self.journal.append(
@@ -5976,6 +6009,26 @@ class WorktreeFlow:
                 )
         task.ledger_seed_text = None
         self._save()
+
+    def _seen_again_stamps_excused(self) -> bool:
+        """Whether the uncarried-writes check may excuse ``seen-again:`` stamps:
+        only for a main ledger git does not track. A snapshot on an untracked
+        ledger is a seeded gitignored copy, whose stamps' loss is accepted
+        (DW-375); on a tracked one it is a T1 sweep worker's copy its unit commit
+        left out, so the stamps would vanish unreported. A ledger outside the
+        repository is not tracked. A path or ``git`` fault answers False, so the
+        stamps are reported rather than excused and the degrade stays visible."""
+        repo = self.paths.repo_root
+        try:
+            rel = self.paths.deferred_work.resolve().relative_to(repo.resolve()).as_posix()
+        except ValueError:
+            return True  # outside the repository: never tracked
+        except (OSError, RuntimeError):
+            return False
+        try:
+            return not verify.path_tracked(repo, rel)
+        except verify.GitError:
+            return False
 
     def _refuse_pinned_config_edits(self, task: StoryTask, worktree: Path) -> None:
         """Pause rather than tear down a worktree holding an edit to a pinned config.

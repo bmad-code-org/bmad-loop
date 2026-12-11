@@ -43159,3 +43159,189 @@ def test_bundle_worker_bind_refuses_foreign_worker_record(project_v7_store_repo)
     assert not state.finished
     assert adapter.sessions == []
     assert not (engine.run_dir / "bundles").exists()
+
+
+# ---------------------------------- T1 sweep worker: the ledger left out (DW-692)
+#
+# Under T1 the code repository tracks the ledger. A worker run's unit commit
+# leaves it at its base bytes (`SweepEngine._unit_commit_excluded_paths`), so two
+# in-flight bundles never land competing whole-file copies; the worktree copy
+# keeps the close and harvest for the gates, and the coordinator's post-merge
+# carry files them on the target (driven in test_sweep_coordinator.py).
+
+
+def _t1_bw_dev_effect(paths: ProjectPaths, name: str, *, deferred=None):
+    """`_bw_dev_effect` on T1: the plan lives in the checkout, so the session
+    writes it into the unit worktree's own copy (``spec.cwd``)."""
+
+    def effect(spec):
+        cwd = Path(spec.cwd)
+        baseline = rev_parse_head(cwd)
+        source = cwd / "src.txt"
+        source.write_text(source.read_text(encoding="utf-8") + f"change for dw-{name}\n", "utf-8")
+        plan = _v7_plan(paths.rebased(cwd), name)
+        write_spec(plan, "built", baseline, deferred=deferred)
+        return SessionResult(
+            status="completed",
+            result_json={
+                "workflow": "auto-dev",
+                "story_key": f"dw-{name}",
+                "spec_file": str(plan),
+                "baseline_commit": baseline,
+                "tasks_total": 1,
+                "tasks_done": 1,
+                "verification": [],
+                "escalations": [],
+                "followup_review_recommended": False,
+            },
+        )
+
+    return effect
+
+
+def _t1_paths(v7):
+    """T1: `{DW-1: open}` committed in the code repository. Returns the paths,
+    the topology and the ledger's repo-relative path."""
+    paths = _v7_paths(v7)
+    write_ledger(paths, {"DW-1": "open"})
+    topology = ticketstore.assess_store(paths, "worktree")
+    assert isinstance(topology, ticketstore.StoreTopology) and topology.layout == "T1"
+    return paths, topology, paths.deferred_work.relative_to(paths.repo_root).as_posix()
+
+
+def test_t1_bundle_worker_leaves_the_ledger_out_of_its_unit_commit(project_v7):
+    """A T1 sweep worker drives its bundle to BUILT with a harvested finding: the
+    unit commit carries the code and plan but the ledger at its base blob, while
+    the worktree's ledger copy keeps the close (DW-1 done) and the harvest on
+    disk, and the main checkout's ledger is untouched. Provisioning snapshotted
+    the worktree ledger (`ledger_seed_text`), so an engine write the carry will
+    not bring back (a salvage-style refile) journals
+    `isolated-ledger-writes-uncarried` naming its id, and only it: the close and
+    the harvest are excused.
+    Ablations (performed): (1) pass no `exclude_paths` from
+    `Engine._finalize_commit_phase` -> FAILED (the unit commit carries the
+    worktree ledger); (2) drop `or self._ledger_left_out_of_unit_commit()` from
+    the provisioning snapshot -> FAILED (no snapshot, no uncarried row)."""
+    paths, topology, ledger_rel = _t1_paths(project_v7)
+    _bw_coordinator(paths, topology)
+    base_blob = git(paths.repo_root, "rev-parse", f"HEAD:{ledger_rel}")
+    engine, _ = _bw_engine(
+        paths,
+        topology,
+        [_t1_bw_dev_effect(paths, "fix-things", deferred=[SWEEP_FINDING])],
+        _bw_policy(),
+    )
+
+    engine.run()
+
+    task = engine.state.tasks[_BW_KEY]
+    assert task.phase == Phase.BUILT and task.commit_sha
+    assert task.bundle_closes_intended == ["DW-1"]
+    assert task.harvested_deferrals  # premise: a harvest for the coordinator
+    changed = git(paths.repo_root, "show", "--name-only", "--format=", task.commit_sha).split()
+    assert "src.txt" in changed and ledger_rel not in changed
+    assert git(paths.repo_root, "rev-parse", f"{task.commit_sha}:{ledger_rel}") == base_blob
+    worktree = Path(task.worktree_path)
+    unit_entries = ledger_entries(paths.rebased(worktree))
+    assert not unit_entries["DW-1"].open
+    assert [e.title for e in unit_entries.values() if e.open] == [SWEEP_FINDING["summary"]]
+    # the worker never lands: the main checkout's ledger is as committed
+    assert ledger_entries(paths)["DW-1"].open
+    assert git(paths.repo_root, "status", "--porcelain", "--", ledger_rel) == ""
+    assert task.ledger_seed_text is not None and "status: open" in task.ledger_seed_text
+
+    # an engine refile written to the worktree copy that no carry brings back
+    with (worktree / ledger_rel).open("a", encoding="utf-8") as fh:
+        fh.write(
+            "\n### DW-7: salvaged review finding\n\norigin: review salvage, 2026-12-10\n"
+            "location: src.txt:1\nreason: salvaged.\nstatus: open\n"
+        )
+    flow = engine._worktree_flow
+    flow._warn_isolated_ledger_uncarried(task, flow.reopen_unit(task))
+
+    rows = _records(engine, "isolated-ledger-writes-uncarried")
+    assert [(r["story_key"], r["dw_ids"]) for r in rows] == [(_BW_KEY, ["DW-7"])]
+    assert task.ledger_seed_text is None
+
+
+@pytest.mark.parametrize(
+    "case", ["t1-worker", "sequential", "no-worktree", "ledger-rel-fault", "ledger-external"]
+)
+def test_t1_unit_commit_exclusion_gate(project_v7, monkeypatch, case):
+    """`SweepEngine._unit_commit_excluded_paths` names the ledger only for a T1
+    worker's isolated unit with the ledger inside the workspace; a sequential
+    sweep, a unit without a worktree, a `_ledger_rel` fault and a ledger outside
+    the workspace exclude nothing, which is today's unit commit. The provisioning
+    predicate `_ledger_left_out_of_unit_commit` agrees run-wide.
+    Ablations (performed): (1) drop the `worker_of` clause from
+    `_unit_commit_excluded_paths` -> FAILED (``sequential``); (2) drop the `rel is None` refusal -> FAILED
+    (``ledger-rel-fault`` and ``ledger-external`` exclude `(None,)`)."""
+    paths, topology, ledger_rel = _t1_paths(project_v7)
+    engine, _ = make_sweep(paths, [], policy=_bw_policy(), store_topology=topology.to_dict())
+    if case != "sequential":
+        engine.state.worker_of = _BW_COORD_ID
+    if case == "ledger-rel-fault":
+        monkeypatch.setattr(engine, "_ledger_rel", lambda: (None, OSError("probe fault")))
+    if case == "ledger-external":
+        monkeypatch.setattr(engine, "_ledger_rel", lambda: (None, None))
+    task = StoryTask(
+        story_key=_BW_KEY,
+        epic=0,
+        dw_ids=["DW-1"],
+        worktree_path=None if case == "no-worktree" else str(paths.repo_root.parent / "unit"),
+    )
+
+    excluded = engine._unit_commit_excluded_paths(task)
+
+    assert excluded == ((ledger_rel,) if case == "t1-worker" else ())
+    assert engine._ledger_left_out_of_unit_commit() is (case in ("t1-worker", "no-worktree"))
+
+
+def test_shared_store_worker_excludes_nothing_from_its_unit_commit(project_v7_store_repo):
+    """A worker on a shared-store ledger (T3) writes the one ledger in place, so
+    its unit commit leaves nothing out and provisioning takes no snapshot.
+    Ablation (performed): drop the `_ledger_in_checkout()` clause from
+    `_unit_commit_excluded_paths` -> FAILED (the ledger is excluded)."""
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    engine, _ = make_sweep(paths, [], policy=_bw_policy(), store_topology=topology.to_dict())
+    engine.state.worker_of = _BW_COORD_ID
+    assert engine.paths.in_shared_store(engine.paths.deferred_work)  # premise
+    task = StoryTask(
+        story_key=_BW_KEY,
+        epic=0,
+        dw_ids=["DW-1"],
+        worktree_path=str(paths.repo_root.parent / "unit"),
+    )
+
+    assert engine._unit_commit_excluded_paths(task) == ()
+    assert engine._ledger_left_out_of_unit_commit() is False
+
+
+def test_t1_unit_commit_exclusion_names_a_symlinked_ledgers_target(project_v7):
+    """A tracked T1 ledger that is a symlink to another tracked file in the repo
+    is written THROUGH the link, so the target would still ride the unit commit:
+    the gate excludes both the link and its target.
+    Ablation (performed): return only the unresolved rel from
+    `_unit_commit_excluded_paths` -> FAILED (the target is not excluded)."""
+    paths, topology, ledger_rel = _t1_paths(project_v7)
+    repo = paths.repo_root
+    target = paths.deferred_work.with_name("real-deferred-work.md")
+    target.write_text(paths.deferred_work.read_text(encoding="utf-8"), encoding="utf-8")
+    paths.deferred_work.unlink()
+    try:
+        paths.deferred_work.symlink_to(target.name)
+    except OSError as exc:  # pragma: no cover - win32 without developer mode
+        pytest.skip(f"symlinks unavailable on this host: {exc}")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "symlinked ledger")
+    target_rel = target.relative_to(repo).as_posix()
+    engine, _ = make_sweep(paths, [], policy=_bw_policy(), store_topology=topology.to_dict())
+    engine.state.worker_of = _BW_COORD_ID
+    task = StoryTask(
+        story_key=_BW_KEY,
+        epic=0,
+        dw_ids=["DW-1"],
+        worktree_path=str(paths.repo_root.parent / "unit"),
+    )
+
+    assert engine._unit_commit_excluded_paths(task) == (ledger_rel, target_rel)

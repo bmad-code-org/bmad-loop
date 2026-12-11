@@ -889,6 +889,100 @@ def test_uncarried_warning_is_silent_once_the_worktree_is_gone(tmp_path):
     assert task.ledger_seed_text is None
 
 
+def test_uncarried_ledger_changes_reports_seen_again_when_not_excused():
+    """Without the excuse a ``seen-again:`` stamp is an unexplained edit of its entry,
+    while the close and the harvest stay excused."""
+    changes = _uncarried_ledger_changes(
+        _SEED_LEDGER,
+        _engine_only_ledger(),
+        harvested=[("harvest of 1-3", "spec-c.md")],
+        closed=["DW-2"],
+        excuse_seen_again=False,
+    )
+    assert changes == (["DW-1"], 0)
+
+
+def _stamped_ledger_flow(tmp_path, *, tracked: bool) -> tuple[WorktreeFlow, UnitWorkspace]:
+    """A flow over a real repository whose main ledger is committed (``tracked``,
+    a T1 ledger) or gitignored (a seeded copy), and a mounted unit whose ledger
+    copy carries one engine ``seen-again:`` stamp over the snapshot."""
+    flow = _artifact_flow(tmp_path)
+    repo = flow.paths.repo_root
+    ledger = flow.paths.deferred_work
+    ledger.write_text(_SEED_LEDGER, encoding="utf-8")
+    if not tracked:
+        (repo / ".gitignore").write_text(
+            ledger.relative_to(repo).as_posix() + "\n", encoding="utf-8"
+        )
+    else:
+        (repo / "README.md").write_text("repo\n", encoding="utf-8")
+    git(repo, "init", "-q")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "seed")
+    rel = ledger.relative_to(repo).as_posix()
+    assert verify.path_tracked(repo, rel) is tracked  # premise
+    unit = _teardown_unit(tmp_path, flow)
+    copy = unit.workspace.paths.deferred_work
+    copy.parent.mkdir(parents=True)
+    copy.write_text(
+        _SEED_LEDGER.replace(
+            "reason: something\nstatus: open\n",
+            "reason: something\nstatus: open\nseen-again: 2026-12-10 (review of 1-9)\n",
+        ),
+        encoding="utf-8",
+    )
+    return flow, unit
+
+
+def test_uncarried_warning_reports_a_seen_again_stamp_on_a_tracked_ledger(tmp_path):
+    """A snapshot over a TRACKED main ledger is a T1 sweep worker's copy its unit
+    commit left out (DW-692): the stamp reaches neither the branch nor a carry, so
+    it is reported rather than excused.
+    Ablation (performed): excuse ``seen-again:`` unconditionally (pass
+    ``excuse_seen_again=True``) -> FAILED (no row)."""
+    flow, unit = _stamped_ledger_flow(tmp_path, tracked=True)
+    task = StoryTask(story_key="1-1", epic=1, ledger_seed_text=_SEED_LEDGER)
+
+    flow._warn_isolated_ledger_uncarried(task, unit)
+
+    assert [(kind, row.get("dw_ids")) for kind, row in flow.journal.entries] == [
+        ("isolated-ledger-writes-uncarried", ["DW-1"])
+    ]
+
+
+def test_uncarried_warning_still_excuses_a_seen_again_stamp_on_a_seeded_ledger(tmp_path):
+    """A gitignored seeded ledger keeps DW-375's accepted loss: its engine stamp is
+    excused, so nothing is journaled."""
+    flow, unit = _stamped_ledger_flow(tmp_path, tracked=False)
+    task = StoryTask(story_key="1-1", epic=1, ledger_seed_text=_SEED_LEDGER)
+
+    flow._warn_isolated_ledger_uncarried(task, unit)
+
+    assert flow.journal.entries == []
+
+
+def test_uncarried_warning_reports_a_seen_again_stamp_when_the_probe_faults(tmp_path, monkeypatch):
+    """A tracked-ness probe that faults reports the stamp rather than excusing it,
+    so the degrade stays visible.
+    Ablation (performed): answer True from the ``GitError`` arm of
+    ``_seen_again_stamps_excused`` -> FAILED (no row)."""
+    import bmad_loop.worktree_flow as worktree_flow
+
+    flow, unit = _stamped_ledger_flow(tmp_path, tracked=False)
+
+    def fault(_repo, _rel):
+        raise verify.GitError("ls-files failed")
+
+    monkeypatch.setattr(worktree_flow.verify, "path_tracked", fault)
+    task = StoryTask(story_key="1-1", epic=1, ledger_seed_text=_SEED_LEDGER)
+
+    flow._warn_isolated_ledger_uncarried(task, unit)
+
+    assert [(kind, row.get("dw_ids")) for kind, row in flow.journal.entries] == [
+        ("isolated-ledger-writes-uncarried", ["DW-1"])
+    ]
+
+
 def test_payload_replay_keeps_the_snapshot_for_a_still_mounted_worktree(tmp_path):
     """The resume replay publishes from the saved payload (`unit=None`) and then,
     while the worktree is still mounted, repeats with the reopened unit — whose
