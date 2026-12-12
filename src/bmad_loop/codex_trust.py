@@ -272,6 +272,17 @@ def _hook_source_paths(project: Path, config_path: Path) -> tuple[frozenset[str]
     return frozenset(paths), None
 
 
+def _alternate_config_usable(
+    path: str, profile: CLIProfile, project: Path, marker: str, expected: dict[str, list[str]]
+) -> bool:
+    """Whether the hook file Codex loaded instead of the worktree's passes the same checks."""
+    try:
+        config = json.loads(Path(path).read_text(encoding="utf-8"))
+        return _commands(config, profile, project, marker) == expected
+    except (OSError, UnicodeError, ValueError, ProfileError):
+        return False
+
+
 def project_hook_trust(
     project: Path,
     profile: CLIProfile,
@@ -354,6 +365,10 @@ def project_hook_trust(
                 return TrustResult(
                     "unverifiable", "hook trust response has unfamiliar handler fields"
                 )
+            if hook["sourcePath"] != str(config_path) and not _alternate_config_usable(
+                hook["sourcePath"], profile, project, marker, commands
+            ):
+                return TrustResult("untrusted", "hook trust: the main-checkout hook file differs")
             matches.append(hook)
         for command in expected:
             candidates = [h for h in matches if h["command"] == command]

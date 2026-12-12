@@ -163,6 +163,21 @@ def test_trust_rejects_parent_of_bare_repository_named_dot_git(project, tmp_path
     assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status != "trusted"
 
 
+def test_trust_rejects_startup_excluding_matcher_in_main_checkout_hooks(
+    project, tmp_path, monkeypatch
+):
+    """The main checkout's file is the one Codex loads, so its matcher is checked too."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "trusted"
+
+    data["hooks"]["SessionStart"][0]["matcher"] = "^resume$"
+    (main / ".codex/hooks.json").write_text(json.dumps(data), encoding="utf-8")
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
+
+
 def test_trust_is_unverifiable_when_git_layout_is_unreadable(project, monkeypatch):
     main, data = _committed_hooks(project)
 
