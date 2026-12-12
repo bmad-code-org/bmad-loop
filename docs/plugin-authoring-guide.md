@@ -609,7 +609,7 @@ story in the run's state. A veto on either pre-stage fails the retrospective
 | `pre_integrate`                                    | before integrating a finished unit                                                                                                           | —                                                     |
 | `pre_merge` / `post_merge`                         | around landing the unit: composing its integration candidate and fast-forwarding the target (a sweep bundle: the direct merge)               | —                                                     |
 
-With `[scm] max_parallel` above 1, each worker run fires the run and story stages for its one ticket, and only the parent run, which lands the ticket, fires `pre_integrate` and `pre_merge` / `post_merge` for it.
+With `[scm] max_parallel` above 1, each worker run fires the run and story stages for its one ticket, and only the parent run, which lands the ticket, fires `pre_integrate` and `pre_merge` / `post_merge` for it. `pre_integrate` fires once per integration attempt: a unit re-cut under `[parallel] recut_attempts` fires it again when its rebuild is integrated.
 
 `post_story` fires after an isolated unit's worktree teardown. If the worktree was
 removed, a declarative `post_story` hook runs from the repo root and
