@@ -302,6 +302,10 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
     # story key, in the `story` namespace its `waiting` list uses. Named `head_key`
     # because the by-name `head` route is the `commit` namespace.
     "integration-held": {"head_key": "story"},
+    # The scope a coordinator's re-cut latched to serial (`_recut_unit`,
+    # `overlap-latched`): a tickets epic slug, aliased in the `epic` namespace
+    # `epic_ref` uses, or the literal `sweep`.
+    "overlap-latched": {"scope": "epic"},
     # Candidate integration (`WorktreeFlow._prepare_candidate` / `merge_local`): the
     # target branch, the head the candidate was composed on, the candidate commit,
     # the unit's dispatch base, and a moved target's expected head (`head` is
