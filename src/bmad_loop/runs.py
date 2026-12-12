@@ -1905,11 +1905,22 @@ def nested_sweep_runs(project: Path, owner_dir: Path) -> tuple[list[Path], str |
             continue
         if state.run_type != "sweep" or state.owner_run != owner_id or state.worker_of:
             continue
-        pid = read_pid(info.run_dir)
-        if pid is not None and pid != owner_pid and engine_liveness(info.run_dir) != "dead":
+        if sweep_runs_on_its_own(info.run_dir, owner_pid):
             continue  # resumed standalone: it runs on its own and stops its own workers
         out.append(info.run_dir)
     return out, "; ".join(faults) or None
+
+
+def sweep_runs_on_its_own(sweep_dir: Path, owner_pid: int | None) -> bool:
+    """Whether the nested sweep at ``sweep_dir`` now runs under an engine of its
+    own rather than its owner's, whose recorded pid is ``owner_pid``: its
+    recorded pid differs from the owner's and its engine is not ``dead`` (a
+    standalone ``bmad-loop resume`` rewrote its pid file). Such a sweep stops
+    and settles its own worker runs. The exclusion :func:`nested_sweep_runs`
+    applies at discovery, re-read by an owner's engine each time it looks at a
+    sweep it found earlier (`Engine._await_nested_sweep_workers`)."""
+    pid = read_pid(sweep_dir)
+    return pid is not None and pid != owner_pid and engine_liveness(sweep_dir) != "dead"
 
 
 # ----------------------------------------------------------- stop / delete / archive
