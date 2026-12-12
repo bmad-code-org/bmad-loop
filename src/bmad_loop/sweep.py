@@ -11144,13 +11144,31 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             )
             return None
 
+    def _bundle_proof_exclude(self, task: StoryTask) -> tuple[str, ...]:
+        """What the bundle's proof-of-work gate does not count as the session's
+        work: the engine's own harvest append (:meth:`_harvest_gate_exclude`)
+        and, for a T1 worker unit, the ledger its unit commit leaves out
+        (:meth:`_unit_commit_excluded_paths`). A ledger edit there cannot land —
+        the coordinator carries only the bundle's recorded close and harvest —
+        so counting it would accept a bundle whose only work vanishes with the
+        worktree. Every other run excludes the ledger exactly as before, so a
+        sequential bundle's ledger-only reconciliation is still work.
+
+        The unit-commit rels are relative to ``workspace.root``; under isolation
+        that is the rebased ``paths.repo_root`` the gate's probe runs in."""
+        return tuple(
+            dict.fromkeys(
+                (*self._harvest_gate_exclude(task), *self._unit_commit_excluded_paths(task))
+            )
+        )
+
     def _verify_dev_artifacts(self, task: StoryTask, result_json: dict | None):
         outcome = verify.verify_dev_bundle(
             task,
             self.workspace.paths,
             result_json,
             review_enabled=self._dev_review_enabled(),
-            engine_written=self._harvest_gate_exclude(task),
+            engine_written=self._bundle_proof_exclude(task),
             accept_statuses=self._bundle_success_statuses("dev"),
         )
         # The accepted artifact-only receipt (DW-273) is never silent: one row per

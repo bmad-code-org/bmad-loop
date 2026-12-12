@@ -43340,6 +43340,53 @@ def test_t1_unit_commit_exclusion_gate(project_v7, monkeypatch, case):
     assert engine._ledger_left_out_of_unit_commit() is (case in ("t1-worker", "no-worktree"))
 
 
+@pytest.mark.parametrize("case", ["t1-worker", "sequential"])
+def test_t1_worker_bundle_gate_does_not_count_a_ledger_edit(project_v7, case):
+    """A T1 worker's unit commit leaves the ledger out and its coordinator
+    carries only the bundle's close and harvest, so a session-authored ledger
+    edit outside the close ids cannot land. Its bundle gate therefore does not
+    count that edit as proof of work (`SweepEngine._bundle_proof_exclude`),
+    while a real code change still passes. A sequential bundle's ledger-only
+    reconciliation lands with its unit commit, so there it is still work.
+    Ablation (performed): pass `_harvest_gate_exclude(task)` alone from
+    `SweepEngine._verify_dev_artifacts` -> FAILED (``t1-worker`` passes)."""
+    paths, topology, ledger_rel = _t1_paths(project_v7)
+    write_ledger(paths, {"DW-1": "open", "DW-2": "open"})
+    engine, _ = make_sweep(paths, [], policy=_bw_policy(), store_topology=topology.to_dict())
+    if case == "t1-worker":
+        engine.state.worker_of = _BW_COORD_ID
+    task = StoryTask(
+        story_key=_BW_KEY,
+        epic=0,
+        dw_ids=["DW-1"],
+        worktree_path=str(paths.repo_root.parent / "unit"),
+    )
+    task.baseline_commit = verify.rev_parse_head(paths.repo_root)
+    # the session authored the ledger edit before any harvest, so the harvest
+    # exclusion stands down and leaves the ledger countable
+    task.ledger_changed_before_harvest = True
+    plan = _v7_plan(paths, "fix-things")
+    write_spec(plan, "built", task.baseline_commit)
+    # the attempt's only work: a correction to DW-2, which the bundle does not close
+    with paths.deferred_work.open("a", encoding="utf-8") as fh:
+        fh.write("note: corrected by the session\n")
+    assert git(paths.repo_root, "status", "--porcelain", "--", ledger_rel)  # premise
+    result_json = {"workflow": "auto-dev", "spec_file": str(plan)}
+
+    outcome = engine._verify_dev_artifacts(task, result_json)
+
+    if case == "t1-worker":
+        assert not outcome.ok
+        assert outcome.reason == "no changes in worktree since baseline commit"
+        assert engine._bundle_proof_exclude(task) == (ledger_rel,)
+        # a real code change is still proof of work
+        (paths.repo_root / "src.txt").write_text("real work\n", encoding="utf-8")
+        assert engine._verify_dev_artifacts(task, result_json).ok
+    else:
+        assert outcome.ok, outcome.reason
+        assert engine._bundle_proof_exclude(task) == ()
+
+
 def test_shared_store_worker_excludes_nothing_from_its_unit_commit(project_v7_store_repo):
     """A worker on a shared-store ledger (T3) writes the one ledger in place, so
     its unit commit leaves nothing out and provisioning takes no snapshot.

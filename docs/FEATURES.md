@@ -340,7 +340,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - `max_parallel = 1` (the default) builds one ticket at a time.
   - A sweep on a v7 project fans its bundles out the same way: a bundle whose `after` names a bundle that did not land is skipped with its entries left open, and a bundle landing on a target that moved since its dispatch is first composed and verified in a pre-check candidate.
   - A parallel sweep's ledger store commit (nested or external store) waits until no bundle is in flight, then lands once per cycle.
-  - A sweep whose ledger the code repository tracks fans out too: each worker leaves the ledger out of its unit commit, and the sweep run carries each landed bundle's close and harvested deferrals onto the target in landing order.
+  - A sweep whose ledger the code repository tracks fans out too: each worker leaves the ledger out of its unit commit (and out of its proof-of-work gate), and the sweep run carries each landed bundle's close and harvested deferrals onto the target in landing order.
   - An auto-sweep started inside a run fans its bundles out too: a hard `stop` of the launching run reaches its worker runs, and the launching run waits for any that still run after the sweep returns or crashes, stopping them if it is stopped or interrupted while it waits. A run or worker it cannot read is journaled `nested-sweep-workers-unread` and not waited on, unless an earlier look saw that worker running; the wait goes on for the rest.
   - A chained child's sweep, a replay and a v6 sweep run their bundles one at a time and journal `coordinator-unavailable`.
 - **Config:** `[scm] max_parallel`, `[scm] verify_candidate`, `[scm] integration_lock_timeout_min`; `bmad-loop attach <run-id> --story KEY`
