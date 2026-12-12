@@ -14739,6 +14739,38 @@ def test_abandon_refuses_a_kept_unit_moved_into_the_candidate_path(
     assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
 
 
+@pytest.mark.parametrize("head", ["branch", "detached"])
+def test_abandon_refuses_a_kept_unit_moved_into_the_candidate_pool(
+    project, tmp_path, monkeypatch, capsys, head
+):
+    """DW-660's pool discard is for a parked candidate only: with the recorded unit
+    path gone, a tree at the run's `candidate-pool/parked` is refused, not
+    force-removed, and the moved unit keeps its uncommitted notes.
+
+    Ablation (performed): call `discard_candidate_pool` directly in place of
+    `_discard_parked_candidate` and both cases FAIL, the moved tree removed with
+    its notes."""
+    from bmad_loop.workspace import candidate_pool_path
+
+    _engine, replay_dir = _escalated_replay(project, tmp_path, monkeypatch)
+    unit = Path(load_state(replay_dir).tasks["1-1-a"].worktree_path)
+    moved = candidate_pool_path(replay_dir)
+    moved.parent.mkdir()
+    git(project.project, "worktree", "move", str(unit), str(moved))
+    if head == "detached":
+        git(moved, "checkout", "-q", "--detach")
+    (moved / "extra-notes.txt").write_text("unsaved operator notes\n", encoding="utf-8")
+    before = _state_bytes(replay_dir)
+
+    assert _abandon(project, replay_dir, "--no-interactive") == 1
+
+    err = capsys.readouterr().err
+    assert str(moved) in err and "may hold this unit" in err
+    assert (moved / "extra-notes.txt").is_file()
+    assert _state_bytes(replay_dir) == before
+    assert all(e["kind"] != "replay-abandoned" for e in Journal(replay_dir).entries())
+
+
 def test_abandon_refuses_the_unit_branch_checked_out_at_the_candidate_path(
     project, tmp_path, monkeypatch, capsys
 ):

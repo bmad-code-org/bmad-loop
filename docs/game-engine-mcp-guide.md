@@ -263,6 +263,7 @@ Why an operator might reach for it **manually**: `GET /state` is a more authorit
 readiness/diagnostic signal than `wait-for-ready` (it reports what the Editor window
 actually shows), and the `/control/*` routes can drive the window if a CLI subcommand
 drifts in a future release. **Caveats:** it is dev-only and experimental (the surface
-may change without notice), and its default port **9922 is fixed** — one reason
-`per_worktree` Editors run one at a time (the Unity plugin refuses
-`[scm] max_parallel` > 1 with `per_worktree`).
+may change without notice), and every Editor that enables it listens on the default
+port 9922 unless `UNITY_MCP_DEV_CONTROL_PORT` overrides it. bmad-loop never uses this
+bridge; the Unity plugin separately refuses `editor_mode = "per_worktree"` with
+`[scm] max_parallel` > 1.

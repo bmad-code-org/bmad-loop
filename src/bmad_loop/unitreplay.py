@@ -93,6 +93,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -109,6 +110,7 @@ from .platform_util import (
 from .policy import Policy
 from .workspace import (
     WORKTREE_DIRNAME,
+    candidate_pool_path,
     candidate_worktree_path,
     discard_candidate_pool,
     discard_candidate_worktree,
@@ -566,7 +568,7 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
 
     Order: re-check → registered and owned (`_foreign_worktree_refusal`) →
     snapshot → journal the snapshot → discard the run's own integration candidate
-    (`_discard_own_candidate`) and its parked one (`discard_candidate_pool`) → no
+    (`_discard_own_candidate`) and its parked one (`_discard_parked_candidate`) → no
     other worktree under the run dir
     (`_refuse_worktrees_left_under_run`) → teardown → verify gone, with none
     holding the unit under its lender → journal → save state. The snapshot row is written BEFORE the teardown so the ref
@@ -632,9 +634,8 @@ def abandon_replay_run(run_dir: Path, story_key: str, *, paths: ProjectPaths) ->
         # preserved candidate is disposable scaffolding (DW-659), and any other tree
         # left under the run dir refuses here rather than after a partial teardown.
         candidate = _discard_own_candidate(repo_root, run_dir, story_key, task, wt)
-        # The run's parked candidate only ever held a landed compose; a pool still
-        # registered after this trips the guard below.
-        discard_candidate_pool(repo_root, run_dir)
+        # The run's parked candidate only ever held a landed compose (DW-660).
+        _discard_parked_candidate(repo_root, run_dir, task, wt)
         _refuse_worktrees_left_under_run(repo_root, run_dir, wt)
         try:
             if os.path.lexists(wt):
@@ -855,15 +856,55 @@ def _discard_own_candidate(
 
     The candidate is a detached throwaway the operator has decided against by
     abandoning; left registered, it would trip `_refuse_worktrees_left_under_run`.
-    The path is derived from the run dir, never read from state. It is refused, not
-    removed, when the recorded unit path ``wt`` is gone: the kept tree may have been
-    moved there by hand, and a copy-and-repair move mints a new inode and may leave
-    HEAD detached, so neither ``task.worktree_identity`` nor the branch can tell it
-    from a candidate (the operator removes whichever it is by hand). With ``wt``
-    standing — the shape a failed compose leaves, its unit kept — it is still
-    refused when ``task.branch`` is checked out there. Runs before the unit's
-    teardown, so a refusal leaves the unit as it was. Raises AbandonError."""
+    Refusals and order are `_discard_run_scaffold`'s. Raises AbandonError."""
     cand = candidate_worktree_path(run_dir, story_key)
+    return _discard_run_scaffold(
+        repo_root,
+        cand,
+        task,
+        wt,
+        what="integration candidate",
+        discard=lambda: discard_candidate_worktree(repo_root, cand, run_dir),
+    )
+
+
+def _discard_parked_candidate(repo_root: Path, run_dir: Path, task: StoryTask, wt: Path) -> None:
+    """Remove the run's parked candidate ``<run_dir>/candidate-pool/parked`` (DW-660)
+    under the same refusals as the integration candidate: a pool only ever holds a
+    landed compose, but a kept unit moved there by hand would otherwise be
+    force-removed with its uncommitted work. Raises AbandonError."""
+    _discard_run_scaffold(
+        repo_root,
+        candidate_pool_path(run_dir),
+        task,
+        wt,
+        what="parked candidate",
+        discard=lambda: discard_candidate_pool(repo_root, run_dir),
+    )
+
+
+def _discard_run_scaffold(
+    repo_root: Path,
+    cand: Path,
+    task: StoryTask,
+    wt: Path,
+    *,
+    what: str,
+    discard: Callable[[], None],
+) -> str | None:
+    """Tear down the run-owned candidate worktree at ``cand`` with ``discard`` and
+    prove it gone from disk and from git's list; return its path, or None when there
+    was none.
+
+    The path is derived from the run dir, never read from state. It is refused, not
+    removed, when it is a link, or when the recorded unit path ``wt`` is gone: the
+    kept tree may have been moved there by hand, and a copy-and-repair move mints a
+    new inode and may leave HEAD detached, so neither ``task.worktree_identity`` nor
+    the branch can tell it from a candidate (the operator removes whichever it is
+    by hand). With ``wt`` standing — the shape a failed compose leaves, its unit
+    kept — it is still refused when ``task.branch`` is checked out there. Runs
+    before the unit's teardown, so a refusal leaves the unit as it was. Raises
+    AbandonError."""
     target = comparable_path(cand)
 
     def registered() -> bool:
@@ -871,8 +912,8 @@ def _discard_own_candidate(
             listed = verify.worktree_list(repo_root)
         except verify.GitError as e:
             raise AbandonError(
-                f"cannot list the worktrees of {repo_root} to discard the integration "
-                f"candidate {cand} ({e}); the run is still paused — re-run abandon"
+                f"cannot list the worktrees of {repo_root} to discard the {what} "
+                f"{cand} ({e}); the run is still paused — re-run abandon"
             ) from e
         return any(comparable_path(p) == target for p in listed)
 
@@ -881,17 +922,17 @@ def _discard_own_candidate(
     if is_link_like(cand) or is_link_like(cand.parent):
         # git and the rmtree fallback would both act on the link's target.
         raise AbandonError(
-            f"the integration candidate path {cand} is a link, not a candidate this run "
+            f"the {what} path {cand} is a link, not a candidate this run "
             "composed; the run is still paused — inspect it, remove it by hand, then "
             "re-run abandon"
         )
     if not os.path.lexists(wt):
         raise AbandonError(
             f"{cand} may hold this unit: its recorded path {wt} is gone, so a tree "
-            "moved there cannot be told from the integration candidate; the run is still "
+            f"moved there cannot be told from the {what}; the run is still "
             "paused — inspect it, move it back to the recorded path with `git worktree "
-            "move` if it is the unit, or remove it by hand if it is only the "
-            "integration candidate, then re-run abandon"
+            f"move` if it is the unit, or remove it by hand if it is only the {what}, "
+            "then re-run abandon"
         )
     try:
         checked_out = verify.branch_checkout_path(repo_root, task.branch)
@@ -902,14 +943,14 @@ def _discard_own_candidate(
         ) from e
     if checked_out is not None and comparable_path(checked_out) == target:
         raise AbandonError(
-            f"{cand} has this unit's branch {task.branch} checked out, so it is not an "
-            "integration candidate; the run is still paused — inspect it, save its work, "
+            f"{cand} has this unit's branch {task.branch} checked out, so it is not "
+            f"the {what}; the run is still paused — inspect it, save its work, "
             "remove it by hand, then re-run abandon"
         )
-    discard_candidate_worktree(repo_root, cand, run_dir)
+    discard()
     if os.path.lexists(cand) or registered():
         raise AbandonError(
-            f"the integration candidate {cand} survived its removal; the run is still "
+            f"the {what} {cand} survived its removal; the run is still "
             f"paused — if it is locked, `git worktree unlock {cand}` first; then "
             f"`git worktree remove --force {cand}` and re-run abandon"
         )

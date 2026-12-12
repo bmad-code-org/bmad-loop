@@ -202,7 +202,11 @@ def test_probe_admin_entry_already_dropped_reports_nothing(project, tmp_path):
 
 def test_probe_unparseable_gitfile_is_one_cannot_inspect_line(project):
     repo, _, wt = _unit_worktree(project)
-    (wt / ".git").write_text("not a gitfile\n", encoding="utf-8")
+    # Git for Windows marks the gitfile hidden, and Windows refuses a truncating
+    # create ("w") over a hidden file; rewriting the open file in place works.
+    with open(wt / ".git", "r+b") as fh:
+        fh.truncate()
+        fh.write(b"not a gitfile\n")
 
     lines = private_submodule_clone_degrades(repo, wt)
 
