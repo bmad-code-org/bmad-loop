@@ -534,6 +534,70 @@ def test_coordinator_overlaps_independent_tickets_behind_barrier_files(project_v
     assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.2"]
 
 
+def _edit_shared_line(text: str) -> Callable[[Path], None]:
+    """A ``before_commit`` hook that rewrites the first line of ``shared.txt`` (a
+    file each unit creates from nothing) to ``text`` and stages it, so two units
+    given different texts conflict on the same line when composed."""
+
+    def edit(worktree: Path) -> None:
+        (worktree / "shared.txt").write_text(f"{text}\n", encoding="utf-8")
+        git(worktree, "add", "shared.txt")
+
+    return edit
+
+
+def test_candidate_conflict_drains_and_pauses_today(project_v7):
+    """Characterization of a content conflict with re-cut off (the default
+    `[parallel] recut_attempts = 0`). Same-epic siblings `1.1` and `1.2` both
+    write the first line of `shared.txt`. `1.1` lands first. `1.2`'s candidate
+    then conflicts while `1.3` still runs, so `1.2` escalates
+    (`story-escalated`, ESCALATED) and its lane pause starts a ``pause`` drain
+    that freezes the lane. The drain waits for `1.3` (adopted BUILT, not landed),
+    then the run pauses once on `1.2`'s content conflict. No `unit-recut` row is journaled. This test pins today's behavior
+    and must pass unchanged with re-cut off."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3")),
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        if n == 8:
+            spawner.complete("1.3")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.3"]
+    assert spawner.events.index(("spawn", "1.3")) < spawner.events.index(("complete", "1.2"))
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert state.tasks["1.2"].phase == Phase.ESCALATED
+    # the lane stays frozen under the pause: `1.3` is adopted but not landed
+    assert state.tasks["1.3"].phase == Phase.BUILT
+    assert state.workers["1.3"]["state"] == "built"
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+    assert not _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert not _on_target(project_v7, engine, spawner.commits["1.3"])
+    [escalated] = _kinds(engine, "story-escalated")
+    assert escalated["story_key"] == "1.2"
+    assert "content conflict against the target" in escalated["reason"]
+    [started] = _kinds(engine, "drain-started")
+    assert (started["reason"], started["story_key"]) == ("pause", "1.2")
+    [lane] = _kinds(engine, "drain-lane-paused")
+    assert (lane["stage"], lane["story_key"]) == (PAUSE_ESCALATION, "1.2")
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_ESCALATION, "1.2")
+    assert "content conflict against the target" in (state.paused_reason or "")
+    assert len(_kinds(engine, "run-paused")) == 1
+    assert _kinds(engine, "unit-recut") == []
+
+
 def test_coordinator_holds_a_dependent_until_its_prerequisite_integrates(project_v7):
     """`1.2` is `after` `1.1` and both read ready to start: while `1.1` is pending
     the ready set holds `1.2` (`admission-held`, `prerequisite-pending`), and it

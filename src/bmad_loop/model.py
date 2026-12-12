@@ -1046,10 +1046,45 @@ class StoryTask:
     # = never dispatched, or a task recorded before this field existed; written
     # present-only so legacy-shaped state round-trips byte-stable. APPENDED.
     dispatch_seq: int | None = None
+    # Parallel re-cut (`[parallel] recut_attempts`): how many times the coordinator
+    # re-cut this unit after its integration candidate conflicted, and the
+    # preserve ref of each thrown-away attempt, oldest first. Set only by
+    # `recut_placeholder`; None / [] = never re-cut. Both written present-only,
+    # like `dispatch_seq`. APPENDED.
+    recut_count: int | None = None
+    recut_refs: list[str] = field(default_factory=list)
 
     @property
     def terminal(self) -> bool:
         return self.phase in TERMINAL_PHASES
+
+    def recut_placeholder(self, preserve_ref: str) -> StoryTask:
+        """The fresh PENDING task a re-cut unit is re-dispatched from.
+
+        It keeps what names the unit (``ticket``, ``dw_ids``, ``bundle_file``)
+        and what accrues across every attempt (``tokens``, ``sessions``,
+        ``token_budget_warned``, ``worked_s``, ``restart_worked_s``). It counts
+        the re-cut (``recut_count``) and appends ``preserve_ref``, where the
+        thrown-away attempt is kept, to ``recut_refs``. Everything else is a
+        default: no ``dispatch_seq`` (the re-dispatch stamps a fresh, later one),
+        no ``dispatch_base``, mount, branch, baseline, commit, integration
+        candidate or attempt, and no ledger, harvest or artifact state of the
+        thrown-away attempt. The worked-time clock is closed (no
+        ``worked_since``)."""
+        return StoryTask(
+            story_key=self.story_key,
+            epic=self.epic,
+            ticket=self.ticket,
+            dw_ids=list(self.dw_ids),
+            bundle_file=self.bundle_file,
+            tokens=deepcopy(self.tokens),
+            sessions=deepcopy(self.sessions),
+            token_budget_warned=self.token_budget_warned,
+            worked_s=self.worked_s,
+            restart_worked_s=self.restart_worked_s,
+            recut_count=(self.recut_count or 0) + 1,
+            recut_refs=[*self.recut_refs, preserve_ref],
+        )
 
     @property
     def landing_phase(self) -> Phase:
@@ -1295,6 +1330,10 @@ class StoryTask:
         # present-only, like the worked-time fields above
         if self.dispatch_seq is not None:
             d["dispatch_seq"] = self.dispatch_seq
+        if self.recut_count is not None:
+            d["recut_count"] = self.recut_count
+        if self.recut_refs:
+            d["recut_refs"] = list(self.recut_refs)
         return d
 
     def _serialized_worktree_path(
@@ -1605,13 +1644,23 @@ class StoryTask:
             restart_worked_s=_optional_seconds(d.get("restart_worked_s")),
             worked_since=_optional_seconds(d.get("worked_since")),
             dispatch_seq=_optional_dispatch_seq(d.get("dispatch_seq")),
+            recut_count=_optional_dispatch_seq(d.get("recut_count")),
+            recut_refs=_str_list_from(d.get("recut_refs")),
         )
 
 
+def _str_list_from(raw: object) -> list[str]:
+    """Rehydrate a present-only list of strings: a list reads back with its
+    string items, anything else (absent, malformed) as empty."""
+    if not isinstance(raw, list):
+        return []
+    return [item for item in cast("list[object]", raw) if isinstance(item, str)]
+
+
 def _optional_dispatch_seq(raw: object) -> int | None:
-    """Rehydrate a present-only `StoryTask.dispatch_seq`: only a positive int
-    (never a bool) is a sequence number; anything else reads as never
-    dispatched."""
+    """Rehydrate a present-only `StoryTask.dispatch_seq` (or `recut_count`): only
+    a positive int (never a bool) is a sequence number (or a count); anything
+    else reads as never dispatched (never re-cut)."""
     if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
         return raw
     return None
@@ -2070,6 +2119,14 @@ class RunState:
     # story_key, reset_at, limit_class, or None), None when not draining. Persisted so a crashed
     # coordinator does not forget it; cleared by the next resume.
     draining: dict[str, Any] | None = None
+    # Parallel re-cut only: `recut_pending` holds the story keys the coordinator
+    # re-cut (`StoryTask.recut_placeholder`) and has not re-dispatched yet, in
+    # re-cut order. `overlap_latched` holds the scopes (a ticket epic, or the
+    # whole sweep) latched to serial after a re-cut in them, sorted and unique
+    # (`[parallel] serialize_after_overlap`). Both always written; legacy state
+    # reads back empty.
+    recut_pending: list[str] = field(default_factory=list)
+    overlap_latched: list[str] = field(default_factory=list)
     tasks: dict[str, StoryTask] = field(default_factory=dict)
 
     @property
@@ -2287,6 +2344,8 @@ class RunState:
             "integration_cursor": int(self.integration_cursor),
             "workers": {k: dict(v) for k, v in self.workers.items()},
             "draining": dict(self.draining) if self.draining is not None else None,
+            "recut_pending": list(self.recut_pending),
+            "overlap_latched": list(self.overlap_latched),
             "tasks": {k: t.to_dict(self.mount_project(t)) for k, t in self.tasks.items()},
         }
 
@@ -2353,6 +2412,8 @@ class RunState:
             integration_cursor=_integration_cursor_from(d.get("integration_cursor", 0)),
             workers=_workers_from(d.get("workers")),
             draining=_draining_from(d.get("draining")),
+            recut_pending=_str_list_from(d.get("recut_pending")),
+            overlap_latched=_str_list_from(d.get("overlap_latched")),
             tasks={k: StoryTask.from_dict(t) for k, t in d.get("tasks", {}).items()},
         )
 

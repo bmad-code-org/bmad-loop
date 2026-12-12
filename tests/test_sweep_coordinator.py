@@ -23,6 +23,9 @@ resume that settles worker-held bundles and an owed publish before its cycle.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
+
 import pytest
 from conftest import git, triage_effect, write_ledger
 from test_coordinator_engine import Digest, FakeWorkerSpawner, TickClock
@@ -97,8 +100,12 @@ class SweepBundleSpawner(FakeWorkerSpawner):
         *,
         close_ledger: bool = False,
         harvest: dict | None = None,
+        before_commit: Callable[[Path], None] | None = None,
     ) -> str | None:
-        """Play ``key``'s worker out to ``phase``. On a DEFERRED bundle,
+        """Play ``key``'s worker out to ``phase``. ``before_commit(worktree)``,
+        when given, runs in a BUILT bundle's worktree just before its unit
+        commit stages everything, so what it writes is part of that commit (two
+        bundles writing the same line conflict when composed). On a DEFERRED bundle,
         ``close_ledger`` leaves what a shared-store worker that accepted its dev
         session and then deferred leaves: its ids closed in the shared ledger
         under the coordinator's operation id, with ``bundle_closes_intended``
@@ -137,6 +144,8 @@ class SweepBundleSpawner(FakeWorkerSpawner):
                 runs.bundle_close_note(key),
                 runs.bundle_close_operation_id(req.parent_run_id, key),
             )
+            if before_commit is not None:
+                before_commit(worktree)
             git(worktree, "add", "-A")
             if self.ledger_in_checkout:
                 # the T1 worker's unit commit leaves the ledger out; its close
@@ -435,6 +444,76 @@ def test_sweep_bundles_land_in_dispatch_order_when_completion_inverted(project_v
     assert not verify.is_ancestor(paths.repo_root, spawner.commits[KB], landed_a)
     state = load_state(engine.run_dir)
     assert state.tasks[KA].phase == state.tasks[KB].phase == Phase.DONE
+
+
+def _write_shared_line(text: str) -> Callable[[Path], None]:
+    """A ``before_commit`` hook writing ``text`` as the first line of
+    ``shared.txt`` (created from nothing in each bundle), so two bundles given
+    different texts conflict on the same line when composed."""
+
+    def write(worktree: Path) -> None:
+        (worktree / "shared.txt").write_text(f"{text}\n", encoding="utf-8")
+
+    return write
+
+
+def test_sweep_candidate_conflict_drains_and_pauses_today(project_v7_store_repo):
+    """Characterization of a bundle content conflict with re-cut off (the default
+    `[parallel] recut_attempts = 0`), on the shared store. Bundles a and b both
+    write the first line of `shared.txt`. a lands first. b's candidate then
+    conflicts while c still runs, so b escalates (`story-escalated`, ESCALATED)
+    and its early ledger close is reopened. Its lane pause starts a ``pause``
+    drain that freezes the lane. The drain waits for c (adopted BUILT, not
+    landed), then the run pauses once on b's content conflict. No `unit-recut`
+    row is journaled. This test pins today's behavior and must pass unchanged
+    with re-cut off."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2", "DW-3"))
+    spawner = SweepBundleSpawner(paths)
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete_bundle(KA, before_commit=_write_shared_line("from a"))
+        if n == 5:
+            spawner.complete_bundle(KB, before_commit=_write_shared_line("from b"))
+        if n == 8:
+            spawner.complete_bundle(KC)
+
+    engine = _coordinator(
+        paths,
+        topology,
+        [_bundle(A, "DW-1"), _bundle(B, "DW-2"), _bundle(C, "DW-3")],
+        spawner=spawner,
+        clock=TickClock(on_tick),
+    )
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert _dispatched(engine) == [KA, KB, KC]
+    assert spawner.events.index(("spawn", KC)) < spawner.events.index(("complete", KB))
+    state = load_state(engine.run_dir)
+    assert state.tasks[KA].phase == Phase.DONE
+    assert state.tasks[KB].phase == Phase.ESCALATED
+    # the lane stays frozen under the pause: c is adopted but not landed
+    assert state.tasks[KC].phase == Phase.BUILT
+    assert state.workers[KC]["state"] == "built"
+    assert _on_target(paths, engine, spawner.commits[KA])
+    assert not _on_target(paths, engine, spawner.commits[KB])
+    assert not _on_target(paths, engine, spawner.commits[KC])
+    [escalated] = _records(engine, "story-escalated")
+    assert escalated["story_key"] == KB
+    assert "content conflict against the target" in escalated["reason"]
+    [started] = _records(engine, "drain-started")
+    assert (started["reason"], started["story_key"]) == ("pause", KB)
+    [lane] = _records(engine, "drain-lane-paused")
+    assert (lane["stage"], lane["story_key"]) == ("escalation", KB)
+    assert (state.paused_stage, state.paused_story_key) == ("escalation", KB)
+    assert "content conflict against the target" in (state.paused_reason or "")
+    assert len(_records(engine, "run-paused")) == 1
+    assert _records(engine, "unit-recut") == []
+    entries = ledger_entries(paths)
+    assert not entries["DW-1"].open
+    assert entries["DW-2"].open  # the escalated bundle's early close is reopened
 
 
 def _t1_harvest(key: str, title: str) -> dict:

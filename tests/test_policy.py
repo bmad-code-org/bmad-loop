@@ -1462,6 +1462,78 @@ def test_parallel_shared_append_defaults_empty():
     assert policy.loads("[parallel]\n").parallel == policy.ParallelPolicy()
 
 
+def _uncommented_parallel_template_line(key: str) -> str:
+    """The `[parallel]` template's commented-out ``# <key> = <value>`` line, with
+    the comment marker dropped."""
+    [line] = [ln for ln in policy.POLICY_TEMPLATE.splitlines() if ln.startswith(f"# {key} = ")]
+    return line.removeprefix("# ")
+
+
+def test_recut_attempts_default_parse_and_template():
+    """`[parallel] recut_attempts` defaults to 0 (re-cut off: escalate and drain,
+    as before); the template documents it commented out at that default; a
+    negative or non-integer value is refused."""
+    import tomllib
+
+    assert policy.loads("").parallel.recut_attempts == 0
+    assert policy.loads("[parallel]\nrecut_attempts = 2\n").parallel.recut_attempts == 2
+    doc = tomllib.loads(policy.POLICY_TEMPLATE)
+    assert "recut_attempts" not in doc["parallel"]  # documented, commented out
+    line = _uncommented_parallel_template_line("recut_attempts")
+    parsed = policy.loads(f"[parallel]\n{line}\n").parallel.recut_attempts
+    assert parsed == policy.ParallelPolicy.recut_attempts
+    with pytest.raises(policy.PolicyError, match=r"parallel\.recut_attempts must be >= 0"):
+        policy.loads("[parallel]\nrecut_attempts = -1\n")
+    for bad in ("true", '"1"', "1.5"):
+        with pytest.raises(policy.PolicyError, match=r"parallel\.recut_attempts"):
+            policy.loads(f"[parallel]\nrecut_attempts = {bad}\n")
+
+
+def test_recut_on_default_parse_and_template():
+    """`[parallel] recut_on` defaults to conflict only; verify is opt-in, a
+    duplicate collapses, and the template documents it commented out at the
+    default."""
+    assert policy.loads("").parallel.recut_on == ("conflict",)
+    pol = policy.loads('[parallel]\nrecut_on = ["verify", "conflict", "verify"]\n')
+    assert pol.parallel.recut_on == ("verify", "conflict")
+    assert policy.loads("[parallel]\nrecut_on = []\n").parallel.recut_on == ()
+    line = _uncommented_parallel_template_line("recut_on")
+    assert policy.loads(f"[parallel]\n{line}\n").parallel.recut_on == ("conflict",)
+
+
+def test_recut_triggers_match_the_coordinator_literal():
+    """The policy's option set is exactly what `coordinator.decide_recut` takes."""
+    from typing import get_args
+
+    from bmad_loop.coordinator import RecutTrigger
+
+    assert policy.RECUT_TRIGGERS == frozenset(get_args(RecutTrigger))
+
+
+@pytest.mark.parametrize(
+    "value", ['["merge"]', '["conflict", "flaky"]', '"conflict"', "[1]", '["Conflict"]']
+)
+def test_recut_on_rejects_unknown(value):
+    """An unknown trigger, a scalar string or a non-string entry is refused,
+    naming the key.
+    Ablation (performed): drop `_recut_on`'s unknown-entry check -> FAILED
+    (the unknown names load)."""
+    with pytest.raises(policy.PolicyError, match=r"parallel\.recut_on"):
+        policy.loads(f"[parallel]\nrecut_on = {value}\n")
+
+
+def test_serialize_after_overlap_default():
+    """`[parallel] serialize_after_overlap` defaults on, parses a boolean only,
+    and the template documents it commented out at the default."""
+    assert policy.loads("").parallel.serialize_after_overlap is True
+    pol = policy.loads("[parallel]\nserialize_after_overlap = false\n")
+    assert pol.parallel.serialize_after_overlap is False
+    line = _uncommented_parallel_template_line("serialize_after_overlap")
+    assert policy.loads(f"[parallel]\n{line}\n").parallel.serialize_after_overlap is True
+    with pytest.raises(policy.PolicyError, match=r"parallel\.serialize_after_overlap"):
+        policy.loads('[parallel]\nserialize_after_overlap = "yes"\n')
+
+
 def test_parallel_shared_append_parses_literal_paths():
     pol = policy.loads('[parallel]\nshared_append = ["CHANGELOG.md", "docs/index.md"]\n')
     assert pol.parallel.shared_append == ("CHANGELOG.md", "docs/index.md")
