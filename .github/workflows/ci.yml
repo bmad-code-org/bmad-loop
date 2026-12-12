@@ -17,7 +17,7 @@ jobs:
   test:
     name: test (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -26,12 +26,12 @@ jobs:
       - name: Set the test deadline
         # First, so the clock starts as close to the job's own as a step can. The
         # test run is stopped (by scripts/run_test_benchmark.py) four minutes short
-        # of the job's `timeout-minutes: 15` above — change the two together — so
+        # of the job's `timeout-minutes: 20` above — change the two together — so
         # a wedged run still ends as a red step with its metrics uploaded rather
         # than as a cancelled job with nothing to read. The reserve covers the
         # wrapper's stop bound (grace 20s + reap 15s), the summary, and the
         # upload step's full `timeout-minutes: 3`.
-        run: echo "TEST_DEADLINE_EPOCH=$(( $(date +%s) + 15 * 60 - 240 ))" >> "$GITHUB_ENV"
+        run: echo "TEST_DEADLINE_EPOCH=$(( $(date +%s) + 20 * 60 - 240 ))" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v7
         with:

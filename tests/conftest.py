@@ -177,7 +177,7 @@ real_mux_e2e = pytest.mark.xdist_group(REAL_MUX_XDIST_GROUP)
 # work and ~3x that starvation — far outside anything the scheduler can do to it.
 # Ceiling: `--dist loadgroup` now serializes every one of these onto ONE worker, so a
 # SYSTEMIC regression pays the wait once per test rather than in parallel, and the
-# Linux test job is capped at `timeout-minutes: 15` — 900s (.github/workflows/ci.yml).
+# Linux test job is capped at `timeout-minutes: 20` — 1200s (.github/workflows/ci.yml).
 # Eleven sites (five hook-completion cases, one crash case, the three stories reap polls,
 # and the readiness gate in each of the two detached fakes) nominally total 990s for
 # these waits alone — sites, not collected instances: several sit in parametrized rows.
