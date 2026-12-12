@@ -183,11 +183,11 @@ Refused on a run that is not a replay run, a story that is not escalated, or a s
 
 Before work is reset, bmad-loop parks it on git refs:
 
-| Ref                                        | Holds                                                                 |
-| ------------------------------------------ | --------------------------------------------------------------------- |
-| `attempt-preserve/<run>-<tip8>` (a branch) | an attempt's commits above the baseline                               |
-| `refs/attempt-preserve-dirty/<run>-…`      | a snapshot commit of uncommitted work, or of an abandoned replay unit |
-| `refs/merge-preflight-preserve/<sha>`      | your edits in the main checkout restored before a merge-back          |
+| Ref                                        | Holds                                                                                                              |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `attempt-preserve/<run>-<tip8>` (a branch) | an attempt's commits above the baseline                                                                            |
+| `refs/attempt-preserve-dirty/<run>-…`      | a snapshot commit of uncommitted work, of an abandoned replay unit, or (`-recut`) a re-cut parallel unit's attempt |
+| `refs/merge-preflight-preserve/<sha>`      | your edits in the main checkout restored before a merge-back                                                       |
 
 `scm.preserve_keep` (default 20) is the number of refs kept per family. Older ones are pruned when a run starts; `0` keeps them all. Copy a ref to a branch to keep it for good.
 
@@ -382,6 +382,7 @@ Untracked strays, and tracked files changed only in the working tree, do not blo
 With `[scm] max_parallel` above 1 ([Running tickets in parallel](tickets-guide.md#running-tickets-in-parallel)), worker runs build tickets and only the parent run lands them, one at a time in dispatch order.
 
 - **Candidate conflict or failing candidate `[verify]`.** The parent escalates the ticket as in the table above: the branch and candidate are kept and the target is untouched. While other workers are still building, the parent first drains: it admits nothing new and lands nothing more, lets them finish, then pauses at `escalation` with the same reason. Fix the kept branch, then `bmad-loop resolve <run-id> --adopt-branch` on the parent run, as the table above directs; a plain `bmad-loop resolve <run-id>` instead rebuilds the ticket from the target and drops the kept branch's work.
+- **Re-cut instead of escalation.** Under `[parallel] recut_attempts` above 0 a candidate conflict (and, with `recut_on` naming `verify`, a candidate `[verify]` failure on a moved target) re-cuts the ticket instead: its attempt is kept, and a new worker run rebuilds it from the current target with no pause ([Overlapping tickets](tickets-guide.md#running-tickets-in-parallel)). Once a ticket has been re-cut that many times, its next failure escalates and drains as above, and the reason ends `re-cut N time(s) before, kept attempts at <refs>`: each ref holds one earlier attempt's commit, for comparing with the kept branch before you fix it.
 - **Integration lock timeout.** The parent waits on the repository's integration lock like any run and pauses the same way (`integration-lock-timeout` above).
 - **`worker-drain`.** A worker run paused (an escalation, gate or usage limit), died, was stopped or faulted, or the policy changed on disk. The parent admitted nothing new, let the other workers finish and landed what it could. The reason names each blocking worker run and its remedy:
   - paused on an escalation (a usage limit included): `bmad-loop resolve <worker-run-id>`. When a usage limit drained the run, `bmad-loop resolve <run-id>` on the parent re-arms every usage-limited worker run and resumes the parent in one gesture (see below);

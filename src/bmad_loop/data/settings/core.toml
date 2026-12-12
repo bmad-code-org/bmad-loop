@@ -545,7 +545,7 @@ key = "recut_on"
 kind = "lines"
 default_ref = "ParallelPolicy.recut_on"
 label = "re-cut triggers"
-description = "which candidate failures re-cut a unit, one per line: conflict (a content conflict against the target) · verify (a failing [verify] run on a target that moved since dispatch; a flaky suite looks the same) · blank = conflict"
+description = "which candidate failures re-cut a unit, one per line: conflict (a content conflict against the target) · verify (a failing [verify] run on a target that moved since dispatch, never an environment fault; a flaky suite looks the same) · blank = conflict"
 [[section.field]]
 key = "serialize_after_overlap"
 kind = "switch"

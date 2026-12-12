@@ -251,7 +251,7 @@ Composing units that touch the same files.
 | --- | --- | --- | --- | --- |
 | `shared_append` | array of strings | `[]` |  | worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · a sweep bundle is covered when the target moved since its dispatch, as its pre-check candidate and direct merge both use it |
 | `recut_attempts` | integer | `0` | ≥ 0 | parallel runs: how many times one unit may be re-cut in a run when its integration candidate fails (see re-cut triggers) · the attempt is kept under a preserve ref and the unit is re-dispatched from the current target instead of escalating and pausing the whole run · 0 = off: escalate and drain |
-| `recut_on` | array of strings | `["conflict"]` |  | which candidate failures re-cut a unit, one per line: conflict (a content conflict against the target) · verify (a failing [verify] run on a target that moved since dispatch; a flaky suite looks the same) · blank = conflict |
+| `recut_on` | array of strings | `["conflict"]` |  | which candidate failures re-cut a unit, one per line: conflict (a content conflict against the target) · verify (a failing [verify] run on a target that moved since dispatch, never an environment fault; a flaky suite looks the same) · blank = conflict |
 | `serialize_after_overlap` | boolean | `true` |  | after a unit's first re-cut, run the rest of its scope one unit at a time: its ticket epic, or the whole sweep |
 
 ### `[cleanup]`
