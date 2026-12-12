@@ -510,12 +510,15 @@ def test_t1_ledger_bundles_fan_out_and_the_lane_carries_their_ledger_writes(proj
     assert git(paths.repo_root, "status", "--porcelain", "--", ledger_rel) == ""
 
 
-def _t1_close_carry_crashed(project_v7) -> tuple[ProjectPaths, SweepEngine, str]:
+def _t1_close_carry_crashed(
+    project_v7, *, today: str | None = None
+) -> tuple[ProjectPaths, SweepEngine, str]:
     """A T1 sweep whose one bundle landed, then the close carry's commit undone
     (``reset --mixed`` of the carry commit): the state a coordinator crash between
     ``mark_done_many_reopenable`` and ``commit_paths`` leaves — DW-1 ``done`` on
-    the main ledger's disk, HEAD and the index still holding it open. Returns the
-    paths, the engine and the ledger's repo-relative path."""
+    the main ledger's disk, HEAD and the index still holding it open. ``today``
+    pins the engine's date before the run. Returns the paths, the engine and the
+    ledger's repo-relative path."""
     paths = _v7_paths(project_v7)
     write_ledger(paths, {"DW-1": "open"})
     topology = ticketstore.assess_store(paths, "worktree")
@@ -530,6 +533,8 @@ def _t1_close_carry_crashed(project_v7) -> tuple[ProjectPaths, SweepEngine, str]
     engine = _coordinator(
         paths, topology, [_bundle(A, "DW-1")], spawner=spawner, clock=TickClock(on_tick)
     )
+    if today is not None:
+        engine._today = lambda: today
     summary = engine.run()
     assert not summary.paused and not summary.crashed, summary.crash_error
     repo = paths.repo_root
@@ -596,15 +601,16 @@ def test_t1_close_carry_replay_on_a_later_day_commits_the_close(project_v7):
     Ablation (performed): build the replay proof's expected close with
     `self._today()` -> FAILED (the ledger stays dirty and
     `sweep-bundle-close-carry-uncommitted` is journaled)."""
-    paths, engine, ledger_rel = _t1_close_carry_crashed(project_v7)
+    paths, engine, ledger_rel = _t1_close_carry_crashed(project_v7, today="2099-01-01")
     repo = paths.repo_root
     task = engine.state.tasks[KA]
-    assert task.bundle_close_carry_date == engine._today()  # premise: persisted
-    assert load_state(engine.run_dir).tasks[KA].bundle_close_carry_date == engine._today()
+    assert task.bundle_close_carry_date == "2099-01-01"  # premise: persisted
+    assert load_state(engine.run_dir).tasks[KA].bundle_close_carry_date == "2099-01-01"
     engine._today = lambda: "2099-01-02"
 
     engine._carry_isolated_ledger_writes(task)
 
+    assert task.bundle_close_carry_date == "2099-01-01"
     assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
     assert git(repo, "log", "-1", "--format=%s") == f"chore(deferred-work): close {KA}'s bundle ids"
     assert _records(engine, "sweep-bundle-close-carry-uncommitted") == []
