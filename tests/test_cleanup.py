@@ -334,12 +334,11 @@ def test_delete_run_skips_a_kept_dir_without_its_own_git(project, tmp_path):
 
 def test_delete_run_qualifies_clones_a_locked_worktree_keeps(project, tmp_path):
     """A locked entry survives `git worktree prune`, and with it the admin dir's
-    clone: the warning says the prune is unconfirmed and the clone may remain,
+    clone: the warning says the clone survived and a later prune destroys it,
     never that it was destroyed, beside the existing unlock-and-prune remedy.
 
-    Ablation (performed): emit the clone line with the confirmed-prune lead
-    whatever the fault — the clone note lacks "may remain" and this FAILS; keep
-    the probe's own wording under the qualifier — "destroys" stays and this FAILS."""
+    Ablation (performed): skip the post-prune existence check — the note claims
+    "destroys" and this FAILS."""
     repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
     git(repo, "worktree", "lock", str(wt))
     notes: list[str] = []
@@ -350,9 +349,9 @@ def test_delete_run_qualifies_clones_a_locked_worktree_keeps(project, tmp_path):
     assert clone.is_dir()  # premise: the locked admin dir kept its clone
     fault, clone_note = notes
     assert "git still registers" in fault and "git worktree unlock" in fault
-    assert "prune unconfirmed" in clone_note and "may remain" in clone_note
+    assert "survived the worktree prune" in clone_note
     assert "destroys" not in clone_note  # no claim the clone is already gone
-    assert "a completed prune would destroy worktree-private submodule clone" in clone_note
+    assert "a later prune would destroy worktree-private submodule clone" in clone_note
     assert str(clone) in clone_note and f"gitlink commit {sha}" in clone_note
 
 
@@ -398,6 +397,54 @@ def test_delete_run_warns_of_another_runs_stranded_clone(project, tmp_path):
     assert not clone.exists()  # premise: this delete's prune took the other run's entry
     (note,) = notes
     assert str(clone) in note and f"gitlink commit {sha}" in note
+
+
+def test_delete_run_another_runs_locked_stranded_clone_survives(project, tmp_path):
+    """Another run's locked entry whose checkout is gone is scanned, but this
+    delete's prune (confirmed for its own run) never takes it: the note says the
+    clone survived, not that it was destroyed.
+
+    Ablation (performed): skip the post-prune existence check — the note claims
+    "destroys" and this FAILS."""
+    repo, other_run, wt, clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+    git(repo, "worktree", "lock", str(wt))
+    remove_tree(wt)
+    run_dir = _state_run(repo, "20260101-000000-bbbb")
+    (run_dir / "worktrees").mkdir()
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert clone.is_dir()  # premise: locked, so kept by the prune
+    (note,) = notes  # this run's own prune is confirmed: no fault note
+    assert str(clone) in note and "survived the worktree prune" in note
+    assert "destroys" not in note
+
+
+def test_delete_run_inspection_fault_under_unconfirmed_prune_is_conditional(
+    project, tmp_path, monkeypatch
+):
+    """A cannot-inspect line names no clone to check afterwards; when the prune is
+    unconfirmed too, its "destroyed unrecorded" is made conditional on that prune.
+
+    Ablation (performed): keep the fault line as the probe wrote it — the note
+    lacks "could not confirm" and this FAILS."""
+    repo, run_dir, wt, _clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+    git(repo, "worktree", "lock", str(wt))
+
+    def boom(_run_dir):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(workspace, "unit_worktrees_dir", boom)
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    fault, inspect = notes
+    assert "git still registers" in fault
+    assert "cannot inspect its kept worktrees" in inspect
+    assert "destroyed unrecorded once its admin entry is pruned" in inspect
+    assert "could not confirm" in inspect
 
 
 def test_delete_run_reports_a_moved_checkouts_clone_once(project, tmp_path):

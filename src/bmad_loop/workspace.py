@@ -871,10 +871,16 @@ def _submodule_clone_dirs(modules: Path) -> list[Path]:
 
 
 # How each clone line opens: a teardown's own removal, or the `git worktree prune`
-# that takes an admin entry whose checkout is gone. Shared so a caller whose
-# destruction is unconfirmed can say so (runs.delete_run) without re-deriving lines.
+# that takes an admin entry whose checkout is gone; and how a cannot-inspect line
+# ends. Shared so a caller that learns a clone survived (runs.delete_run) can say so
+# without re-deriving lines.
 TEARDOWN_DESTROYS = "worktree teardown destroys"
 PRUNE_DESTROYS = "worktree prune destroys"
+DESTROYED_UNRECORDED = "any such clone is destroyed unrecorded"
+
+# One reported clone: its dir, or None for a line saying what could not be
+# inspected, and the operator-facing line.
+CloneDegrade = tuple[Path | None, str]
 
 
 def _head_gitlinks(cwd: Path, *git_dir: str) -> dict[str, str]:
@@ -898,20 +904,20 @@ def _head_gitlinks(cwd: Path, *git_dir: str) -> dict[str, str]:
     return gitlinks
 
 
-def _clone_degrade_lines(
+def _clone_degrades(
     clones: list[Path],
     modules: Path,
     wt: Path,
     gitlinks: dict[str, str],
     lead: str,
     subject_note: str,
-) -> list[str]:
-    """One line per clone in ``clones`` (under ``modules``), each opening with
+) -> list[CloneDegrade]:
+    """One record per clone in ``clones`` (under ``modules``), each line opening with
     ``lead``: the clone, its checkout path in ``wt`` (from its ``core.worktree``,
     else its name), ``wt`` plus ``subject_note``, and — when the clone holds it —
     the gitlink commit ``gitlinks`` records for that checkout path."""
     wt_res = wt.resolve()
-    lines: list[str] = []
+    lines: list[CloneDegrade] = []
     for clone in clones:
         checkout = clone.relative_to(modules).as_posix()
         # the clone is addressed as a git dir: `core.worktree` is relative to it.
@@ -936,7 +942,7 @@ def _clone_degrade_lines(
                     f"; it holds gitlink commit {sha} recorded at the worktree HEAD"
                     " — unless pushed, it may exist nowhere else"
                 )
-        lines.append(line)
+        lines.append((clone, line))
     return lines
 
 
@@ -961,6 +967,13 @@ def private_submodule_clone_degrades(repo_root: Path, wt: Path) -> list[str]:
     the main worktree's shared modules (admin dir equal to the common dir, as for
     a plain dir that resolves to the enclosing checkout).
     ``repo_root`` anchors nothing but the fault line's subject."""
+    return [line for _, line in private_submodule_clone_records(repo_root, wt)]
+
+
+def private_submodule_clone_records(repo_root: Path, wt: Path) -> list[CloneDegrade]:
+    """:func:`private_submodule_clone_degrades` with each line's clone dir (None
+    for the cannot-inspect line), for a caller that confirms afterwards whether
+    the clone really went."""
     try:
         if not wt.is_dir():
             return []
@@ -982,12 +995,14 @@ def private_submodule_clone_degrades(repo_root: Path, wt: Path) -> list[str]:
         clones = _submodule_clone_dirs(modules)
         if not clones:
             return []
-        return _clone_degrade_lines(clones, modules, wt, _head_gitlinks(wt), TEARDOWN_DESTROYS, "")
+        return _clone_degrades(clones, modules, wt, _head_gitlinks(wt), TEARDOWN_DESTROYS, "")
     except (verify.GitError, OSError, RuntimeError, ValueError) as e:
         return [
-            f"cannot inspect {wt} (worktree of {repo_root}) for worktree-private "
-            f"submodule clones before its teardown ({e}); any such clone is destroyed "
-            "unrecorded"
+            (
+                None,
+                f"cannot inspect {wt} (worktree of {repo_root}) for worktree-private "
+                f"submodule clones before its teardown ({e}); {DESTROYED_UNRECORDED}",
+            )
         ]
 
 
@@ -1005,8 +1020,10 @@ def _gitfile_admin(wt: Path) -> Path | None:
     return (wt / value).resolve() if value else None
 
 
-def stranded_submodule_clone_degrades(repo_root: Path, probed: Iterable[Path] = ()) -> list[str]:
-    """One operator-facing line per worktree-private submodule clone held by an
+def stranded_submodule_clone_records(
+    repo_root: Path, probed: Iterable[Path] = ()
+) -> list[CloneDegrade]:
+    """One :data:`CloneDegrade` per worktree-private submodule clone held by an
     admin entry of ``repo_root`` whose checkout has no ``.git`` left; ``[]`` when
     there is none.
 
@@ -1024,8 +1041,12 @@ def stranded_submodule_clone_degrades(repo_root: Path, probed: Iterable[Path] = 
     which that probe already reported). The gitlink commits are read from the
     admin dir's HEAD.
 
+    A locked entry is reported too: git keeps it, but only until it is unlocked
+    and pruned, so the caller confirms afterwards which clones really went.
+
     Never raises: a fault (GitError, OSError, RuntimeError, ValueError) becomes a
-    line saying what could not be inspected — one entry, or all of them."""
+    record with no clone saying what could not be inspected — one entry, or all of
+    them."""
     try:
         admins = verify.git_common_dir(repo_root) / "worktrees"
         if not admins.is_dir() or admins.is_symlink():
@@ -1039,24 +1060,29 @@ def stranded_submodule_clone_degrades(repo_root: Path, probed: Iterable[Path] = 
                 claimed.add(admin)
     except (verify.GitError, OSError, RuntimeError, ValueError) as e:
         return [
-            f"cannot inspect the worktree admin entries of {repo_root} for submodule "
-            f"clones of checkouts already gone ({e}); any such clone is destroyed "
-            "unrecorded"
+            (
+                None,
+                f"cannot inspect the worktree admin entries of {repo_root} for submodule "
+                f"clones of checkouts already gone ({e}); {DESTROYED_UNRECORDED}",
+            )
         ]
-    lines: list[str] = []
+    records: list[CloneDegrade] = []
     for admin in admin_dirs:
         try:
-            lines.extend(_stranded_entry_lines(admin, claimed))
+            records.extend(_stranded_entry_records(admin, claimed))
         except (verify.GitError, OSError, RuntimeError, ValueError) as e:
-            lines.append(
-                f"cannot inspect worktree admin entry {admin} of {repo_root} for "
-                f"submodule clones ({e}); any such clone is destroyed unrecorded"
+            records.append(
+                (
+                    None,
+                    f"cannot inspect worktree admin entry {admin} of {repo_root} for "
+                    f"submodule clones ({e}); {DESTROYED_UNRECORDED}",
+                )
             )
-    return lines
+    return records
 
 
-def _stranded_entry_lines(admin: Path, claimed: set[Path]) -> list[str]:
-    """:func:`stranded_submodule_clone_degrades`'s lines for one admin entry."""
+def _stranded_entry_records(admin: Path, claimed: set[Path]) -> list[CloneDegrade]:
+    """:func:`stranded_submodule_clone_records`' records for one admin entry."""
     pointer = admin / "gitdir"
     if pointer.is_symlink() or not pointer.is_file():
         return []
@@ -1072,7 +1098,7 @@ def _stranded_entry_lines(admin: Path, claimed: set[Path]) -> list[str]:
     clones = _submodule_clone_dirs(modules)
     if not clones:
         return []
-    return _clone_degrade_lines(
+    return _clone_degrades(
         clones,
         modules,
         marker.parent,

@@ -17,7 +17,7 @@ from bmad_loop.workspace import (
     close_unit_workspace,
     discard_worktree,
     private_submodule_clone_degrades,
-    stranded_submodule_clone_degrades,
+    stranded_submodule_clone_records,
 )
 
 RUN_ID = "20260101-000000-aaaa"
@@ -248,6 +248,10 @@ def test_probe_main_worktree_and_unregistered_path_report_nothing(project, tmp_p
 # ------------------------------------------------- the stranded-entry probe
 
 
+def _stranded(repo: Path, probed=()) -> list[str]:
+    return [line for _, line in stranded_submodule_clone_records(repo, probed)]
+
+
 def _strand(wt: Path, what: str) -> None:
     """Take ``wt``'s checkout away by hand (``checkout``) or only its ``.git``
     (``gitfile``, as an interrupted delete can), leaving its admin entry."""
@@ -270,7 +274,7 @@ def test_stranded_probe_names_a_gone_checkouts_clone_and_gitlink(project, tmp_pa
     _strand(wt, what)
     assert private_submodule_clone_degrades(repo, wt) == []  # premise: blind to it
 
-    lines = stranded_submodule_clone_degrades(repo)
+    lines = _stranded(repo)
 
     (line,) = lines
     assert line.startswith(f"worktree prune destroys worktree-private submodule clone {clone}")
@@ -282,7 +286,7 @@ def test_stranded_probe_leaves_a_live_checkout_to_its_own_probe(project, tmp_pat
     repo, run_dir, wt = _unit_worktree(project)
     _committed_submodule(wt, tmp_path)
 
-    assert stranded_submodule_clone_degrades(repo) == []
+    assert _stranded(repo) == []
 
 
 def test_stranded_probe_leaves_a_moved_checkout_to_its_own_probe(project, tmp_path):
@@ -298,8 +302,8 @@ def test_stranded_probe_leaves_a_moved_checkout_to_its_own_probe(project, tmp_pa
     (line,) = private_submodule_clone_degrades(repo, moved)
     assert str(clone) in line  # premise: the moved checkout's probe reports it
 
-    assert stranded_submodule_clone_degrades(repo, [moved]) == []
-    assert len(stranded_submodule_clone_degrades(repo)) == 1  # unclaimed, it is reported
+    assert _stranded(repo, [moved]) == []
+    assert len(_stranded(repo)) == 1  # unclaimed, it is reported
 
 
 def test_stranded_probe_resolves_a_relative_back_pointer(project, tmp_path):
@@ -316,9 +320,9 @@ def test_stranded_probe_resolves_a_relative_back_pointer(project, tmp_path):
     target = Path(pointer.read_bytes().decode().rstrip("\r\n"))
     pointer.write_bytes((Path(os.path.relpath(target, admin)).as_posix() + "\n").encode())
 
-    assert stranded_submodule_clone_degrades(repo) == []
+    assert _stranded(repo) == []
     _strand(wt, "checkout")
-    (line,) = stranded_submodule_clone_degrades(repo)
+    (line,) = _stranded(repo)
     assert str(clone) in line and f"of {admin / os.path.relpath(wt, admin)}," in line
 
 
@@ -345,7 +349,7 @@ def test_stranded_probe_entry_fault_is_its_own_line(project, tmp_path, monkeypat
 
     monkeypatch.setattr(workspace, "_submodule_clone_dirs", unreadable)
 
-    lines = stranded_submodule_clone_degrades(repo)
+    lines = _stranded(repo)
 
     assert len(lines) == 2, lines
     (fault,) = [line for line in lines if line.startswith("cannot inspect")]
