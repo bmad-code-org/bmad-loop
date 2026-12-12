@@ -21,6 +21,7 @@ from pathlib import Path
 from .adapters.profile import CLIProfile, ProfileError
 from .install import _hook_command, _relay_command
 from .process_host import ProcessHostError, get_process_host
+from .verify import GitError, git_common_dir, git_toplevel
 
 _EVENTS = {"SessionStart": "sessionStart", "Stop": "stop"}
 _RELAY_MARKER = "bmad-loop"
@@ -245,6 +246,43 @@ def _hooks_list(binary: str, cwd: Path, env: dict[str, str]) -> object:
         child.wait(timeout=2)
 
 
+def _hook_source_paths(project: Path, config_path: Path) -> tuple[frozenset[str], str | None]:
+    """`(sourcePath values Codex may report for the hook config, git fault or None)`.
+
+    In a linked worktree Codex resolves the project to the main checkout and
+    reports (and loads) the hook file at the equivalent path there, so that path is
+    accepted alongside the worktree's own. Only a plain `.git` common dir names a
+    main checkout; bare-repository and submodule worktrees keep the worktree path
+    alone. A git fault also leaves only the worktree path (fail-closed) and is
+    returned so the caller can say git could not be read."""
+    paths = {str(config_path)}
+    try:
+        top = git_toplevel(project)  # None outside a repository: not a fault
+        common = git_common_dir(project) if top is not None else None
+        # A bare repository can itself be named `.git`: only a real work tree is a main checkout.
+        if (
+            top is not None
+            and common is not None
+            and common.name == ".git"
+            and git_toplevel(common.parent) == common.parent
+        ):
+            paths.add(str(common.parent / config_path.relative_to(top)))
+    except (GitError, ValueError) as e:
+        return frozenset(paths), str(e)
+    return frozenset(paths), None
+
+
+def _alternate_config_usable(
+    path: str, profile: CLIProfile, project: Path, marker: str, expected: dict[str, list[str]]
+) -> bool:
+    """Whether the hook file Codex loaded instead of the worktree's passes the same checks."""
+    try:
+        config = json.loads(Path(path).read_text(encoding="utf-8"))
+        return _commands(config, profile, project, marker) == expected
+    except (OSError, UnicodeError, ValueError, ProfileError):
+        return False
+
+
 def project_hook_trust(
     project: Path,
     profile: CLIProfile,
@@ -305,6 +343,7 @@ def project_hook_trust(
     if entry["errors"] or entry["warnings"]:
         return TrustResult("unverifiable", "hook trust discovery reported errors or warnings")
     hooks = entry["hooks"]
+    source_paths, git_fault = _hook_source_paths(project, config_path)
     for hook in hooks:
         if (
             not isinstance(hook, dict)
@@ -318,7 +357,7 @@ def project_hook_trust(
         matches: list[dict] = []
         for hook in hooks:
             if (
-                hook.get("sourcePath") != str(config_path)
+                hook.get("sourcePath") not in source_paths
                 or hook.get("eventName") != _EVENTS[canonical]
             ):
                 continue
@@ -326,10 +365,16 @@ def project_hook_trust(
                 return TrustResult(
                     "unverifiable", "hook trust response has unfamiliar handler fields"
                 )
+            if hook["sourcePath"] != str(config_path) and not _alternate_config_usable(
+                hook["sourcePath"], profile, project, marker, commands
+            ):
+                return TrustResult("untrusted", "hook trust: the main-checkout hook file differs")
             matches.append(hook)
         for command in expected:
             candidates = [h for h in matches if h["command"] == command]
             if len(candidates) != 1:
+                if git_fault is not None:
+                    return TrustResult("unverifiable", "hook trust could not read the git layout")
                 return TrustResult("untrusted", f"hook trust: Codex omitted the {canonical} relay")
             hook = candidates[0]
             status = hook.get("trustStatus")
