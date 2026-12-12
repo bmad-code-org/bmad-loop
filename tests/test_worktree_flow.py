@@ -807,6 +807,38 @@ def test_uncarried_ledger_changes_names_an_edited_seed_entry():
     ) == (["DW-1"], 0)
 
 
+def test_uncarried_ledger_changes_excuses_a_reopenable_close_with_its_note():
+    """The reopenable close writes a `resolution:` note and a `resolution-undo:`
+    marker beside the status rewrite; all three are the carry's own lines."""
+    current = _SEED_LEDGER.replace(
+        "reason: other\nstatus: open\n",
+        "reason: other\nstatus: done 2026-09-24\nresolution: fixed by bundle\n"
+        f"resolution-undo: {'a' * 64} 2026-09-24 7374617475733a206f70656e\n",
+    )
+    assert _uncarried_ledger_changes(_SEED_LEDGER, current, harvested=[], closed=["DW-2"]) == (
+        [],
+        0,
+    )
+
+
+def test_uncarried_ledger_changes_names_an_edit_to_a_closed_entry():
+    """The carry re-applies only the close, so another edit to an entry the unit
+    also closes is lost with the worktree and reported.
+    Ablation (performed): explain closed ids whole again -> FAILED (``[]``)."""
+    current = _engine_only_ledger().replace("reason: other", "reason: edited by session")
+    assert _uncarried_ledger_changes(
+        _SEED_LEDGER, current, harvested=[("harvest of 1-3", "spec-c.md")], closed=["DW-2"]
+    ) == (["DW-2"], 0)
+
+
+def test_uncarried_ledger_changes_names_a_removed_closed_entry():
+    current = _SEED_LEDGER.split("### DW-2:")[0]
+    assert _uncarried_ledger_changes(_SEED_LEDGER, current, harvested=[], closed=["DW-2"]) == (
+        ["DW-2"],
+        0,
+    )
+
+
 def test_uncarried_ledger_changes_names_a_removed_seed_entry():
     current = _SEED_LEDGER.split("### DW-2:")[0]
     assert _uncarried_ledger_changes(_SEED_LEDGER, current, harvested=[], closed=[]) == (

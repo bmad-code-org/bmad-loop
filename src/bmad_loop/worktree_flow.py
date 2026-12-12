@@ -291,6 +291,11 @@ def _shield_rel(worktree: Path, dst_root: Path, rel: str) -> str:
     return posixpath.normpath(f"{offset}/{rel}")
 
 
+# The field lines a ledger close writes (`deferredwork._apply_done`): the status
+# rewrite, the resolution note and the reopenable close's undo marker.
+_CLOSE_FIELDS = ("status:", "resolution:", "resolution-undo:")
+
+
 def _normalized_ledger_lines(text: str, *, drop_seen_again: bool = True) -> list[str]:
     """Rstripped non-blank lines, engine ``seen-again:`` stamps dropped unless
     ``drop_seen_again`` is False."""
@@ -313,9 +318,13 @@ def _uncarried_ledger_changes(
 
     Pure (DW-375). ``harvested`` is the task's recorded ``(origin, source_spec)``
     pairs and ``closed`` its intended story/bundle close ids — the writes the
-    post-merge carry re-applies. Explained ids are the closed ids plus every id
-    NEW in ``current`` that carries a harvested pair (harvest ids minted in the
-    worktree are not recorded, so the pair is the key, as it is the carry's).
+    post-merge carry re-applies. Explained ids are every id NEW in ``current``
+    that carries a harvested pair (harvest ids minted in the worktree are not
+    recorded, so the pair is the key, as it is the carry's). A closed id is not
+    explained whole: the carry re-applies only the close, so its entry compares
+    with the close's own lines (``status:``, ``resolution:``,
+    ``resolution-undo:``) dropped on both sides — a bare close reads unchanged,
+    while any other edit to that entry, or its removal, is still reported.
     Entries compare by id over a normalized body (rstripped non-blank lines,
     ``seen-again:`` dropped while ``excuse_seen_again`` holds). Returns the
     unexplained ids — seed order, then current order — and ``count``, the
@@ -333,9 +342,15 @@ def _uncarried_ledger_changes(
             )
         return by_id
 
+    def without_close_fields(by_id: list[list[str]] | None) -> list[list[str]] | None:
+        if by_id is None:
+            return None
+        return [[line for line in lines if not line.startswith(_CLOSE_FIELDS)] for lines in by_id]
+
     seed_bodies = bodies(seed_entries)
     current_bodies = bodies(current_entries)
-    explained = set(closed)
+    closed_ids = set(closed)
+    explained: set[str] = set()
     for entry in current_entries:
         if entry.id not in seed_bodies and any(
             deferredwork.field_line_present(entry, "origin", origin)
@@ -348,7 +363,11 @@ def _uncarried_ledger_changes(
         dw_id = entry.id
         if dw_id in explained or dw_id in unexplained:
             continue
-        if seed_bodies.get(dw_id) != current_bodies.get(dw_id):
+        seed_body, current_body = seed_bodies.get(dw_id), current_bodies.get(dw_id)
+        if dw_id in closed_ids:
+            seed_body = without_close_fields(seed_body)
+            current_body = without_close_fields(current_body)
+        if seed_body != current_body:
             unexplained.append(dw_id)
 
     def outside(text: str, entries: list[deferredwork.DWEntry]) -> Counter[str]:
