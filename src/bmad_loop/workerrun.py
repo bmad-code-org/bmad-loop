@@ -98,12 +98,21 @@ class WorkerSeed:
     initiative_folder: str
     parent_initiative: str | None
     store_topology: dict[str, str | None]
+    # A re-cut unit's earlier spend (`StoryTask.spend_carry`), None otherwise.
+    carry: dict[str, Any] | None = None
 
     @classmethod
     def from_parent(
         cls, parent: RunState, *, unit: str, base: str, slot: int, slots: int
     ) -> WorkerSeed:
-        """Seed a worker from its coordinator's state, copying the pins verbatim."""
+        """Seed a worker from its coordinator's state, copying the pins verbatim.
+        A unit the coordinator re-cut (its persisted placeholder counts a
+        ``recut_count``) also carries that placeholder's spend, so the worker's
+        task starts from every earlier attempt's tokens and worked time."""
+        placeholder = parent.tasks.get(unit)
+        carry = None
+        if placeholder is not None and placeholder.recut_count:
+            carry = placeholder.spend_carry()
         return cls(
             worker_of=parent.run_id,
             unit=unit,
@@ -115,6 +124,7 @@ class WorkerSeed:
             initiative_folder=parent.initiative_folder,
             parent_initiative=parent.parent_initiative,
             store_topology=dict(parent.store_topology),
+            carry=carry,
         )
 
 

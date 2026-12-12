@@ -1086,6 +1086,40 @@ class StoryTask:
             recut_refs=[*self.recut_refs, preserve_ref],
         )
 
+    def spend_carry(self) -> dict[str, Any]:
+        """What this task has spent so far, as the JSON a re-cut unit's next
+        worker run starts from (`RunState.worker_carry`, `apply_spend_carry`):
+        ``tokens``, ``sessions`` and ``token_budget_warned``, plus ``worked_s``
+        / ``restart_worked_s`` when tracked. Serialized like `to_dict`."""
+        carry: dict[str, Any] = {
+            "tokens": self.tokens.to_dict(),
+            "sessions": [s.to_dict() for s in self.sessions],
+            "token_budget_warned": self.token_budget_warned,
+        }
+        if self.worked_s is not None:
+            carry["worked_s"] = self.worked_s
+        if self.restart_worked_s is not None:
+            carry["restart_worked_s"] = self.restart_worked_s
+        return carry
+
+    def apply_spend_carry(self, carry: Mapping[str, Any]) -> None:
+        """Start this task from an earlier attempt's spend (`spend_carry`), so
+        its token budget and worked time judge every attempt, like a re-drive's.
+        A malformed field reads as nothing spent."""
+        tokens = carry.get("tokens")
+        if isinstance(tokens, dict):
+            self.tokens = TokenUsage.from_dict(cast("dict[str, Any]", tokens))
+        sessions = carry.get("sessions")
+        if isinstance(sessions, list):
+            self.sessions = [
+                SessionRecord.from_dict(cast("dict[str, Any]", s))
+                for s in cast("list[object]", sessions)
+                if isinstance(s, dict)
+            ]
+        self.token_budget_warned = carry.get("token_budget_warned") is True
+        self.worked_s = _optional_seconds(carry.get("worked_s"))
+        self.restart_worked_s = _optional_seconds(carry.get("restart_worked_s"))
+
     @property
     def landing_phase(self) -> Phase:
         """The phase a committed unit lands in: AWAITING_OPERATOR while it owes
@@ -1649,6 +1683,14 @@ class StoryTask:
         )
 
 
+def _optional_dict(raw: object) -> dict[str, Any] | None:
+    """Rehydrate a present-only JSON object: a dict reads back as a copy,
+    anything else (absent, malformed) as None."""
+    if not isinstance(raw, dict):
+        return None
+    return dict(cast("dict[str, Any]", raw))
+
+
 def _str_list_from(raw: object) -> list[str]:
     """Rehydrate a present-only list of strings: a list reads back with its
     string items, anything else (absent, malformed) as empty."""
@@ -1949,6 +1991,13 @@ class RunState:
     worker_slot: int | None = None
     worker_slots: int | None = None
     worker_base: str | None = None
+    # A worker run of a RE-CUT unit only: the spend of the unit's earlier attempts
+    # (`StoryTask.spend_carry`, from the coordinator's re-cut placeholder via
+    # `workerrun.WorkerSeed`), applied to the unit's task when the worker
+    # registers it (`StoryTask.apply_spend_carry`), so its token budget and worked
+    # time count every attempt. None for every other run; written present-only so
+    # legacy-shaped state round-trips byte-stable.
+    worker_carry: dict[str, Any] | None = None
     # A NESTED auto-sweep's pin: the id of the run whose engine composed this
     # sweep in its own process (`runsetup.compose_sweep`, from
     # `runs.owner_run_dir()`), or None for a top-level `bmad-loop sweep`, a worker
@@ -2285,7 +2334,7 @@ class RunState:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "run_id": self.run_id,
             "project": self.project,
             "repo_root": self.repo_root,
@@ -2348,6 +2397,9 @@ class RunState:
             "overlap_latched": list(self.overlap_latched),
             "tasks": {k: t.to_dict(self.mount_project(t)) for k, t in self.tasks.items()},
         }
+        if self.worker_carry is not None:
+            d["worker_carry"] = dict(self.worker_carry)  # present-only
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "RunState":
@@ -2381,6 +2433,7 @@ class RunState:
             worker_slot=_optional_int(d.get("worker_slot")),
             worker_slots=_optional_int(d.get("worker_slots")),
             worker_base=_optional_str(d.get("worker_base")),
+            worker_carry=_optional_dict(d.get("worker_carry")),
             owner_run=_optional_str(d.get("owner_run")),
             sweep_options_version=int(d.get("sweep_options_version", 0)),
             sweep_options_digest=str(d.get("sweep_options_digest", "")),

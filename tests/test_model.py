@@ -256,6 +256,42 @@ def test_recut_placeholder_carries_accumulators_and_clears_attempt_state():
     assert (first.recut_count, first.recut_refs) == (1, ["refs/r"])
 
 
+def test_spend_carry_round_trips_onto_a_fresh_task():
+    """A re-cut unit's next worker task starts from the earlier attempts' spend:
+    `spend_carry` survives JSON and `apply_spend_carry` puts tokens, sessions,
+    the budget latch and the worked time back; untracked worked time stays
+    absent, and malformed fields read as nothing spent."""
+    old = _task_with_session(TokenUsage(input_tokens=100, output_tokens=20))
+    old.token_budget_warned = True
+    old.worked_s, old.restart_worked_s = 120.0, 30.0
+    carry = json.loads(json.dumps(old.spend_carry()))
+    new = StoryTask(story_key="1-1-a", epic=0)
+    new.apply_spend_carry(carry)
+    assert new.tokens == old.tokens and new.sessions == old.sessions
+    assert new.token_budget_warned is True
+    assert (new.worked_s, new.restart_worked_s) == (120.0, 30.0)
+    untracked = StoryTask(story_key="1-1-a", epic=0).spend_carry()
+    assert "worked_s" not in untracked and "restart_worked_s" not in untracked
+    bad = StoryTask(story_key="1-1-a", epic=0)
+    bad.apply_spend_carry({"tokens": "x", "sessions": [3], "token_budget_warned": "yes"})
+    assert bad.tokens == TokenUsage() and bad.sessions == []
+    assert bad.token_budget_warned is False and bad.worked_s is None
+
+
+def test_worker_carry_is_present_only():
+    """`RunState.worker_carry` is written only when set, so every other run's
+    state round-trips byte-stable; a malformed value reads back as None."""
+    state = _state()
+    assert "worker_carry" not in state.to_dict()
+    assert RunState.from_dict(state.to_dict()).worker_carry is None
+    state.worker_carry = {"tokens": {"input_tokens": 5}, "token_budget_warned": False}
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert back.worker_carry == state.worker_carry
+    d = state.to_dict()
+    d["worker_carry"] = ["x"]
+    assert RunState.from_dict(d).worker_carry is None
+
+
 def test_landing_phase_follows_operator_actions():
     task = StoryTask(story_key="1-1-a", epic=1)
     assert task.landing_phase is Phase.DONE

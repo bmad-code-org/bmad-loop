@@ -89,7 +89,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
-from .coordinator import HOLD_EPIC_BARRIER, HOLD_PREREQUISITE_PENDING
+from .coordinator import HOLD_EPIC_BARRIER, HOLD_OVERLAP_SERIALIZED, HOLD_PREREQUISITE_PENDING
 from .model import (
     PAUSE_EPIC_BOUNDARY,
     PAUSE_ESCALATION,
@@ -820,18 +820,25 @@ def decide_ready(
     pending: frozenset[str],
     barrier_epics: frozenset[str],
     limit: int,
+    latched_epics: frozenset[str] = frozenset(),
+    busy_epics: frozenset[str] = frozenset(),
 ) -> ReadySet:
     """Up to ``limit`` dispatches while the refs in ``pending`` await
     integration, per the module docstring's ready set. A candidate is held when
     an ``after`` prerequisite (a bare id resolved within its epic, else a ref) is
     in ``pending`` (:data:`HOLD_PREREQUISITE_PENDING`), else when
     ``barrier_epics`` is non-empty and its epic is not one of them
-    (:data:`HOLD_EPIC_BARRIER`). A row this run already touched is left to the
-    pick, which notes it. The rest are picked with :func:`decide_pick` until
+    (:data:`HOLD_EPIC_BARRIER`), else when its epic is in ``latched_epics`` (a
+    re-cut latched it to serial) and busy: in ``busy_epics`` (a unit of it in
+    flight, queued or re-cut pending) or dispatched earlier in this same set
+    (:data:`HOLD_OVERLAP_SERIALIZED`). A row this run already touched is left to
+    the pick, which notes it. The rest are picked with :func:`decide_pick` until
     ``limit`` or its first non-dispatch, kept as ``stop``."""
     touched = {key for key, phase in task_phases.items() if phase != Phase.ESCALATED}
     by_id = {(r.epic, r.id): row_label(r) for r in status_view.tickets if r.id is not None}
     held: list[tuple[str, str]] = []
+    busy = set(busy_epics)
+    taken: set[str] = set()  # labels this set dispatched: the pick notes them, never the latch
 
     def admissible(row: TicketRow) -> bool:
         label = row_label(row)
@@ -845,16 +852,35 @@ def decide_ready(
             return False
         return True
 
-    view = replace(
+    base = replace(
         next_view,
         ready_to_refine=tuple(r for r in next_view.ready_to_refine if admissible(r)),
         ready_to_start=tuple(r for r in next_view.ready_to_start if admissible(r)),
     )
+
+    def serial(row: TicketRow) -> bool:
+        label = row_label(row)
+        if label in touched or label in taken or row.epic not in latched_epics:
+            return True
+        if row.epic not in busy:
+            return True
+        hold = (label, HOLD_OVERLAP_SERIALIZED)
+        if hold not in held:
+            held.append(hold)
+        return False
+
     phases = dict(task_phases)
     dispatches: list[Dispatch] = []
     notes: list[PickNote] = []
     stop: Halt | Skip | None = None
     while len(dispatches) < limit:
+        # Re-filtered every round: a dispatch makes its epic busy, so a latched
+        # sibling never dispatches beside it in the same set.
+        view = replace(
+            base,
+            ready_to_refine=tuple(r for r in base.ready_to_refine if serial(r)),
+            ready_to_start=tuple(r for r in base.ready_to_start if serial(r)),
+        )
         decision = decide_pick(
             view, status_view, phases, epic_closures, approvals, scope, acked=acked
         )
@@ -867,6 +893,8 @@ def decide_ready(
             break
         dispatches.append(decision)
         phases[decision.ref] = Phase.PENDING
+        busy.add(decision.row.epic)
+        taken.add(row_label(decision.row))
     return ReadySet(tuple(dispatches), tuple(held), stop, tuple(notes))
 
 
@@ -940,6 +968,8 @@ class TicketsWorkSource:
         pending: frozenset[str],
         barrier_epics: frozenset[str],
         limit: int,
+        latched_epics: frozenset[str] = frozenset(),
+        busy_epics: frozenset[str] = frozenset(),
     ) -> ReadySet:
         """:func:`decide_ready` over one fresh read. A tree that cannot be read
         stops it at the ``pin-mismatch`` or ``tree-fault`` halt :meth:`decide`
@@ -961,6 +991,8 @@ class TicketsWorkSource:
             pending=pending,
             barrier_epics=barrier_epics,
             limit=limit,
+            latched_epics=latched_epics,
+            busy_epics=busy_epics,
         )
 
     def pick(self, phases: Mapping[str, Phase], current_epic: int | None) -> Pick:

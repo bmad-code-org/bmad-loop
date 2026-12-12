@@ -2306,6 +2306,7 @@ def test_status_json_for_a_sweep_run_is_unchanged(project, capsys):
         "max_parallel",
         "in_flight",
         "draining",
+        "recut_pending",
         "worker_of",
         "worker_slot",
         "tasks",
@@ -4987,6 +4988,51 @@ def test_cmd_stop_fans_out_to_live_workers_of_a_dead_parent(tmp_path, monkeypatc
     worker_lines = [line for line in out.splitlines() if line.startswith("worker run ")]
     assert worker_lines == [f"worker run {w1} (1.1): stopped"]
     assert f"run {parent} stopped" in out
+
+
+def test_cmd_stop_ignores_a_recut_record(tmp_path, monkeypatch, capsys):
+    """A ``recut`` record (pid 0: its unit waits re-cut pending, its old worker
+    run is over and may already be cleaned) is no worker to stop: a hard stop
+    stops the live worker only and never fences the cleaned run's id.
+
+    Ablation (performed): drop ``recut`` from the never-runs states in
+    `coordinator_io.workers_that_may_run` -> the record reads as an
+    interrupted launch, its run id is fenced and a worker line printed, and
+    this FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, w1, w2 = "20260101-000000-aaaa", "20260101-000001-bbbb", "20260101-000002-cccc"
+    record = {"slot": 1, "pid": 4201, "dispatch_seq": 1, "dispatch_base": "", "detail": ""}
+    _make_run_with_state(
+        tmp_path,
+        parent,
+        source="tickets",
+        workers={
+            "1.1": {**record, "run_id": w1, "state": "running"},
+            "1.2": {**record, "run_id": w2, "slot": 2, "pid": 0, "state": "recut"},
+        },
+        recut_pending=["1.2"],
+    )
+    stopped: list[str] = []
+    monkeypatch.setattr(runs, "stop_run", lambda run_dir: stopped.append(run_dir.name) or True)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = cli.cmd_stop(
+        argparse.Namespace(
+            project=str(tmp_path), run_id=parent, graceful=False, cancel_graceful=False
+        )
+    )
+
+    assert rc == 0
+    assert stopped == [parent, w1]
+    out = capsys.readouterr().out
+    assert [line for line in out.splitlines() if line.startswith("worker run ")] == [
+        f"worker run {w1} (1.1): stopped"
+    ]
+    assert not runs.run_dir_for(tmp_path, w2).exists()
 
 
 def test_cmd_stop_fans_out_to_a_live_worker_of_a_sweep_parent(tmp_path, monkeypatch, capsys):
@@ -31878,6 +31924,35 @@ def test_status_json_projects_parallel_workers_additively(project, capsys):
     assert by_key["1-3-profile"]["worker"] is None
 
 
+def test_status_json_projects_recut_pending(project, capsys):
+    """A coordinator holding a re-cut unit projects it in the top-level
+    ``recut_pending`` (re-cut order), its worker record reads ``recut``, and
+    the re-cut task alone carries ``recut_count``; a serial run reads
+    ``recut_pending == []`` (`test_status_json_serial_run_has_parallel_defaults`).
+    Ablation (performed): drop the ``recut_pending`` key from `status_document`
+    and this FAILS."""
+    from bmad_loop.journal import load_state, save_state
+
+    recut = {**_worker_record(_WORKER_B, slot=2, seq=1), "state": "recut", "pid": 0}
+    run_dir = _make_parallel_run(
+        project,
+        workers={"1-1-login": _worker_record(_WORKER_A, slot=1, seq=2), "1-2-logout": recut},
+        recut_pending=["1-2-logout"],
+    )
+    state = load_state(run_dir)
+    state.tasks["1-2-logout"].recut_count = 1
+    state.tasks["1-2-logout"].recut_refs = ["refs/attempt-preserve-dirty/x-recut"]
+    save_state(run_dir, state)
+
+    doc = _status_json(project, capsys)
+    assert doc["recut_pending"] == ["1-2-logout"]
+    by_key = {t["story_key"]: t for t in doc["tasks"]}
+    assert by_key["1-2-logout"]["recut_count"] == 1
+    assert by_key["1-2-logout"]["worker"]["state"] == "recut"
+    assert "recut_count" not in by_key["1-1-login"]
+    assert doc["in_flight"] == ["1-1-login"]
+
+
 def test_status_json_serial_run_has_parallel_defaults(project, capsys):
     from bmad_loop.model import Phase, StoryTask
 
@@ -31888,9 +31963,11 @@ def test_status_json_serial_run_has_parallel_defaults(project, capsys):
     assert doc["max_parallel"] == 1
     assert doc["in_flight"] == []
     assert doc["draining"] is None
+    assert doc["recut_pending"] == []
     assert doc["worker_of"] is None
     assert doc["worker_slot"] is None
     assert all(t["worker"] is None for t in doc["tasks"])
+    assert all("recut_count" not in t for t in doc["tasks"])
 
 
 def test_status_json_worker_run_names_its_parent(project, capsys):

@@ -915,7 +915,8 @@ def build_run_state(
     pins (``initiative``, ``initiative_folder``, ``parent_initiative``,
     ``store_topology``) and ``target_branch`` come verbatim from the seed — the
     coordinator's — instead of the arguments, the unit rides ``story_filter`` with
-    ``max_stories = 1``, and the ``worker_*`` pins are stamped."""
+    ``max_stories = 1``, and the ``worker_*`` pins are stamped (``worker_carry``:
+    a re-cut unit's earlier spend)."""
     tickets = source == worksource.SOURCE_TICKETS
     if worker is not None:
         initiative = worker.initiative
@@ -949,6 +950,7 @@ def build_run_state(
         state.worker_slot = worker.slot
         state.worker_slots = worker.slots
         state.worker_base = worker.base
+        state.worker_carry = dict(worker.carry) if worker.carry is not None else None
     return state
 
 
@@ -1871,6 +1873,7 @@ def compose_sweep(
             state.worker_slot = worker.slot
             state.worker_slots = worker.slots
             state.worker_base = worker.base
+            state.worker_carry = dict(worker.carry) if worker.carry is not None else None
         journal = Journal(run_dir, pin=state)
         # Persist the sweep options atomically (tmp + os.replace), the way save_state
         # writes state.json: a resume reads this back to rebuild the SweepEngine, so a

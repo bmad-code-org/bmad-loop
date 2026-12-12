@@ -624,7 +624,16 @@ def test_ticket_binding_from_find(tmp_path: Path):
 UNGATED = (_epic(CART, "1"), _epic(CHECKOUT, "2"))
 
 
-def _ready(views, phases=None, *, pending=frozenset(), barrier=frozenset(), limit=2):
+def _ready(
+    views,
+    phases=None,
+    *,
+    pending=frozenset(),
+    barrier=frozenset(),
+    limit=2,
+    latched=frozenset(),
+    busy=frozenset(),
+):
     next_view, status_view = views
     return ts.decide_ready(
         next_view,
@@ -635,6 +644,8 @@ def _ready(views, phases=None, *, pending=frozenset(), barrier=frozenset(), limi
         pending=frozenset(pending),
         barrier_epics=frozenset(barrier),
         limit=limit,
+        latched_epics=frozenset(latched),
+        busy_epics=frozenset(busy),
     )
 
 
@@ -721,6 +732,41 @@ def test_decide_ready_epic_barrier_holds_another_epics_row():
 
     ready = _ready(views, limit=2)
     assert [d.ref for d in ready.dispatches] == ["1.2", "2.1"]
+
+
+def test_decide_ready_holds_latched_busy_epic():
+    """An epic a re-cut latched to serial admits nothing while a unit of it is
+    busy (in flight, queued or re-cut pending): its row is held
+    ``overlap-serialized`` and another epic's row is still dispatched. Latched
+    but idle, or busy but never latched, admits as before. Ablation (performed):
+    drop the latch check in `decide_ready` and ``1.2`` is dispatched — this
+    FAILS."""
+    views = _views(start=(ticket_row("1.2"), ticket_row("2.1", epic=CHECKOUT)), epics=UNGATED)
+
+    ready = _ready(views, latched={CART}, busy={CART}, limit=2)
+    assert [d.ref for d in ready.dispatches] == ["2.1"]
+    assert ready.held == (("1.2", ts.HOLD_OVERLAP_SERIALIZED),)
+
+    for latched, busy in (({CART}, frozenset()), (frozenset(), {CART})):
+        ready = _ready(views, latched=latched, busy=busy, limit=2)
+        assert [d.ref for d in ready.dispatches] == ["1.2", "2.1"]
+        assert ready.held == ()
+
+
+def test_decide_ready_refilters_in_round():
+    """Two siblings of a latched, idle epic ready in one round: the first
+    dispatch makes the epic busy, so only one is dispatched and the other is
+    held ``overlap-serialized``; an unlatched epic's siblings still go together.
+    Ablation (performed): filter the latch once before the loop (no in-loop
+    re-filter) and both siblings are dispatched — this FAILS."""
+    views = _views(start=(ticket_row("1.1"), ticket_row("1.2")), epics=UNGATED)
+
+    ready = _ready(views, latched={CART}, limit=2)
+    assert [d.ref for d in ready.dispatches] == ["1.1"]
+    assert ready.held == (("1.2", ts.HOLD_OVERLAP_SERIALIZED),)
+
+    ready = _ready(views, latched={CHECKOUT}, limit=2)
+    assert [d.ref for d in ready.dispatches] == ["1.1", "1.2"]
 
 
 @pytest.mark.parametrize(
