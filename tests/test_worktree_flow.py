@@ -902,24 +902,25 @@ def test_uncarried_ledger_changes_reports_seen_again_when_not_excused():
     assert changes == (["DW-1"], 0)
 
 
-def _stamped_ledger_flow(tmp_path, *, tracked: bool) -> tuple[WorktreeFlow, UnitWorkspace]:
-    """A flow over a real repository whose main ledger is committed (``tracked``,
-    a T1 ledger) or gitignored (a seeded copy), and a mounted unit whose ledger
-    copy carries one engine ``seen-again:`` stamp over the snapshot."""
-    flow = _artifact_flow(tmp_path)
+def _stamped_ledger_flow(
+    tmp_path, project: ProjectPaths, *, tracked: bool
+) -> tuple[WorktreeFlow, UnitWorkspace]:
+    """A flow over the ``project`` sandbox whose main ledger is committed
+    (``tracked``, a T1 ledger) or ignored by the copy's own ``info/exclude`` (a
+    seeded copy), and a mounted unit whose ledger copy carries one engine
+    ``seen-again:`` stamp over the snapshot."""
+    flow = _make_flow(tmp_path, paths=project, policy=_policy(isolation="worktree"))
     repo = flow.paths.repo_root
     ledger = flow.paths.deferred_work
+    ledger.parent.mkdir(parents=True, exist_ok=True)
     ledger.write_text(_SEED_LEDGER, encoding="utf-8")
-    if not tracked:
-        (repo / ".gitignore").write_text(
-            ledger.relative_to(repo).as_posix() + "\n", encoding="utf-8"
-        )
-    else:
-        (repo / "README.md").write_text("repo\n", encoding="utf-8")
-    git(repo, "init", "-q")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "seed")
     rel = ledger.relative_to(repo).as_posix()
+    if tracked:
+        git(repo, "add", "--", rel)
+        git(repo, "commit", "-q", "-m", "seed ledger")
+    else:
+        with (repo / ".git" / "info" / "exclude").open("a", encoding="utf-8") as fh:
+            fh.write(rel + "\n")
     assert verify.path_tracked(repo, rel) is tracked  # premise
     unit = _teardown_unit(tmp_path, flow)
     copy = unit.workspace.paths.deferred_work
@@ -934,13 +935,13 @@ def _stamped_ledger_flow(tmp_path, *, tracked: bool) -> tuple[WorktreeFlow, Unit
     return flow, unit
 
 
-def test_uncarried_warning_reports_a_seen_again_stamp_on_a_tracked_ledger(tmp_path):
+def test_uncarried_warning_reports_a_seen_again_stamp_on_a_tracked_ledger(tmp_path, project):
     """A snapshot over a TRACKED main ledger is a T1 sweep worker's copy its unit
     commit left out (DW-692): the stamp reaches neither the branch nor a carry, so
     it is reported rather than excused.
     Ablation (performed): excuse ``seen-again:`` unconditionally (pass
     ``excuse_seen_again=True``) -> FAILED (no row)."""
-    flow, unit = _stamped_ledger_flow(tmp_path, tracked=True)
+    flow, unit = _stamped_ledger_flow(tmp_path, project, tracked=True)
     task = StoryTask(story_key="1-1", epic=1, ledger_seed_text=_SEED_LEDGER)
 
     flow._warn_isolated_ledger_uncarried(task, unit)
@@ -950,10 +951,10 @@ def test_uncarried_warning_reports_a_seen_again_stamp_on_a_tracked_ledger(tmp_pa
     ]
 
 
-def test_uncarried_warning_still_excuses_a_seen_again_stamp_on_a_seeded_ledger(tmp_path):
+def test_uncarried_warning_still_excuses_a_seen_again_stamp_on_a_seeded_ledger(tmp_path, project):
     """A gitignored seeded ledger keeps DW-375's accepted loss: its engine stamp is
     excused, so nothing is journaled."""
-    flow, unit = _stamped_ledger_flow(tmp_path, tracked=False)
+    flow, unit = _stamped_ledger_flow(tmp_path, project, tracked=False)
     task = StoryTask(story_key="1-1", epic=1, ledger_seed_text=_SEED_LEDGER)
 
     flow._warn_isolated_ledger_uncarried(task, unit)
@@ -961,14 +962,16 @@ def test_uncarried_warning_still_excuses_a_seen_again_stamp_on_a_seeded_ledger(t
     assert flow.journal.entries == []
 
 
-def test_uncarried_warning_reports_a_seen_again_stamp_when_the_probe_faults(tmp_path, monkeypatch):
+def test_uncarried_warning_reports_a_seen_again_stamp_when_the_probe_faults(
+    tmp_path, project, monkeypatch
+):
     """A tracked-ness probe that faults reports the stamp rather than excusing it,
     so the degrade stays visible.
     Ablation (performed): answer True from the ``GitError`` arm of
     ``_seen_again_stamps_excused`` -> FAILED (no row)."""
     import bmad_loop.worktree_flow as worktree_flow
 
-    flow, unit = _stamped_ledger_flow(tmp_path, tracked=False)
+    flow, unit = _stamped_ledger_flow(tmp_path, project, tracked=False)
 
     def fault(_repo, _rel):
         raise verify.GitError("ls-files failed")
