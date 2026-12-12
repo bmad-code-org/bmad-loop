@@ -1918,7 +1918,8 @@ def sweep_runs_on_its_own(sweep_dir: Path, owner_pid: int | None) -> bool:
     standalone ``bmad-loop resume`` rewrote its pid file). Such a sweep stops
     and settles its own worker runs. The exclusion :func:`nested_sweep_runs`
     applies at discovery, re-read by an owner's engine each time it looks at a
-    sweep it found earlier (`Engine._await_nested_sweep_workers`)."""
+    sweep it found earlier (`Engine._await_nested_sweep_workers`) and by
+    ``bmad-loop stop`` right before it stops a found sweep's worker runs."""
     pid = read_pid(sweep_dir)
     return pid is not None and pid != owner_pid and engine_liveness(sweep_dir) != "dead"
 

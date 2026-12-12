@@ -5090,6 +5090,64 @@ def test_cmd_stop_reaches_a_live_worker_of_a_nested_sweep(tmp_path, monkeypatch,
     assert (nested_dir / "state.json").read_bytes() == before
 
 
+def test_cmd_stop_leaves_a_nested_sweep_resumed_on_its_own_after_the_scan(
+    tmp_path, monkeypatch, capsys
+):
+    """A nested sweep found dead by the scan (`runs.nested_sweep_runs`) but
+    resumed on its own before its workers are stopped (its engine.pid now names
+    another live engine) is left to that engine: the stop re-reads the
+    exclusion right before it stops the sweep's workers, so the standalone
+    sweep's running worker is not stopped.
+
+    Ablation (performed): drop the `runs.sweep_runs_on_its_own` re-check from
+    `_stop_live_workers` -> the resumed sweep's worker was stopped and this
+    FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, nested = "20260101-000000-aaaa", "20260101-000001-bbbb"
+    w1 = "20260101-000003-dddd"
+    _make_run_with_state(tmp_path, parent, source="tickets")
+    nested_dir = _make_run_with_state(
+        tmp_path,
+        nested,
+        run_type="sweep",
+        owner_run=parent,
+        workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+    )
+    resumed = {"done": False}
+    real_scan = runs.nested_sweep_runs
+
+    def scan_then_resume(project, owner_dir):
+        found = real_scan(project, owner_dir)
+        (nested_dir / "engine.pid").write_text("999 1.0", encoding="utf-8")
+        resumed["done"] = True
+        return found
+
+    def liveness(run_dir):
+        if run_dir.name == w1 or (run_dir.name == nested and resumed["done"]):
+            return "alive"
+        return "dead"
+
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "nested_sweep_runs", scan_then_resume)
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(runs, "engine_liveness", liveness)
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert resumed["done"]
+    assert stopped == [parent]
+    assert not [ln for ln in captured.out.splitlines() if ln.startswith("worker run ")]
+
+
 def test_cmd_stop_exits_1_when_a_run_that_may_be_a_nested_sweep_cannot_be_read(
     tmp_path, monkeypatch, capsys
 ):

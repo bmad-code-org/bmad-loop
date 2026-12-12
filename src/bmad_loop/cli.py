@@ -11639,7 +11639,8 @@ def _stop_live_workers(project: Path, run_dir: Path) -> bool:
     """After a hard stop of a run, stop each worker run that may still run of
     the run itself (a parallel coordinator) and of every nested auto-sweep it
     composed (`runs.nested_sweep_runs`: each sweep run whose ``owner_run``
-    names it and that does not run on its own under another live engine), so
+    names it and that does not run on its own under another live engine,
+    re-read right before its workers are stopped), so
     a coordinator that died first cannot orphan live workers (a
     live coordinator stops them itself on its way down — a nested one off its
     owner's hard request; a second stop of a finished worker answers
@@ -11711,8 +11712,11 @@ def _stop_live_workers(project: Path, run_dir: Path) -> bool:
             "`bmad-loop stop <worker-run>`",
             file=sys.stderr,
         )
+    owner_pid = runs.read_pid(run_dir)
     for sweep_dir in nested:
         try:
+            if runs.sweep_runs_on_its_own(sweep_dir, owner_pid):
+                continue  # resumed standalone since the scan: its own engine stops its workers
             sweep_state = load_state(sweep_dir)
         except Exception as e:  # noqa: BLE001 — reported, and fails the stop's exit
             ok = False
