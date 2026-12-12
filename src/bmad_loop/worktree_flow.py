@@ -2979,12 +2979,22 @@ class WorktreeFlow:
         # T1 sweep worker, whose coordinator carries the bundle's writes after the
         # merge), so its checked-out copy is snapshotted too. A fresh open, so
         # always overwritten — None when no ledger was nominated or left out, the
-        # seed was undelivered, or the read degraded.
-        task.ledger_seed_text = (
-            deferredwork.observe_ledger(unit.workspace.paths.deferred_work)[0]
-            if ledger_seed or self._ledger_left_out_of_unit_commit()
-            else None
-        )
+        # seed was undelivered, or the read degraded. A degraded read leaves the
+        # teardown check nothing to compare against, so it is journaled here
+        # (warn-only, as the teardown's own read fault is); an absent ledger is
+        # not a fault.
+        task.ledger_seed_text = None
+        if ledger_seed or self._ledger_left_out_of_unit_commit():
+            snapshot, fault = deferredwork.observe_ledger(unit.workspace.paths.deferred_work)
+            task.ledger_seed_text = snapshot
+            if fault is not None:
+                self.journal.append(
+                    "isolated-ledger-writes-uncarried",
+                    story_key=task.story_key,
+                    ledger=str(self.paths.deferred_work),
+                    stage="snapshot",
+                    error=fault,
+                )
         # Each tracked hook config provisioning rewrote and pinned, with the exact
         # text written, for the success-path teardown check (DW-368): the pin hides
         # a story's own edit to that file from the unit commit. A fresh open, so
@@ -5980,7 +5990,9 @@ class WorktreeFlow:
         already consumed the merge but the worktree is still mounted; the carry
         runs later, against the main ledger. OBSERVATION: never raises, never
         pauses, never writes a ledger — a read fault is journaled under the same
-        kind with an ``error`` field. The snapshot is cleared and SAVED right after
+        kind with an ``error`` field (a provisioning snapshot that degraded was
+        journaled there, with ``stage: "snapshot"``, and leaves no snapshot to
+        check here). The snapshot is cleared and SAVED right after
         the record, so a replay after that save cannot record the same loss twice;
         a crash in the narrow window between the journal append and the save can
         still replay it once more. Engine

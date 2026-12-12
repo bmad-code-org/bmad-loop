@@ -10229,6 +10229,59 @@ def test_session_write_to_a_seeded_ledger_is_journaled_at_teardown(project, sess
     assert engine.state.tasks["1-1-a"].ledger_seed_text is None
 
 
+def test_a_degraded_ledger_snapshot_is_journaled_at_provisioning(project, monkeypatch):
+    """A provisioning snapshot read that degrades leaves the teardown check
+    nothing to compare against, so the check cannot run for the unit. That is
+    journaled once, at provisioning, under the same warn-only kind with
+    ``stage: "snapshot"`` and the fault; the story still lands, and a read that
+    recovers by teardown does not hide the gap.
+    Ablation (performed): drop the provisioning `journal.append` -> FAILED (no row)."""
+    ignore_before_commit(project, "deferred-work.md")
+    write_ledger(project, {"DW-1": "open"})
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    real_observe = deferredwork.observe_ledger
+
+    def observe(path):
+        if sys._getframe(1).f_code.co_name == "run_isolated":
+            return None, "PermissionError: [Errno 13] Permission denied"
+        return real_observe(path)
+
+    monkeypatch.setattr(deferredwork, "observe_ledger", observe)
+    engine, _ = make_engine(project, [wt_dev_effect(project, "1-1-a", followup_review=False)])
+
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused and not summary.crashed
+    rows = [e for e in engine.journal.entries() if e["kind"] == "isolated-ledger-writes-uncarried"]
+    assert [(r["story_key"], r.get("stage"), r.get("error")) for r in rows] == [
+        ("1-1-a", "snapshot", "PermissionError: [Errno 13] Permission denied")
+    ]
+    assert rows[0]["ledger"] == str(project.deferred_work)
+    assert engine.state.tasks["1-1-a"].ledger_seed_text is None
+
+
+def test_an_absent_ledger_snapshot_is_not_a_fault(project, monkeypatch):
+    """An absent ledger at provisioning snapshots None without a journal row: an
+    absence is not a degraded read."""
+    ignore_before_commit(project, "deferred-work.md")
+    write_ledger(project, {"DW-1": "open"})
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    real_observe = deferredwork.observe_ledger
+
+    def observe(path):
+        if sys._getframe(1).f_code.co_name == "run_isolated":
+            return None, None
+        return real_observe(path)
+
+    monkeypatch.setattr(deferredwork, "observe_ledger", observe)
+    engine, _ = make_engine(project, [wt_dev_effect(project, "1-1-a", followup_review=False)])
+
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused and not summary.crashed
+    assert "isolated-ledger-writes-uncarried" not in journal_kinds(engine)
+
+
 def test_real_harvest_into_a_seeded_ledger_is_not_reported_uncarried(project):
     """DW-375's harvest excuse at engine level: a pre-existing gitignored ledger is
     seeded, the dev and review sessions each file a real harvest into the seeded
