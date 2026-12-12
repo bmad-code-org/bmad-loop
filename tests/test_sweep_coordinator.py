@@ -37,7 +37,9 @@ from test_sweep import (
     wt_bundle_dev,
 )
 
-from bmad_loop import artifact_publication, deferredwork, runs, ticketstore, verify, workerrun
+from bmad_loop import artifact_publication, deferredwork, runs
+from bmad_loop import sweep as sweep_mod
+from bmad_loop import ticketstore, verify, workerrun
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.coordinator import HOLD_PREREQUISITE_PENDING
@@ -690,6 +692,85 @@ def test_t1_close_carry_replay_proof_read_fault_raises_and_a_later_replay_commit
     assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
     assert git(repo, "rev-parse", "HEAD~1") == before
     assert not deferredwork.parse_ledger(git(repo, "show", f"HEAD:{ledger_rel}"))[0].open
+
+
+def test_t1_close_carry_transient_refusal_stays_retryable(project_v7, monkeypatch):
+    """Where the close carry is the close's sole committer, a transient
+    ``target-unreadable`` publication refusal is not a refusal: the ledger goes
+    to `commit_paths`, whose ``GitError`` is journaled
+    `sweep-bundle-close-carry-uncommitted` and RAISED (no
+    `sweep-bundle-close-carry-refused` row), and once the commit works the same
+    carry commits the close.
+    Ablation (performed): drop the ``target-unreadable`` sole-committer filter
+    from `SweepEngine._commit_bundle_close_carry` -> FAILED (the carry refuses
+    and returns with the close uncommitted)."""
+    paths, engine, ledger_rel = _t1_close_carry_crashed(project_v7)
+    repo = paths.repo_root
+    git(repo, "checkout", "-q", "--", ledger_rel)
+    assert ledger_entries(paths)["DW-1"].open  # premise: the close is owed again
+    before = git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(
+        sweep_mod, "_publication_refusal", lambda path, family: ("target-unreadable", "EACCES")
+    )
+    real_commit_paths = verify.commit_paths
+
+    def failing_commit_paths(*args, **kwargs):
+        raise verify.GitError("no exact commit operand remains: EACCES")
+
+    monkeypatch.setattr(verify, "commit_paths", failing_commit_paths)
+    task = engine.state.tasks[KA]
+
+    with pytest.raises(verify.GitError, match="EACCES"):
+        engine._carry_isolated_ledger_writes(task)
+
+    assert _records(engine, "sweep-bundle-close-carry-refused") == []
+    rows = _records(engine, "sweep-bundle-close-carry-uncommitted")
+    assert [(r["story_key"], r["dw_ids"]) for r in rows] == [(KA, ["DW-1"])]
+    assert git(repo, "rev-parse", "HEAD") == before
+
+    monkeypatch.setattr(verify, "commit_paths", real_commit_paths)
+    engine._carry_isolated_ledger_writes(task)
+
+    assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
+    assert git(repo, "rev-parse", "HEAD~1") == before
+
+
+def test_t1_close_carry_raises_when_git_will_not_stage_the_ledger(project_v7):
+    """An ``assume-unchanged`` flag on the tracked ledger hides the flipped
+    ``done`` from `git add`, so `commit_paths` reports nothing to commit while
+    HEAD still holds DW-1 open. Where the close carry is the sole committer it
+    journals `sweep-bundle-close-carry-uncommitted` naming the flag and RAISES
+    rather than returning as if the close landed; with the flag cleared the replay
+    commits it, and a later commit with nothing owed (HEAD already holds the
+    ledger) returns quietly.
+    Ablation (performed): drop the `_require_ledger_in_head` check from
+    `SweepEngine._commit_bundle_close_carry` -> FAILED (the carry returns with
+    HEAD still holding DW-1 open)."""
+    paths, engine, ledger_rel = _t1_close_carry_crashed(project_v7)
+    repo = paths.repo_root
+    git(repo, "checkout", "-q", "--", ledger_rel)
+    git(repo, "update-index", "--assume-unchanged", "--", ledger_rel)
+    before = git(repo, "rev-parse", "HEAD")
+    task = engine.state.tasks[KA]
+
+    with pytest.raises(verify.GitError, match="assume-unchanged"):
+        engine._carry_isolated_ledger_writes(task)
+
+    rows = _records(engine, "sweep-bundle-close-carry-uncommitted")
+    assert [(r["story_key"], r["dw_ids"]) for r in rows] == [(KA, ["DW-1"])]
+    assert "assume-unchanged" in rows[0]["error"]
+    assert git(repo, "rev-parse", "HEAD") == before
+    assert deferredwork.parse_ledger(git(repo, "show", f"HEAD:{ledger_rel}"))[0].open
+
+    git(repo, "update-index", "--no-assume-unchanged", "--", ledger_rel)
+    engine._carry_isolated_ledger_writes(task)
+
+    assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
+    assert git(repo, "rev-parse", "HEAD~1") == before
+    committed = git(repo, "rev-parse", "HEAD")
+    engine._commit_bundle_close_carry(task, paths.deferred_work, ["DW-1"])
+    assert git(repo, "rev-parse", "HEAD") == committed
+    assert len(_records(engine, "sweep-bundle-close-carry-uncommitted")) == 1
 
 
 def test_dependent_bundle_dispatches_on_the_prerequisites_landed_base(project_v7_store_repo):

@@ -10867,7 +10867,10 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         may not see, so that argument does not cover it — but nothing here needs it
         to: this carry holds no commit latch, its flips are idempotent, and its
         commit was already best effort, so a refusal costs it exactly what a
-        ``GitError`` already did. It is ``Engine._carry_harvested_deferrals``, the
+        ``GitError`` already did. The one exception is a T1 worker bundle's close,
+        whose sole committer this carry is: there ``_commit_bundle_close_carry``
+        hands a ``target-unreadable`` ledger to its commit, whose ``GitError``
+        raises and leaves the latch False. It is ``Engine._carry_harvested_deferrals``, the
         one publisher with a durable latch, that keeps ``target-unreadable`` on its
         retry path instead of refusing it — and refuses the durable three, the
         undecodable one included, because git accepts any bytes and a fall-through
@@ -10918,25 +10921,73 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         (:meth:`_unit_commit_excluded_paths`)."""
         return task.story_key in self.state.workers and self._ledger_in_checkout()
 
+    def _bundle_close_carry_owned(self, task: StoryTask, ledger: Path) -> bool:
+        """Whether a failed close commit must stay retryable: this carry is the
+        close's only committer (:meth:`_bundle_close_carry_sole_committer`) and
+        git can own the ledger (``_harvest_carry_commit_may_degrade`` False)."""
+        return self._bundle_close_carry_sole_committer(
+            task
+        ) and not self._harvest_carry_commit_may_degrade(ledger)
+
+    def _require_ledger_in_head(self, ledger: Path) -> None:
+        """Raise ``GitError`` unless HEAD holds the main ledger's on-disk content.
+
+        Asked only after ``commit_paths`` reported nothing to commit for an owned
+        close: a close already in HEAD is that answer's honest case, while a
+        ledger git will not stage — an ``assume-unchanged`` or ``skip-worktree``
+        flag on its index entry hides the flipped ``done`` from ``git add`` — is
+        not, and committing nothing there would latch a close HEAD never got."""
+        repo = self.paths.repo_root
+        try:
+            rel = ledger.resolve().relative_to(repo.resolve()).as_posix()
+        except (OSError, RuntimeError, ValueError) as e:
+            raise verify.GitError(f"cannot resolve the main ledger {ledger}: {e}") from e
+        head = verify.file_bytes_at_revision(repo, "HEAD", rel)
+        try:
+            in_head = head is not None and verify.file_holds_content(repo, rel, ledger, head)
+        except OSError as e:
+            raise verify.GitError(f"cannot read the main ledger {ledger}: {e}") from e
+        if not in_head:
+            raise verify.GitError(
+                f"git committed nothing for the main ledger {rel}, yet HEAD does not"
+                f" hold it; check `git ls-files -v -- {rel}` for an assume-unchanged"
+                " (h) or skip-worktree (S) flag and clear it"
+            )
+
     def _commit_bundle_close_carry(self, task: StoryTask, ledger: Path, dw_ids: list[str]) -> None:
         """Commit the main ledger as ``task``'s bundle close carry, best effort
         (:meth:`_carry_isolated_ledger_writes`' docstring has the argument).
 
-        Except where this carry is the close's only committer
-        (:meth:`_bundle_close_carry_sole_committer`) and git can own the ledger
-        (``_harvest_carry_commit_may_degrade`` False): there a ``GitError`` is
+        Except where this carry owns the close (:meth:`_bundle_close_carry_owned`:
+        its only committer, on a ledger git can own): there a ``GitError`` is
         journaled ``sweep-bundle-close-carry-uncommitted`` and RAISED, so the
         caller never latches ``isolated_ledger_carried`` and the resume's
         ``_replay_unlatched_ledger_carries`` runs the carry again, whose
         idempotent flips hand the commit to :meth:`_commit_replayed_bundle_close`
         — the close alone, not the code. Swallowed there, the uncommitted
-        ``done`` would stay on the main ledger with no pass left to commit it."""
+        ``done`` would stay on the main ledger with no pass left to commit it.
+        Two shapes join that raise there: a transient ``target-unreadable``
+        refusal goes to ``commit_paths`` instead of refusing (its ``GitError``
+        then raises, and a recovered ledger simply commits), and a commit that
+        reports nothing to commit raises unless HEAD already holds the ledger
+        (:meth:`_require_ledger_in_head`)."""
         # The DW-237 publishable-target guard, before any git runs: `commit_paths`
         # forces every operand LITERAL, so a ledger replaced by a DIRECTORY is
         # handed to `git add` as a pathspec and staged RECURSIVELY under this
-        # `chore(deferred-work):` message. Refused, never raised, on every cause
-        # — see the carry's best-effort argument, which covers this arm too.
+        # `chore(deferred-work):` message. Refused, never raised, on the three
+        # durable causes — see the carry's best-effort argument. The transient
+        # `target-unreadable` refuses too, except where this carry is the close's
+        # sole committer: refused there, the caller would latch a close nothing
+        # commits, so it is handed to `commit_paths` as
+        # `Engine._carry_harvested_deferrals` hands its own, and the owned-close
+        # raise below keeps the latch False for the resume.
         refusal = _publication_refusal(ledger, "ledger")
+        if (
+            refusal is not None
+            and refusal[0] == "target-unreadable"
+            and self._bundle_close_carry_sole_committer(task)
+        ):
+            refusal = None
         if refusal is not None:
             cause, error = refusal
             extra = {} if error is None else {"error": error}
@@ -10949,11 +11000,13 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             )
             return
         try:
-            verify.commit_paths(
+            sha = verify.commit_paths(
                 self.paths.repo_root,
                 f"chore(deferred-work): close {task.story_key}'s bundle ids",
                 [ledger],
             )
+            if sha is None and self._bundle_close_carry_owned(task, ledger):
+                self._require_ledger_in_head(ledger)
         except verify.GitError as e:
             self.journal.append(
                 "sweep-bundle-close-carry-uncommitted",
@@ -10961,9 +11014,7 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                 dw_ids=dw_ids,
                 error=str(e),
             )
-            if self._bundle_close_carry_sole_committer(
-                task
-            ) and not self._harvest_carry_commit_may_degrade(ledger):
+            if self._bundle_close_carry_owned(task, ledger):
                 raise
 
     def _commit_replayed_bundle_close(self, task: StoryTask, ledger: Path) -> None:
