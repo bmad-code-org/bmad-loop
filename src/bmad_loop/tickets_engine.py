@@ -524,7 +524,11 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         sequential path's max-stories stop or run end)."""
         records = self._worker_records()
         max_parallel = self.policy.scm.max_parallel
-        if not self.state.in_flight_keys() and not self.state.integration_queue:
+        if (
+            not self.state.in_flight_keys()
+            and not self.state.integration_queue
+            and not self.state.recut_pending
+        ):
             if self.max_stories is not None and self._dispatched_count() >= self.max_stories:
                 self.journal.append("max-stories-reached", count=self._dispatched_count())
                 self._run_end_retrospective()
@@ -551,8 +555,12 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
             if limit <= 0:
                 self._note_hold("", HOLD_MAX_STORIES)
                 return False
+        # a re-cut unit awaits integration too: its `after` dependents and its
+        # epic's barrier keep waiting for it
         pending = pending_integration_keys(
-            self.state.integration_queue, self.state.integration_cursor
+            self.state.integration_queue,
+            self.state.integration_cursor,
+            self.state.recut_pending,
         )
         barrier = frozenset(
             task.ticket.epic_slug
@@ -2051,6 +2059,12 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         if plan is not None:
             trailers.append(f"Bmad-Plan: {plan.as_posix()}")
         return _with_trailers(message, trailers)
+
+    def _recut_scope(self, task: StoryTask) -> str:
+        """A re-cut latches the ticket's epic to serial (the key for an unbound
+        task)."""
+        ticket = task.ticket
+        return ticket.epic_slug if ticket is not None and ticket.epic_slug else task.story_key
 
     def _unit_branch_epic(self, task: StoryTask) -> str | None:
         """The ticket's epic slug, so a unit branch reads
