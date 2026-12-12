@@ -588,6 +588,67 @@ def test_t1_close_carry_replay_refuses_a_foreign_edit(project_v7):
     assert "holds more than this bundle's close" in rows[0]["error"]
 
 
+def test_t1_close_carry_replay_on_a_later_day_commits_the_close(project_v7):
+    """The close carry persists its date before its first write
+    (``bundle_close_carry_date``), so a replay on a later day proves the close
+    that carry wrote and commits it, rather than refusing a close dated
+    yesterday.
+    Ablation (performed): build the replay proof's expected close with
+    `self._today()` -> FAILED (the ledger stays dirty and
+    `sweep-bundle-close-carry-uncommitted` is journaled)."""
+    paths, engine, ledger_rel = _t1_close_carry_crashed(project_v7)
+    repo = paths.repo_root
+    task = engine.state.tasks[KA]
+    assert task.bundle_close_carry_date == engine._today()  # premise: persisted
+    assert load_state(engine.run_dir).tasks[KA].bundle_close_carry_date == engine._today()
+    engine._today = lambda: "2099-01-02"
+
+    engine._carry_isolated_ledger_writes(task)
+
+    assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
+    assert git(repo, "log", "-1", "--format=%s") == f"chore(deferred-work): close {KA}'s bundle ids"
+    assert _records(engine, "sweep-bundle-close-carry-uncommitted") == []
+
+
+def test_t1_close_carry_commit_failure_raises_and_the_replay_commits_the_close(
+    project_v7, monkeypatch
+):
+    """Under T1 the close carry is the close's only committer, so a ``GitError``
+    from its commit is journaled and RAISED instead of swallowed: the caller never
+    latches the carry, and the replay commits the close alone once git works.
+    Ablation (performed): drop the re-raise from
+    `SweepEngine._commit_bundle_close_carry` -> FAILED (the carry returns, so a
+    resume would never retry the commit)."""
+    paths, engine, ledger_rel = _t1_close_carry_crashed(project_v7)
+    repo = paths.repo_root
+    git(repo, "checkout", "-q", "--", ledger_rel)
+    assert ledger_entries(paths)["DW-1"].open  # premise: the close is owed again
+    before = git(repo, "rev-parse", "HEAD")
+    real_commit_paths = verify.commit_paths
+
+    def failing_commit_paths(*args, **kwargs):
+        raise verify.GitError("git commit failed: pre-commit hook rejected")
+
+    monkeypatch.setattr(verify, "commit_paths", failing_commit_paths)
+    task = engine.state.tasks[KA]
+
+    with pytest.raises(verify.GitError, match="pre-commit hook rejected"):
+        engine._carry_isolated_ledger_writes(task)
+
+    rows = _records(engine, "sweep-bundle-close-carry-uncommitted")
+    assert [(r["story_key"], r["dw_ids"]) for r in rows] == [(KA, ["DW-1"])]
+    assert not ledger_entries(paths)["DW-1"].open
+    assert git(repo, "rev-parse", "HEAD") == before
+
+    monkeypatch.setattr(verify, "commit_paths", real_commit_paths)
+    engine._carry_isolated_ledger_writes(task)
+
+    assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
+    assert git(repo, "rev-parse", "HEAD~1") == before
+    names = git(repo, "show", "--name-only", "--format=", "HEAD").splitlines()
+    assert names == [ledger_rel]
+
+
 def test_dependent_bundle_dispatches_on_the_prerequisites_landed_base(project_v7_store_repo):
     """Bundle b runs `after` bundle a: b is held (`admission-held`,
     `prerequisite-pending`) while a builds, and dispatched only once a landed,

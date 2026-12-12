@@ -3612,10 +3612,11 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
           exception: the caller OVERWRITES it two lines later with this bundle's
           freshly written ``intent.md``, so clearing it would be dead code. Nothing
           reads it in between.
-        - ``isolated_ledger_carried`` / ``harvest_carry_commit_pending`` -- the
-          ledger-carry replay latches (``Engine._replay_unlatched_ledger_carries``
+        - ``isolated_ledger_carried`` / ``harvest_carry_commit_pending`` /
+          ``bundle_close_carry_date`` -- the ledger-carry replay latches and the
+          close carry's date (``Engine._replay_unlatched_ledger_carries``
           skips a task already latched, which WOULD strand the replacement
-          bundle's own close). Safe because both are set only on legs that have
+          bundle's own close). Safe because all three are set only on legs that have
           already reached a TERMINAL phase -- the ``_defer`` leg (DEFERRED) and
           past a unit merge (DONE / AWAITING_OPERATOR) -- and ``_run_bundle``
           returns on a terminal task before ever reaching this branch.
@@ -10827,9 +10828,14 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         carries a ledger payload. So when the flips are a no-op on a landed worker
         bundle's tracked ledger that still differs from HEAD, the replay commits it
         (:meth:`_commit_replayed_bundle_close`) — but only content it can prove is
-        its own close, with no new persisted field: HEAD's blob plus this bundle's
-        reopenable close. Anything more is journaled
-        ``sweep-bundle-close-carry-uncommitted`` and left for the operator.
+        its own close: HEAD's blob plus this bundle's reopenable close, under the
+        date the carry persisted before its first write
+        (``bundle_close_carry_date``). Anything more is journaled
+        ``sweep-bundle-close-carry-uncommitted`` and left for the operator. For
+        the same reason a ``GitError`` from that bundle's close commit RAISES
+        rather than degrading when git can own the ledger
+        (:meth:`_commit_bundle_close_carry`), so the latch stays False and the
+        resume retries the close's commit alone.
 
         One fault here RAISES, as a pause rather than a crash — the mutator's own
         locked read (DW-280). ``mark_done_many_reopenable`` takes ``read_for_write``
@@ -10873,11 +10879,16 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         if not task.bundle_closes_intended:
             return
         ledger = self.paths.deferred_work
+        if not task.bundle_close_carry_date:
+            # Durable before the first write: a replay on a later day re-applies
+            # and proves the close under the date this carry wrote, not today's.
+            task.bundle_close_carry_date = self._today()
+            self._save()
         try:
             carried = deferredwork.mark_done_many_reopenable(
                 ledger,
                 task.bundle_closes_intended,
-                self._today(),
+                task.bundle_close_carry_date,
                 self._bundle_close_note(task),
                 self._bundle_close_operation_id(task),
             )
@@ -10899,9 +10910,27 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             self._commit_replayed_bundle_close(task, ledger)
         self.journal.append("sweep-bundle-close-carried", story_key=task.story_key, dw_ids=carried)
 
+    def _bundle_close_carry_sole_committer(self, task: StoryTask) -> bool:
+        """Whether the close carry is the only committer of ``task``'s close: a
+        bundle landed from a worker run (``task.story_key in self.state.workers``)
+        whose code repository tracks the ledger (:meth:`_ledger_in_checkout`), so
+        the worker's unit commit left the ledger out
+        (:meth:`_unit_commit_excluded_paths`)."""
+        return task.story_key in self.state.workers and self._ledger_in_checkout()
+
     def _commit_bundle_close_carry(self, task: StoryTask, ledger: Path, dw_ids: list[str]) -> None:
         """Commit the main ledger as ``task``'s bundle close carry, best effort
-        (:meth:`_carry_isolated_ledger_writes`' docstring has the argument)."""
+        (:meth:`_carry_isolated_ledger_writes`' docstring has the argument).
+
+        Except where this carry is the close's only committer
+        (:meth:`_bundle_close_carry_sole_committer`) and git can own the ledger
+        (``_harvest_carry_commit_may_degrade`` False): there a ``GitError`` is
+        journaled ``sweep-bundle-close-carry-uncommitted`` and RAISED, so the
+        caller never latches ``isolated_ledger_carried`` and the resume's
+        ``_replay_unlatched_ledger_carries`` runs the carry again, whose
+        idempotent flips hand the commit to :meth:`_commit_replayed_bundle_close`
+        — the close alone, not the code. Swallowed there, the uncommitted
+        ``done`` would stay on the main ledger with no pass left to commit it."""
         # The DW-237 publishable-target guard, before any git runs: `commit_paths`
         # forces every operand LITERAL, so a ledger replaced by a DIRECTORY is
         # handed to `git add` as a pathspec and staged RECURSIVELY under this
@@ -10932,6 +10961,10 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                 dw_ids=dw_ids,
                 error=str(e),
             )
+            if self._bundle_close_carry_sole_committer(
+                task
+            ) and not self._harvest_carry_commit_may_degrade(ledger):
+                raise
 
     def _commit_replayed_bundle_close(self, task: StoryTask, ledger: Path) -> None:
         """Commit a landed T1 worker bundle's close an earlier carry flipped but
@@ -10954,14 +10987,15 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         is the model): the working tree holds
         ``deferredwork.apply_reopenable_close`` of HEAD's blob under this close's
         ids, date, note and operation id, and the index holds no content the
-        commit would lose (HEAD's blob or that same text). The date is today, so
-        a replay across midnight fails the proof and reports rather than
-        committing. An unproven ledger — an operator's edit beside the close, or a
-        probe fault — is journaled ``sweep-bundle-close-carry-uncommitted`` with
+        commit would lose (HEAD's blob or that same text). The date is the one
+        the carry persisted before its first write (``bundle_close_carry_date``),
+        so a replay on a later day still proves the close that carry wrote; a
+        task saved before that record existed falls back to today. An unproven
+        ledger — an operator's edit beside the close, or a probe fault — is journaled ``sweep-bundle-close-carry-uncommitted`` with
         the reason in ``error`` and left for the operator: the next landing then
         refuses loudly on the dirty ledger instead of a commit sweeping a foreign
         edit under this bundle's subject."""
-        if task.story_key not in self.state.workers or not self._ledger_in_checkout():
+        if not self._bundle_close_carry_sole_committer(task):
             return
         repo = self.paths.repo_root
         try:
@@ -10977,7 +11011,7 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             expected = deferredwork.apply_reopenable_close(
                 head_text,
                 ids,
-                self._today(),
+                task.bundle_close_carry_date or self._today(),
                 self._bundle_close_note(task),
                 self._bundle_close_operation_id(task),
             )

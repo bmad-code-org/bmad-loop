@@ -702,6 +702,11 @@ class StoryTask:
     # JSON-native containers only; callers persist these through state.json.
     harvested_deferrals: list[dict[str, Any]] = field(default_factory=list)
     bundle_closes_intended: list[str] = field(default_factory=list)
+    # The date (YYYY-MM-DD) the post-merge bundle close carry stamps on the main
+    # ledger, persisted before its first write so a replay on a later day proves
+    # and commits the close that carry wrote rather than one dated today. "" until
+    # the first carry pass.
+    bundle_close_carry_date: str = ""
     # Deferred-work ids a story DECLARED it closes (`closes_deferred:`), recorded at
     # the commit boundary. Same ledger, same isolation problem: a gitignored path
     # never merges out of the unit worktree, so the flip has to be re-applied.
@@ -1221,6 +1226,7 @@ class StoryTask:
             "bookkeeping_ledger": deepcopy(self.bookkeeping_ledger),
             "harvested_deferrals": self.harvested_deferrals,
             "bundle_closes_intended": self.bundle_closes_intended,
+            "bundle_close_carry_date": self.bundle_close_carry_date,
             "story_closes_intended": self.story_closes_intended,
             "ledger_seed_text": self.ledger_seed_text,
             "pinned_config_rewrites": deepcopy(self.pinned_config_rewrites),
@@ -1525,6 +1531,7 @@ class StoryTask:
             bookkeeping_ledger=_bookkeeping_ledger_from(d.get("bookkeeping_ledger")),
             harvested_deferrals=[deepcopy(dict(item)) for item in d.get("harvested_deferrals", [])],
             bundle_closes_intended=[str(i) for i in d.get("bundle_closes_intended", [])],
+            bundle_close_carry_date=str(d.get("bundle_close_carry_date", "") or ""),
             story_closes_intended=[str(i) for i in d.get("story_closes_intended", [])],
             ledger_seed_text=(
                 str(d.get("ledger_seed_text")) if d.get("ledger_seed_text") is not None else None

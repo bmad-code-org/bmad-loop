@@ -7753,6 +7753,34 @@ def test_finalize_commit_exclude_paths_only_change_is_the_no_op_arm(project):
     assert ledger.read_text(encoding="utf-8") == "# ledger\nDW-1 done\nDW-2 open\n"
 
 
+def test_finalize_commit_exclude_paths_refuses_a_hook_that_restages_the_path(project):
+    """A pre-commit hook that restages an excluded path (``git add -- <ledger>``)
+    undoes the index reset, so the commit would carry the ledger: finalize raises
+    ``GitError``, HEAD returns to the skill chain, and the ledger keeps its edit
+    on disk.
+    Ablation (performed): drop the post-commit `path_entry_unchanged_between` loop from
+    `finalize_commit` -> FAILED (the commit lands carrying the ledger)."""
+    ledger, rel = _commit_ledger_at_baseline(project)
+    baseline = verify.rev_parse_head(project.project)
+    (project.project / "src.txt").write_text("dev work\n")
+    git(project.project, "add", "-A")
+    git(project.project, "commit", "-q", "-m", "skill: implement")
+    original_head = verify.rev_parse_head(project.project)
+    ledger.write_text("# ledger\nDW-1 done\n", encoding="utf-8")
+    hook = project.project / ".git" / "hooks" / "pre-commit"
+    hook.write_text(f"#!/bin/sh\ngit add -- '{rel}'\n")
+    hook.chmod(0o755)
+
+    with pytest.raises(verify.GitError, match="a commit hook restaged it"):
+        verify.finalize_commit(project.project, baseline, "msg", exclude_paths=(rel,))
+
+    assert verify.rev_parse_head(project.project) == original_head
+    assert git(project.project, "rev-parse", f"HEAD:{rel}") == git(
+        project.project, "rev-parse", f"{baseline}:{rel}"
+    )
+    assert ledger.read_text(encoding="utf-8") == "# ledger\nDW-1 done\n"
+
+
 def test_finalize_commit_validates_once_after_add_and_never_restages(project):
     baseline = verify.rev_parse_head(project.project)
     path = project.project / "src.txt"

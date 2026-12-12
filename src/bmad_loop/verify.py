@@ -11577,6 +11577,10 @@ def finalize_commit(
     disk, uncommitted. A T1 sweep worker leaves the ledger out this way, for its
     coordinator to carry after the merge (``SweepEngine._unit_commit_excluded_paths``).
     When the excluded paths were the only change, the no-op arm below answers.
+    A commit hook can restage an excluded path (``git add -- <rel>``), so after the
+    commit each one's tree entry must still equal ``baseline``'s; one that differs
+    raises ``GitError`` through the same post-commit restore as a committed
+    validator's refusal.
 
     Residual-artifacts note (BMAD-METHOD #2563): the skill now commits every file
     of the reviewed diff and deliberately leaves unrelated `git status` residue
@@ -11635,6 +11639,12 @@ def finalize_commit(
         raise GitError(f"git commit failed: {out}")
     try:
         committed_head = rev_parse_head(repo)
+        for rel in exclude_paths:
+            if not path_entry_unchanged_between(repo, baseline, committed_head, rel):
+                raise GitError(
+                    f"commit {committed_head[:12]} carries {rel}, which finalize_commit "
+                    "excluded from the unit commit (a commit hook restaged it)"
+                )
         if committed_validator is not None:
             committed_validator(committed_head, staged_snapshot)
     except BaseException as exc:
