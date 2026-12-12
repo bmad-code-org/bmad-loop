@@ -870,6 +870,13 @@ def _submodule_clone_dirs(modules: Path) -> list[Path]:
     return sorted(found)
 
 
+# How each clone line opens: a teardown's own removal, or the `git worktree prune`
+# that takes an admin entry whose checkout is gone. Shared so a caller whose
+# destruction is unconfirmed can say so (runs.delete_run) without re-deriving lines.
+TEARDOWN_DESTROYS = "worktree teardown destroys"
+PRUNE_DESTROYS = "worktree prune destroys"
+
+
 def _head_gitlinks(cwd: Path, *git_dir: str) -> dict[str, str]:
     """``{path: sha}`` of every gitlink in the tree at HEAD, for git run in ``cwd``
     (with ``git_dir`` options, e.g. ``--git-dir <admin>``, ahead of each command);
@@ -975,9 +982,7 @@ def private_submodule_clone_degrades(repo_root: Path, wt: Path) -> list[str]:
         clones = _submodule_clone_dirs(modules)
         if not clones:
             return []
-        return _clone_degrade_lines(
-            clones, modules, wt, _head_gitlinks(wt), "worktree teardown destroys", ""
-        )
+        return _clone_degrade_lines(clones, modules, wt, _head_gitlinks(wt), TEARDOWN_DESTROYS, "")
     except (verify.GitError, OSError, RuntimeError, ValueError) as e:
         return [
             f"cannot inspect {wt} (worktree of {repo_root}) for worktree-private "
@@ -1072,7 +1077,7 @@ def _stranded_entry_lines(admin: Path, claimed: set[Path]) -> list[str]:
         modules,
         marker.parent,
         _head_gitlinks(admin, "--git-dir", str(admin)),
-        "worktree prune destroys",
+        PRUNE_DESTROYS,
         ", whose checkout is already gone",
     )
 

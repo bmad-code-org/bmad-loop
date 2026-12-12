@@ -338,7 +338,8 @@ def test_delete_run_qualifies_clones_a_locked_worktree_keeps(project, tmp_path):
     never that it was destroyed, beside the existing unlock-and-prune remedy.
 
     Ablation (performed): emit the clone line with the confirmed-prune lead
-    whatever the fault — the clone note lacks "may remain" and this FAILS."""
+    whatever the fault — the clone note lacks "may remain" and this FAILS; keep
+    the probe's own wording under the qualifier — "destroys" stays and this FAILS."""
     repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
     git(repo, "worktree", "lock", str(wt))
     notes: list[str] = []
@@ -350,6 +351,8 @@ def test_delete_run_qualifies_clones_a_locked_worktree_keeps(project, tmp_path):
     fault, clone_note = notes
     assert "git still registers" in fault and "git worktree unlock" in fault
     assert "prune unconfirmed" in clone_note and "may remain" in clone_note
+    assert "destroys" not in clone_note  # no claim the clone is already gone
+    assert "a completed prune would destroy worktree-private submodule clone" in clone_note
     assert str(clone) in clone_note and f"gitlink commit {sha}" in clone_note
 
 

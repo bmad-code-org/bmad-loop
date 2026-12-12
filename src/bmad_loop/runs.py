@@ -4184,15 +4184,16 @@ def delete_run(
                 )
             if fault is not None:
                 notes.append(f"run {run_dir.name} deleted, but {fault}")
-        # A prune that is unconfirmed may have kept an admin dir, clones and all (git
-        # never prunes a locked entry), so its clones are named as possibly remaining.
-        lead = (
-            f"run {run_dir.name} deleted; "
-            if fault is None
-            else f"run {run_dir.name} deleted with its worktree prune unconfirmed (see "
-            "above), so this clone may remain until that prune runs: "
-        )
-        notes.extend(lead + line for line in clone_lines)
+        if fault is None:
+            notes.extend(f"run {run_dir.name} deleted; {line}" for line in clone_lines)
+        else:
+            # An unconfirmed prune may have kept an admin dir, clones and all (git
+            # never prunes a locked entry): no line may claim the clone destroyed.
+            notes.extend(
+                f"run {run_dir.name} deleted with its worktree prune unconfirmed (see "
+                f"above), so this clone may remain: {_unconfirmed_clone_line(line)}"
+                for line in clone_lines
+            )
         for note in notes:
             if warn is None:
                 print(f"warning: {note}", file=sys.stderr)
@@ -4201,6 +4202,18 @@ def delete_run(
         # after the run dir, never before: a raise above leaves the run whole, and a
         # whole run keeps its control plane (see _discard_state_dir).
         _discard_state_dir(project, run_dir.name)
+
+
+def _unconfirmed_clone_line(line: str) -> str:
+    """``line`` with its claim of destruction made conditional, for a prune that
+    may not have run; a line opening otherwise (a "cannot inspect" one) is kept."""
+    # lazy: workspace -> recovery_flow -> runs
+    from .workspace import PRUNE_DESTROYS, TEARDOWN_DESTROYS
+
+    for lead in (TEARDOWN_DESTROYS, PRUNE_DESTROYS):
+        if line.startswith(lead):
+            return "a completed prune would destroy" + line[len(lead) :]
+    return line
 
 
 def _kept_worktree_clone_degrades(
