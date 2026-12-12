@@ -3275,9 +3275,9 @@ def _stop_run_once(run_dir: Path) -> bool | None:
     run this process spawned and no longer polls, such as a nested sweep's
     worker stopped by its owner's engine, would otherwise read alive as a
     zombie through the whole grace window. A pid a reap collected reads gone
-    and is never signalled after it, since the kernel may already have reused
-    it — including one collected before the first signal, which takes the
-    already-gone path.
+    for the rest of the stop and is never probed or signalled after it, since
+    the kernel may already have reused it — including one collected before the
+    first signal, which takes the already-gone path.
 
     The lodged file is consumed by whoever settles the run: the engine when it
     honors the request, or this function on the paths where nothing is left alive to
@@ -3343,15 +3343,23 @@ def _stop_run_once(run_dir: Path) -> bool | None:
     # retry loop re-entered forever. A rival is a CHANGED pid file, nothing else.
     recorded_engine = (pid, identity)
 
+    # Set once any reap in this stop collects the engine, and never cleared: a
+    # later reap of the same pid finds no child (ECHILD) and answers False, so
+    # without the latch the next `_gone` would fall back to `is_alive` on a pid
+    # the kernel may already have handed to an unrelated process.
+    collected = False
+
     def _gone(pid: int) -> bool:
         # A run this process spawned (a coordinator's worker run, a nested
         # sweep's) and nothing ``poll()``s any more is a zombie once it exits,
         # which ``is_alive`` reads alive until collected: collect it first, or
         # an engine that honored the stop burns the whole grace window and is
         # "force-killed" for nothing. A no-op for any other pid. A pid this
-        # call collected is gone by definition, and the kernel may already have
-        # reused it, so never probe (or later signal) it.
-        if host.reap_exited_child(pid):
+        # stop collected is gone by definition, and the kernel may already have
+        # reused it, so never probe (or later signal) it again.
+        nonlocal collected
+        if collected or host.reap_exited_child(pid):
+            collected = True
             return True
         return not host.is_alive(pid)
 

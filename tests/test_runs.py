@@ -1471,6 +1471,55 @@ def test_stop_run_never_signals_an_engine_its_first_reap_collected(tmp_path, mon
     assert not (run_dir / runs.STOP_REQUEST_FILE).exists()
 
 
+@pytest.mark.parametrize("pid_file", ["legacy", "with-identity"])
+def test_stop_run_never_probes_an_engine_a_grace_window_reap_collected(
+    tmp_path, monkeypatch, pid_file
+):
+    """The engine is alive and ours when the stop begins, honors the terminate,
+    and the first grace-window poll's reap collects it. Every later reap of that
+    pid finds no child and answers False, and the kernel has already handed the
+    pid to a stranger (alive, another identity). The collection must hold for
+    the rest of the stop: nothing is force-killed, no StopRunError is raised, and
+    the run is marked stopped with the lodged request discarded, since the reap
+    proved the engine dead.
+    Ablation (performed): drop the sticky ``collected`` latch in `_gone` — the
+    legacy row force-kills the stranger (its stop-time identity sample matches
+    itself) and the with-identity row raises StopRunError, so both FAIL."""
+    run_dir = _make_state_run(tmp_path, "r1")
+    (run_dir / "engine.pid").write_text("4242" if pid_file == "legacy" else "4242 100.0")
+    monkeypatch.setattr(runs, "kill_session", lambda _rid: None)
+    monkeypatch.setattr(runs, "_STOP_WAIT_S", 0.05)
+    monkeypatch.setattr(runs, "_STOP_POLL_S", 0.01)
+    monkeypatch.setattr(runs, "_KILL_CONFIRM_S", 0.05)
+    status = {"terminated": False, "collected": False}
+
+    def honor(_pid):
+        status["terminated"] = True
+
+    class ReusedAfterReapHost(_FakeHost):
+        def reap_exited_child(self, pid):
+            if status["terminated"] and not status["collected"]:
+                status["collected"] = True
+                return True
+            return False  # before the exit: still running; after: ECHILD
+
+    # Ours (100.0) until collected; then a stranger holds the pid (555.0), alive.
+    host = ReusedAfterReapHost(
+        alive=True,
+        identity=lambda: 555.0 if status["collected"] else 100.0,
+        on_terminate=honor,
+    )
+    monkeypatch.setattr(runs, "get_process_host", lambda: host)
+
+    assert runs.stop_run(run_dir) is True
+
+    assert host.terminated == [4242]
+    assert status["collected"]
+    assert host.force_killed == []
+    assert load_state(run_dir).stopped is True
+    assert not (run_dir / runs.STOP_REQUEST_FILE).exists()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX zombies; Windows keeps none")
 def test_stop_run_collects_a_real_child_engine_that_exited_on_the_signal(tmp_path, monkeypatch):
     """The same with a real child process whose `Popen` nobody polls: once the
