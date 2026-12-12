@@ -175,6 +175,7 @@ from .worktree_flow import WorktreeFlow
 if TYPE_CHECKING:
     # Type-only: the worktree-provisioning helpers speak in CLI profiles.
     from .adapters.profile import CLIProfile
+    from .coordinator import WorkerRecord
 
 
 NESTED_SWEEP_WAIT_TICK_S = 1.0
@@ -13322,8 +13323,9 @@ class Engine:
         (`runs.sweep_runs_on_its_own`: resumed standalone) is left to its own
         engine. Only a sweep an earlier process of this run composed can be
         resumed during the wait: one this process composed still names it in
-        its ``engine.pid``, so a standalone resume refuses it as live. Two steps make that judgement settle from inside this process,
-        which spawned those workers: each unfinished record's pid is reaped
+        its ``engine.pid``, so a standalone resume refuses it as live. Two
+        steps make that judgement settle from inside this process, which
+        spawned those workers: each unfinished record's pid is reaped
         first (`ProcessHost.reap_exited_child`), since a worker that exited with
         nobody left to ``poll()`` it is a zombie the liveness probe reads alive
         — a record whose pid was never saved but whose run is composed is
@@ -13350,27 +13352,37 @@ class Engine:
         A hard stop request lodged here raises `RunStopped` for this run's own
         hard arm to consume and record; a signal raises out of the sleep. Either
         stop (or a ``KeyboardInterrupt``) first stops each worker run that may
-        still run (`_stop_nested_sweep_workers`), since the nested sweep that
+        still run (`_stop_nested_sweep_workers`), a worker the wait holds while
+        it cannot be read among them, since the nested sweep that
         would have stopped them has already unwound and this run's own fan-out
         never reaches them. A resume of this run never re-waits: a latched
         trigger never reaches here again."""
         sweep_dirs: list[Path] | None = None
+        held: dict[Path, dict[str, WorkerRecord]] = {}
         try:
             sweep_dirs, fault = nested_sweep_runs(self.paths.project, self.run_dir)
-            self._wait_for_nested_sweep_workers(trigger, sweep_dirs, fault)
+            self._wait_for_nested_sweep_workers(trigger, sweep_dirs, fault, held)
         except (RunStopped, KeyboardInterrupt):
             # Swallow a second signal while the fan-out runs, as the
             # KeyboardInterrupt arm of `_run_inner` does for its teardown.
             self._stopping = True
-            self._stop_nested_sweep_workers(trigger, sweep_dirs)
+            self._stop_nested_sweep_workers(trigger, sweep_dirs, held)
             raise
 
     def _wait_for_nested_sweep_workers(
-        self, trigger: str, sweep_dirs: list[Path], fault: str | None
+        self,
+        trigger: str,
+        sweep_dirs: list[Path],
+        fault: str | None,
+        last_live: dict[Path, dict[str, WorkerRecord]],
     ) -> None:
         """The wait loop of :meth:`_await_nested_sweep_workers` over the nested
         sweeps ``sweep_dirs`` it found, ``fault`` what that discovery could not
-        read."""
+        read. ``last_live`` is filled, per sweep, with the records (by worker
+        run id) its last read found that may still run: a later look that
+        cannot read the sweep, or one of those workers, keeps waiting on them
+        rather than reading their silence as an exit, and a stop of the wait
+        reaches them through it."""
         from . import process_host
         from .coordinator import WorkerRecord
         from .coordinator_io import fence_worker_launch, workers_that_may_run
@@ -13389,17 +13401,13 @@ class Engine:
 
         if fault is not None:
             report([fault])
-        # Per sweep, the worker run ids its last read found that may still run:
-        # a later look that cannot read the sweep, or one of those workers,
-        # keeps waiting on them rather than reading their silence as an exit.
-        last_live: dict[Path, set[str]] = {}
         waited = False
         while True:
             live: list[str] = []
             faults: list[str] = []
             for sweep_dir in sweep_dirs:
-                held = last_live.get(sweep_dir, set())
-                sweep_live: list[str] = []
+                held = last_live.get(sweep_dir, {})
+                sweep_live: dict[str, WorkerRecord] = {}
                 try:
                     if sweep_runs_on_its_own(sweep_dir, owner_pid):
                         last_live.pop(sweep_dir, None)
@@ -13437,22 +13445,24 @@ class Engine:
                                     f"not be fenced ({type(e).__name__}: {e})"
                                 )
                                 if record.run_id in held:
-                                    sweep_live.append(record.run_id)
+                                    sweep_live[record.run_id] = record
                                 continue
-                        sweep_live.append(record.run_id)
+                        sweep_live[record.run_id] = record
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                     faults.append(
                         f"run {sweep_dir.name}: cannot read its worker runs "
                         f"({type(e).__name__}: {e})"
                     )
-                    live.extend(held | set(sweep_live))
+                    live.extend({**held, **sweep_live})
                     continue
                 faults.extend(
                     f"worker run {run_id} ({key}): could not be checked: {error}"
                     for key, run_id, error in check_faults
                 )
-                sweep_live.extend(run_id for _, run_id, _ in check_faults if run_id in held)
-                last_live[sweep_dir] = set(sweep_live)
+                for _, run_id, _ in check_faults:
+                    if run_id in held:
+                        sweep_live[run_id] = held[run_id]
+                last_live[sweep_dir] = sweep_live
                 live.extend(sweep_live)
             report(faults)
             if not live:
@@ -13466,13 +13476,21 @@ class Engine:
                 raise RunStopped(via="stop-request")
             self._nested_sweep_sleep(NESTED_SWEEP_WAIT_TICK_S)
 
-    def _stop_nested_sweep_workers(self, trigger: str, sweep_dirs: list[Path] | None) -> None:
+    def _stop_nested_sweep_workers(
+        self,
+        trigger: str,
+        sweep_dirs: list[Path] | None,
+        held: dict[Path, dict[str, WorkerRecord]],
+    ) -> None:
         """On a stop of :meth:`_await_nested_sweep_workers`, stop each worker run
         that may still run of the nested sweeps ``sweep_dirs`` (re-discovered
         when the stop landed before discovery), as ``bmad-loop stop`` does
         (`coordinator_io.workers_that_may_run`, then `stop_worker_runs` through
         a `ProcessWorkerSpawner`, which fences a launch whose pid was never
-        saved). Those workers are this process's children with no ``Popen``
+        saved). The records the wait last read as ones that may run (``held``,
+        per sweep) are stopped too when they cannot be read now: every one of
+        them when the sweep's state cannot be read, and each one whose own
+        check faults. Those workers are this process's children with no ``Popen``
         left to poll them; the stop collects each one that exits on it
         (`runs.stop_run`, `ProcessHost.reap_exited_child`), so a worker that
         honors the stop reads gone at once rather than as a zombie through the
@@ -13484,8 +13502,17 @@ class Engine:
         failure is journaled (or printed to stderr when the journal fails too)
         so it never masks the stop it runs inside."""
         from .coordinator_io import ProcessWorkerSpawner, stop_worker_runs, workers_that_may_run
+        from .process_host import ProcessHostError
+        from .runs import StopRunError
 
         project = self.paths.project
+        spawner = ProcessWorkerSpawner()
+
+        def journal_stop(key: str, run_id: str, outcome: str, error: str | None) -> None:
+            self.journal.append("worker-stop", story_key=key, run_id=run_id, outcome=outcome)
+            if error is not None:
+                self.journal.append("worker-stop-error", story_key=key, error=error)
+
         try:
             if sweep_dirs is None:
                 sweep_dirs, fault = nested_sweep_runs(project, self.run_dir)
@@ -13493,6 +13520,7 @@ class Engine:
                     self.journal.append("nested-sweep-workers-unread", trigger=trigger, error=fault)
             owner_pid = read_pid(self.run_dir)
             for sweep_dir in sweep_dirs:
+                sweep_held = held.get(sweep_dir, {})
                 try:
                     if sweep_runs_on_its_own(sweep_dir, owner_pid):
                         continue  # its own engine stops its own workers
@@ -13507,6 +13535,33 @@ class Engine:
                             f"({type(e).__name__}: {e})"
                         ),
                     )
+                    # The wait still counts these as ones that may run: stop
+                    # each through the record it last read.
+                    for run_id, record in sorted(sweep_held.items()):
+                        try:
+                            outcome = spawner.stop(
+                                run_dir_for(project, run_id),
+                                None,
+                                pid=record.pid,
+                                identity=record.pid_identity,
+                            )
+                        except (
+                            StopRunError,
+                            ProcessHostError,
+                            OSError,
+                            KeyError,
+                            TypeError,
+                            ValueError,
+                            AttributeError,
+                        ) as stop_exc:
+                            journal_stop(
+                                record.story_key,
+                                run_id,
+                                "error",
+                                f"{type(stop_exc).__name__}: {stop_exc}",
+                            )
+                            continue
+                        journal_stop(record.story_key, run_id, outcome, None)
                     continue
                 for key, run_id, error in check_faults:
                     self.journal.append(
@@ -13514,14 +13569,13 @@ class Engine:
                         story_key=key,
                         error=f"worker run {run_id}: could not be checked: {error}",
                     )
+                # A worker the wait read as one that may run and whose check now
+                # faults is stopped too, as the wait still waits on it.
+                keys = [*keys, *(key for key, run_id, _ in check_faults if run_id in sweep_held)]
                 for key, run_id, outcome, error in stop_worker_runs(
-                    project, sweep_state, spawner=ProcessWorkerSpawner(), keys=keys
+                    project, sweep_state, spawner=spawner, keys=keys
                 ):
-                    self.journal.append(
-                        "worker-stop", story_key=key, run_id=run_id, outcome=outcome
-                    )
-                    if error is not None:
-                        self.journal.append("worker-stop-error", story_key=key, error=error)
+                    journal_stop(key, run_id, outcome, error)
         except Exception as exc:  # noqa: BLE001 — the stop must still record
             try:
                 self.journal.append("worker-stop-error", error=str(exc))

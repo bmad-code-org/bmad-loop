@@ -18965,6 +18965,121 @@ def test_auto_sweep_wait_holds_a_worker_seen_live_while_it_cannot_be_read(
     assert kinds.index("nested-sweep-workers-unread") < kinds.index("nested-sweep-workers-settled")
 
 
+def test_auto_sweep_wait_holds_a_claimed_launch_whose_fence_then_faults(project, monkeypatch):
+    """A pidless, uncomposed worker whose launch already claimed its run dir
+    (`fence_worker_launch` answers False) is held, and a later look whose fence
+    then raises keeps waiting on it: the fault is journaled
+    `nested-sweep-workers-unread` once, and the wait settles only once a look
+    fences the launch.
+
+    Ablation (performed): drop the `held` carry from the fence `OSError` arm of
+    `_wait_for_nested_sweep_workers` -> the faulted look read no live worker,
+    the parent journaled `nested-sweep-workers-settled` after one tick and
+    this FAILED."""
+    from bmad_loop import coordinator_io
+
+    answers = iter([False, PermissionError("claimed dir gone, parent read-only"), True])
+
+    def fence(run_dir):
+        del run_dir
+        answer = next(answers)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(coordinator_io, "fence_worker_launch", fence)
+    _nested_worker_liveness(monkeypatch, set())  # only the unrecorded launch may run
+    holder: list = []
+    engine = _auto_sweep_engine(project, _nested_sweep_factory(holder, unlaunched=True))
+    holder.append(engine)
+    ticks: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        ticks.append(seconds)
+        if len(ticks) > 5:
+            raise AssertionError("the wait never settled")
+
+    engine._nested_sweep_sleep = sleep
+
+    summary = engine.run()
+
+    assert summary.done == 1 and engine.state.finished
+    assert len(ticks) == 2
+    entries = engine.journal.entries()
+    waits = [e["runs"] for e in entries if e["kind"] == "nested-sweep-workers-wait"]
+    assert waits == [[_NESTED_UNLAUNCHED]]
+    unread = [e for e in entries if e["kind"] == "nested-sweep-workers-unread"]
+    assert len(unread) == 1
+    assert f"worker run {_NESTED_UNLAUNCHED} (dw-fix-b): its launch could not be fenced" in (
+        unread[0]["error"]
+    )
+    assert [e["kind"] for e in entries].count("nested-sweep-workers-settled") == 1
+
+
+@pytest.mark.parametrize("fault", ["sweep-unread", "worker-unchecked"])
+def test_auto_sweep_interrupted_wait_stops_a_worker_it_holds_unread(project, monkeypatch, fault):
+    """A stop of the wait reaches a worker the wait holds while it cannot be
+    read: once its sweep's state stops reading (``sweep-unread``) the record
+    the wait last read is stopped by its own pid, and once the worker's own
+    check faults (``worker-unchecked``) it is stopped with its siblings.
+
+    Ablation (performed): drop the held-record stop from the unread-sweep arm
+    of `_stop_nested_sweep_workers` -> no stop reached the worker and the
+    ``sweep-unread`` case FAILED; drop the held keys appended to `keys` there
+    -> the ``worker-unchecked`` case FAILED."""
+    from bmad_loop import coordinator_io
+
+    _nested_worker_liveness(monkeypatch, {_NESTED_WORKER})
+    stops: list[tuple[str, int]] = []
+
+    def stop(self, run_dir, handle, *, pid, identity):
+        del self, handle, identity
+        stops.append((run_dir.name, pid))
+        return "stopped"
+
+    monkeypatch.setattr(coordinator_io.ProcessWorkerSpawner, "stop", stop)
+    unchecked = {"on": False}
+    real_select = coordinator_io.workers_that_may_run
+
+    def select(project_, state):
+        if unchecked["on"]:
+            return [], [("dw-fix-a", _NESTED_WORKER, "lock refused")]
+        return real_select(project_, state)
+
+    monkeypatch.setattr(coordinator_io, "workers_that_may_run", select)
+    holder: list = []
+    engine = _auto_sweep_engine(project, _nested_sweep_factory(holder, raise_after=True))
+    holder.append(engine)
+    sweep_state = runs.run_dir_for(project.project, _NESTED_SWEEP) / "state.json"
+    ticks: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        ticks.append(seconds)
+        if len(ticks) == 1:  # the next look cannot read the worker
+            if fault == "sweep-unread":
+                sweep_state.write_text("{", encoding="utf-8")
+            else:
+                unchecked["on"] = True
+            return
+        engine._stopping = True  # as the installed handler latches it
+        raise RunStopped()
+
+    engine._nested_sweep_sleep = sleep
+
+    engine.run()
+
+    assert len(ticks) == 2
+    assert load_state(engine.run_dir).stopped
+    assert stops == [(_NESTED_WORKER, 4201)]
+    entries = engine.journal.entries()
+    worker_stops = [
+        (e["story_key"], e["run_id"], e["outcome"]) for e in entries if e["kind"] == "worker-stop"
+    ]
+    assert worker_stops == [("dw-fix-a", _NESTED_WORKER, "stopped")]
+    kinds = [e["kind"] for e in entries]
+    assert kinds.index("worker-stop") < kinds.index("run-stop")
+
+
 def _re_ask(project, engine, policy, factory) -> Engine:
     """A second engine over the run's state as it was persisted — the shape a
     resume rebuilds, and the only way an already-answered trigger gets asked
