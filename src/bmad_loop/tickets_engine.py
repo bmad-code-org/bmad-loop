@@ -156,6 +156,7 @@ from .coordinator import (
     HOLD_MAX_STORIES,
     HOLD_PICK_HALT,
     HOLD_PICK_PAUSE,
+    WorkerRecord,
     free_slot,
     pending_integration_keys,
 )
@@ -196,6 +197,7 @@ from .runs import (
     graceful_stop_requested,
     live_store_topology,
     rebase_recorded_project_path,
+    run_dir_for,
     tree_pin,
 )
 from .statemachine import OPERATOR_PARK_PREFIX, PlanWriteReason, advance
@@ -567,8 +569,26 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
             for key in pending
             if (task := self.state.tasks.get(key)) is not None and task.ticket is not None
         )
+        # an epic a re-cut latched to serial admits nothing while a unit of it
+        # is in flight, queued or re-cut pending (`HOLD_OVERLAP_SERIALIZED`)
+        busy = frozenset(
+            task.ticket.epic_slug
+            for key in dict.fromkeys(
+                [
+                    *self.state.in_flight_keys(),
+                    *self.state.integration_queue,
+                    *self.state.recut_pending,
+                ]
+            )
+            if (task := self.state.tasks.get(key)) is not None and task.ticket is not None
+        )
         ready = self._tickets_source.ready(
-            self._phases(), pending=pending, barrier_epics=barrier, limit=limit
+            self._phases(),
+            pending=pending,
+            barrier_epics=barrier,
+            limit=limit,
+            latched_epics=frozenset(self.state.overlap_latched),
+            busy_epics=busy,
         )
         self._journal_pick_notes(ready.notes)
         for label, reason in ready.held:
@@ -2065,6 +2085,55 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         task)."""
         ticket = task.ticket
         return ticket.epic_slug if ticket is not None and ticket.epic_slug else task.story_key
+
+    def _recut_walk_back(self, task: StoryTask) -> None:
+        """Walk a re-cut ticket's shared plan back to ``ready-for-dev`` (reason
+        ``rollback``), so its re-dispatched build starts over instead of reading
+        the ticket as built; a plan holding only frontmatter is deleted
+        (``discard_unbuilt_plan``), as `_after_code_rollback` does. Only a
+        shared store keeps that plan: in place under worktree isolation the
+        built plan lived in the unit worktree the re-cut discards, so nothing is
+        marked. Nothing is done for an unbound task, an absent plan, or one
+        still at or before ``ready-for-dev``.
+
+        Marked only once the unit's worker run is over: its record reads
+        ``built`` (or ``deferred``) and its process reads dead. Anything else,
+        or a plan that cannot be read or marked, pauses at ``ticket-tree``
+        (`_pause_rearm`): a plan is never marked while a session for its ticket
+        may be live."""
+        if self.paths.shared_store is None:
+            return
+        plan = self._bound_plan(task)
+        ticket = task.ticket
+        if plan is None or ticket is None:
+            return
+        record = WorkerRecord.from_dict(task.story_key, self.state.workers[task.story_key])
+        liveness = self._worker_liveness(record, run_dir_for(self.paths.project, record.run_id))
+        if record.state not in ("built", "deferred") or liveness != "dead":
+            self._pause_rearm(
+                task,
+                f"its worker run {record.run_id} reads {record.state} / {liveness}, "
+                "not finished, so its plan is not marked",
+            )
+        try:
+            state = _plan_state(plan)
+        except (OSError, UnicodeDecodeError) as e:
+            self._pause_rearm(task, f"cannot read {plan}: {e}")
+        if state is None or state[0] not in _REARMED_AFTER_ROLLBACK:
+            return
+        try:
+            if is_frontmatter_only(state[2]):
+                self.ticket_tree.discard_unbuilt_plan(ticket.ref, plan, self.journal)
+            else:
+                self.ticket_tree.mark(
+                    ticket.ref,
+                    "ready-for-dev",
+                    reason="rollback",
+                    expected_plan=plan,
+                    journal=self.journal,
+                )
+        except TicketsError as e:
+            self._pause_rearm(task, f"tickets.py {e.kind}: {e}")
 
     def _unit_branch_epic(self, task: StoryTask) -> str | None:
         """The ticket's epic slug, so a unit branch reads

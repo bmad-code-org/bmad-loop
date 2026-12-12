@@ -1578,6 +1578,42 @@ def test_build_run_state_pins_initiative_for_tickets_only(tmp_path, source, pinn
     assert (state.initiative, state.initiative_folder) == expected
 
 
+def test_build_run_state_stamps_a_recut_workers_carry(tmp_path):
+    """A worker seeded from a re-cut placeholder (`WorkerSeed.from_parent`)
+    carries its earlier spend into its state (`worker_carry`); a first dispatch
+    seeds none. Ablation (performed): drop the `worker_carry` stamp in
+    `build_run_state` and the re-cut row FAILS."""
+    from bmad_loop.model import RunState, StoryTask, TokenUsage
+    from bmad_loop.workerrun import WorkerSeed
+
+    parent = RunState(run_id="coord", project=str(tmp_path), started_at="now", target_branch="main")
+    parent.tasks["1.1"] = StoryTask(story_key="1.1", epic=0)
+    spent = StoryTask(story_key="1.1", epic=0, tokens=TokenUsage(input_tokens=7))
+    for placeholder, carried in ((parent.tasks["1.1"], None), (spent.recut_placeholder("r"), 7)):
+        parent.tasks["1.1"] = placeholder
+        seed = WorkerSeed.from_parent(parent, unit="1.1", base="b" * 40, slot=1, slots=2)
+        state = runsetup.build_run_state(
+            run_id=RUN_ID,
+            project=tmp_path,
+            repo_root=tmp_path,
+            policy=policy_mod.loads(""),
+            epic_filter=None,
+            story_filter=None,
+            max_stories=None,
+            source="tickets",
+            spec_folder="",
+            trusted_config_digest="deadbeef",
+            run_dir_identity=None,
+            worker=seed,
+        )
+        if carried is None:
+            assert seed.carry is None and state.worker_carry is None
+        else:
+            assert state.worker_carry == seed.carry
+            assert state.worker_carry is not None
+            assert state.worker_carry["tokens"]["input_tokens"] == carried
+
+
 def _build_run_state_for_source(project, *, source, spec_folder):
     """The one `build_run_state` call the per-source pin makes (see above)."""
     return runsetup.build_run_state(

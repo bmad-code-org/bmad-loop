@@ -43,7 +43,9 @@ runs and land on the target in dispatch order, the moved target's candidate
 verified again, and (19) a dependent ticket is dispatched only once its
 prerequisite is integrated (T1, and T2's shared store, where the prerequisite
 reads `built` before it lands), and (20) two tickets whose builds each add and
-initialize a submodule land from worktrees adopted in place. Rows 7–9 run over T1
+initialize a submodule land from worktrees adopted in place, and (21) under
+`[parallel] recut_attempts = 1` two tickets writing the same line both land, the
+second re-cut from the target the first landed. Rows 7–9 run over T1
 and T3. A run that finishes
 an epic it committed a ticket of always ends paused at `epic-boundary` for a
 person to close the epic.
@@ -251,7 +253,10 @@ events = {{ SessionStart = "SessionStart", Stop = "Stop" }}
 # base), and each build adds the repository at `@SUB@` as the submodule
 # `vendor/sub` and initializes it in its unit worktree before it commits, so the
 # worktree's admin dir holds that clone under `modules/` (git refuses to move such
-# a worktree at every force level).
+# a worktree at every force level). `conflict`: 1.1 and 1.2 pass the same overlap
+# barrier and each writes its line to `shared.txt` instead of `src-<ref>.txt`, so
+# their candidates conflict on that line (a re-dispatched 1.2 passes the barrier at
+# once and rewrites the line on top of the landed 1.1).
 FAKE_PARALLEL_BUILD_AUTO = r"""#!/usr/bin/env bash
 set -e
 PY=@PY@
@@ -295,7 +300,7 @@ write_plan() {
         "$id" "$1" "$baseline" "$ref" "$1" > "$plan"
 }
 build() {
-    if [ "$MODE" = overlap ] || [ "$MODE" = submodule ]; then
+    if [ "$MODE" = overlap ] || [ "$MODE" = submodule ] || [ "$MODE" = conflict ]; then
         case "$ref" in
             1.1|1.2)
                 other=1.2; [ "$ref" = 1.2 ] && other=1.1
@@ -310,7 +315,11 @@ build() {
                 || touch "$BAR/order-timeout"
         fi
     fi
-    echo "impl for $ref" > "src-$ref.txt"
+    if [ "$MODE" = conflict ]; then
+        echo "impl for $ref" > shared.txt
+    else
+        echo "impl for $ref" > "src-$ref.txt"
+    fi
     write_plan built
     if [ "$MODE" = hold ] && [ "$ref" = 1.1 ]; then
         "$PY" -I "$BAR/barrier.py" wait-dispatched "$RUNS" 1.2 6 || true
@@ -1659,6 +1668,57 @@ def test_e2e_tickets_parallel_dependency_waits_for_integration(project_v7, topol
     )
     assert _plan_status(layout, "Cart model") == "done"
     assert _plan_status(layout, "Cart rules") == "done"
+    _assert_ended_at_epic_boundary(doc)
+
+
+def test_e2e_tickets_parallel_conflict_is_recut_and_lands(project_v7):
+    """(21) `max_parallel = 2`, `[parallel] recut_attempts = 1`: 1.1 and 1.2 build
+    at once from one base and both write the first line of `shared.txt`. 1.1 lands;
+    1.2's candidate conflicts, so it is re-cut (`unit-recut`, trigger
+    ``conflict``) instead of escalated, re-dispatched from the target 1.1 landed,
+    and lands on top of it. The run reaches the epic boundary with no escalation,
+    both plans `done`, nothing re-cut pending and no tokens spent.
+    Ablation: `recut_attempts = 0` and 1.2 escalates, so the run pauses on it."""
+    bar = _barrier_dir(project_v7)
+    root = project_v7.project
+    layout = _scaffold(
+        project_v7,
+        _epic(EntrySpec(1, "Cart model"), EntrySpec(2, "Cart rules")),
+        isolation="worktree",
+        max_parallel=2,
+        fake=FAKE_PARALLEL_BUILD_AUTO,
+        subs=_parallel_subs(bar, root, "conflict"),
+        extra_policy="\n[parallel]\nrecut_attempts = 1\n",
+    )
+
+    _ok(_run(root, "run", timeout=300))
+
+    assert sorted(p.name for p in bar.glob("*-timeout*")) == []  # both built at once
+    parent = _parent_run_dir(root)
+    dispatched = _run_journal(parent, "worker-dispatched")
+    assert _keys(dispatched) == ["1.1", "1.2", "1.2"]
+    assert [row.get("recut") for row in dispatched] == [None, None, 1]
+    (recut,) = _run_journal(parent, "unit-recut")
+    assert (recut["story_key"], recut["trigger"], recut["attempt"]) == ("1.2", "conflict", 1)
+    assert _run_journal(parent, "story-escalated") == []
+    assert _keys(_run_journal(parent, "candidate-advanced")) == ["1.1", "1.2"]
+    assert dispatched[2]["dispatch_base"] != dispatched[1]["dispatch_base"]
+    shared = _git(root, "show", "HEAD:shared.txt")
+    assert shared.strip() == "impl for 1.2", shared
+    for title in ("Cart model", "Cart rules"):
+        assert _plan_status(layout, title) == "done"
+
+    doc = _status_doc(root, parent)
+    assert doc["recut_pending"] == [] and doc["in_flight"] == [], doc
+    recut_counts = {t["story_key"]: t.get("recut_count") for t in doc["tasks"]}
+    assert recut_counts == {"1.1": None, "1.2": 1}, recut_counts
+    assert doc["tokens"]["raw"] == 0, doc["tokens"]
+    # only the conflicted attempt's branch stays (the re-cut keeps it, beside the
+    # preserve ref); the landed units' branches are gone
+    leftover = _git(root, "branch", "--list", "--format=%(refname:short)", "bmad-loop/*")
+    assert leftover.split() == [f"bmad-loop/{recut['worker_run']}/{EPIC}/1.2"], leftover
+    assert _git(root, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert _clean(root)
     _assert_ended_at_epic_boundary(doc)
 
 

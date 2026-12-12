@@ -2228,6 +2228,9 @@ class Engine:
             self._bind_worker_unit(key)
             self._refuse_gated_story(key)
             task = StoryTask(story_key=key, epic=0, dispatch_base=self.state.worker_base)
+            if self.state.worker_carry is not None:
+                # a re-cut unit: its budget and worked time count every attempt
+                task.apply_spend_carry(self.state.worker_carry)
             self.state.tasks[key] = task
             self._work_clock_open(task, restart=True)
             self.journal.append("story-start", story_key=key)

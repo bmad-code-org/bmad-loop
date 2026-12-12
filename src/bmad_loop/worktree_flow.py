@@ -1892,14 +1892,16 @@ class UnitRecut(Exception):  # noqa: N818 - a control-flow signal, like RunPause
     """Signal: the coordinator re-cuts this unit instead of escalating it.
 
     Raised by `WorktreeFlow._escalate_candidate_failure` when the unit's
-    integration candidate hit a content conflict and the injected
+    integration candidate hit a content conflict (or, from
+    `WorktreeFlow._verify_candidate_or_escalate`, failed ``[verify]`` on a target
+    that moved since its dispatch) and the injected
     ``recut_requested`` callback (`Engine._recut_requested`; the coordinator's
     `CoordinatorFlowMixin._recut_requested`) allows a re-cut. It is raised inside
     `WorktreeFlow.integration_guard` and leaves it as an exception, so every
     re-cut write (`CoordinatorFlowMixin._recut_unit`) runs after the lock released.
     Deliberately not a ``RunPaused``: a lane's ``except RunPaused`` must never
     read it as a pause. ``key`` is the unit, ``trigger`` what failed
-    (``"conflict"``), ``reason`` the escalation reason the unit would have
+    (``"conflict"`` or ``"verify"``), ``reason`` the escalation reason the unit would have
     carried, ``candidate_path`` the composed candidate worktree (None when unread)."""
 
     def __init__(self, key: str, trigger: str, reason: str, candidate_path: Path | None) -> None:
@@ -4195,6 +4197,17 @@ class WorktreeFlow:
         if outcome.env_fault:
             reason = (
                 "an environment fault stopped [verify] on the integration candidate — " + reason
+            )
+        elif target_before != task.dispatch_base and self._recut_requested(task, "verify"):
+            # Siblings landed since the dispatch (the target moved): the failure
+            # may be theirs to share, so a coordinator allowing ``verify`` in
+            # ``[parallel] recut_on`` re-cuts the unit on the new target. Raised
+            # inside `integration_guard`, like the conflict re-cut.
+            raise UnitRecut(task.story_key, "verify", reason, path)
+        if task.recut_refs:
+            reason += (
+                f"; re-cut {len(task.recut_refs)} time(s) before, kept attempts at "
+                + ", ".join(task.recut_refs)
             )
         self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
 
