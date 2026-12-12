@@ -42656,6 +42656,49 @@ def test_malformed_precheck_tree_receipt_pauses_on_resume(project, monkeypatch, 
     assert "unit-merged" not in journal_kinds(resumed)
 
 
+def test_precheck_tree_read_fault_leaves_receipt_resumable(project, monkeypatch):
+    """A git fault reading the pre-check candidate's tree, as the cleanup is
+    being armed, pauses with the receipt still ``armed`` and plan-free — the
+    only armed shape `_validated_integration_attempt` accepts — so once git
+    recovers the resume re-checks and lands the bundle.
+
+    Ablation: record ``cleanup_plan`` on the receipt before the tree read and the
+    paused receipt persists ``armed`` with a plan, so the resume pauses on
+    "receipt is missing or malformed" instead of landing (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    real_tree = verify.revision_tree_oid
+
+    def tree_read_fault(repo, revision):
+        raise verify.GitError("injected tree read fault")
+
+    monkeypatch.setattr(verify, "revision_tree_oid", tree_read_fault)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "target collision cleanup could not be armed" in (engine.state.paused_reason or "")
+    receipt = load_state(engine.run_dir).tasks["dw-fix"].integration_attempt
+    assert receipt is not None
+    assert (receipt["phase"], receipt["cleanup_plan"]) == ("armed", None)
+    assert "precheck_tree" not in receipt
+    assert "unit-merge-started" not in journal_kinds(engine)
+
+    monkeypatch.setattr(verify, "revision_tree_oid", real_tree)
+    resumed, adapter = resume_sweep(project, engine, [])
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert resumed.state.tasks["dw-fix"].phase == Phase.DONE
+    assert "unit-merged" in journal_kinds(resumed)
+
+
 def test_target_moved_again_after_precheck_escalates_before_any_receipt(project, monkeypatch):
     """A target that advances after the pre-check returns, before the merge reads
     its planned target, escalates: nothing is armed or merged, the operator's

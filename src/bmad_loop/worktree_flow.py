@@ -4952,16 +4952,22 @@ class WorktreeFlow:
                     raise verify.IntegrationEvidenceError(
                         "target changed after collision planning and before cleanup"
                     )
-                attempt["cleanup_plan"] = plan_payload
                 # The pre-check candidate's tree, for the post-merge assertion on
                 # every leg: this is the last durable receipt write before git
                 # runs, so a replay that finds the merge landed (and runs no
                 # pre-check) still asserts the tree this session verified. Only
                 # the tree oid — the receipt stays bound to strategy, source and
                 # the reflog transition. Popped when no pre-check is owed, so a
-                # reused receipt never carries an earlier session's tree.
-                if precheck is not None:
-                    attempt["precheck_tree"] = verify.revision_tree_oid(repo, precheck.sha)
+                # reused receipt never carries an earlier session's tree. Read
+                # before the receipt is touched: `attempt` IS the persisted
+                # receipt, and a failed read must leave it armed with no plan —
+                # the only armed shape a resume accepts.
+                precheck_tree = (
+                    verify.revision_tree_oid(repo, precheck.sha) if precheck is not None else None
+                )
+                attempt["cleanup_plan"] = plan_payload
+                if precheck_tree is not None:
+                    attempt["precheck_tree"] = precheck_tree
                 else:
                     attempt.pop("precheck_tree", None)
                 attempt["phase"] = "cleanup-pending"
