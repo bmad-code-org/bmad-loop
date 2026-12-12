@@ -401,7 +401,7 @@ bmad-loop delete [--project PROJECT] [--force] run_id
 - Refuses (exit 1), even with `--force` and before `--force` stops anything, an unfinished worktree-isolated sweep run that still holds ledger closes in a shared ticket store for code that never landed. The message names the entries and `bmad-loop resume <run>`, which lands or reopens them. See [the sweep guide](../sweep-guide.md#sweeps-on-bmad-v7).
 - Also refuses (exit 1), even with `--force`, any run of any type whose state cannot be read, and such a sweep run whose config, store topology or ledger cannot be read, or whose pinned initiative is no longer active while its store is shared, since it cannot be told whether it holds such closes. Repair what could not be read and retry; a run you have confirmed holds no closes can be removed by hand.
 - Refuses (exit 1), even with `--force` and before `--force` stops anything, a parallel worker run whose parent run has not finished: the parent lands the worker's ticket from its worktree. Let the parent finish, or delete the parent first.
-- Also prunes git worktree entries for worktrees the run held.
+- Also prunes git worktree entries for worktrees the run held. That prune destroys any submodule clone private to a kept unit worktree. Each such clone gets a stderr `warning:` line naming it and the gitlink commit it holds, including a clone whose worktree checkout is already gone (removed by hand, or by an interrupted delete), another run's included, since the prune is repository-wide; the delete is never refused over one. A clone still on disk after the prune (git never prunes a locked worktree, this run's or another's) is reported as surviving, not destroyed.
 
 ### `archive`
 

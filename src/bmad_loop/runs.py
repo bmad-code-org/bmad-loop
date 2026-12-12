@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from . import (
     bmadconfig,
@@ -89,6 +89,9 @@ from .platform_util import (
     safe_segment,
 )
 from .process_host import ProcessHostError, get_process_host
+
+if TYPE_CHECKING:  # workspace imports runs (via recovery_flow) at module load
+    from .workspace import CloneDegrade
 
 # The multiplexer registry's directory name inside a project's state subtree (see
 # `mux_registry_root`). It sits beside the run entries and must never BE one: the
@@ -4105,7 +4108,14 @@ def delete_run(
     reported through ``warn`` too; the deletion itself has already happened. A
     missing state (an unreadable one is refused above, except on the failed-launch
     unwind) leaves the code root unknown: ``project`` is pruned as the likely one,
-    and ``warn`` always says the cleanup is unconfirmed."""
+    and ``warn`` always says the cleanup is unconfirmed.
+
+    That prune deletes each kept worktree's admin dir and the worktree-private
+    submodule clones in it, so before the removal those clones are listed
+    (:func:`_kept_worktree_clone_degrades`), and once the run is deleted each one
+    is reported through ``warn``: as destroyed when it is gone after the prune, and
+    as surviving when it is still there (git never prunes a locked entry). Listing
+    them never refuses or fails the delete."""
     _refuse_uncontained_run_dir(project, run_dir, "delete")
     with state_lock(run_dir, blocking=wait_for_lock):
         if _expected_composer_claim is not None:
@@ -4151,7 +4161,16 @@ def delete_run(
             state is not None and any(t.worktree_path for t in state.tasks.values())
         )
         run_res = run_dir.resolve()
+        # Before the rmtree, for the same reason: the prune below deletes each kept
+        # worktree's admin dir, and with it any submodule clone private to it.
+        clone_records = (
+            _kept_worktree_clone_degrades(project, run_dir, run_res, state)
+            if held_worktrees
+            else []
+        )
         retrying_rmtree(run_dir)
+        notes: list[str] = []
+        fault: str | None = None
         if held_worktrees:
             if state is not None:
                 # A project-owned code root moves with a renamed project, an ancestor
@@ -4167,14 +4186,114 @@ def delete_run(
                     "`git worktree prune` there"
                 )
             if fault is not None:
-                note = f"run {run_dir.name} deleted, but {fault}"
-                if warn is None:
-                    print(f"warning: {note}", file=sys.stderr)
-                else:
-                    warn(note)
+                notes.append(f"run {run_dir.name} deleted, but {fault}")
+        notes.extend(
+            f"run {run_dir.name} deleted; {_pruned_clone_line(clone, line, fault)}"
+            for clone, line in clone_records
+        )
+        for note in notes:
+            if warn is None:
+                print(f"warning: {note}", file=sys.stderr)
+            else:
+                warn(note)
         # after the run dir, never before: a raise above leaves the run whole, and a
         # whole run keeps its control plane (see _discard_state_dir).
         _discard_state_dir(project, run_dir.name)
+
+
+def _pruned_clone_line(clone: Path | None, line: str, prune_fault: str | None) -> str:
+    """A pre-delete clone ``line`` as it stands once :func:`delete_run`'s prune has
+    run, so no line claims a destruction that did not happen.
+
+    A named ``clone`` still on disk survived the prune — git never prunes a
+    locked entry, this run's or another's — so its line says so and that a later
+    prune destroys it; a gone one keeps its line. A cannot-inspect line (no
+    ``clone``) cannot be checked: with ``prune_fault`` set its "destroyed" is made
+    conditional on a prune that could not be confirmed."""
+    # lazy: workspace -> recovery_flow -> runs
+    from .workspace import DESTROYED_UNRECORDED, PRUNE_DESTROYS, TEARDOWN_DESTROYS
+
+    if clone is None:
+        if prune_fault is None or not line.endswith(DESTROYED_UNRECORDED):
+            return line
+        return (
+            line.removesuffix(DESTROYED_UNRECORDED)
+            + "any such clone is destroyed unrecorded once its admin entry is pruned,"
+            " which this delete could not confirm"
+        )
+    if not os.path.lexists(clone):
+        return line
+    for lead in (TEARDOWN_DESTROYS, PRUNE_DESTROYS):
+        if line.startswith(lead):
+            return (
+                "this clone survived the worktree prune (git never prunes a locked entry) "
+                "and remains until one succeeds: a later prune would destroy" + line[len(lead) :]
+            )
+    return line
+
+
+def _kept_worktree_clone_degrades(
+    project: Path, run_dir: Path, run_res: Path, state: RunState | None
+) -> list[CloneDegrade]:
+    """The :func:`~bmad_loop.workspace.private_submodule_clone_records` of
+    every kept unit worktree under ``run_dir``, read before :func:`delete_run`
+    removes it (DW-700): the entries of ``worktrees/`` and each recorded
+    ``worktree_path`` that resolves under ``run_res``, once each — plus
+    (:func:`~bmad_loop.workspace.stranded_submodule_clone_records`) the clones of
+    any admin entry of the code root whose checkout has lost its ``.git``, this
+    run's or not, which the repository-wide prune deletes all the same.
+
+    Never raises — the delete goes ahead whatever this finds. A fault while
+    enumerating is one clone-less record saying the run's worktrees could not be
+    inspected; the probes turn their own faults into such records. ``project`` and ``state`` only name the
+    code root in the probe's fault lines."""
+    # lazy: workspace -> recovery_flow -> runs
+    from .workspace import (
+        DESTROYED_UNRECORDED,
+        private_submodule_clone_records,
+        stranded_submodule_clone_records,
+        unit_worktrees_dir,
+    )
+
+    try:
+        code_root = rebase_recorded_code_root(state, project) if state is not None else project
+        candidates: list[Path] = []
+        if state is not None:
+            candidates.extend(
+                Path(t.worktree_path) for t in state.tasks.values() if t.worktree_path
+            )
+        kept = unit_worktrees_dir(run_dir)
+        if kept.is_dir() and not kept.is_symlink():
+            with os.scandir(kept) as entries:
+                candidates.extend(
+                    sorted(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
+                )
+        seen: set[Path] = set()
+        records: list[CloneDegrade] = []
+        for wt in candidates:
+            try:
+                resolved = wt.resolve()
+                resolved.relative_to(run_res)
+            except (OSError, RuntimeError, ValueError):
+                continue  # outside the run dir (or unresolvable): delete does not remove it
+            # no `.git` of its own: not a worktree, and git would answer for the
+            # enclosing checkout instead, whose admin dir this delete never touches
+            if resolved in seen or not os.path.lexists(resolved / ".git"):
+                continue
+            seen.add(resolved)
+            records.extend(private_submodule_clone_records(code_root, wt))
+        # The prune below is repository-wide: it also takes any other admin entry
+        # whose checkout lost its `.git`. Those probed above are not reported twice.
+        records.extend(stranded_submodule_clone_records(code_root, seen))
+        return records
+    except (OSError, RuntimeError, ValueError) as e:
+        return [
+            (
+                None,
+                "cannot inspect its kept worktrees for worktree-private submodule clones "
+                f"({e}); {DESTROYED_UNRECORDED}",
+            )
+        ]
 
 
 def _prune_deleted_run_worktrees(repo: Path, run_res: Path) -> str | None:

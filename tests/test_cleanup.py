@@ -8,11 +8,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import git, install_bmad_config, machine_json, submodule_source
+from conftest import git, install_bmad_config, machine_json, remove_tree, submodule_source
 
-from bmad_loop import cli, platform_util, runs, verify
+from bmad_loop import cli, platform_util, runs, verify, workspace
 from bmad_loop.journal import STATE_FILE, VERIFY_DIR, save_state
-from bmad_loop.model import RunState
+from bmad_loop.model import RunState, StoryTask
 
 
 @pytest.fixture(autouse=True)
@@ -182,13 +182,14 @@ def test_reconcile_orphan_worktrees_dry_run(project):
     assert wt.exists()  # dry run removes nothing
 
 
-def _run_worktree_with_committed_submodule(project, tmp_path):
-    """``(repo, run_dir, wt, clone, sha)``: a run worktree whose build added and
-    committed ``vendor/sub`` — a clone private to the worktree's admin dir."""
+def _run_worktree_with_committed_submodule(project, tmp_path, rel="worktrees/unit"):
+    """``(repo, run_dir, wt, clone, sha)``: a run worktree at ``run_dir / rel`` whose
+    build added and committed ``vendor/sub`` — a clone private to the worktree's
+    admin dir."""
     repo = project.project
     run_dir = _state_run(repo, "20260101-000000-aaaa")
-    wt = run_dir / "worktrees" / "unit"
-    wt.parent.mkdir(parents=True)
+    wt = run_dir / rel
+    wt.parent.mkdir(parents=True, exist_ok=True)
     verify.worktree_add(repo, wt, "feat", "main")
     source = submodule_source(tmp_path / "sub", "README", "sub\n")
     subprocess.run(
@@ -256,6 +257,244 @@ def test_reconcile_orphan_worktrees_dry_run_journals_no_clone(project, tmp_path)
     assert fault is None
     assert wt.exists() and clone.is_dir()
     assert _journal_records(run_dir, "worktree-teardown-degraded") == []
+
+
+def test_delete_run_warns_of_a_destroyed_submodule_clone(project, tmp_path):
+    """`bmad-loop delete` over a run whose kept unit worktree holds a private
+    submodule clone: the run is deleted, git's admin dir (and the clone) is
+    pruned, and one warning names the clone and the gitlink it held.
+
+    Ablation (performed): drop the `_kept_worktree_clone_degrades` call from
+    `delete_run` — `notes` is empty and this FAILS."""
+    repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert not clone.exists()  # the prune took the admin dir with the clone
+    (note,) = notes
+    assert note.startswith(f"run {run_dir.name} deleted; ")
+    assert str(clone) in note and f"gitlink commit {sha}" in note
+
+
+@pytest.mark.parametrize("rel", ["worktrees/unit", "kept-unit"])
+def test_delete_run_warns_once_for_a_recorded_worktree_path(project, tmp_path, rel):
+    """A mount recorded in state is inspected whether or not it lies under
+    ``worktrees/`` (the legacy kept shape sits elsewhere in the run dir), and one
+    also found under ``worktrees/`` is reported once, not twice.
+
+    Ablation (performed): drop the `state.tasks` branch of
+    `_kept_worktree_clone_degrades` — the ``kept-unit`` row has no note and FAILS;
+    drop the `seen` dedup — the ``worktrees/unit`` row has two notes and FAILS."""
+    repo, run_dir, wt, clone, _ = _run_worktree_with_committed_submodule(project, tmp_path, rel)
+    _state_run(
+        repo,
+        run_dir.name,
+        tasks={"1-1-a": StoryTask("1-1-a", 1, worktree_path=str(wt))},
+    )
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    (note,) = notes
+    assert str(clone) in note
+
+
+def test_delete_run_skips_a_kept_dir_without_its_own_git(project, tmp_path):
+    """A dir under ``worktrees/`` with no ``.git`` of its own is no worktree: git
+    would answer for the enclosing checkout. When the project is itself a linked
+    worktree with a private submodule clone, that clone is never claimed as one the
+    delete destroys.
+
+    Ablation (performed): drop the `.git` check — the project's own clone is
+    reported and this FAILS."""
+    main = project.project
+    linked = tmp_path / "linked"
+    verify.worktree_add(main, linked, "linked", "main")
+    source = submodule_source(tmp_path / "sub", "README", "sub\n")
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "-C", str(linked)]
+        + ["submodule", "add", "-q", str(source), "vendor/sub"],
+        check=True,
+        capture_output=True,
+    )
+    admin = Path(git(linked, "rev-parse", "--absolute-git-dir")).resolve()
+    assert (admin / "modules" / "vendor" / "sub").is_dir()  # premise: a private clone
+    run_dir = _state_run(linked, "20260101-000000-aaaa")
+    (run_dir / "worktrees" / "stray").mkdir(parents=True)
+    notes: list[str] = []
+
+    runs.delete_run(linked, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert notes == []
+
+
+def test_delete_run_qualifies_clones_a_locked_worktree_keeps(project, tmp_path):
+    """A locked entry survives `git worktree prune`, and with it the admin dir's
+    clone: the warning says the clone survived and a later prune destroys it,
+    never that it was destroyed, beside the existing unlock-and-prune remedy.
+
+    Ablation (performed): skip the post-prune existence check — the note claims
+    "destroys" and this FAILS."""
+    repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+    git(repo, "worktree", "lock", str(wt))
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert clone.is_dir()  # premise: the locked admin dir kept its clone
+    fault, clone_note = notes
+    assert "git still registers" in fault and "git worktree unlock" in fault
+    assert "survived the worktree prune" in clone_note
+    assert "destroys" not in clone_note  # no claim the clone is already gone
+    assert "a later prune would destroy worktree-private submodule clone" in clone_note
+    assert str(clone) in clone_note and f"gitlink commit {sha}" in clone_note
+
+
+@pytest.mark.parametrize("what", ["checkout", "gitfile"])
+def test_delete_run_warns_of_a_clone_whose_checkout_is_already_gone(project, tmp_path, what):
+    """A kept checkout removed by hand, or one an interrupted delete stripped of
+    its ``.git``, leaves its admin dir and clone behind; the prune still destroys
+    them, so the warning still names the clone and its gitlink.
+
+    Ablation (performed): drop the `stranded_submodule_clone_degrades` call from
+    `_kept_worktree_clone_degrades` — `notes` is empty and this FAILS."""
+    repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+    if what == "checkout":
+        remove_tree(wt)
+    else:
+        (wt / ".git").unlink()
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert not clone.exists()  # the prune took the stranded admin dir
+    (note,) = notes
+    assert note.startswith(f"run {run_dir.name} deleted; worktree prune destroys")
+    assert str(clone) in note and f"gitlink commit {sha}" in note
+
+
+def test_delete_run_warns_of_another_runs_stranded_clone(project, tmp_path):
+    """`git worktree prune` is repository-wide: deleting one run also prunes another
+    run's admin entry whose checkout is gone, so that clone is named too.
+
+    Ablation (performed): drop the `stranded_submodule_clone_degrades` call — no
+    note, and this FAILS."""
+    repo, other_run, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+    remove_tree(wt)
+    run_dir = _state_run(repo, "20260101-000000-bbbb")
+    (run_dir / "worktrees").mkdir()
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert other_run.exists() and not run_dir.exists()
+    assert not clone.exists()  # premise: this delete's prune took the other run's entry
+    (note,) = notes
+    assert str(clone) in note and f"gitlink commit {sha}" in note
+
+
+def test_delete_run_another_runs_locked_stranded_clone_survives(project, tmp_path):
+    """Another run's locked entry whose checkout is gone is scanned, but this
+    delete's prune (confirmed for its own run) never takes it: the note says the
+    clone survived, not that it was destroyed.
+
+    Ablation (performed): skip the post-prune existence check — the note claims
+    "destroys" and this FAILS."""
+    repo, other_run, wt, clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+    git(repo, "worktree", "lock", str(wt))
+    remove_tree(wt)
+    run_dir = _state_run(repo, "20260101-000000-bbbb")
+    (run_dir / "worktrees").mkdir()
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert clone.is_dir()  # premise: locked, so kept by the prune
+    (note,) = notes  # this run's own prune is confirmed: no fault note
+    assert str(clone) in note and "survived the worktree prune" in note
+    assert "destroys" not in note
+
+
+def test_delete_run_inspection_fault_under_unconfirmed_prune_is_conditional(
+    project, tmp_path, monkeypatch
+):
+    """A cannot-inspect line names no clone to check afterwards; when the prune is
+    unconfirmed too, its "destroyed unrecorded" is made conditional on that prune.
+
+    Ablation (performed): keep the fault line as the probe wrote it — the note
+    lacks "could not confirm" and this FAILS."""
+    repo, run_dir, wt, _clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+    git(repo, "worktree", "lock", str(wt))
+
+    def boom(_run_dir):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(workspace, "unit_worktrees_dir", boom)
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    fault, inspect = notes
+    assert "git still registers" in fault
+    assert "cannot inspect its kept worktrees" in inspect
+    assert "destroyed unrecorded once its admin entry is pruned" in inspect
+    assert "could not confirm" in inspect
+
+
+def test_delete_run_reports_a_moved_checkouts_clone_once(project, tmp_path):
+    """A kept checkout moved by hand within the run dir is probed in its new place;
+    its admin entry, whose back-pointer names the old path, is not reported again
+    as already gone.
+
+    Ablation (performed): pass no probed checkouts to the stranded scan — two
+    notes, and this FAILS."""
+    repo, run_dir, wt, clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+    wt.rename(wt.with_name("moved"))
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    (note,) = notes
+    assert str(clone) in note and "already gone" not in note
+
+
+def test_delete_run_without_worktrees_runs_no_probe(project, monkeypatch):
+    """No kept worktree, no inspection: the probe is not consulted at all.
+
+    Ablation (performed): call the probe unconditionally — this FAILS."""
+    run_dir = _state_run(project.project, "20260101-000000-aaaa")
+    monkeypatch.setattr(
+        runs,
+        "_kept_worktree_clone_degrades",
+        lambda *a: pytest.fail("probed a run with no worktrees"),
+    )
+    notes: list[str] = []
+
+    runs.delete_run(project.project, run_dir, warn=notes.append)
+
+    assert not run_dir.exists() and notes == []
+
+
+def test_delete_run_inspection_fault_still_deletes(project, tmp_path, monkeypatch):
+    """An enumeration fault is a line, never a refusal: the run is still deleted."""
+    repo, run_dir, _wt, _clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+
+    def boom(_run_dir):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(workspace, "unit_worktrees_dir", boom)
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert any("cannot inspect its kept worktrees" in n and "denied" in n for n in notes)
 
 
 def test_reconcile_orphan_worktrees_spawn_fault_degrades_to_noop(project, monkeypatch):
