@@ -1224,6 +1224,7 @@ class Engine:
             carry_isolated_ledger_writes=lambda task: self._carry_isolated_ledger_writes(task),
             land_post_landing_writes=lambda task: self._land_post_landing_writes(task),
             reopen_unlanded_close=lambda task: self._reopen_unlanded_close(task),
+            recut_requested=lambda task, trigger: self._recut_requested(task, trigger),
             escalation_pause=self._escalation_pause,
             hard_stop=self._hard_stop_requested,
             workspace_get=lambda: self.workspace,
@@ -2227,6 +2228,9 @@ class Engine:
             self._bind_worker_unit(key)
             self._refuse_gated_story(key)
             task = StoryTask(story_key=key, epic=0, dispatch_base=self.state.worker_base)
+            if self.state.worker_carry is not None:
+                # a re-cut unit: its budget and worked time count every attempt
+                task.apply_spend_carry(self.state.worker_carry)
             self.state.tasks[key] = task
             self._work_clock_open(task, restart=True)
             self.journal.append("story-start", story_key=key)
@@ -5946,6 +5950,14 @@ class Engine:
         A sweep reopens an isolated bundle's close in a shared-store ledger
         (DW-569). Base: none."""
         del task
+
+    def _recut_requested(self, task: StoryTask, trigger: str) -> bool:
+        """Whether ``task``'s integration-candidate failure (``trigger``:
+        ``"conflict"``) re-cuts the unit (``worktree_flow.UnitRecut``) instead of
+        escalating it. Only a coordinator's integration lane re-cuts
+        (`CoordinatorFlowMixin._recut_requested`). Base: never."""
+        del task, trigger
+        return False
 
     def _landed_code_commit(self, task: StoryTask) -> str | None:
         """The code commit a store commit's trailers name for ``task`` (a tickets

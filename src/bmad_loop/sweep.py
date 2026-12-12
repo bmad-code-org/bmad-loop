@@ -39,7 +39,11 @@ from . import deferredwork, devcontract, gates, sprintstatus, ticketstore, verif
 from .adapters.generic import _result_path, load_result_document, parse_result_document
 from .bmadconfig import ProjectPaths
 from .codex_trust import DAEMON_ENV_HINT
-from .coordinator import HOLD_PREREQUISITE_PENDING, free_slot
+from .coordinator import (
+    HOLD_PREREQUISITE_PENDING,
+    free_slot,
+    overlap_hold,
+)
 from .coordinator_flow import CoordinatorFlowMixin
 from .coordinator_io import WorkerSpawner
 from .engine import (
@@ -2921,7 +2925,8 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         Between the two guards, coordinated admission (`_prepare_bundle_task`
         with ``for_worker``) never meets an unsettled task, and it refuses one
         if it does (DW-697). A bundle a worker record still holds is skipped:
-        the coordinator lands it."""
+        the coordinator lands it, and re-dispatches a re-cut one (its record
+        ``recut``) to a fresh worker run."""
         recovered = 0
         for task in list(self.state.tasks.values()):
             if task.settled or not BUNDLE_KEY_RE.match(task.story_key):
@@ -2981,6 +2986,9 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                 bundle_file=bundle_file,
                 dispatch_base=self.state.worker_base,
             )
+            if self.state.worker_carry is not None:
+                # a re-cut bundle: its budget and worked time count every attempt
+                task.apply_spend_carry(self.state.worker_carry)
             self.state.tasks[key] = task
             self._work_clock_open(task, restart=True)
             self.journal.append("bundle-start", story_key=key, dw_ids=list(dw_ids))
@@ -3972,10 +3980,16 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         A ledger the run holds in doubt withholds every queued bundle
         (`sweep-bundles-withheld`). Otherwise each bundle is walked in turn: one
         whose task already settled, or that a worker run already holds, is
-        graded and dropped; one whose ``after`` prerequisite did not land is
-        skipped with its ids open (`sweep-bundle-prerequisite-unmet`, which in
-        turn skips its own dependents); one whose prerequisite is still pending
-        waits (`admission-held`, ``prerequisite-pending``). An admitted bundle
+        graded and dropped; one the coordinator re-cut and has not re-dispatched
+        yet (`RunState.recut_pending`) is dropped ungraded, since
+        `_redispatch_recut` owns it (a resume's settle pass lands it before any
+        cycle, so this is a backstop); one whose ``after`` prerequisite did not
+        land is skipped with its ids open (`sweep-bundle-prerequisite-unmet`,
+        which in turn skips its own dependents); one whose prerequisite is still
+        pending waits (`admission-held`, ``prerequisite-pending``). Once a re-cut
+        latched the sweep to serial (`RunState.overlap_latched`, ``[parallel]
+        serialize_after_overlap``), admission stops while any bundle is pending
+        (`admission-held`, ``overlap-serialized``). An admitted bundle
         needs a free slot, and every dispatch after the first in a round
         re-probes the config digest (a drift starts the ``policy-drift`` drain);
         its task is prepared (`_prepare_bundle_task`) and dispatched to a worker
@@ -4003,6 +4017,11 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             name, attempt = self._bundle_names[bundle.name]
             key = self._bundle_key(name, cycle)
             task = self.state.tasks.get(key)
+            if key in self.state.recut_pending:
+                # Re-cut and not re-dispatched yet: `_redispatch_recut` owns it,
+                # and a cycle grades it once it settled, never here while pending.
+                self._bundle_queue.remove(bundle)
+                continue
             if (task is not None and task.settled) or key in self.state.workers:
                 self._bundle_queue.remove(bundle)
                 self._grade_bundle(key)
@@ -4021,6 +4040,13 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                     after=list(prerequisites),
                 )
                 continue
+            # A re-cut latched the whole sweep to serial: nothing more is
+            # admitted while any bundle is in flight, queued or re-cut pending.
+            busy = frozenset({"sweep"}) if self._pending_work() else frozenset[str]()
+            hold = overlap_hold("sweep", latched=frozenset(self.state.overlap_latched), busy=busy)
+            if hold is not None:
+                self._note_hold(key, hold)
+                break
             if (
                 len(self.state.in_flight_keys()) >= max_parallel
                 or free_slot(self._worker_records(), max_parallel) is None
@@ -4047,6 +4073,12 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             self._dispatch_worker(key)
             dispatched += 1
         return not self._bundle_queue and not self._pending_work()
+
+    def _recut_scope(self, task: StoryTask) -> str:
+        """A re-cut latches the whole sweep to serial: bundles carry no epic,
+        and any two may touch the same lines."""
+        del task
+        return "sweep"
 
     def _dispatch_placeholder(self, key: str) -> StoryTask:
         """The bundle task `_admit` prepared: its ids and the intent document

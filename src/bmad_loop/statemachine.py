@@ -61,8 +61,10 @@ TRANSITIONS: dict[Phase, frozenset[Phase]] = {
     # BUILT: an isolated unit committed in its worktree; the integration lane
     # merges it onto the target and moves it to its landing phase. ESCALATED is
     # listed for completeness: a failed merge-back escalates it directly
-    # (`WorktreeFlow.keep_branch_and_escalate`).
-    Phase.BUILT: frozenset({Phase.DONE, Phase.AWAITING_OPERATOR, Phase.ESCALATED}),
+    # (`WorktreeFlow.keep_branch_and_escalate`). PENDING: the coordinator re-cuts a
+    # unit whose candidate conflicted (`CoordinatorFlowMixin._recut_unit`); it is
+    # re-dispatched from the current target.
+    Phase.BUILT: frozenset({Phase.DONE, Phase.AWAITING_OPERATOR, Phase.ESCALATED, Phase.PENDING}),
     Phase.TRIAGE_RUNNING: frozenset({Phase.TRIAGE_VERIFY}),
     # TRIAGE_RUNNING: invalid triage output retries with feedback, like DEV_VERIFY
     Phase.TRIAGE_VERIFY: frozenset(

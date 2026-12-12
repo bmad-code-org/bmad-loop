@@ -25,7 +25,13 @@ breaking changes may land in a minor release.
   The parent's candidate `[verify]` commands and probes get a reserved slot past every
   worker's. `run` on a parent initiative fans each child's tickets out the same way, and
   waits for a finished child run's worker runs to exit before closing the child. The
-  Unity plugin refuses `editor_mode = "per_worktree"` with `max_parallel` > 1.
+  Unity plugin refuses `editor_mode = "per_worktree"` with `max_parallel` > 1. Opt-in
+  `[parallel] recut_attempts` re-cuts a ticket whose candidate conflicts instead of
+  pausing the run: the attempt is kept on a `-recut` preserve ref, the ticket is rebuilt
+  from the current target outside `--max-stories` with its spend carried, and its epic
+  then runs one ticket at a time (`serialize_after_overlap`); `recut_on` adds candidate
+  `[verify]` failures on a moved target. `status --json` shows `recut_pending` and a
+  per-task `recut_count`.
 - Sweeps on v7 build up to `[scm] max_parallel` bundles at once, each in a worker run,
   landed in dispatch order. Triage may order bundles with `after`; a dependent of a
   bundle that did not land is skipped with its entries open. A bundle landing on a target
@@ -38,7 +44,10 @@ breaking changes may land in a minor release.
   its exact plan slug and reads back only that plan, never a sibling bundle's. An
   auto-sweep started inside a run fans out too: a hard `stop` of that run reaches the
   sweep's worker runs, and the run waits for any still running after the sweep returns
-  or crashes. The Unity plugin's `per_worktree` refusal applies to sweeps too.
+  or crashes. The Unity plugin's `per_worktree` refusal applies to sweeps too. A bundle
+  whose pre-check conflicts is re-cut the same way under `[parallel] recut_attempts`, the
+  rest of the sweep then runs one bundle at a time, and a shared-store close is reopened
+  for the rebuild.
 - Compose append-only files listed in `[parallel] shared_append` (a changelog, an index)
   with git's `union` merge driver in the integration candidate, so two units appending to
   the same file land with the target's lines first instead of escalating a conflict. The

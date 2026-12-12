@@ -1888,6 +1888,30 @@ class _Candidate:
     config: tuple[str, ...] = ()
 
 
+class UnitRecut(Exception):  # noqa: N818 - a control-flow signal, like RunPaused
+    """Signal: the coordinator re-cuts this unit instead of escalating it.
+
+    Raised by `WorktreeFlow._escalate_candidate_failure` when the unit's
+    integration candidate hit a content conflict (or, from
+    `WorktreeFlow._verify_candidate_or_escalate`, failed ``[verify]`` on a target
+    that moved since its dispatch) and the injected
+    ``recut_requested`` callback (`Engine._recut_requested`; the coordinator's
+    `CoordinatorFlowMixin._recut_requested`) allows a re-cut. It is raised inside
+    `WorktreeFlow.integration_guard` and leaves it as an exception, so every
+    re-cut write (`CoordinatorFlowMixin._recut_unit`) runs after the lock released.
+    Deliberately not a ``RunPaused``: a lane's ``except RunPaused`` must never
+    read it as a pause. ``key`` is the unit, ``trigger`` what failed
+    (``"conflict"`` or ``"verify"``), ``reason`` the escalation reason the unit would have
+    carried, ``candidate_path`` the composed candidate worktree (None when unread)."""
+
+    def __init__(self, key: str, trigger: str, reason: str, candidate_path: Path | None) -> None:
+        super().__init__(reason)
+        self.key = key
+        self.trigger = trigger
+        self.reason = reason
+        self.candidate_path = candidate_path
+
+
 class WorktreeFlow:
     """Provision, drive, integrate and reclaim per-unit git worktrees.
 
@@ -1900,7 +1924,8 @@ class WorktreeFlow:
     ledger bookkeeping after a successful merge, ``land_post_landing_writes`` makes
     the writes the engine latched for after landing, ``reopen_unlanded_close`` undoes
     the writes that assumed a landing before an escalation's terminal save,
-    ``workspace_get``/``workspace_set``
+    ``recut_requested`` asks whether a candidate failure re-cuts the unit
+    (`UnitRecut`) instead of escalating it, ``workspace_get``/``workspace_set``
     read and swap the engine's active workspace, ``escalation_pause`` raises the
     engine's ``RunPaused`` and ``hard_stop`` its hard-stop ``RunStopped`` (injected so
     this module need not import ``engine`` — that would reintroduce a runtime<->engine
@@ -1924,6 +1949,7 @@ class WorktreeFlow:
         escalation_pause: Callable[..., NoReturn],
         land_post_landing_writes: Callable[[StoryTask], None] = lambda task: None,
         reopen_unlanded_close: Callable[[StoryTask], None] = lambda task: None,
+        recut_requested: Callable[[StoryTask, str], bool] = lambda task, trigger: False,
         workspace_get: Callable[[], Workspace],
         workspace_set: Callable[[Workspace], None],
         unit_branch_epic: Callable[[StoryTask], str | None] = lambda task: None,
@@ -1950,6 +1976,7 @@ class WorktreeFlow:
         self._carry_isolated_ledger_writes = carry_isolated_ledger_writes
         self._land_post_landing_writes = land_post_landing_writes
         self._reopen_unlanded_close = reopen_unlanded_close
+        self._recut_requested = recut_requested
         self._pause = escalation_pause
         # Raises the engine's hard-stop `RunStopped` when a stop request arrives
         # during an integration-lock wait (injected for the reason
@@ -4171,6 +4198,17 @@ class WorktreeFlow:
             reason = (
                 "an environment fault stopped [verify] on the integration candidate — " + reason
             )
+        elif target_before != task.dispatch_base and self._recut_requested(task, "verify"):
+            # Siblings landed since the dispatch (the target moved): the failure
+            # may be theirs to share, so a coordinator allowing ``verify`` in
+            # ``[parallel] recut_on`` re-cuts the unit on the new target. Raised
+            # inside `integration_guard`, like the conflict re-cut.
+            raise UnitRecut(task.story_key, "verify", reason, path)
+        if task.recut_refs:
+            reason += (
+                f"; re-cut {len(task.recut_refs)} time(s) before, kept attempts at "
+                + ", ".join(task.recut_refs)
+            )
         self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
 
     def _escalate_candidate_failure(
@@ -4254,6 +4292,15 @@ class WorktreeFlow:
             + " — the target checkout was not touched and the candidate is preserved "
             f"for inspection: {middle}; then {self.escalated_merge_remedy(task)}. {e}"
         )
+        if isinstance(e, verify.MergeConflictError) and self._recut_requested(task, "conflict"):
+            # Raised inside `integration_guard`; the coordinator re-cuts the unit
+            # after the lock released (`CoordinatorFlowMixin._recut_unit`).
+            raise UnitRecut(task.story_key, "conflict", reason, path)
+        if task.recut_refs:
+            reason += (
+                f"; re-cut {len(task.recut_refs)} time(s) before, kept attempts at "
+                + ", ".join(task.recut_refs)
+            )
         self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
         raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
 

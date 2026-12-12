@@ -140,13 +140,24 @@ def test_built_is_not_terminal_but_settled():
     task = StoryTask(story_key="1-1-x", epic=1, phase=Phase.BUILT)
     assert not task.terminal and task.settled
     assert TRANSITIONS[Phase.BUILT] == frozenset(
-        {Phase.DONE, Phase.AWAITING_OPERATOR, Phase.ESCALATED}
+        {Phase.DONE, Phase.AWAITING_OPERATOR, Phase.ESCALATED, Phase.PENDING}
     )
     for phase in Phase:
         if phase is Phase.BUILT:
             continue
         other = StoryTask(story_key="1-1-x", epic=1, phase=phase)
         assert other.settled == other.terminal
+
+
+def test_built_to_pending_is_the_recut_edge():
+    """A re-cut sends a BUILT unit back to PENDING, to be re-dispatched from the
+    current target. The edge is one-way: PENDING still never jumps to BUILT."""
+    task = StoryTask(story_key="1-1-x", epic=1, phase=Phase.BUILT)
+    advance(task, Phase.PENDING)
+    assert task.phase is Phase.PENDING
+    with pytest.raises(IllegalTransition):
+        advance(task, Phase.BUILT)
+    assert task.phase is Phase.PENDING
 
 
 def test_triage_path_sequence():

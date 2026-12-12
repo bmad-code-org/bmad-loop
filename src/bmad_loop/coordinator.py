@@ -17,7 +17,11 @@ exits, and a built/deferred unit becomes ``integrated`` once the lane retires
 it. ``stopped`` is a worker the coordinator stopped. ``faulted`` is an exited
 worker whose outcome the coordinator could not take — an unreadable
 ``worker-outcome.json``, or a BUILT/DEFERRED unit whose adoption was refused —
-so it drains like a paused one, and the resume retries it. A ``paused`` record
+so it drains like a paused one, and the resume retries it. ``recut`` is a
+worker whose unit was built, but whose integration candidate conflicted, so
+the coordinator re-cut it (:func:`decide_recut`): the unit waits in
+``RunState.recut_pending`` to be re-dispatched from the current target, and the
+record names no live process. A ``paused`` record
 keeps its worker's pause stage (``pause_stage``): an escalation is answered by
 ``bmad-loop resolve <worker>``, an approval stage (:data:`APPROVAL_STAGES`) only
 by the operator's own ``bmad-loop resume <worker>`` — a coordinator resume never
@@ -61,7 +65,15 @@ from .model import (
 )
 
 WorkerState = Literal[
-    "running", "built", "deferred", "paused", "dead", "stopped", "faulted", "integrated"
+    "running",
+    "built",
+    "deferred",
+    "paused",
+    "dead",
+    "stopped",
+    "faulted",
+    "integrated",
+    "recut",
 ]
 WORKER_STATES: Final[frozenset[str]] = frozenset(get_args(WorkerState))
 
@@ -84,6 +96,10 @@ HOLD_MAX_STORIES: Final = "max-stories"
 HOLD_POLICY_DRIFT: Final = "policy-drift"
 """The coordinator's config digest no longer matches the run's trusted digest:
 a new worker would refuse it."""
+HOLD_OVERLAP_SERIALIZED: Final = "overlap-serialized"
+"""The unit's scope (a ticket epic, or the whole sweep) was latched to serial
+after a unit in it was re-cut, and another unit of that scope is still in
+flight, queued for integration, or waiting to be re-dispatched."""
 
 _SETTLED: Final[frozenset[str]] = frozenset({"built", "deferred"})
 
@@ -171,12 +187,65 @@ def free_slot(workers: Mapping[str, WorkerRecord], max_parallel: int) -> int | N
     return next((s for s in range(1, max_parallel + 1) if s not in used), None)
 
 
-def pending_integration_keys(queue: Sequence[str], cursor: int) -> frozenset[str]:
-    """The story keys still waiting in the integration lane: every queued key
-    (the lane pops a key as it retires it, so the queue is exactly the pending
-    set; ``cursor`` is the order proof and does not filter)."""
+def pending_integration_keys(
+    queue: Sequence[str], cursor: int, recut_pending: Sequence[str] = ()
+) -> frozenset[str]:
+    """The story keys still waiting to integrate: every queued key (the lane pops
+    a key as it retires it, so the queue is exactly the lane's pending set;
+    ``cursor`` is the order proof and does not filter) and every re-cut unit
+    waiting to be re-dispatched (``recut_pending``). A re-cut unit is still
+    pending, so its ``after`` dependents stay held and its epic still counts at
+    the epic barrier."""
     del cursor
-    return frozenset(queue)
+    return frozenset(queue) | frozenset(recut_pending)
+
+
+RecutTrigger = Literal["conflict", "verify"]
+"""What failed in a unit's integration candidate (``policy.RECUT_TRIGGERS``)."""
+
+
+@dataclass(frozen=True)
+class RecutDecision:
+    """Whether a unit whose integration candidate failed is re-cut (thrown away
+    and re-dispatched from the current target) or escalated as before, and
+    ``why``, operator-facing."""
+
+    action: Literal["recut", "escalate"]
+    why: str
+
+
+def decide_recut(
+    trigger: RecutTrigger, *, attempts: int, limit: int, recut_on: frozenset[str]
+) -> RecutDecision:
+    """Whether a unit whose candidate failed on ``trigger`` is re-cut.
+
+    ``attempts`` is how many times this unit was already re-cut in the run,
+    ``limit`` is ``[parallel] recut_attempts`` and ``recut_on`` is
+    ``[parallel] recut_on``. It escalates when re-cut is off (``limit`` 0), when
+    the unit's re-cuts are spent (``attempts >= limit``), or when ``trigger`` is
+    not one ``recut_on`` names. Otherwise it re-cuts."""
+    if limit <= 0:
+        return RecutDecision("escalate", "re-cut is off ([parallel] recut_attempts = 0)")
+    if trigger not in recut_on:
+        return RecutDecision(
+            "escalate", f"a candidate {trigger} failure is not re-cut ([parallel] recut_on)"
+        )
+    if attempts >= limit:
+        return RecutDecision(
+            "escalate",
+            f"re-cut {attempts} time(s) already; [parallel] recut_attempts = {limit}",
+        )
+    return RecutDecision("recut", f"re-cut {attempts + 1} of {limit} after a candidate {trigger}")
+
+
+def overlap_hold(scope: str, *, latched: frozenset[str], busy: frozenset[str]) -> str | None:
+    """:data:`HOLD_OVERLAP_SERIALIZED` when a unit of ``scope`` must wait: the
+    scope is latched to serial (``latched``, after a re-cut in it) and another
+    unit of it is in flight, queued for integration or re-cut pending
+    (``busy``, the scopes of those other units). None otherwise."""
+    if scope in latched and scope in busy:
+        return HOLD_OVERLAP_SERIALIZED
+    return None
 
 
 def settle_after_lane(
@@ -413,14 +482,19 @@ def _remedy(r: WorkerRecord, parent_run_id: str) -> str:
 
 
 def drain_pause(
-    drain: Drain, workers: Mapping[str, WorkerRecord], *, parent_run_id: str
+    drain: Drain,
+    workers: Mapping[str, WorkerRecord],
+    *,
+    parent_run_id: str,
+    recut_pending: Sequence[str] = (),
 ) -> tuple[str, str, str]:
     """``(reason, stage, story_key)`` of the pause a settled ``drain`` raises.
 
     With no lane pause it pauses at ``worker-drain``: the reason lists every
     paused, dead, stopped or faulted worker run in dispatch order with its remedy
-    (`_remedy`) — then the built units still waiting behind them — and ends with
-    ``bmad-loop resume <parent>``. A usage-limit drain's reason starts with
+    (`_remedy`) — then the built units still waiting behind them, then the re-cut
+    units waiting to be re-dispatched (``recut_pending``, "re-cut, re-dispatches
+    on resume") — and ends with ``bmad-loop resume <parent>``. A usage-limit drain's reason starts with
     :data:`~bmad_loop.escalation.USAGE_LIMIT_REASON_PREFIX`, and with no lane
     pause and a usage-limited worker run (:func:`usage_limited_workers`) its tail
     also names the one-gesture remedy, ``bmad-loop resolve <parent>``, which
@@ -430,8 +504,8 @@ def drain_pause(
 
     A lane pause (``drain.lane``) is the pause raised: its stage, key and reason
     verbatim, the reason followed by that worker-drain wording (``; also: ...``)
-    whenever a worker run blocks or a policy drift stands, so neither cause hides
-    the other."""
+    whenever a worker run blocks, a re-cut unit waits or a policy drift stands,
+    so neither cause hides the other."""
     ordered = _dispatch_order(workers)
     blocking = [r for r in ordered if r.state in _BLOCKING]
     parts: list[str] = []
@@ -445,6 +519,8 @@ def drain_pause(
     waiting = [r.story_key for r in ordered if r.state in _SETTLED]
     if waiting:
         parts.append("built and waiting behind them: " + ", ".join(waiting))
+    if recut_pending:
+        parts.append("re-cut, re-dispatches on resume: " + ", ".join(recut_pending))
     lead = ""
     if drain.reason == "usage-limit":
         lead = USAGE_LIMIT_REASON_PREFIX
@@ -463,7 +539,7 @@ def drain_pause(
     worker_reason = f"{lead}{body}; {tail}"
     lane = drain.lane
     if lane is not None:
-        if blocking or drain.reason == "policy-drift":
+        if blocking or recut_pending or drain.reason == "policy-drift":
             return f"{lane.reason}; also: {worker_reason}", lane.stage, lane.story_key
         return lane.reason, lane.stage, lane.story_key
     key = drain.trigger_unit or (blocking[0].story_key if blocking else "")

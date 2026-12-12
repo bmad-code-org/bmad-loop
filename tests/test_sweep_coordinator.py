@@ -23,6 +23,9 @@ resume that settles worker-held bundles and an owed publish before its cycle.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
+
 import pytest
 from conftest import git, triage_effect, write_ledger
 from test_coordinator_engine import Digest, FakeWorkerSpawner, TickClock
@@ -45,7 +48,14 @@ from bmad_loop.engine import RunStopped, _run_depth
 from bmad_loop.journal import Journal, load_state, save_state
 from bmad_loop.model import Phase, RunState, StoryTask
 from bmad_loop.platform_util import root_identity_record, safe_segment
-from bmad_loop.policy import DevPolicy, GatesPolicy, Policy, ReviewPolicy, ScmPolicy
+from bmad_loop.policy import (
+    DevPolicy,
+    GatesPolicy,
+    ParallelPolicy,
+    Policy,
+    ReviewPolicy,
+    ScmPolicy,
+)
 from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.sweep import Bundle, SweepEngine
 from bmad_loop.workspace import unit_branch_name, unit_worktrees_dir
@@ -97,8 +107,12 @@ class SweepBundleSpawner(FakeWorkerSpawner):
         *,
         close_ledger: bool = False,
         harvest: dict | None = None,
+        before_commit: Callable[[Path], None] | None = None,
     ) -> str | None:
-        """Play ``key``'s worker out to ``phase``. On a DEFERRED bundle,
+        """Play ``key``'s worker out to ``phase``. ``before_commit(worktree)``,
+        when given, runs in a BUILT bundle's worktree just before its unit
+        commit stages everything, so what it writes is part of that commit (two
+        bundles writing the same line conflict when composed). On a DEFERRED bundle,
         ``close_ledger`` leaves what a shared-store worker that accepted its dev
         session and then deferred leaves: its ids closed in the shared ledger
         under the coordinator's operation id, with ``bundle_closes_intended``
@@ -137,6 +151,8 @@ class SweepBundleSpawner(FakeWorkerSpawner):
                 runs.bundle_close_note(key),
                 runs.bundle_close_operation_id(req.parent_run_id, key),
             )
+            if before_commit is not None:
+                before_commit(worktree)
             git(worktree, "add", "-A")
             if self.ledger_in_checkout:
                 # the T1 worker's unit commit leaves the ledger out; its close
@@ -219,8 +235,9 @@ def _no_real_pid_probe(monkeypatch):
     monkeypatch.setattr("bmad_loop.coordinator_io._recorded_pid_alive", lambda pid, identity: False)
 
 
-def _policy(max_parallel: int = 2) -> Policy:
+def _policy(max_parallel: int = 2, parallel: ParallelPolicy | None = None) -> Policy:
     return Policy(
+        parallel=parallel or ParallelPolicy(),
         gates=GatesPolicy(mode="none"),
         notify=QUIET,
         review=ReviewPolicy(enabled=False),
@@ -265,6 +282,7 @@ def _coordinator(
     clock: TickClock,
     max_parallel: int = 2,
     script: tuple = (),
+    parallel: ParallelPolicy | None = None,
 ) -> SweepEngine:
     """A v7 sweep whose triage returns ``bundles`` over their ids, fanning out
     through ``spawner`` with ``clock`` as its tick sleep, its config and grant
@@ -274,7 +292,7 @@ def _coordinator(
     engine, _ = make_sweep(
         paths,
         [triage_effect(triage_result(ids, bundles=bundles)), *script],
-        policy=_policy(max_parallel),
+        policy=_policy(max_parallel, parallel),
         store_topology=topology.to_dict(),
         worker_spawner=spawner,
         coordinator_sleep=clock,
@@ -435,6 +453,76 @@ def test_sweep_bundles_land_in_dispatch_order_when_completion_inverted(project_v
     assert not verify.is_ancestor(paths.repo_root, spawner.commits[KB], landed_a)
     state = load_state(engine.run_dir)
     assert state.tasks[KA].phase == state.tasks[KB].phase == Phase.DONE
+
+
+def _write_shared_line(text: str) -> Callable[[Path], None]:
+    """A ``before_commit`` hook writing ``text`` as the first line of
+    ``shared.txt`` (created from nothing in each bundle), so two bundles given
+    different texts conflict on the same line when composed."""
+
+    def write(worktree: Path) -> None:
+        (worktree / "shared.txt").write_text(f"{text}\n", encoding="utf-8")
+
+    return write
+
+
+def test_sweep_candidate_conflict_drains_and_pauses_today(project_v7_store_repo):
+    """Characterization of a bundle content conflict with re-cut off (the default
+    `[parallel] recut_attempts = 0`), on the shared store. Bundles a and b both
+    write the first line of `shared.txt`. a lands first. b's candidate then
+    conflicts while c still runs, so b escalates (`story-escalated`, ESCALATED)
+    and its early ledger close is reopened. Its lane pause starts a ``pause``
+    drain that freezes the lane. The drain waits for c (adopted BUILT, not
+    landed), then the run pauses once on b's content conflict. No `unit-recut`
+    row is journaled. This test pins today's behavior and must pass unchanged
+    with re-cut off."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2", "DW-3"))
+    spawner = SweepBundleSpawner(paths)
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete_bundle(KA, before_commit=_write_shared_line("from a"))
+        if n == 5:
+            spawner.complete_bundle(KB, before_commit=_write_shared_line("from b"))
+        if n == 8:
+            spawner.complete_bundle(KC)
+
+    engine = _coordinator(
+        paths,
+        topology,
+        [_bundle(A, "DW-1"), _bundle(B, "DW-2"), _bundle(C, "DW-3")],
+        spawner=spawner,
+        clock=TickClock(on_tick),
+    )
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert _dispatched(engine) == [KA, KB, KC]
+    assert spawner.events.index(("spawn", KC)) < spawner.events.index(("complete", KB))
+    state = load_state(engine.run_dir)
+    assert state.tasks[KA].phase == Phase.DONE
+    assert state.tasks[KB].phase == Phase.ESCALATED
+    # the lane stays frozen under the pause: c is adopted but not landed
+    assert state.tasks[KC].phase == Phase.BUILT
+    assert state.workers[KC]["state"] == "built"
+    assert _on_target(paths, engine, spawner.commits[KA])
+    assert not _on_target(paths, engine, spawner.commits[KB])
+    assert not _on_target(paths, engine, spawner.commits[KC])
+    [escalated] = _records(engine, "story-escalated")
+    assert escalated["story_key"] == KB
+    assert "content conflict against the target" in escalated["reason"]
+    [started] = _records(engine, "drain-started")
+    assert (started["reason"], started["story_key"]) == ("pause", KB)
+    [lane] = _records(engine, "drain-lane-paused")
+    assert (lane["stage"], lane["story_key"]) == ("escalation", KB)
+    assert (state.paused_stage, state.paused_story_key) == ("escalation", KB)
+    assert "content conflict against the target" in (state.paused_reason or "")
+    assert len(_records(engine, "run-paused")) == 1
+    assert _records(engine, "unit-recut") == []
+    entries = ledger_entries(paths)
+    assert not entries["DW-1"].open
+    assert entries["DW-2"].open  # the escalated bundle's early close is reopened
 
 
 def _t1_harvest(key: str, title: str) -> dict:
@@ -1592,3 +1680,268 @@ def test_coordinated_admission_refuses_an_unsettled_bundle_task(project_v7_store
     assert "resume-restart" not in kinds
     assert engine.state.tasks[KA].phase == phase
     assert adapter.sessions == []
+
+
+# ------------------------------------------------------------------ re-cut
+
+_RECUT = ParallelPolicy(recut_attempts=1)
+
+
+def _attempts(spawner: FakeWorkerSpawner, key: str) -> int:
+    return sum(1 for r in spawner.requests if r.unit == key)
+
+
+def _recomplete_bundle(spawner: SweepBundleSpawner, key: str, text: str, **kw) -> bool:
+    """Play out ``key``'s re-cut worker run (its second dispatch) once it runs,
+    writing ``text`` as the shared line. Whether it was played."""
+    if _attempts(spawner, key) == 2 and key in spawner.running():
+        spawner.complete_bundle(key, before_commit=_write_shared_line(text), **kw)
+        return True
+    return False
+
+
+def _recut_first_conflict(spawner: SweepBundleSpawner, **kw) -> Callable[[int], None]:
+    """A tick that builds a and b on the same line at tick 3 (both adopted in
+    one poll, so the lane lands a and b's candidate conflicts), then plays b's
+    re-cut worker out on the new target. ``kw`` goes to every completion."""
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete_bundle(
+                KA, before_commit=_write_shared_line("from a"), **kw.get(KA, {})
+            )
+            spawner.complete_bundle(
+                KB, before_commit=_write_shared_line("from b"), **kw.get(KB, {})
+            )
+        _recomplete_bundle(spawner, KB, "from b, re-cut", **kw.get(KB, {}))
+
+    return on_tick
+
+
+def test_conflicting_bundle_is_recut_and_lands(project_v7_store_repo):
+    """`[parallel] recut_attempts = 1`, shared store: bundles a and b write the
+    same line. a lands; b's pre-check candidate conflicts, so instead of
+    escalating it is re-cut (`unit-recut`, scope ``sweep`` latched), its early
+    shared-ledger close reopened (`sweep-bundle-reopened`, DW-2 open again),
+    and it is re-dispatched from the target a landed on. The re-built bundle
+    lands, both entries end closed once, and the run never pauses.
+    Ablation (performed): `_recut_requested` returning False -> FAILED (b
+    escalates and the run pauses, as the characterization pins)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2"))
+    spawner = SweepBundleSpawner(paths)
+    reopened_at: list[bool] = []
+    base_tick = _recut_first_conflict(spawner)
+
+    def on_tick(n: int) -> None:
+        if _attempts(spawner, KB) == 2 and not reopened_at:
+            reopened_at.append(ledger_entries(paths)["DW-2"].open)
+        base_tick(n)
+
+    engine = _coordinator(
+        paths,
+        topology,
+        [_bundle(A, "DW-1"), _bundle(B, "DW-2")],
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=_RECUT,
+    )
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == [KA, KB, KB]
+    state = load_state(engine.run_dir)
+    assert state.tasks[KA].phase == state.tasks[KB].phase == Phase.DONE
+    assert _records(engine, "story-escalated") == []
+    assert _records(engine, "run-paused") == []
+    assert _records(engine, "drain-started") == []
+    [recut] = _records(engine, "unit-recut")
+    assert (recut["story_key"], recut["trigger"], recut["attempt"]) == (KB, "conflict", 1)
+    first_b = verify.rev_parse_revision(paths.repo_root, recut["preserve_ref"])
+    [latched] = _records(engine, "overlap-latched")
+    assert latched["scope"] == "sweep" and state.overlap_latched == ["sweep"]
+    assert state.recut_pending == [] and state.tasks[KB].recut_count == 1
+    # the early close was reopened before the re-dispatch, and closed again by it
+    assert [r["story_key"] for r in _records(engine, "sweep-bundle-reopened")] == [KB]
+    assert [r["dw_ids"] for r in _records(engine, "sweep-bundle-reopened")] == [["DW-2"]]
+    assert reopened_at == [True]
+    first_req, second_req = [r for r in spawner.requests if r.unit == KB]
+    assert recut["worker_run"] == first_req.run_id
+    assert verify.is_ancestor(paths.repo_root, spawner.commits[KA], second_req.base)
+    assert not verify.is_ancestor(paths.repo_root, spawner.commits[KA], first_req.base)
+    redispatched = [r for r in _records(engine, "worker-dispatched") if r["story_key"] == KB]
+    assert [r.get("recut") for r in redispatched] == [None, 1]
+    assert _on_target(paths, engine, spawner.commits[KA])
+    assert _on_target(paths, engine, spawner.commits[KB])
+    assert not _on_target(paths, engine, first_b)
+    entries = ledger_entries(paths)
+    assert sorted(entries) == ["DW-1", "DW-2"]
+    assert not entries["DW-1"].open and not entries["DW-2"].open
+
+
+def test_t1_conflicting_bundle_is_recut_and_lane_carries_once(project_v7):
+    """Under T1 a conflicting bundle's close and harvest live only in its worker's
+    worktree copy, left out of its unit commit (DW-692), so the re-cut has
+    nothing to undo: no `sweep-bundle-reopened`. Once the re-cut bundle lands
+    the lane carries its close and its harvested finding onto the target
+    exactly once: one close commit per bundle, each finding filed once, and the
+    main ledger clean."""
+    paths = _v7_paths(project_v7)
+    write_ledger(paths, {"DW-1": "open", "DW-2": "open"})
+    topology = ticketstore.assess_store(paths, "worktree")
+    assert isinstance(topology, ticketstore.StoreTopology) and topology.layout == "T1"
+    spawner = SweepBundleSpawner(paths, ledger_in_checkout=True)
+    harvests = {
+        KA: _t1_harvest(KA, "The retry cap should be configurable"),
+        KB: _t1_harvest(KB, "The backoff base should be configurable"),
+    }
+    engine = _coordinator(
+        paths,
+        topology,
+        [_bundle(A, "DW-1"), _bundle(B, "DW-2")],
+        spawner=spawner,
+        clock=TickClock(
+            _recut_first_conflict(
+                spawner, **{KA: {"harvest": harvests[KA]}, KB: {"harvest": harvests[KB]}}
+            )
+        ),
+        parallel=_RECUT,
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == [KA, KB, KB]
+    assert [r["story_key"] for r in _records(engine, "unit-recut")] == [KB]
+    assert _records(engine, "sweep-bundle-reopened") == []
+    assert [r["story_key"] for r in _records(engine, "unit-merged")] == [KA, KB]
+    entries = ledger_entries(paths)
+    assert not entries["DW-1"].open and not entries["DW-2"].open
+    filed = {
+        title: [i for i, e in entries.items() if e.title == title]
+        for title in (h["title"] for h in harvests.values())
+    }
+    assert all(len(ids) == 1 for ids in filed.values()), filed
+    repo = paths.repo_root
+    subjects = git(repo, "log", "--format=%s").splitlines()
+    for key in (KA, KB):
+        assert subjects.count(f"chore(deferred-work): close {key}'s bundle ids") == 1
+    ledger_rel = paths.deferred_work.relative_to(repo).as_posix()
+    assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
+
+
+def test_sweep_latches_after_recut(project_v7_store_repo):
+    """After b's re-cut latches the sweep to serial, a third bundle c waits while
+    b's re-dispatched worker runs (`admission-held` ``overlap-serialized``) and
+    is dispatched only once b landed, though a slot was free.
+    Ablation (performed): drop the `overlap_hold` check in `SweepEngine._admit`
+    -> FAILED (c spawns while b's re-cut worker runs, with no hold row)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2", "DW-3"))
+    spawner = SweepBundleSpawner(paths)
+    base_tick = _recut_first_conflict(spawner)
+
+    def on_tick(n: int) -> None:
+        base_tick(n)
+        if KC in spawner.running():
+            spawner.complete_bundle(KC)
+
+    engine = _coordinator(
+        paths,
+        topology,
+        [_bundle(A, "DW-1"), _bundle(B, "DW-2"), _bundle(C, "DW-3")],
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=_RECUT,
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == [KA, KB, KB, KC]
+    holds = [r for r in _records(engine, "admission-held") if r["reason"] == "overlap-serialized"]
+    assert [r["story_key"] for r in holds] == [KC]
+    # c is dispatched only after b's re-cut attempt completed
+    completes = [i for i, e in enumerate(spawner.events) if e == ("complete", KB)]
+    assert len(completes) == 2
+    assert spawner.events.index(("spawn", KC)) > completes[1]
+    state = load_state(engine.run_dir)
+    assert all(state.tasks[k].phase == Phase.DONE for k in (KA, KB, KC))
+    assert [r["story_key"] for r in _records(engine, "unit-merged")] == [KA, KB, KC]
+
+
+def test_recut_bundle_is_not_graded_or_driven_in_process(project_v7_store_repo, monkeypatch):
+    """A coordinator crashes right after `_recut_unit` saved b re-cut pending (its
+    record ``recut``, pid 0). On the resumed coordinator the in-flight recovery
+    pass leaves b alone (`_inflight_owned_elsewhere`: no
+    `sweep-inflight-redrive`, no session), and an admission round over a queue
+    rebuilt with b drops it without grading it or dispatching it. The resume
+    then re-dispatches b exactly once, from its persisted placeholder, and it
+    lands.
+    Ablation (performed): drop the ``recut_pending`` arm of `SweepEngine._admit`
+    -> FAILED (b is graded as if settled). Ablation (performed): drop
+    ``"recut"``'s ownership in `_inflight_owned_elsewhere` (read it as
+    built) -> FAILED (b is re-driven in-process)."""
+    from bmad_loop import coordinator_flow as coordinator_flow_mod
+
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2"))
+    spawner = SweepBundleSpawner(paths)
+
+    def first_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete_bundle(KA, before_commit=_write_shared_line("from a"))
+            spawner.complete_bundle(KB, before_commit=_write_shared_line("from b"))
+
+    def crash(*_a, **_k) -> None:
+        raise RuntimeError("simulated crash after the re-cut save")
+
+    monkeypatch.setattr(coordinator_flow_mod, "discard_candidate_worktree", crash)
+    first = _coordinator(
+        paths,
+        topology,
+        [_bundle(A, "DW-1"), _bundle(B, "DW-2")],
+        spawner=spawner,
+        clock=TickClock(first_tick),
+        parallel=_RECUT,
+    )
+    summary = first.run()
+    assert summary.crashed, "the simulated crash must surface"
+    monkeypatch.undo()
+    # `bmad-loop resume` stamps the grant set afresh (the crash's end cleared it)
+    runs.write_trusted_grants_digest(paths.project, first.state.run_id, _GRANTS)
+    crashed = load_state(first.run_dir)
+    assert crashed.recut_pending == [KB]
+    assert crashed.workers[KB]["state"] == "recut" and crashed.workers[KB]["pid"] == 0
+    assert _attempts(spawner, KB) == 1
+    offset = len(first.journal.entries())
+
+    probe, probe_adapter = _resume(paths, first, spawner=spawner, clock=TickClock())
+    assert probe._finish_inflight_bundles() == 0
+    probe._bundle_cycle = 1
+    probe._bundle_names = {B: (B, 1)}
+    probe._bundle_queue.append(Bundle(name=B, dw_ids=("DW-2",), intent="fix fix-b"))
+    probe._admit()
+    assert not probe._bundle_queue
+    assert probe._bundle_graded == []
+    assert _attempts(spawner, KB) == 1  # dropped, never dispatched by admission
+    kinds = [e["kind"] for e in probe.journal.entries()[offset:]]
+    assert "sweep-inflight-redrive" not in kinds
+    assert probe_adapter.sessions == []
+
+    def resumed_tick(n: int) -> None:
+        del n
+        _recomplete_bundle(spawner, KB, "from b, re-cut")
+
+    resumed, adapter = _resume(paths, first, spawner=spawner, clock=TickClock(resumed_tick))
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == [KA, KB, KB]
+    assert len(_records(resumed, "unit-recut")) == 1
+    redispatched = [r for r in _records(resumed, "worker-dispatched") if r["story_key"] == KB]
+    assert [r.get("recut") for r in redispatched] == [None, 1]
+    kinds = [e["kind"] for e in resumed.journal.entries()[offset:]]
+    assert "sweep-inflight-redrive" not in kinds
+    assert adapter.sessions == []
+    final = load_state(resumed.run_dir)
+    assert final.recut_pending == [] and final.tasks[KB].phase == Phase.DONE
+    assert _on_target(paths, resumed, spawner.commits[KB])
+    assert not ledger_entries(paths)["DW-2"].open

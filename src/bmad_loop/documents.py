@@ -376,12 +376,16 @@ def status_document(state: RunState, *, graceful_stop_pending: bool = False) -> 
     ``in_flight`` (:meth:`~bmad_loop.model.RunState.in_flight_keys`, the story
     keys whose worker run is still building, in dispatch order), ``draining``
     (the persisted drain record, or null when the coordinator is admitting),
+    ``recut_pending`` (the units re-cut after their integration candidate
+    failed and not yet re-dispatched, in re-cut order; ``[]`` otherwise),
     ``worker_of`` and ``worker_slot`` (the coordinator run id and 1-based slot
     when this run is itself a worker run, else null), and per task ``worker``
     (the coordinator's record of the worker run building that unit, copied
     verbatim from this state.json, or null). Additive, no schema bump; all are
-    always present. ``paused_story_key`` keeps meaning the story the pause names
-    — on a coordinator that is the drain's trigger, not every in-flight unit.
+    always present. Per task ``recut_count`` (how many times that unit was
+    re-cut) is present only on a re-cut unit. ``paused_story_key`` keeps
+    meaning the story the pause names — on a coordinator that is the drain's
+    trigger, not every in-flight unit.
     The worker run's own state.json is never read here: a consumer follows
     ``worker.run_id`` to the worker's own ``status --json``.
     """
@@ -460,6 +464,9 @@ def status_document(state: RunState, *, graceful_stop_pending: bool = False) -> 
         # per observed model (DW-618): present only when a session was split
         if by_model:
             task_doc["tokens_by_model"] = by_model
+        # parallel re-cut: present only on a unit the coordinator re-cut
+        if task.recut_count is not None:
+            task_doc["recut_count"] = task.recut_count
         tasks.append(task_doc)
     return {
         "schema_version": STATUS_SCHEMA_VERSION,
@@ -493,6 +500,7 @@ def status_document(state: RunState, *, graceful_stop_pending: bool = False) -> 
         "max_parallel": state.max_parallel_snapshot(),
         "in_flight": state.in_flight_keys(),
         "draining": dict(state.draining) if state.draining else None,
+        "recut_pending": list(state.recut_pending),
         "worker_of": state.worker_of,
         "worker_slot": state.worker_slot,
         "tasks": tasks,

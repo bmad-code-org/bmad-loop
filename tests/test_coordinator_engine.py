@@ -33,17 +33,27 @@ from typing import Any
 import pytest
 from conftest import FakeTicketTree, V7Layout, git, ticket_row
 from test_coordinator_io import _add_submodule
-from test_tickets_engine import _builds, _gate_ledger, _MountTree, _policy, _v6_keys
+from test_tickets_engine import (
+    _builds,
+    _gate_ledger,
+    _MountTree,
+    _plan_status,
+    _policy,
+    _v6_keys,
+    _write_plan,
+)
 
 from bmad_loop import childrun, cli
 from bmad_loop import coordinator_flow as coordinator_flow_mod
 from bmad_loop import coordinator_io, runs
 from bmad_loop import tickets_engine as tickets_engine_mod
-from bmad_loop import verify, workerrun
+from bmad_loop import ticketstore, verify, workerrun
+from bmad_loop.adapters.base import SessionResult, SessionSpec
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.bmadconfig import load_paths
 from bmad_loop.coordinator import (
     HOLD_EPIC_BARRIER,
+    HOLD_OVERLAP_SERIALIZED,
     HOLD_PICK_HALT,
     HOLD_PICK_PAUSE,
     HOLD_POLICY_DRIFT,
@@ -67,14 +77,22 @@ from bmad_loop.model import (
     RunState,
     StoryTask,
     TicketBinding,
+    TokenUsage,
     VerifyOutcome,
 )
 from bmad_loop.platform_util import root_identity_record, safe_segment
-from bmad_loop.policy import EnvironmentPolicy, Policy, ScmPolicy, VerifyPolicy
+from bmad_loop.policy import (
+    EnvironmentPolicy,
+    LimitsPolicy,
+    ParallelPolicy,
+    Policy,
+    ScmPolicy,
+    VerifyPolicy,
+)
 from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.tickets_engine import TicketsEngine
 from bmad_loop.tickettree import TicketsCrashed, TicketsV6KeyUnreadable
-from bmad_loop.workspace import unit_branch_name, unit_worktrees_dir
+from bmad_loop.workspace import candidate_worktree_path, unit_branch_name, unit_worktrees_dir
 from bmad_loop.worktree_flow import WorktreeFlow
 
 # ------------------------------------------------------------------ fakes
@@ -376,6 +394,7 @@ def make_coordinator(
     max_parallel: int = 2,
     script: list | None = None,
     state: RunState | None = None,
+    parallel: ParallelPolicy | None = None,
 ) -> tuple[TicketsEngine, MockAdapter, Digest]:
     """A tickets engine over ``layout`` reading ``tree`` (the mount's own tree
     for a unit worktree, as `make_engine`'s worktree tests route it), pinned to
@@ -398,7 +417,11 @@ def make_coordinator(
     adapter = MockAdapter(list(script or []))
     engine = TicketsEngine(
         paths=paths,
-        policy=_coord_policy(max_parallel),
+        policy=(
+            _coord_policy(max_parallel)
+            if parallel is None
+            else dataclasses.replace(_coord_policy(max_parallel), parallel=parallel)
+        ),
         adapter=adapter,
         run_dir=run_dir,
         journal=Journal(run_dir),
@@ -532,6 +555,861 @@ def test_coordinator_overlaps_independent_tickets_behind_barrier_files(project_v
     assert state.finished
     assert state.tasks["1.1"].phase == state.tasks["1.2"].phase == Phase.DONE
     assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.2"]
+
+
+def _edit_shared_line(text: str) -> Callable[[Path], None]:
+    """A ``before_commit`` hook that rewrites the first line of ``shared.txt`` (a
+    file each unit creates from nothing) to ``text`` and stages it, so two units
+    given different texts conflict on the same line when composed."""
+
+    def edit(worktree: Path) -> None:
+        (worktree / "shared.txt").write_text(f"{text}\n", encoding="utf-8")
+        git(worktree, "add", "shared.txt")
+
+    return edit
+
+
+def test_candidate_conflict_drains_and_pauses_today(project_v7):
+    """Characterization of a content conflict with re-cut off (the default
+    `[parallel] recut_attempts = 0`). Same-epic siblings `1.1` and `1.2` both
+    write the first line of `shared.txt`. `1.1` lands first. `1.2`'s candidate
+    then conflicts while `1.3` still runs, so `1.2` escalates
+    (`story-escalated`, ESCALATED) and its lane pause starts a ``pause`` drain
+    that freezes the lane. The drain waits for `1.3` (adopted BUILT, not landed),
+    then the run pauses once on `1.2`'s content conflict. No `unit-recut` row is journaled. This test pins today's behavior
+    and must pass unchanged with re-cut off."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3")),
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        if n == 8:
+            spawner.complete("1.3")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.3"]
+    assert spawner.events.index(("spawn", "1.3")) < spawner.events.index(("complete", "1.2"))
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert state.tasks["1.2"].phase == Phase.ESCALATED
+    # the lane stays frozen under the pause: `1.3` is adopted but not landed
+    assert state.tasks["1.3"].phase == Phase.BUILT
+    assert state.workers["1.3"]["state"] == "built"
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
+    assert not _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert not _on_target(project_v7, engine, spawner.commits["1.3"])
+    [escalated] = _kinds(engine, "story-escalated")
+    assert escalated["story_key"] == "1.2"
+    assert "content conflict against the target" in escalated["reason"]
+    [started] = _kinds(engine, "drain-started")
+    assert (started["reason"], started["story_key"]) == ("pause", "1.2")
+    [lane] = _kinds(engine, "drain-lane-paused")
+    assert (lane["stage"], lane["story_key"]) == (PAUSE_ESCALATION, "1.2")
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_ESCALATION, "1.2")
+    assert "content conflict against the target" in (state.paused_reason or "")
+    assert len(_kinds(engine, "run-paused")) == 1
+    assert _kinds(engine, "unit-recut") == []
+
+
+def _attempts(spawner: FakeWorkerSpawner, key: str) -> int:
+    """How many worker runs ``key`` was dispatched to."""
+    return sum(1 for r in spawner.requests if r.unit == key)
+
+
+def _recompleted(spawner: FakeWorkerSpawner, key: str, text: str | None = None) -> bool:
+    """Play out ``key``'s re-cut worker run (its second dispatch) once it runs,
+    writing ``text`` to the shared line when given. Whether it was played."""
+    if _attempts(spawner, key) == 2 and key in spawner.running():
+        hook = _edit_shared_line(text) if text is not None else None
+        spawner.complete(key, before_commit=hook)
+        return True
+    return False
+
+
+def _git_rev(layout: V7Layout, rev: str) -> str:
+    return git(layout.project, "rev-parse", "--verify", rev)
+
+
+def test_conflicting_sibling_is_recut_and_lands_without_pause(project_v7):
+    """`[parallel] recut_attempts = 1`: same-epic siblings `1.1` and `1.2` write
+    the same line. `1.1` lands; `1.2`'s candidate conflicts, so instead of
+    escalating it is re-cut (`unit-recut`, its commit kept under a preserve ref
+    that resolves to it), its worktree and candidate torn down, and it is
+    re-dispatched from the target tip `1.1` landed (`worker-dispatched`,
+    ``recut`` 1). The re-built unit lands cleanly and the run finishes: no
+    pause, no `story-escalated`.
+    Ablation (performed): `_recut_requested` returning False makes `1.2`
+    escalate and the run pause — this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    first: dict[str, str] = {}
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            first["1.2"] = spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        _recompleted(spawner, "1.2", "from 1.2, re-cut")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    old_run = spawner.request("1.2").run_id if spawner.requests else None
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.2"]
+    state = load_state(engine.run_dir)
+    assert state.finished
+    assert state.tasks["1.1"].phase == state.tasks["1.2"].phase == Phase.DONE
+    assert _kinds(engine, "story-escalated") == []
+    assert _kinds(engine, "run-paused") == []
+    assert _kinds(engine, "drain-started") == []
+    [recut] = _kinds(engine, "unit-recut")
+    assert (recut["story_key"], recut["trigger"], recut["attempt"]) == ("1.2", "conflict", 1)
+    assert "content conflict against the target" in recut["reason"]
+    ref = recut["preserve_ref"]
+    assert ref.startswith("refs/attempt-preserve-dirty/test-run-") and ref.endswith("-recut")
+    assert _git_rev(project_v7, ref) == first["1.2"]
+    first_req, second_req = [r for r in spawner.requests if r.unit == "1.2"]
+    assert recut["worker_run"] == first_req.run_id
+    assert old_run is None or old_run == first_req.run_id
+    # re-dispatched from the tip `1.1` landed, which the final merge sits on
+    target = f"refs/heads/{_target(engine)}"
+    assert second_req.base != first_req.base
+    assert _git_rev(project_v7, f"{target}^1") == second_req.base
+    assert verify.is_ancestor(project_v7.project, spawner.commits["1.1"], second_req.base)
+    assert _on_target(project_v7, engine, spawner.commits["1.2"])
+    assert not _on_target(project_v7, engine, first["1.2"])
+    redispatched = [e for e in _kinds(engine, "worker-dispatched") if e["story_key"] == "1.2"]
+    assert [e.get("recut") for e in redispatched] == [None, 1]
+    assert redispatched[1]["dispatch_base"] == second_req.base
+    [latched] = _kinds(engine, "overlap-latched")
+    assert (latched["story_key"], latched["trigger"]) == ("1.2", "conflict")
+    assert state.overlap_latched == [latched["scope"]] == ["epic-cart"]
+    assert state.recut_pending == []
+    assert state.tasks["1.2"].recut_count == 1
+    assert state.tasks["1.2"].recut_refs == [ref]
+    # the conflicted attempt's unit worktree and candidate are gone
+    old_dir = runs.run_dir_for(project_v7.project, first_req.run_id)
+    assert not (unit_worktrees_dir(old_dir) / safe_segment("1.2")).exists()
+    assert not candidate_worktree_path(engine.run_dir, "1.2").exists()
+
+
+def test_recut_budget_spent_escalates_with_kept_refs(project_v7):
+    """`recut_attempts = 1` and the re-cut conflicts again: `1.1` lands, `1.2`
+    conflicts and is re-cut; meanwhile `1.3` rewrites the same line on top of
+    `1.1` and lands, so the re-built `1.2` conflicts once more. With its re-cut
+    spent it escalates as today, and the reason names the kept attempt's ref."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3")),
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        if _attempts(spawner, "1.2") == 2 and "1.3" in spawner.running():
+            spawner.complete("1.3", before_commit=_edit_shared_line("from 1.3"))
+        elif "1.3" not in spawner.running():
+            _recompleted(spawner, "1.2", "from 1.2, re-cut")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1, serialize_after_overlap=False),
+    )
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.3", "1.2"]
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == state.tasks["1.3"].phase == Phase.DONE
+    assert state.tasks["1.2"].phase == Phase.ESCALATED
+    [recut] = _kinds(engine, "unit-recut")
+    [escalated] = _kinds(engine, "story-escalated")
+    assert escalated["story_key"] == "1.2"
+    assert "content conflict against the target" in escalated["reason"]
+    assert (
+        f"re-cut 1 time(s) before, kept attempts at {recut['preserve_ref']}" in escalated["reason"]
+    )
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_ESCALATION, "1.2")
+    assert state.overlap_latched == []
+
+
+def test_recut_latches_epic_and_holds_sibling(project_v7):
+    """`1.2` is re-cut while its same-epic sibling `1.3` still runs: the re-cut
+    latches the epic to serial (`overlap-latched`), so `1.2` waits re-cut
+    pending (`admission-held`, ``overlap-serialized``, naming `1.3`) and is
+    re-dispatched only once `1.3` is no longer pending. All three land.
+    Ablation (performed): drop the `overlap_hold` check in
+    `_redispatch_recut` and `1.2` is re-dispatched while `1.3` runs — this
+    FAILS."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3")),
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        if n == 9:
+            spawner.complete("1.3")
+        _recompleted(spawner, "1.2", "from 1.2, re-cut")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.3", "1.2"]
+    assert spawner.events.index(("complete", "1.3")) < len(spawner.events) - 1 - (
+        spawner.events[::-1].index(("spawn", "1.2"))
+    )
+    held = [e for e in _kinds(engine, "admission-held") if e["reason"] == HOLD_OVERLAP_SERIALIZED]
+    assert [(e["story_key"], e["detail"]) for e in held] == [("1.2", "1.3")]
+    assert len(_kinds(engine, "overlap-latched")) == 1
+    state = load_state(engine.run_dir)
+    assert state.finished
+    assert {k: t.phase for k, t in state.tasks.items()} == dict.fromkeys(
+        ("1.1", "1.2", "1.3"), Phase.DONE
+    )
+    assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.3", "1.2"]
+
+
+def test_after_dependent_held_while_prerequisite_recut_pending(project_v7):
+    """`1.3` is `after` `1.2`. `1.2` is re-cut and waits re-cut pending (the
+    epic latched while `1.4` runs). A slot is free, but `1.3` stays held: a
+    re-cut-pending unit is still pending integration. `1.3` is dispatched only
+    after the re-built `1.2` lands, from a base holding it.
+    Ablation (performed): drop `recut_pending` from the tickets `_admit`
+    pending set and `1.3` is spawned while `1.2` is re-cut pending — this
+    FAILS."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(
+            ticket_row("1.1"),
+            ticket_row("1.2"),
+            ticket_row("1.3", after=("2",)),
+            ticket_row("1.4"),
+        ),
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        if n == 9:
+            spawner.complete("1.4")
+        _recompleted(spawner, "1.2", "from 1.2, re-cut")
+        if "1.3" in spawner.running():
+            spawner.complete("1.3")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.4", "1.2", "1.3"]
+    recompleted = len(spawner.events) - 1 - spawner.events[::-1].index(("complete", "1.2"))
+    assert spawner.events.index(("spawn", "1.3")) > recompleted
+    assert verify.is_ancestor(
+        project_v7.project, spawner.commits["1.2"], spawner.request("1.3").base
+    )
+    state = load_state(engine.run_dir)
+    assert state.finished
+    assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.4", "1.2", "1.3"]
+
+
+def test_recut_does_not_consume_max_stories(project_v7):
+    """`max_stories` equals the ticket count: the re-cut `1.2` is still
+    re-dispatched (it reuses its dispatched key) and lands, and the run
+    finishes with both tickets DONE."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        _recompleted(spawner, "1.2", "from 1.2, re-cut")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    engine.max_stories = 2
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.2"]
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == state.tasks["1.2"].phase == Phase.DONE
+    assert len(_kinds(engine, "unit-recut")) == 1
+
+
+def test_recut_attempts_zero_keeps_todays_drain(project_v7):
+    """`recut_attempts = 0` stated outright (with the other re-cut keys set):
+    the conflicting `1.2` escalates and the run pauses as before, with no
+    re-cut, no latch and nothing re-cut pending. (The default-policy shape is
+    pinned by `test_candidate_conflict_drains_and_pauses_today`.)"""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(
+            recut_attempts=0, recut_on=("conflict", "verify"), serialize_after_overlap=True
+        ),
+    )
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.2"].phase == Phase.ESCALATED
+    [escalated] = _kinds(engine, "story-escalated")
+    assert "re-cut" not in escalated["reason"]
+    assert _kinds(engine, "unit-recut") == [] == _kinds(engine, "overlap-latched")
+    assert state.recut_pending == [] == state.overlap_latched
+
+
+@pytest.mark.parametrize("resume_parallel", [2, 1])
+def test_crash_between_recut_save_and_redispatch_dispatches_once(
+    project_v7, monkeypatch, resume_parallel
+):
+    """The coordinator crashes right after `_recut_unit` saved `1.2` re-cut
+    pending (its record ``recut``, pid 0), before the re-dispatch. The resume
+    re-dispatches `1.2` exactly once, even with max_parallel lowered to 1 (a
+    ``recut`` record is a unit not landed, so the run keeps coordinating until
+    it drains), and the run finishes with both units landed.
+    Ablation (performed): make `_settling` ignore unsettled units and the
+    max_parallel=1 resume no longer coordinates the re-cut unit — this FAILS.
+    (Dropping the ``recut`` skip in `_readopt_workers` still passes here: the
+    old run's BUILT outcome re-reads ``running`` and the re-dispatch replaces
+    it, so that skip is defence in depth, not pinned by this test.)"""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def first_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+
+    def crash(*_a: Any, **_k: Any) -> None:
+        raise RuntimeError("simulated crash after the re-cut save")
+
+    monkeypatch.setattr(coordinator_flow_mod, "discard_candidate_worktree", crash)
+    first, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(first_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    summary = first.run()
+    assert summary.crashed, "the simulated crash must surface"
+    crashed = load_state(first.run_dir)
+    assert crashed.recut_pending == ["1.2"]
+    assert crashed.workers["1.2"]["state"] == "recut"
+    assert crashed.workers["1.2"]["pid"] == 0
+    assert _attempts(spawner, "1.2") == 1
+    monkeypatch.undo()
+
+    def resumed_tick(n: int) -> None:
+        del n
+        _recompleted(spawner, "1.2", "from 1.2, re-cut")
+
+    resumed = _resumed(first)
+    resumed.clear_pause()  # `bmad-loop resume` clears the crash too
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        _tree(project_v7, others=(ticket_row("1.1"), ticket_row("1.2"))),
+        spawner=spawner,
+        clock=TickClock(resumed_tick),
+        max_parallel=resume_parallel,
+        state=resumed,
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    assert engine._coordinating is True
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.2"]
+    assert len(_kinds(engine, "unit-recut")) == 1
+    redispatched = [e for e in _kinds(engine, "worker-dispatched") if e["story_key"] == "1.2"]
+    assert [e.get("recut") for e in redispatched] == [None, 1]
+    assert _kinds(engine, "worker-readopted") == []
+    final = load_state(engine.run_dir)
+    assert final.finished and final.recut_pending == []
+    assert final.tasks["1.2"].phase == Phase.DONE
+    assert final.workers["1.2"]["state"] == "integrated"
+    assert _on_target(project_v7, engine, spawner.commits["1.2"])
+
+
+def test_drain_report_lists_recut_pending(project_v7):
+    """`1.2` is re-cut while its same-epic sibling `1.3` runs, so the latch
+    holds it re-cut pending; then `1.3`'s worker pauses on an escalation. The
+    drain settles with nothing running and the run pauses on `1.3`, its reason
+    naming `1.2` as re-cut and re-dispatched on resume; `1.2` stays re-cut
+    pending in the saved state.
+    Ablation (performed): drop ``recut_pending`` from `_settle_drain`'s
+    `drain_pause` call and the reason no longer names `1.2` — this FAILS."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3")),
+    )
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        if "1.2" in holder["engine"].state.recut_pending and "1.3" in spawner.running():
+            spawner.pause("1.3", reason="escalated: needs a human", stage=PAUSE_ESCALATION)
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    holder["engine"] = engine
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert _attempts(spawner, "1.2") == 1
+    state = load_state(engine.run_dir)
+    assert state.recut_pending == ["1.2"]
+    assert state.workers["1.2"]["state"] == "recut"
+    assert state.paused_story_key == "1.3"
+    assert "re-cut, re-dispatches on resume: 1.2" in (state.paused_reason or "")
+
+
+def _shared_store_state(layout: V7Layout) -> RunState:
+    """A fresh coordinator state over a shared store (T3, the nested store
+    repository of `project_v7_store_repo`), its topology recorded from the real
+    probe as `runsetup` stamps it."""
+    topology = ticketstore.assess_store(load_paths(layout.project, want_tickets=True), "worktree")
+    assert isinstance(topology, ticketstore.StoreTopology) and topology.layout == "T3"
+    return RunState(
+        run_id="test-run",
+        project=str(layout.project),
+        started_at="now",
+        initiative=layout.initiative,
+        initiative_folder=str(layout.initiative_folder),
+        target_branch=verify.current_branch(layout.project),
+        store_topology=topology.to_dict(),
+    )
+
+
+def _builds_plan(tree: FakeTicketTree, key: str, text: str, plan: Path) -> Callable[[Path], None]:
+    """A ``before_commit`` hook for a build that writes the shared line and
+    leaves ``plan`` at ``built`` (the fake's row following), as build-auto does."""
+    edit = _edit_shared_line(text)
+
+    def build(worktree: Path) -> None:
+        edit(worktree)
+        _write_plan(plan, "built")
+        tree.finds[key] = dataclasses.replace(tree.finds[key], row=ticket_row(key, status="built"))
+
+    return build
+
+
+def test_recut_walks_shared_store_plan_back(project_v7_store_repo):
+    """A shared store: the re-cut `1.2`'s worker left its one shared plan at
+    ``built``. Before the re-dispatch it is walked back to ``ready-for-dev``
+    (``mark`` reason ``rollback``, the worker run already over), so the new
+    build starts over; that build leaves it ``built`` again and the unit lands.
+    Ablation (performed): make `TicketsEngine._recut_walk_back` a no-op and the
+    re-dispatch sees the plan still ``built`` — this FAILS."""
+    layout = project_v7_store_repo
+    tree = _tree(layout, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    plans = {key: Path(tree.finds[key].plan) for key in ("1.1", "1.2")}
+    at_redispatch: list[str] = []
+
+    def on_spawn(req: WorkerSpawnRequest) -> None:
+        if req.unit == "1.2" and _attempts(spawner, "1.2") == 2:
+            at_redispatch.append(_plan_status(plans["1.2"]))
+
+    spawner = FakeWorkerSpawner(on_spawn)
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete(
+                "1.1", before_commit=_builds_plan(tree, "1.1", "from 1.1", plans["1.1"])
+            )
+        if n == 5:
+            spawner.complete(
+                "1.2", before_commit=_builds_plan(tree, "1.2", "from 1.2", plans["1.2"])
+            )
+        if _attempts(spawner, "1.2") == 2 and "1.2" in spawner.running():
+            spawner.complete(
+                "1.2", before_commit=_builds_plan(tree, "1.2", "from 1.2, re-cut", plans["1.2"])
+            )
+
+    real_mark = tree.mark
+
+    def mark(ref, target, **kw):
+        result = real_mark(ref, target, **kw)
+        if result.outcome == "written":
+            _write_plan(plans[ref], target)
+        return result
+
+    tree.mark = mark  # type: ignore[method-assign]
+    engine, _, _ = make_coordinator(
+        layout,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        state=_shared_store_state(layout),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    assert engine.paths.shared_store is not None
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.2"]
+    assert at_redispatch == ["ready-for-dev"]
+    rollback = [m for m in tree.marks if m.reason == "rollback"]
+    assert [(m.ref, m.target, m.expected_plan, m.outcome) for m in rollback] == [
+        ("1.2", "ready-for-dev", plans["1.2"], "written")
+    ]
+    assert _plan_status(plans["1.2"]) in ("built", "done")
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.2"].phase == Phase.DONE
+
+
+def test_recut_t1_needs_no_mark(project_v7):
+    """In place (T1) under worktree isolation the re-cut unit's built plan lived
+    in its unit worktree, which the re-cut discards: nothing is marked or
+    discarded, and the re-dispatched unit lands. Not ablation-backed: with the
+    shared-store gate dropped it still passes, since the main checkout's plan
+    never reads past ``ready-for-dev`` before landing; the gate is defence in
+    depth."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        _recompleted(spawner, "1.2", "from 1.2, re-cut")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    assert engine.paths.shared_store is None
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert len(_kinds(engine, "unit-recut")) == 1
+    assert (tree.marks, tree.discards) == ([], [])
+
+
+def test_recut_walk_back_refuses_while_the_worker_may_be_live(project_v7_store_repo):
+    """The walk-back marks a shared plan only once the unit's worker run is
+    over: a record that does not read ``built``, or a worker process that does
+    not read dead, pauses at ``ticket-tree`` with nothing marked. Ablation
+    (performed): drop the record/liveness check in `_recut_walk_back` and the
+    plan is marked under a live worker — this FAILS."""
+    layout = project_v7_store_repo
+    tree = _tree(layout, ready_to_start=(ticket_row("1.1"),))
+    plan = Path(tree.finds["1.1"].plan)
+    _write_plan(plan, "built")
+    tree.finds["1.1"] = dataclasses.replace(
+        tree.finds["1.1"], row=ticket_row("1.1", status="built")
+    )
+    spawner = FakeWorkerSpawner()
+    engine, _, _ = make_coordinator(
+        layout, tree, spawner=spawner, clock=TickClock(), state=_shared_store_state(layout)
+    )
+    task = StoryTask(story_key="1.1", epic=0, phase=Phase.BUILT)
+    task.ticket = tickets_engine_mod.ticket_binding(tree.finds["1.1"])
+    engine.state.tasks["1.1"] = task
+    for state, live in (("running", "dead"), ("built", "alive")):
+        engine.state.workers["1.1"] = WorkerRecord(
+            story_key="1.1",
+            run_id="w-1",
+            slot=1,
+            pid=0,
+            dispatch_seq=1,
+            dispatch_base="x",
+            state=state,
+        ).to_dict()
+        spawner.forced["w-1"] = live
+        with pytest.raises(RunPaused) as caught:
+            engine._recut_walk_back(task)
+        assert caught.value.stage == PAUSE_TICKET_TREE
+        assert "not finished" in caught.value.reason
+    assert tree.marks == []
+    spawner.forced["w-1"] = "dead"
+    engine._recut_walk_back(task)
+    assert [(m.ref, m.target, m.reason) for m in tree.marks] == [
+        ("1.1", "ready-for-dev", "rollback")
+    ]
+
+
+def _run_real_worker(
+    spawner: FakeWorkerSpawner,
+    layout: V7Layout,
+    tree: FakeTicketTree,
+    key: str,
+    text: str,
+    policy: Policy,
+    usage: TokenUsage,
+) -> TicketsEngine:
+    """Play ``key``'s latest worker run out with a REAL in-process worker engine
+    (`Engine._worker_loop`) instead of the fake: seeded as the CLI seeds one
+    (`workerrun.WorkerSeed.from_parent` over the coordinator's saved state, its
+    ``carry`` stamped as ``worker_carry`` like `runsetup.build_run_state`), one
+    mock build session spending ``usage`` that writes ``text`` to the shared line
+    and leaves the plan ``built`` in the unit worktree. Marks the run dead and
+    records its commit, as ``complete`` does."""
+    req = spawner.request(key)
+    main = layout.project
+    parent = load_state(runs.run_dir_for(main, req.parent_run_id))
+    seed = workerrun.WorkerSeed.from_parent(
+        parent, unit=key, base=req.base, slot=req.slot, slots=req.slots
+    )
+    plan = Path(tree.finds[key].plan)
+    # each attempt opens on a base whose plan is unbuilt (T1: the built plan
+    # lived in the discarded attempt's worktree)
+    tree.finds[key] = dataclasses.replace(tree.finds[key], row=ticket_row(key))
+
+    def build(spec: SessionSpec) -> SessionResult:
+        cwd = Path(spec.cwd)
+        _edit_shared_line(text)(cwd)
+        here = cwd / plan.relative_to(main)
+        ticket = key.rsplit(".", 1)[-1]
+        _write_plan(here, "built", ticket=ticket, baseline=verify.rev_parse_head(cwd))
+        tree.finds[key] = dataclasses.replace(tree.finds[key], row=ticket_row(key, status="built"))
+        result = {"workflow": "auto-dev", "spec_file": str(here), "status": "built"}
+        return SessionResult(status="completed", result_json=result)
+
+    worker_dir = runs.run_dir_for(main, req.run_id)
+    state = RunState(
+        run_id=req.run_id,
+        project=str(main),
+        started_at="now",
+        initiative=seed.initiative,
+        initiative_folder=seed.initiative_folder,
+        source="tickets",
+        story_filter=key,
+        max_stories=1,
+        target_branch=seed.target_branch,
+        worker_of=seed.worker_of,
+        worker_slot=seed.slot,
+        worker_slots=seed.slots,
+        worker_base=seed.base,
+        worker_carry=seed.carry,
+    )
+    worker = TicketsEngine(
+        paths=load_paths(main, want_tickets=True),
+        policy=policy,
+        adapter=MockAdapter([build], usage_per_session=usage),
+        run_dir=worker_dir,
+        journal=Journal(worker_dir),
+        state=state,
+        ticket_tree_factory=lambda root, pin, folder=None: (
+            tree if root == main else _MountTree(tree, main, root)
+        ),
+    )
+    summary = worker.run()
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    task = load_state(worker_dir).tasks[key]
+    assert task.phase == Phase.BUILT and task.commit_sha
+    spawner._dead.add(req.run_id)
+    spawner.commits[key] = task.commit_sha
+    spawner.events.append(("complete", key))
+    return worker
+
+
+def test_recut_tokens_accrue_across_attempts(project_v7):
+    """Each worker session spends 80k weighted tokens against a
+    ``max_tokens_per_story`` of 100k, between one attempt and two. `1.2`'s
+    first attempt stays under it; its re-cut worker starts from that spend
+    (the seed's carry), so its session crosses the cap: the advisory warning
+    fires exactly once, in the second attempt. The adopted task's tokens are
+    the sum over both attempts, and its worked time keeps the first attempt's.
+    Ablation (performed): drop the `apply_spend_carry` call in
+    `Engine._worker_loop` and the second attempt sees only its own 80k — no
+    warning, half the tokens — this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    usage = TokenUsage(input_tokens=15_000, output_tokens=5_000, cache_read_tokens=600_000)
+    policy = dataclasses.replace(
+        _coord_policy(2),
+        limits=LimitsPolicy(max_tokens_per_story=100_000),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    spawner = FakeWorkerSpawner()
+    workers: list[TicketsEngine] = []
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            workers.append(
+                _run_real_worker(spawner, project_v7, tree, "1.2", "from 1.2", policy, usage)
+            )
+        if _attempts(spawner, "1.2") == 2 and "1.2" in spawner.running():
+            workers.append(
+                _run_real_worker(
+                    spawner, project_v7, tree, "1.2", "from 1.2, re-cut", policy, usage
+                )
+            )
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    engine.policy = policy
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.2"]
+    assert len(_kinds(engine, "unit-recut")) == 1
+    first, second = workers
+    assert _kinds(first, "token-budget-exceeded") == []
+    [warned] = _kinds(second, "token-budget-exceeded")
+    assert (warned["story_key"], warned["weighted"], warned["budget"]) == ("1.2", 160_000, 100_000)
+    first_task = load_state(first.run_dir).tasks["1.2"]
+    task = load_state(engine.run_dir).tasks["1.2"]
+    assert task.phase == Phase.DONE
+    assert task.tokens.total == 2 * usage.total == 2 * first_task.tokens.total
+    assert task.token_budget_warned is True
+    assert len(task.sessions) == 2
+    assert first_task.worked_s is not None and task.worked_s is not None
+    assert task.worked_s >= first_task.worked_s
+    assert (task.recut_count, len(task.recut_refs)) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("recut_on", "env_fault", "recut"),
+    [
+        pytest.param(("conflict",), False, False, id="conflict-only-escalates"),
+        pytest.param(("conflict", "verify"), False, True, id="verify-recuts"),
+        pytest.param(("conflict", "verify"), True, False, id="env-fault-escalates"),
+    ],
+)
+def test_recut_on_verify(project_v7, monkeypatch, recut_on, env_fault, recut):
+    """`1.1` lands first, so `1.2`'s candidate composes on a target that moved
+    since its dispatch, and its first `[verify]` fails. With ``verify`` in
+    ``[parallel] recut_on`` the unit is re-cut (`unit-recut`, trigger
+    ``verify``), re-built on the new target and lands; without it, or when the
+    failure is an environment fault, it escalates and the run pauses as before.
+    Ablation (performed): drop the ``verify`` re-cut branch in
+    `WorktreeFlow._verify_candidate_or_escalate` and the verify-recuts row
+    escalates — this FAILS; drop its ``env_fault`` exclusion (re-cut first) and
+    the env-fault row re-cuts — this FAILS."""
+    policy = dataclasses.replace(_policy(), scm=_scm(2), verify=VerifyPolicy(commands=("verify",)))
+    monkeypatch.setattr(sys.modules[__name__], "_coord_policy", lambda max_parallel=2: policy)
+
+    def fake_verify(self: TicketsEngine, task: StoryTask, cwd: Path) -> VerifyOutcome:
+        del self, cwd
+        if task.story_key == "1.2" and not task.recut_count:
+            return VerifyOutcome(ok=False, reason="breaks beside 1.1", env_fault=env_fault)
+        return VerifyOutcome(ok=True)
+
+    monkeypatch.setattr(TicketsEngine, "_verify_integration_candidate", fake_verify)
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1")
+        if n == 5:
+            spawner.complete("1.2")
+        _recompleted(spawner, "1.2")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1, recut_on=recut_on),
+    )
+
+    summary = engine.run()
+
+    state = load_state(engine.run_dir)
+    if recut:
+        assert not summary.paused and not summary.crashed, summary.crash_error
+        [row] = _kinds(engine, "unit-recut")
+        assert (row["story_key"], row["trigger"]) == ("1.2", "verify")
+        assert "failed [verify]" in row["reason"]
+        assert state.tasks["1.2"].phase == Phase.DONE
+        assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.2"]
+    else:
+        assert summary.paused and not summary.crashed, summary.crash_error
+        assert _kinds(engine, "unit-recut") == []
+        assert state.tasks["1.2"].phase == Phase.ESCALATED
+        assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
 
 
 def test_coordinator_holds_a_dependent_until_its_prerequisite_integrates(project_v7):

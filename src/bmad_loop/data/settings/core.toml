@@ -533,6 +533,25 @@ key = "shared_append"
 kind = "lines"
 label = "shared append-only files"
 description = "worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · a sweep bundle is covered when the target moved since its dispatch, as its pre-check candidate and direct merge both use it"
+[[section.field]]
+key = "recut_attempts"
+kind = "int"
+minimum = 0
+default_ref = "ParallelPolicy.recut_attempts"
+label = "re-cut attempts per unit"
+description = "parallel runs: how many times one unit may be re-cut in a run when its integration candidate fails (see re-cut triggers) · the attempt is kept under a preserve ref and the unit is re-dispatched from the current target instead of escalating and pausing the whole run · 0 = off: escalate and drain"
+[[section.field]]
+key = "recut_on"
+kind = "lines"
+default_ref = "ParallelPolicy.recut_on"
+label = "re-cut triggers"
+description = "which candidate failures re-cut a unit, one per line: conflict (a content conflict against the target) · verify (a failing [verify] run on a target that moved since dispatch, never an environment fault; a flaky suite looks the same) · blank = conflict"
+[[section.field]]
+key = "serialize_after_overlap"
+kind = "switch"
+default_ref = "ParallelPolicy.serialize_after_overlap"
+label = "serialize after a re-cut"
+description = "after a unit's first re-cut, run the rest of its scope one unit at a time: its ticket epic, or the whole sweep"
 
 [[section]]
 name = "cleanup"

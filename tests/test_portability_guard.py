@@ -715,6 +715,12 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # `stage` rides the by-name benign row, `reason` and `detail` are dropped by
     # name.
     "admission-held": frozenset({"cause"}),
+    # coordinator_flow.py `_recut_unit` / `_dispatch_worker`: the re-cut unit's old
+    # worker run id (the `run_id` shape) and a re-dispatch's re-cut ordinal (an int).
+    # `trigger`, `attempt` and `preserve_ref` are benign by name, `reason` is dropped
+    # by name.
+    "unit-recut": frozenset({"worker_run"}),
+    "worker-dispatched": frozenset({"recut"}),
     # tickets_engine.py `_spec_status_write`: the plan status a refused engine write
     # targeted and the closed refusal token (`no-plan-reason` / `unbound` /
     # `not-bound-plan`); `site` is the closed `SpecWriteReason` (by-name benign).
@@ -1912,6 +1918,11 @@ JOURNAL_KINDS = frozenset(
         # `run_id` benign, `reason` dropped by name).
         "worker-handoff-dedupe-unread",
         "admission-held",
+        # coordinator_flow.py `_recut_unit`: a unit whose candidate conflicted was
+        # re-cut for re-dispatch (`story_key` routed, `worker_run` kind-benign) and
+        # its scope latched to serial (`scope` kind-aliased as an epic).
+        "unit-recut",
+        "overlap-latched",
         # coordinator_io.py `_journal_handoff`: a worker's unit handed to its
         # coordinator — `from_worktree`/`worktree` routed by name, `parent_run` benign.
         "worker-handoff",

@@ -219,7 +219,9 @@ def workers_that_may_run(
     The one judgement ``bmad-loop stop`` (`cli._stop_live_workers`) and an
     owner run's wait for a nested sweep's workers
     (`Engine._await_nested_sweep_workers`) share. A ``built``, ``deferred`` or
-    ``integrated`` record never runs. Otherwise a worker may still run when its
+    ``integrated`` record never runs, nor a ``recut`` one (pid 0: its unit
+    waits for a fresh dispatch, its old run is over and may be cleaned).
+    Otherwise a worker may still run when its
     liveness (`worker_liveness`) is not ``dead``: ``unknown`` counts, and so
     does a worker whose run has not published its pid file yet while the
     process its record names is alive. So does a record with no pid and no
@@ -234,7 +236,7 @@ def workers_that_may_run(
     faults: list[tuple[str, str, str]] = []
     for key, raw in state.workers.items():
         record = WorkerRecord.from_dict(key, raw)
-        if record.state in ("built", "deferred", "integrated"):
+        if record.state in ("built", "deferred", "integrated", "recut"):
             continue
         worker_dir = runs.run_dir_for(project, record.run_id)
         liveness = worker_liveness(
