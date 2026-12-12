@@ -13337,9 +13337,13 @@ class Engine:
         wait. A fault reading the runs, a nested sweep's state, a worker's
         liveness or fencing a launch is journaled ``nested-sweep-workers-unread``
         (each distinct fault once): it never reads as "nothing to wait for", and
-        it never ends the wait for a worker that was read and may still run;
-        what could not be read is not waited on. There is no timeout: a worker
-        that may run forever holds this run until a hard stop.
+        it never ends the wait for a worker that was read and may still run —
+        a fault fencing one launch leaves its siblings judged, and a worker an
+        earlier look read as one that may run is still waited on while its
+        sweep or its own check cannot be read, until a look reads it gone or
+        its sweep runs on its own. What was never read as one that may run is
+        not waited on. There is no timeout: a worker that may run forever holds
+        this run until a hard stop.
 
         A hard stop request lodged here raises `RunStopped` for this run's own
         hard arm to consume and record; a signal raises out of the sleep. Either
@@ -13383,13 +13387,20 @@ class Engine:
 
         if fault is not None:
             report([fault])
+        # Per sweep, the worker run ids its last read found that may still run:
+        # a later look that cannot read the sweep, or one of those workers,
+        # keeps waiting on them rather than reading their silence as an exit.
+        last_live: dict[Path, set[str]] = {}
         waited = False
         while True:
             live: list[str] = []
             faults: list[str] = []
             for sweep_dir in sweep_dirs:
+                held = last_live.get(sweep_dir, set())
+                sweep_live: list[str] = []
                 try:
                     if sweep_runs_on_its_own(sweep_dir, owner_pid):
+                        last_live.pop(sweep_dir, None)
                         continue  # resumed standalone: its own engine settles its workers
                     sweep_state = load_state(sweep_dir)
                     records = [
@@ -13413,19 +13424,34 @@ class Engine:
                         record = by_key[key]
                         worker_dir = run_dir_for(project, record.run_id)
                         if not record.pid and not is_run(worker_dir):
-                            if fence_worker_launch(worker_dir):
-                                continue  # that launch can never compose it now
-                        live.append(record.run_id)
+                            try:
+                                if fence_worker_launch(worker_dir):
+                                    continue  # that launch can never compose it now
+                            except OSError as e:
+                                # This worker's fault alone: its siblings are
+                                # still judged and waited on.
+                                faults.append(
+                                    f"worker run {record.run_id} ({key}): its launch could "
+                                    f"not be fenced ({type(e).__name__}: {e})"
+                                )
+                                if record.run_id in held:
+                                    sweep_live.append(record.run_id)
+                                continue
+                        sweep_live.append(record.run_id)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                     faults.append(
                         f"run {sweep_dir.name}: cannot read its worker runs "
                         f"({type(e).__name__}: {e})"
                     )
+                    live.extend(held | set(sweep_live))
                     continue
                 faults.extend(
                     f"worker run {run_id} ({key}): could not be checked: {error}"
                     for key, run_id, error in check_faults
                 )
+                sweep_live.extend(run_id for _, run_id, _ in check_faults if run_id in held)
+                last_live[sweep_dir] = set(sweep_live)
+                live.extend(sweep_live)
             report(faults)
             if not live:
                 if waited:
