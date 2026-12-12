@@ -11,15 +11,19 @@ import pytest
 from bmad_loop import model
 from bmad_loop.coordinator import (
     DRAIN_REASONS,
+    HOLD_OVERLAP_SERIALIZED,
     WORKER_STATES,
     Drain,
     LanePause,
+    RecutDecision,
     WorkerRecord,
     coordination_config_ok,
+    decide_recut,
     drain_pause,
     drain_usage_facts,
     free_slot,
     merge_drain,
+    overlap_hold,
     pending_integration_keys,
     settle_after_lane,
     stranded_parallel_reason,
@@ -79,6 +83,74 @@ def test_pending_integration_keys_is_exactly_the_queue():
     assert pending_integration_keys([], 5) == frozenset()
 
 
+def test_pending_integration_keys_includes_recut_pending():
+    """A re-cut unit waiting to be re-dispatched is still pending: its ``after``
+    dependents stay held and its epic still counts at the barrier.
+    Ablation (performed): return ``frozenset(queue)`` alone -> FAILED."""
+    assert pending_integration_keys(["1.1"], 0, ["1.2"]) == frozenset({"1.1", "1.2"})
+    assert pending_integration_keys([], 0, ["1.2", "1.3"]) == frozenset({"1.2", "1.3"})
+    assert pending_integration_keys(["1.1"], 0) == frozenset({"1.1"})
+
+
+# ------------------------------------------------------------ decide_recut
+
+
+@pytest.mark.parametrize(
+    ("trigger", "attempts", "limit", "recut_on", "action", "why"),
+    [
+        pytest.param("conflict", 0, 0, {"conflict"}, "escalate", "re-cut is off", id="limit-0"),
+        pytest.param(
+            "conflict", 1, 1, {"conflict"}, "escalate", "re-cut 1 time(s) already", id="spent"
+        ),
+        pytest.param(
+            "conflict", 3, 2, {"conflict"}, "escalate", "re-cut 3 time(s) already", id="overspent"
+        ),
+        pytest.param(
+            "verify", 0, 2, {"conflict"}, "escalate", "verify failure is not re-cut", id="not-on"
+        ),
+        pytest.param("conflict", 0, 1, {"conflict"}, "recut", "re-cut 1 of 1", id="recut"),
+        pytest.param(
+            "verify", 1, 2, {"conflict", "verify"}, "recut", "re-cut 2 of 2", id="recut-verify"
+        ),
+    ],
+)
+def test_decide_recut_table(trigger, attempts, limit, recut_on, action, why):
+    """Re-cut only when it is on, the trigger is one ``recut_on`` names and the
+    unit's re-cuts are not spent; otherwise escalate as before."""
+    decision = decide_recut(trigger, attempts=attempts, limit=limit, recut_on=frozenset(recut_on))
+    assert isinstance(decision, RecutDecision)
+    assert decision.action == action
+    assert why in decision.why
+
+
+def test_decide_recut_off_wins_over_everything():
+    """``limit`` 0 escalates even when the trigger is listed and nothing was
+    spent: re-cut off is today's escalation."""
+    decision = decide_recut("conflict", attempts=0, limit=0, recut_on=frozenset({"conflict"}))
+    assert decision.action == "escalate"
+
+
+# ------------------------------------------------------------ overlap_hold
+
+
+@pytest.mark.parametrize(
+    ("latched", "busy", "expected"),
+    [
+        pytest.param({"e1"}, {"e1"}, HOLD_OVERLAP_SERIALIZED, id="latched-busy"),
+        pytest.param({"e1"}, set(), None, id="latched-idle"),
+        pytest.param({"e1"}, {"e2"}, None, id="latched-other-busy"),
+        pytest.param(set(), {"e1"}, None, id="unlatched-busy"),
+        pytest.param(set(), set(), None, id="unlatched-idle"),
+    ],
+)
+def test_overlap_hold(latched, busy, expected):
+    """A latched scope holds a unit only while another unit of that scope is
+    busy; an unlatched scope never holds.
+    Ablation (performed): drop the ``scope in busy`` check -> FAILED
+    (latched-idle and latched-other-busy hold)."""
+    assert overlap_hold("e1", latched=frozenset(latched), busy=frozenset(busy)) == expected
+
+
 # -------------------------------------------------------- settle_after_lane
 
 
@@ -109,6 +181,26 @@ def test_settle_touches_only_built_or_deferred(state):
     workers = {"1.1": _rec("1.1", seq=1, state=state)}
     out = settle_after_lane(workers, [], 5)
     assert out["1.1"] is workers["1.1"]
+
+
+def test_recut_record_is_never_settled_integrated():
+    """A re-cut record's unit left the queue without landing: settling never
+    marks it ``integrated``, even with its seq at or below the cursor.
+    Ablation (performed): add ``"recut"`` to ``_SETTLED`` -> FAILED."""
+    workers = {"1.1": _rec("1.1", seq=1, state="recut"), "1.2": _rec("1.2", seq=2, state="built")}
+    out = settle_after_lane(workers, [], 5)
+    assert out["1.1"] is workers["1.1"]
+    assert out["1.1"].state == "recut"
+    assert out["1.2"].state == "integrated"
+
+
+def test_a_recut_record_holds_no_slot_and_drains_nothing():
+    """A re-cut record names no live process: it frees its slot, and a drain
+    does not list it as a blocking worker run."""
+    workers = {"1.1": _rec("1.1", slot=1, state="recut")}
+    assert free_slot(workers, 1) == 1
+    reason, _, _ = drain_pause(Drain("pause", ""), workers, parent_run_id="P")
+    assert "run-1.1" not in reason
 
 
 def test_settle_does_not_mutate_its_input():
@@ -403,6 +495,36 @@ def test_drain_pause_usage_limit_reason_starts_with_the_prefix():
     reason, stage, key = drain_pause(Drain("usage-limit", "A"), workers, parent_run_id="P")
     assert reason.startswith(USAGE_LIMIT_REASON_PREFIX)
     assert (stage, key) == (model.PAUSE_WORKER_DRAIN, "A")
+
+
+def test_drain_pause_lists_recut_pending():
+    """Re-cut units waiting to be re-dispatched are named after the built units
+    waiting behind blockers, and a lane pause keeps them visible.
+    Ablation (performed): drop the ``recut_pending`` part -> FAILED."""
+    workers = {
+        "A": _w("A", 1, "dead"),
+        "B": _w("B", 2, "built"),
+        "C": _w("C", 3, "recut"),
+    }
+    reason, stage, key = drain_pause(
+        Drain("pause", "A"), workers, parent_run_id="P", recut_pending=["C"]
+    )
+    assert (stage, key) == (model.PAUSE_WORKER_DRAIN, "A")
+    assert "built and waiting behind them: B; re-cut, re-dispatches on resume: C" in reason
+    assert reason.endswith("then bmad-loop resume P")
+    lane = Drain("pause", "B", lane=LanePause("escalation", "boom", "B"))
+    reason, stage, key = drain_pause(
+        lane, {"C": _w("C", 3, "recut")}, parent_run_id="P", recut_pending=["C"]
+    )
+    assert (stage, key) == ("escalation", "B")
+    assert reason.startswith("boom; also: ")
+    assert "re-cut, re-dispatches on resume: C" in reason
+    # with none pending, the lane pause is still re-raised verbatim
+    assert drain_pause(lane, {"C": _w("C", 3, "recut")}, parent_run_id="P") == (
+        "boom",
+        "escalation",
+        "B",
+    )
 
 
 def test_drain_pause_reraises_a_lane_pause_verbatim():

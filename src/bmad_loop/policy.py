@@ -61,6 +61,9 @@ ISOLATION_MODES = {"none", "worktree"}
 BRANCH_PER_MODES = {"story", "run"}
 MERGE_STRATEGIES = {"ff", "merge", "squash"}
 VERIFY_CANDIDATE_MODES = {"always", "if-moved", "never"}
+# [parallel] recut_on: the integration-candidate failures that may re-cut a unit
+# (`coordinator.RecutTrigger`).
+RECUT_TRIGGERS = frozenset({"conflict", "verify"})
 DEV_SKILLS = {"bmad-dev-auto"}
 
 # Backend names are registry keys (adapters/multiplexer.py), never paths or
@@ -795,6 +798,17 @@ class ParallelPolicy:
     # directly; when the target moved since its dispatch, its pre-check
     # candidate and direct merge both use the union. Empty = no union composition.
     shared_append: tuple[str, ...] = ()
+    # recut_attempts: how many times the coordinator may re-cut one unit in a run
+    # when its integration candidate fails (`recut_on`): the attempt is kept under
+    # a preserve ref, and the unit is re-dispatched from the current target
+    # instead of escalating and pausing the run. 0 = off: escalate and drain.
+    recut_attempts: int = 0
+    # recut_on: which candidate failures re-cut ("conflict": a content conflict;
+    # "verify": a failing [verify] run on a target that moved since dispatch).
+    recut_on: tuple[str, ...] = ("conflict",)
+    # serialize_after_overlap: after a unit's first re-cut, latch its scope (its
+    # ticket epic, or the whole sweep) to serial for the rest of the run.
+    serialize_after_overlap: bool = True
 
 
 @dataclass(frozen=True)
@@ -1554,7 +1568,21 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
                 "scm.worktree_seed entries must not name a Windows device or end a component "
                 f"in a period or space: got {seed!r}"
             )
-    parallel = ParallelPolicy(shared_append=_shared_append_paths(parallel_d))
+    parallel = ParallelPolicy(
+        shared_append=_shared_append_paths(parallel_d),
+        recut_attempts=_typed_int(
+            parallel_d, "parallel", "recut_attempts", ParallelPolicy.recut_attempts
+        ),
+        recut_on=_recut_on(parallel_d),
+        serialize_after_overlap=_typed_bool(
+            parallel_d,
+            "parallel",
+            "serialize_after_overlap",
+            ParallelPolicy.serialize_after_overlap,
+        ),
+    )
+    if parallel.recut_attempts < 0:
+        raise PolicyError(f"parallel.recut_attempts must be >= 0: got {parallel.recut_attempts}")
     cleanup = CleanupPolicy(
         run_retention=_typed_int(
             cleanup_d, "cleanup", "run_retention", CleanupPolicy.run_retention
@@ -1657,6 +1685,20 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
 # pattern C-style). Whitespace and control characters are refused separately: a
 # space or tab ends the pattern, a newline ends the line.
 _SHARED_APPEND_SPECIAL = frozenset('*?[]\\"')
+
+
+def _recut_on(parallel_d: dict[str, Any]) -> tuple[str, ...]:
+    """`[parallel] recut_on`, validated: an array naming candidate failures out of
+    :data:`RECUT_TRIGGERS`, duplicates dropped in first-seen order."""
+    raw = _typed_str_tuple(parallel_d, "parallel", "recut_on")
+    if raw is None:
+        return ParallelPolicy.recut_on
+    unknown = [t for t in raw if t not in RECUT_TRIGGERS]
+    if unknown:
+        raise PolicyError(
+            f"parallel.recut_on entries must be one of {sorted(RECUT_TRIGGERS)}: got {unknown!r}"
+        )
+    return tuple(dict.fromkeys(raw))
 
 
 def _shared_append_paths(parallel_d: dict[str, Any]) -> tuple[str, ...]:
@@ -1930,6 +1972,17 @@ worktree_seed = []           # extra gitignored files to copy into each worktree
 # Literal paths only (no globs). A sweep bundle merges directly; when the target
 # moved since its dispatch, its pre-check candidate and direct merge use the union.
 shared_append = []           # e.g. ["CHANGELOG.md"]
+# recut_attempts: how many times one unit may be re-cut in a run when its
+# integration candidate fails (recut_on): the attempt is kept under a preserve
+# ref and the unit is re-dispatched from the current target, instead of
+# escalating and pausing the run. 0 = off (escalate and drain).
+# recut_attempts = 0
+# recut_on: which candidate failures re-cut: "conflict" (a content conflict),
+# "verify" (a failing [verify] run on a target that moved since dispatch).
+# recut_on = ["conflict"]
+# serialize_after_overlap: after a unit's first re-cut, run the rest of its
+# scope (its ticket epic, or the whole sweep) one unit at a time.
+# serialize_after_overlap = true
 
 [plugins]
 # Trust allowlist for BUILTIN plugins: a shipped plugin's in-process [python]
