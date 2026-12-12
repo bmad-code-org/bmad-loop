@@ -1485,6 +1485,11 @@ def test_stop_run_collects_a_real_child_engine_that_exited_on_the_signal(tmp_pat
     try:
         host = get_process_host()
         identity = host.identity(child.pid)
+        if identity is None and not sys.platform.startswith("linux"):
+            # macOS without the optional psutil extra has no identity probe, so
+            # there is no identity-recorded engine to stop; the fake-host test
+            # above covers the reap on every platform.
+            pytest.skip("no process identity probe here (psutil is not installed)")
         assert identity is not None
         (run_dir / "engine.pid").write_text(f"{child.pid} {identity}", encoding="utf-8")
         monkeypatch.setattr(runs, "kill_session", lambda _rid: None)
