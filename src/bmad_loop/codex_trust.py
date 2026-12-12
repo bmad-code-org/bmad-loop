@@ -259,7 +259,13 @@ def _hook_source_paths(project: Path, config_path: Path) -> tuple[frozenset[str]
     try:
         top = git_toplevel(project)  # None outside a repository: not a fault
         common = git_common_dir(project) if top is not None else None
-        if top is not None and common is not None and common.name == ".git":
+        # A bare repository can itself be named `.git`: only a real work tree is a main checkout.
+        if (
+            top is not None
+            and common is not None
+            and common.name == ".git"
+            and git_toplevel(common.parent) == common.parent
+        ):
             paths.add(str(common.parent / config_path.relative_to(top)))
     except (GitError, ValueError) as e:
         return frozenset(paths), str(e)

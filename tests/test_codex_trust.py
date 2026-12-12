@@ -152,6 +152,17 @@ def test_trust_rejects_parent_hook_path_in_bare_repository_worktree(project, tmp
     assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
 
 
+def test_trust_rejects_parent_of_bare_repository_named_dot_git(project, tmp_path, monkeypatch):
+    main, data = _committed_hooks(project)
+    parent = tmp_path / "x"
+    parent.mkdir()
+    git(main, "clone", "-q", "--bare", str(main), str(parent / ".git"))
+    worktree = tmp_path / "wt"
+    git(parent / ".git", "worktree", "add", "-q", str(worktree), "main")
+    _stub_codex(monkeypatch, _rpc(parent, data), worktree)
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status != "trusted"
+
+
 def test_trust_is_unverifiable_when_git_layout_is_unreadable(project, monkeypatch):
     main, data = _committed_hooks(project)
 
