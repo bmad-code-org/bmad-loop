@@ -4475,7 +4475,7 @@ def test_rearm_reads_the_committed_spec_from_the_redrive_base_not_the_current_he
         assert "`main`" in runs.rearm_event_notice(unreachable[0])[2]
 
 
-def test_rearm_of_a_worker_names_its_dispatch_base_not_the_target_branch(tmp_path, monkeypatch):
+def test_rearm_of_a_worker_names_its_dispatch_base_not_the_target_branch(project, monkeypatch):
     """W1 on a real repo: a parallel WORKER's re-drive mounts from the commit its
     coordinator pinned at dispatch, so the record carries that base and the coordinator
     and drops the target branch, and its notice names the two exits.
@@ -4489,29 +4489,29 @@ def test_rearm_of_a_worker_names_its_dispatch_base_not_the_target_branch(tmp_pat
     `redrive == "isolated"` / `target_branch == "main"`.
     """
     rel = "_bmad-output/specs/6-4-cli-list-command.md"
-    _resolve_repo(tmp_path)
-    spec = tmp_path / rel
+    root = project.project
+    spec = root / rel
     spec.parent.mkdir(parents=True, exist_ok=True)
 
     def _commit(status, message):
         spec.write_text(f"---\nstatus: {status}\n---\n\n## Intent\n\nx\n", encoding="utf-8")
-        git(tmp_path, "add", "-A")
-        git(tmp_path, "commit", "-q", "-m", message)
-        return git(tmp_path, "rev-parse", "HEAD").strip()
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", message)
+        return git(root, "rev-parse", "HEAD").strip()
 
     dispatch_base = _commit("blocked", "escalated spec, pinned at dispatch")
     _commit("ready-for-dev", "corrected on the target branch")
-    wt_spec = tmp_path / "wt" / rel
+    wt_spec = root / "wt" / rel
     wt_spec.parent.mkdir(parents=True, exist_ok=True)
     wt_spec.write_text("---\nstatus: blocked\n---\n\n## Intent\n\nx\n", encoding="utf-8")
 
     run_dir, state, _task = _escalated_run(
-        tmp_path, spec_file=rel, worktree_path=str(tmp_path / "wt"), target_branch="main"
+        root, spec_file=rel, worktree_path=str(root / "wt"), target_branch="main"
     )
     state.worker_of = "parent"
     state.tasks["6-4-cli-list-command"].dispatch_base = dispatch_base
     save_state(run_dir, state)
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(root)
 
     outcome = runs.rearm_escalation(run_dir, isolated_redrive=True, resolution_recorded=True)
 

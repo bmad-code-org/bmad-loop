@@ -75,7 +75,7 @@ step 4 does not apply; follow the sentinel guidance below when that block is pre
 **`redrive_base_ref` tells you which of the two remedies applies.** Read it before you
 tell the human anything: a branch name and `HEAD` mean opposite things, and on a
 parallel worker run (`worker_of` set) it is the commit the coordinator pinned at
-dispatch, which takes no correction at all — see the `worker_of` paragraph below.
+dispatch, which no commit moves — see the `worker_of` paragraph below.
 
 Do not skip the edit when it is `false` — the corrected spec is what gets carried
 over, and it is the clearest statement of what you and the human agreed. Do step 4 as
@@ -83,7 +83,8 @@ usual, then tell the human, in the same breath as the resolution, **where the
 correction has to land to be read** — which the field decides: when `redrive_base_ref`
 names a branch, committed on `redrive_base_ref`; when it is `HEAD`, re-applied in the
 main checkout, uncommitted. The two paragraphs below carry each arm; the third covers
-a parallel worker run (`worker_of` set), where no correction can land at all.
+a parallel worker run (`worker_of` set), where no correction can land at all when the
+field is `false`.
 
 Be precise about this, because the two obvious moves both fail silently:
 
@@ -111,11 +112,15 @@ which is the same lost work in the other direction.
 commit anywhere — the target branch included.** `worker_of` names the coordinator run
 that dispatched this run as a parallel worker, and `redrive_base_ref` is then the
 commit that coordinator pinned at dispatch: the worker's re-drive mounts from that
-commit, and no commit on any branch moves it. So the correction cannot reach this
-worker's re-drive. Say so plainly, and name the worker's two exits: **resume the
-re-drive from that base as it stands** (`bmad-loop resume <run_id>`) — it re-drives
-without the correction and may escalate again on the same question — or **abandon the
-worker** by leaving it (and its coordinator run) un-resumed. Still make the edit in
+commit, and no commit on any branch moves it. When `spec_reaches_the_redrive` is
+`true` — the spec sits in a ticket store or artifact dir shared across checkouts —
+that pin does not matter: the re-drive reads the same file you edit, so step 4's edit
+reaches it as-is and the ordinary resolution stands (no commit, no exits to name).
+When it is `false`, the correction cannot reach this worker's re-drive. Say so
+plainly, and name the worker's two exits: **resume the re-drive from that base as it
+stands** (`bmad-loop resume <run_id>`) — it re-drives without the correction and may
+escalate again on the same question — or **abandon the worker** by leaving it (and its
+coordinator run) un-resumed. Still make the edit in
 step 4 — it records what you and the human agreed.
 
 In **stories mode** (folder+id dispatch) the context also carries a `stories`
@@ -227,10 +232,12 @@ case below — omit it entirely for an ordinary resolution.
    `redrive_base_ref` selects: on a branch, the correction must be
    committed on `redrive_base_ref`; on `HEAD`, it must be re-applied in the main
    checkout, uncommitted** — an unflagged edit here is lost work, and a commit in the
-   wrong tree or on the wrong branch is lost work that looks done. **When `worker_of`
-   is set and `redrive_base_ref` is not `HEAD`, there is no remedy to name:** say the
-   correction cannot reach this worker's re-drive, and name its two exits — resume
-   the re-drive from that base as it stands, or abandon the worker.
+   wrong tree or on the wrong branch is lost work that looks done. **When
+   `spec_reaches_the_redrive` is `false`, `worker_of` is set and `redrive_base_ref` is
+   not `HEAD`, there is no remedy to name:** say the correction cannot reach this
+   worker's re-drive, and name its two exits — resume the re-drive from that base as
+   it stands, or abandon the worker. A worker whose `spec_reaches_the_redrive` is
+   `true` needs neither: the edit reaches its re-drive.
 5. **Write the resolution marker** at `resolution_path` (schema above), then tell
    the human the resolution is recorded and they can exit this session — the
    orchestrator will offer to **re-arm the story and resume the run** (a clean
@@ -337,7 +344,8 @@ the session's prose, is the evidence. `paused_reason` quotes the claim on its
   names a branch, re-applying it in the main checkout when it is `HEAD`. Tell them it
   is required, and which one; do not do it yourself. For a worker (`worker_of` set,
   `redrive_base_ref` not `HEAD`) do not tell them to commit at all: no commit reaches
-  its re-drive, so name its two exits instead.
+  its re-drive, so name its two exits instead — only when `spec_reaches_the_redrive` is
+  `false`, since a shared spec's edit already reaches it.
 - **Do NOT** widen scope. Resolve exactly the escalated ambiguity; if you notice
   unrelated problems, note them to the human but leave them alone.
 

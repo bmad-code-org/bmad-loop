@@ -289,11 +289,42 @@ def test_skill_names_a_workers_exits_instead_of_a_commit(skill_md):
     assert "it re-drives without the correction and may escalate again" in normalized
     # step 4
     assert (
-        "When `worker_of` is set and `redrive_base_ref` is not `HEAD`, there is no remedy "
-        "to name:"
+        "When `spec_reaches_the_redrive` is `false`, `worker_of` is set and "
+        "`redrive_base_ref` is not `HEAD`, there is no remedy to name:"
     ) in normalized
     # the prohibition
     assert (
         "For a worker (`worker_of` set, `redrive_base_ref` not `HEAD`) do not tell them to "
         "commit at all"
+    ) in normalized
+
+
+def test_skill_keeps_a_shared_spec_workers_ordinary_resolution(skill_md):
+    """The worker exits are the `spec_reaches_the_redrive: false` advice only. A worker
+    whose spec sits outside both checkouts (an external shared ticket store or artifact
+    dir) re-drives from the very file the session edits, so the pinned dispatch base
+    does not matter and `rearm_escalation` raises no hold: telling that human the
+    correction cannot reach the worker, and offering abandonment, throws away a
+    resolution that already landed. Each worker site has to carry the reachability
+    condition.
+
+    Ablation: drop the "When `spec_reaches_the_redrive` is `true`" sentences from the
+    `worker_of` paragraph, step 4 or the prohibition and its own row reddens.
+    """
+    normalized = " ".join(skill_md.split())
+
+    # the remedy paragraph
+    assert (
+        "When `spec_reaches_the_redrive` is `true` — the spec sits in a ticket store or "
+        "artifact dir shared across checkouts — that pin does not matter"
+    ) in normalized
+    assert "When it is `false`, the correction cannot reach this worker's re-drive." in normalized
+    # step 4
+    assert (
+        "A worker whose `spec_reaches_the_redrive` is `true` needs neither: the edit "
+        "reaches its re-drive."
+    ) in normalized
+    # the prohibition
+    assert (
+        "name its two exits instead — only when `spec_reaches_the_redrive` is `false`"
     ) in normalized
