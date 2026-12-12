@@ -229,7 +229,10 @@ def workers_that_may_run(
     publication under the worker's state lock is done
     (`composed_worker_engine`), so a worker read between its ``state.json`` and
     its ``engine.pid`` counts, not skipped; a fault of that re-read is the
-    record's check error."""
+    record's check error. Whether a record with no pid has a composed run is
+    looked at once: a record seen uncomposed is kept whatever it reads next
+    (its caller fences it, or finds it composed), so a worker that publishes
+    its ``state.json`` between two looks is never dropped."""
     keys: list[str] = []
     faults: list[tuple[str, str, str]] = []
     for key, raw in state.workers.items():
@@ -243,15 +246,22 @@ def workers_that_may_run(
             pid=record.pid,
             identity=record.pid_identity,
         )
-        if liveness == "dead" and not record.pid and runs.is_run(worker_dir):
-            try:
-                liveness = composed_worker_engine(worker_dir)[0]
-            except RunStopped:
-                raise  # a hard stop landing mid-read is a stop, never a check fault
-            except Exception as e:  # noqa: BLE001 — the caller reports it
-                faults.append((key, record.run_id, str(e)))
+        if not record.pid:
+            # One look at composition decides both arms: a second look could
+            # find a run composed after the first and drop a launch that went
+            # through neither the fence nor the locked re-read.
+            if not runs.is_run(worker_dir):
+                keys.append(key)
                 continue
-        if liveness != "dead" or (not record.pid and not runs.is_run(worker_dir)):
+            if liveness == "dead":
+                try:
+                    liveness = composed_worker_engine(worker_dir)[0]
+                except RunStopped:
+                    raise  # a hard stop landing mid-read is a stop, never a check fault
+                except Exception as e:  # noqa: BLE001 — the caller reports it
+                    faults.append((key, record.run_id, str(e)))
+                    continue
+        if liveness != "dead":
             keys.append(key)
     return keys, faults
 

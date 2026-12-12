@@ -1091,6 +1091,29 @@ def test_composed_worker_engine_reads_dead_with_no_live_engine(tmp_path, child):
     assert coordinator_io.composed_worker_engine(tmp_path) == ("unknown", None, None)
 
 
+def test_workers_that_may_run_keeps_a_launch_that_composes_mid_check(tmp_path, monkeypatch):
+    """A record with no pid whose run is not composed at the look, and is
+    composed right after it (the launch publishes ``state.json`` between two
+    looks), stays a key to stop or wait on: one look at composition decides,
+    so the record is never judged uncomposed for the locked re-read and
+    composed for the fence at once.
+    Ablation (performed): look at `runs.is_run` once per arm — the second
+    look reads the run composed, the record reads ``dead`` and is dropped,
+    and this FAILS."""
+    looks: list[str] = []
+
+    def is_run(run_dir: Path) -> bool:
+        looks.append(run_dir.name)
+        return len(looks) > 1  # the launch composes right after the first look
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _run_dir: "dead")
+    monkeypatch.setattr(runs, "is_run", is_run)
+    state = RunState(run_id=_PARENT, project=str(tmp_path), started_at="now")
+    state.workers = {"1.1": {"run_id": "r1", "slot": 1, "pid": 0, "state": "running"}}
+
+    assert coordinator_io.workers_that_may_run(tmp_path, state) == (["1.1"], [])
+
+
 def test_recorded_pid_alive_tells_a_reused_pid_from_the_launched_process(child):
     """The record's spawn identity is the reuse guard: the launched process
     reads alive under its own identity and gone under another one."""
