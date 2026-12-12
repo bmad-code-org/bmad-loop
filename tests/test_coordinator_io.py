@@ -1385,9 +1385,12 @@ class _FakeHost:
     def force_kill(self, pid: int) -> None:
         self.calls.append("force_kill")
 
-    def reap_exited_child(self, pid: int) -> None:
+    def reap_exited_child(self, pid: int) -> bool:
+        # Counts the reaps; ``alive`` decides what they did. Reports nothing
+        # collected, so `_stop_launched` always consults ``alive``.
         if "terminate" in self.calls:
             self.reaped += 1
+        return False
 
 
 def test_stop_launched_collects_a_worker_that_exited_as_this_processs_zombie(monkeypatch):
@@ -1407,6 +1410,33 @@ def test_stop_launched_collects_a_worker_that_exited_as_this_processs_zombie(mon
 
     coordinator_io._stop_launched(4242, alive=alive, ours=lambda: True)
     assert "force_kill" not in host.calls
+
+
+def test_stop_launched_never_probes_or_kills_a_worker_its_reap_collected(monkeypatch):
+    """A reap that reports it collected the exited worker means its pid is free
+    for the kernel to reuse: `_stop_launched` takes it as gone and neither
+    probes nor force-kills that pid, even though a stranger now answering to it
+    reads alive.
+    Ablation (performed): ignore `reap_exited_child`'s answer in
+    `_stop_launched` — the reused pid reads alive past the grace window, is
+    force-killed, and this FAILS."""
+
+    class CollectingHost(_FakeHost):
+        def reap_exited_child(self, pid: int) -> bool:
+            return "terminate" in self.calls  # the first look after it collects
+
+    host = CollectingHost()
+    monkeypatch.setattr("bmad_loop.process_host.get_process_host", lambda: host)
+    monkeypatch.setattr(coordinator_io, "WORKER_STOP_WAIT_S", 0.05)
+    probes: list[int] = []
+
+    def alive() -> bool:  # the reused pid: a stranger, alive
+        probes.append(1)
+        return True
+
+    coordinator_io._stop_launched(4242, alive=alive, ours=lambda: True)
+    assert host.calls == ["terminate"]
+    assert probes == []
 
 
 @pytest.mark.parametrize("ours", [True, False])

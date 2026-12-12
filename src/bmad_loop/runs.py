@@ -3274,7 +3274,10 @@ def _stop_run_once(run_dir: Path) -> bool | None:
     it is an exited child of this process (`ProcessHost.reap_exited_child`): a
     run this process spawned and no longer polls, such as a nested sweep's
     worker stopped by its owner's engine, would otherwise read alive as a
-    zombie through the whole grace window.
+    zombie through the whole grace window. A pid a reap collected reads gone
+    and is never signalled after it, since the kernel may already have reused
+    it — including one collected before the first signal, which takes the
+    already-gone path.
 
     The lodged file is consumed by whoever settles the run: the engine when it
     honors the request, or this function on the paths where nothing is left alive to
@@ -3345,12 +3348,19 @@ def _stop_run_once(run_dir: Path) -> bool | None:
         # sweep's) and nothing ``poll()``s any more is a zombie once it exits,
         # which ``is_alive`` reads alive until collected: collect it first, or
         # an engine that honored the stop burns the whole grace window and is
-        # "force-killed" for nothing. A no-op for any other pid.
-        host.reap_exited_child(pid)
+        # "force-killed" for nothing. A no-op for any other pid. A pid this
+        # call collected is gone by definition, and the kernel may already have
+        # reused it, so never probe (or later signal) it.
+        if host.reap_exited_child(pid):
+            return True
         return not host.is_alive(pid)
 
-    if pid is not None:
-        host.reap_exited_child(pid)
+    if pid is not None and host.reap_exited_child(pid):
+        # The engine had already exited as this process's zombie and the reap just
+        # collected it: it is provably gone, and its pid is free for reuse from
+        # this instant, so never signal it — a legacy pid file (no identity) would
+        # otherwise go straight to `terminate`. Take the already-gone path.
+        pid = None
     if pid is not None and identity is not None and not host.alive_and_ours(pid, identity):
         # the pid we recorded is already gone, or was reused by an unrelated
         # process before stop_run ran — never signal a stranger; mark stopped below.

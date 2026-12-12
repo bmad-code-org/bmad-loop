@@ -204,20 +204,37 @@ def test_reap_exited_child_collects_a_zombie_the_liveness_probe_read_alive(host)
         if sys.platform.startswith("linux"):
             assert identity is not None
             assert host.liveness_of(proc.pid, identity) == "alive"  # the zombie
-        host.reap_exited_child(proc.pid)
+        assert host.reap_exited_child(proc.pid) is True  # this call collected it
         assert host.liveness_of(proc.pid, identity) == "dead"
-        host.reap_exited_child(proc.pid)  # already reaped: ChildProcessError, swallowed
+        # already reaped: ChildProcessError, swallowed — and not reported collected
+        assert host.reap_exited_child(proc.pid) is False
     finally:
         proc.wait(timeout=10)  # ECHILD after the reap: returncode 0, never raises
-    host.reap_exited_child(os.getppid())  # not our child
-    host.reap_exited_child(0)
-    host.reap_exited_child(-1)
+    assert host.reap_exited_child(os.getppid()) is False  # not our child
+    assert host.reap_exited_child(0) is False
+    assert host.reap_exited_child(-1) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX reap; Windows keeps no zombies")
+def test_reap_exited_child_reports_a_running_child_uncollected(host):
+    """A child still running is left alone and reported not collected, so a
+    caller goes on to signal it rather than taking it for gone.
+    Ablation (performed): return True whenever ``waitpid`` does not raise —
+    the running child reads collected and this FAILS."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert host.reap_exited_child(proc.pid) is False
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
 
 
 def test_reap_exited_child_default_is_a_no_op():
     """The base `ProcessHost` keeps no zombies to collect (Windows): its
-    `reap_exited_child` does nothing and never raises."""
-    WindowsProcessHost().reap_exited_child(os.getpid())
+    `reap_exited_child` does nothing, never raises, and reports nothing
+    collected."""
+    assert WindowsProcessHost().reap_exited_child(os.getpid()) is False
 
 
 @pytest.mark.skipif(

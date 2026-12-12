@@ -1418,8 +1418,10 @@ def test_stop_run_collects_an_engine_that_exited_as_this_processs_zombie(tmp_pat
 
     class ZombieHost(_FakeHost):
         def reap_exited_child(self, pid):
-            if status["exited"]:
+            if status["exited"] and not status["reaped"]:
                 status["reaped"] = True
+                return True
+            return False
 
     host = ZombieHost(alive=lambda: not status["reaped"], identity=100.0, on_terminate=honor)
     monkeypatch.setattr(runs, "get_process_host", lambda: host)
@@ -1429,6 +1431,44 @@ def test_stop_run_collects_an_engine_that_exited_as_this_processs_zombie(tmp_pat
     assert host.force_killed == []
     journal = run_dir / "journal.jsonl"
     assert not journal.exists() or '"fallback": true' not in journal.read_text()
+
+
+@pytest.mark.parametrize("pid_file", ["legacy", "with-identity"])
+def test_stop_run_never_signals_an_engine_its_first_reap_collected(tmp_path, monkeypatch, pid_file):
+    """An engine that had already exited as this process's zombie before the stop
+    began is collected by the stop's first reap — and from that instant its pid
+    is free for the kernel to hand to an unrelated process. The stop takes the
+    already-gone path instead of signalling it: nothing is terminated or
+    force-killed, even though the (reused) pid still reads alive, and the run is
+    marked stopped with the lodged request discarded, since the reap proved the
+    engine dead. The legacy pid-only row is the one with no identity check to
+    catch the reuse.
+    Ablation (performed): ignore `reap_exited_child`'s answer in
+    `_stop_run_once` — the legacy row sends `terminate` to the reused pid and
+    this FAILS."""
+    run_dir = _make_state_run(tmp_path, "r1")
+    (run_dir / "engine.pid").write_text("4242" if pid_file == "legacy" else "4242 100.0")
+    monkeypatch.setattr(runs, "kill_session", lambda _rid: None)
+    monkeypatch.setattr(runs, "_STOP_WAIT_S", 0.05)
+    monkeypatch.setattr(runs, "_STOP_POLL_S", 0.01)
+    reaps: list[int] = []
+
+    class CollectedHost(_FakeHost):
+        def reap_exited_child(self, pid):
+            reaps.append(pid)
+            return len(reaps) == 1  # the first look collects the exited engine
+
+    # The pid already belongs to a stranger: alive, with a different identity.
+    host = CollectedHost(alive=True, identity=555.0)
+    monkeypatch.setattr(runs, "get_process_host", lambda: host)
+
+    assert runs.stop_run(run_dir) is True
+
+    assert reaps[0] == 4242
+    assert host.terminated == []
+    assert host.force_killed == []
+    assert load_state(run_dir).stopped is True
+    assert not (run_dir / runs.STOP_REQUEST_FILE).exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX zombies; Windows keeps none")

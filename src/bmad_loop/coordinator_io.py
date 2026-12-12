@@ -436,8 +436,10 @@ def _stop_launched(pid: int, *, alive: Callable[[], bool], ours: Callable[[], bo
     def still_alive() -> bool:
         # This process's own child, once exited, is a zombie ``alive()`` may
         # read alive until it is collected (its ``Popen`` dropped, or never
-        # polled here): collect it first. A no-op for any other pid.
-        host.reap_exited_child(pid)
+        # polled here): collect it first. A no-op for any other pid. A pid this
+        # call collected is gone, and may already be reused: never probe it.
+        if host.reap_exited_child(pid):
+            return False
         return alive()
 
     try:
