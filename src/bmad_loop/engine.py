@@ -13320,7 +13320,9 @@ class Engine:
         still run is `coordinator_io.workers_that_may_run`'s judgement, the one
         ``bmad-loop stop`` uses. A sweep found earlier that now runs on its own
         (`runs.sweep_runs_on_its_own`: resumed standalone) is left to its own
-        engine. Two steps make that judgement settle from inside this process,
+        engine. Only a sweep an earlier process of this run composed can be
+        resumed during the wait: one this process composed still names it in
+        its ``engine.pid``, so a standalone resume refuses it as live. Two steps make that judgement settle from inside this process,
         which spawned those workers: each unfinished record's pid is reaped
         first (`ProcessHost.reap_exited_child`), since a worker that exited with
         nobody left to ``poll()`` it is a zombie the liveness probe reads alive
