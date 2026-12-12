@@ -655,6 +655,43 @@ def test_t1_close_carry_commit_failure_raises_and_the_replay_commits_the_close(
     assert names == [ledger_rel]
 
 
+def test_t1_close_carry_replay_proof_read_fault_raises_and_a_later_replay_commits(
+    project_v7, monkeypatch
+):
+    """A git fault while the replay proves the close (HEAD's blob unreadable) is
+    no proof of a foreign edit: `_commit_replayed_bundle_close` journals
+    `sweep-bundle-close-carry-uncommitted` and RAISES, so the caller never
+    latches ``isolated_ledger_carried``, and the next replay commits the close
+    once git reads again.
+    Ablation (performed): journal the fault and return instead of raising ->
+    FAILED (the carry returns, so the caller would latch an uncommitted close)."""
+    paths, engine, ledger_rel = _t1_close_carry_crashed(project_v7)
+    repo = paths.repo_root
+    before = git(repo, "rev-parse", "HEAD")
+    real_read = verify.file_bytes_at_revision
+
+    def failing_read(*args, **kwargs):
+        raise verify.GitError("git cat-file blob timed out")
+
+    monkeypatch.setattr(verify, "file_bytes_at_revision", failing_read)
+    task = engine.state.tasks[KA]
+
+    with pytest.raises(verify.GitError, match="timed out"):
+        engine._carry_isolated_ledger_writes(task)
+
+    rows = _records(engine, "sweep-bundle-close-carry-uncommitted")
+    assert [(r["story_key"], r["dw_ids"]) for r in rows] == [(KA, ["DW-1"])]
+    assert "could not read" in rows[0]["error"]
+    assert git(repo, "rev-parse", "HEAD") == before
+
+    monkeypatch.setattr(verify, "file_bytes_at_revision", real_read)
+    engine._carry_isolated_ledger_writes(task)
+
+    assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
+    assert git(repo, "rev-parse", "HEAD~1") == before
+    assert not deferredwork.parse_ledger(git(repo, "show", f"HEAD:{ledger_rel}"))[0].open
+
+
 def test_dependent_bundle_dispatches_on_the_prerequisites_landed_base(project_v7_store_repo):
     """Bundle b runs `after` bundle a: b is held (`admission-held`,
     `prerequisite-pending`) while a builds, and dispatched only once a landed,

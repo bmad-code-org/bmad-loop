@@ -10990,12 +10990,15 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         commit would lose (HEAD's blob or that same text). The date is the one
         the carry persisted before its first write (``bundle_close_carry_date``),
         so a replay on a later day still proves the close that carry wrote; a
-        task saved before that record existed falls back to today. An unproven
-        ledger — an operator's edit beside the close, or a probe fault — is
-        journaled ``sweep-bundle-close-carry-uncommitted`` with the reason in
-        ``error`` and left for the operator: the next landing then refuses loudly
-        on the dirty ledger instead of a commit sweeping a foreign edit under this
-        bundle's subject."""
+        task saved before that record existed falls back to today. A ledger
+        proven to hold more — an operator's edit beside the close, or a HEAD blob
+        that does not decode — is journaled ``sweep-bundle-close-carry-uncommitted``
+        with the reason in ``error`` and left for the operator: the next landing
+        then refuses loudly on the dirty ledger instead of a commit sweeping a
+        foreign edit under this bundle's subject. A git or OS fault while reading
+        that proof is journaled the same way and RAISED, so the caller leaves
+        ``isolated_ledger_carried`` False and the resume proves the close again
+        once the read succeeds."""
         if not self._bundle_close_carry_sole_committer(task):
             return
         repo = self.paths.repo_root
@@ -11028,8 +11031,20 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                 else "the main ledger holds more than this bundle's close over HEAD;"
                 " left uncommitted for the operator"
             )
-        except (verify.GitError, OSError, ValueError) as e:
-            # `UnicodeDecodeError` is a `ValueError`: HEAD's blob does not decode.
+        except (verify.GitError, OSError) as e:
+            # A git or OS read fault proves nothing either way, and journaling it
+            # as a refusal would let the caller latch a close nothing committed:
+            # RAISE, so the latch stays False and the resume proves it again.
+            self.journal.append(
+                "sweep-bundle-close-carry-uncommitted",
+                story_key=task.story_key,
+                dw_ids=ids,
+                error=f"could not read the state that proves this bundle's close: {e}",
+            )
+            raise
+        except ValueError as e:
+            # `UnicodeDecodeError` is a `ValueError`: HEAD's blob does not decode,
+            # a durable shape a replay re-reads identically.
             error = f"could not prove the main ledger holds only this bundle's close: {e}"
         if error is not None:
             self.journal.append(
