@@ -191,6 +191,20 @@ def test_in_flight_keys_lists_running_workers_in_dispatch_order():
     assert _state().in_flight_keys() == []
 
 
+def test_is_coordinator_reads_worker_records_not_the_snapshot_alone():
+    """A run coordinates when a worker run of its own is running, or when its
+    snapshot allows ``max_parallel`` > 1 and it holds a worker record. A parallel
+    snapshot alone (a replay, a sweep that may not fan out) and settled records at
+    ``max_parallel`` 1 build one item at a time: not a coordinator."""
+    parallel = {"scm": {"max_parallel": 3}}
+    assert not _state().is_coordinator()
+    assert not _state(policy_snapshot=parallel).is_coordinator()
+    assert not _state(policy_snapshot=parallel, replay_of="20260101-000000-beef").is_coordinator()
+    assert not _state(workers={"1.1": {"state": "integrated"}}).is_coordinator()
+    assert _state(workers={"1.1": {"state": "running"}}).is_coordinator()
+    assert _state(policy_snapshot=parallel, workers={"1.1": {"state": "built"}}).is_coordinator()
+
+
 def test_run_state_replay_of_round_trips_and_defaults_empty():
     """DW-525: the finished run a replay run replays survives the state round trip,
     and a state.json from before the field existed reads back "" — an ordinary run."""

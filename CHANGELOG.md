@@ -12,22 +12,28 @@ breaking changes may land in a minor release.
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
   admitted once its `after` prerequisites have landed, and lands on the target in dispatch
-  order; a ticket whose build initialized a submodule is adopted and landed in place. A
+  order, as does a deferred ticket's harvested-findings ledger carry; a ticket whose build
+  initialized a submodule is adopted and landed in place. A
   worker that pauses, dies or faults, a policy or plugin-grant change on disk, or
   `stop --graceful` drains the run: nothing new is admitted, running tickets finish and
-  land, then the run pauses at `worker-drain` or stops. A resume with `max_parallel`
+  land, then the run pauses at `worker-drain` or stops; `status` and the TUI banner say
+  it stops after in-flight work, not a current item, and `stop --graceful` and the TUI
+  toast list the running units. A resume with `max_parallel`
   lowered to 1 lands the workers' tickets, then builds the rest one at a time. Worker
   sessions, `[verify]` commands, probes and plugin hooks get `BMAD_LOOP_SLOT` /
   `BMAD_LOOP_SLOTS`, and run only the plugin grants the run was launched or resumed with.
   The parent's candidate `[verify]` commands and probes get a reserved slot past every
-  worker's.
+  worker's. `run` on a parent initiative fans each child's tickets out the same way, and
+  waits for a finished child run's worker runs to exit before closing the child. The
+  Unity plugin refuses `editor_mode = "per_worktree"` with `max_parallel` > 1.
 - Sweeps on v7 build up to `[scm] max_parallel` bundles at once, each in a worker run,
   landed in dispatch order. Triage may order bundles with `after`; a dependent of a
   bundle that did not land is skipped with its entries open. A bundle landing on a target
   that moved since its dispatch is first composed and verified in a pre-check candidate.
   A ledger store commit waits until no bundle is in flight; a ledger the code repository
   tracks runs one bundle at a time. A worker on a shared store names its exact plan slug
-  and reads back only that plan, never a sibling bundle's.
+  and reads back only that plan, never a sibling bundle's. The Unity plugin's
+  `per_worktree` refusal applies to sweeps too.
 - Compose append-only files listed in `[parallel] shared_append` (a changelog, an index)
   with git's `union` merge driver in the integration candidate, so two units appending to
   the same file land with the target's lines first instead of escalating a conflict. The
@@ -216,12 +222,17 @@ breaking changes may land in a minor release.
 
 - Refuse `[scm] max_parallel` above 1 at policy load unless `isolation = "worktree"`,
   `branch_per = "story"`, `merge_strategy` is `merge` or `squash` and
-  `[stories] source = "tickets"`; it was clamped to 1. Above 1, `run --spec`, `run` on a
-  chained initiative, and `resume` or `resolve` (except `--abandon`) of a sprint, stories
-  or chained-child run are refused before anything is written.
+  `[stories] source = "tickets"`; it was clamped to 1. Above 1, `run --spec`, and
+  `resume` or `resolve` (except `--abandon`) of a sprint or stories run, are refused
+  before anything is written.
 - Integrate a worktree story unit by composing it onto the latest target in a detached
   candidate worktree, then fast-forwarding the target to it, so a conflict stays in the
   candidate and never touches the main checkout. Sweep bundles merge directly.
+- Reuse one parked integration-candidate worktree per run: a candidate that composed is
+  parked under `candidate-pool/` and the next compose re-points it at the target (forced
+  checkout, untracked and ignored files cleaned) instead of checking the target out
+  afresh. A failed candidate is never parked, and a paused or stopped run keeps none; a
+  reuse that fails falls back to a fresh worktree and journals `candidate-reuse-degraded`.
 - Hold a worktree unit at a new `built` phase between its commit and its merge-back: a
   resume lands it first (`resume-integrate`), and a clean finish pauses rather than leave
   one unmerged. Text `status` and the TUI show the phase as `awaiting-merge`.
@@ -285,6 +296,9 @@ breaking changes may land in a minor release.
 
 ### Fixed
 
+- Journal a `worktree-teardown-degraded` line for each worktree-private submodule clone
+  a unit-worktree teardown (close, resume discard, abandon, `clean`) destroys, naming the
+  clone and the gitlink commit it holds, instead of deleting it unrecorded.
 - Replay a finished run's kept unit (`resolve <run> --reverify --story`) in place when its
   build initialized a submodule, instead of failing on `git worktree move`; the run that
   holds the kept worktree is held from cleanup until the replay finishes.

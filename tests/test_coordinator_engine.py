@@ -97,6 +97,9 @@ class FakeWorkerSpawner:
       unit commit sha (also in ``commits[key]``). ``before_commit(worktree)``,
       when given, runs in the unit worktree just before that commit, so what it
       stages (a submodule a build initialized) is part of the recorded commit.
+      ``harvested_deferrals``, when given, is recorded on the worker task as the
+      findings its build harvested (a DEFERRED worker leaves their carry to the
+      coordinator).
     * ``die(key)`` makes the worker exit with no outcome file.
     * ``pause(key, reason, *, usage=None, stage=PAUSE_ESCALATION)`` leaves a
       worker run paused (``paused_*`` set, ``usage=(reset_at, limit_class)`` the
@@ -171,6 +174,7 @@ class FakeWorkerSpawner:
         phase: Phase = Phase.BUILT,
         *,
         before_commit: Callable[[Path], None] | None = None,
+        harvested_deferrals: list[dict[str, Any]] | None = None,
     ) -> str:
         req = self.request(key)
         project = req.project
@@ -203,6 +207,7 @@ class FakeWorkerSpawner:
             baseline_commit=req.base,
             dispatch_base=req.base,
             ticket=binding,
+            harvested_deferrals=list(harvested_deferrals or []),
         )
         state = RunState(
             run_id=req.run_id,
@@ -608,6 +613,88 @@ def test_coordinator_integrates_in_dispatch_order_when_completion_is_inverted(pr
     assert _landed_order(project_v7, engine, spawner) == ["1.1", "1.2"]
 
 
+_HARVEST = {
+    "origin": "spec-deferred story-1.2-plan.md",
+    "title": "Cart rounding drifts on refunds",
+    "reason": "refund totals round per line, not per cart",
+    "location": "src/cart.py:42",
+    "severity": "medium",
+    "source_spec": "story-1.2-plan.md",
+}
+
+
+def test_deferred_units_harvest_carry_waits_for_an_earlier_sibling(project_v7):
+    """`1.1` then `1.2` are dispatched and `1.2` finishes first, DEFERRED with a
+    harvested finding its worker left to the coordinator. While `1.1` still
+    builds, the main ledger holds no `1.2` finding and nothing is carried; once
+    `1.1` lands, the coordinator carries `1.2`'s harvest in its integration
+    lane: `harvest-carried` follows `1.1`'s `unit-merged`, the finding is in the
+    main ledger, and the carry commit sits after `1.1`'s merge on the target's
+    first-parent history.
+    Ablation (performed): drop the carry from the base
+    `Engine._settle_deferred_head` -> FAILED (no `harvest-carried` row; the
+    finding never reaches the main ledger)."""
+    main = project_v7.project
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+    holder: dict[str, TicketsEngine] = {}
+    seen: list[tuple[bool, bool, int]] = []
+
+    def ledger_text() -> str:
+        ledger = holder["engine"].paths.deferred_work
+        return ledger.read_text(encoding="utf-8") if ledger.exists() else ""
+
+    def on_tick(n: int) -> None:
+        engine = holder["engine"]
+        if n == 3:
+            spawner.complete("1.2", Phase.DEFERRED, harvested_deferrals=[dict(_HARVEST)])
+        if n == 5:
+            b = engine.state.tasks.get("1.2")
+            seen.append(
+                (
+                    b is not None and b.phase is Phase.DEFERRED,
+                    _HARVEST["title"] in ledger_text(),
+                    len(_kinds(engine, "harvest-carried")),
+                )
+            )
+            spawner.complete("1.1")
+
+    engine, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=TickClock(on_tick))
+    holder["engine"] = engine
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    finished = [(e["story_key"], e["outcome"]) for e in _kinds(engine, "worker-finished")]
+    assert finished == [("1.2", "deferred"), ("1.1", "built")]
+    # adopted DEFERRED, nothing carried while the earlier sibling builds
+    assert seen == [(True, False, 0)]
+    kinds = [(e.get("kind"), e.get("story_key")) for e in engine.journal.entries()]
+    merged = kinds.index(("unit-merged", "1.1"))
+    carried = kinds.index(("harvest-carried", "1.2"))
+    assert merged < carried
+    assert _HARVEST["title"] in ledger_text()
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert state.tasks["1.2"].phase == Phase.DEFERRED
+    assert not state.tasks["1.2"].harvest_carry_commit_pending
+    chain = git(
+        main,
+        "log",
+        "--first-parent",
+        "--reverse",
+        "--format=%H %s",
+        f"refs/heads/{_target(engine)}",
+    ).splitlines()
+    carry = [i for i, line in enumerate(chain) if "carry harvested findings from 1.2" in line]
+    landed = [
+        i
+        for i, line in enumerate(chain)
+        if verify.is_ancestor(main, spawner.commits["1.1"], line.split()[0])
+    ]
+    assert carry and landed and landed[0] < carry[0]
+
+
 def test_candidate_verify_runs_in_a_reserved_slot_past_every_worker(
     project_v7, tmp_path, monkeypatch
 ):
@@ -804,6 +891,47 @@ def test_coordinator_never_engages_at_max_parallel_one(project_v7):
     # the contrast: the identical engine at max_parallel = 2 coordinates
     other, _, _ = make_coordinator(project_v7, tree, spawner=spawner, clock=clock)
     assert other._coordinating is True
+
+
+def test_coordinator_engages_for_a_chained_child_run(project_v7):
+    """A chained initiative child run (`parent_initiative` set, its paths the
+    child's) at `max_parallel = 2` coordinates: its ticket is dispatched to a
+    worker run through the spawner, never built in-process, and lands DONE on
+    the target. Ablation (performed): re-add `not self.state.parent_initiative`
+    to `_coordinating` and it reads False, the ticket goes to the in-process dev
+    session — this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.1")
+
+    main = project_v7.project
+    state = RunState(
+        run_id="test-run",
+        project=str(main),
+        started_at="now",
+        initiative=project_v7.initiative,
+        initiative_folder=str(project_v7.initiative_folder),
+        parent_initiative="initiative-parent",
+        target_branch=verify.current_branch(main),
+    )
+    engine, adapter, _ = make_coordinator(
+        project_v7, tree, spawner=spawner, clock=TickClock(on_tick), state=state
+    )
+    assert engine._coordinating is True
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1"]
+    assert adapter.sessions == []
+    state = load_state(engine.run_dir)
+    assert state.finished and state.parent_initiative == "initiative-parent"
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert state.workers["1.1"]["state"] == "integrated"
+    assert _on_target(project_v7, engine, spawner.commits["1.1"])
 
 
 def test_coordinator_holds_admission_on_policy_drift(project_v7):

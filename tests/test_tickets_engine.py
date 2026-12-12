@@ -5298,6 +5298,99 @@ def test_resumed_worker_refuses_a_non_isolated_policy_before_recovery(project_v7
     assert (main / "src.txt").read_text(encoding="utf-8") == src
 
 
+_WORKER_HARVEST = {
+    "origin": "spec-deferred story-login-plan.md",
+    "title": "Login retry has no ceiling",
+    "reason": "the backoff doubles forever with no cap",
+    "location": "src/login.py:88",
+    "severity": "medium",
+    "source_spec": "story-login-plan.md",
+}
+
+
+def _ledger_bytes(engine: TicketsEngine) -> bytes | None:
+    ledger = engine.paths.deferred_work
+    return ledger.read_bytes() if ledger.exists() else None
+
+
+def _harvested_worker_task(engine: TicketsEngine, phase: Phase, **fields) -> StoryTask:
+    """A mounted `1.1` task carrying one harvested finding, registered on the
+    worker's state."""
+    task = StoryTask(
+        story_key="1.1",
+        epic=1,
+        phase=phase,
+        worktree_path=str(engine.run_dir / "worktrees" / "1.1"),
+        dispatch_base=engine.state.worker_base,
+        baseline_commit=engine.state.worker_base,
+        harvested_deferrals=[dict(_WORKER_HARVEST)],
+        **fields,
+    )
+    engine.state.tasks[task.story_key] = task
+    return task
+
+
+def test_worker_defer_leaves_its_harvest_carry_to_the_coordinator(project_v7):
+    """A worker whose mounted unit defers with a harvested finding carries
+    nothing: the task is DEFERRED with its harvest still recorded for the
+    coordinator, no `harvest-carried` row, and the main checkout's ledger and
+    HEAD unchanged. The coordinator carries it in its integration lane, in
+    dispatch order.
+    Ablation (performed): delete the `worker_of` early return in
+    `Engine._carry_harvest_before_defer` -> FAILED (the worker journals
+    `harvest-carried` and writes the main ledger)."""
+    main = project_v7.project
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    engine, _ = _worker_engine(project_v7, tree)
+    head = verify.rev_parse_head(main)
+    ledger = _ledger_bytes(engine)
+    task = _harvested_worker_task(engine, Phase.REVIEW_VERIFY)
+
+    engine._defer(task, "review did not converge within budget")
+
+    assert task.phase == Phase.DEFERRED
+    assert task.harvested_deferrals  # left for the coordinator
+    assert not task.harvest_carry_commit_pending
+    assert _kinds(engine, "harvest-carried") == []
+    assert _ledger_bytes(engine) == ledger
+    assert verify.rev_parse_head(main) == head
+
+
+def test_resumed_worker_replays_no_latched_harvest_carry(project_v7):
+    """A resumed worker whose unit stands DEFERRED and mounted with its harvest
+    carry latched replays nothing: no `resume-ledger-carry` or `harvest-carried`
+    row, no session, and the main checkout's ledger and HEAD unchanged. The
+    latch stays for the coordinator's carry.
+    Ablation (performed): delete the `worker_of` early return in
+    `Engine._replay_unlatched_ledger_carries` -> FAILED (the replay journals
+    `resume-ledger-carry` and carries the harvest)."""
+    main = project_v7.project
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    engine, _ = _worker_engine(project_v7, tree)
+    head = verify.rev_parse_head(main)
+    ledger = _ledger_bytes(engine)
+    _harvested_worker_task(
+        engine,
+        Phase.DEFERRED,
+        defer_reason="review did not converge within budget",
+        harvest_carry_commit_pending=True,
+    )
+    engine._save()
+
+    resumed, idle = _resume_worker(engine)
+    summary = resumed.run()
+
+    assert not summary.crashed, summary.crash_error
+    assert idle.sessions == []
+    assert _kinds(resumed, "resume-ledger-carry") == []
+    assert _kinds(resumed, "harvest-carried") == []
+    assert _ledger_bytes(resumed) == ledger
+    assert verify.rev_parse_head(main) == head
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.DEFERRED
+    assert task.harvest_carry_commit_pending is True
+
+
 def test_worker_deferred_unit_writes_outcome(project_v7):
     """A unit whose dev legs all crash ends DEFERRED, not BUILT: the worker
     records it without crashing and the outcome names the defer."""

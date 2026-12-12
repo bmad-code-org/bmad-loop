@@ -103,11 +103,14 @@ from .workerrun import WorkerIntegrationRefused
 from .workspace import (
     UnitWorkspace,
     Workspace,
+    candidate_pool_dir,
     candidate_worktree_path,
     close_unit_workspace,
+    discard_candidate_pool,
     discard_candidate_worktree,
     discard_worktree,
     open_candidate_worktree,
+    release_candidate_worktree,
     unit_worktrees_dir,
 )
 
@@ -3864,11 +3867,14 @@ class WorktreeFlow:
         replay: bool,
         record: bool = True,
     ) -> _Candidate:
-        """Compose ``source`` onto the target's current head in a fresh detached
+        """Compose ``source`` onto the target's current head in a detached
         candidate worktree with the configured ``strategy``, and record the result
-        on the task (write-ahead: saved before the target moves). With ``record``
-        False (a receipt pre-check, `_receipt_precheck`) nothing is recorded or
-        saved: ``task.integration_candidate`` is never read or written.
+        on the task (write-ahead: saved before the target moves). The worktree is
+        the run's parked candidate re-pointed at that head when one is parked, else
+        a fresh one (`open_candidate_worktree`; a failed reuse falls back and
+        journals ``candidate-reuse-degraded``). With ``record`` False (a receipt
+        pre-check, `_receipt_precheck`) nothing is recorded or saved:
+        ``task.integration_candidate`` is never read or written.
 
         Refused in a worker run (`WorkerIntegrationRefused`).
 
@@ -3891,7 +3897,13 @@ class WorktreeFlow:
                     head=target_before,
                     at="compose",
                 )
-            path = open_candidate_worktree(repo, self.run_dir, task.story_key, target_before)
+            path = open_candidate_worktree(
+                repo,
+                self.run_dir,
+                task.story_key,
+                target_before,
+                on_degraded=self._candidate_reuse_degraded(task),
+            )
             # `ff` never content-merges, so `shared_append` has no effect there:
             # nothing is read, written, checked or journaled for it.
             config = () if strategy == "ff" else self._shared_append_config(task, path)
@@ -3940,6 +3952,15 @@ class WorktreeFlow:
             return _Candidate(path=path, sha=sha, target_before=target_before, config=config)
         except (verify.GitError, OSError) as e:
             self._escalate_candidate_failure(task, unit, e, path, target_before, strategy=strategy)
+
+    def _candidate_reuse_degraded(self, task: StoryTask) -> Callable[[str], None]:
+        """The ``on_degraded`` hook of the candidate pool calls: journals a reuse
+        that fell back to a fresh worktree (``candidate-reuse-degraded``)."""
+
+        def degraded(msg: str) -> None:
+            self.journal.append("candidate-reuse-degraded", story_key=task.story_key, error=msg)
+
+        return degraded
 
     def _shared_append_config(self, task: StoryTask, candidate: Path) -> tuple[str, ...]:
         """The ``-c`` settings that compose ``[parallel] shared_append`` paths with
@@ -4215,11 +4236,12 @@ class WorktreeFlow:
 
         A compare-and-swap pre-check: after each compose the target head is re-read,
         and a head other than the compose base recomposes once on the new head
-        (`target-moved`, at=advance). A second move keeps the unit branch, preserves
-        the last candidate and escalates — the run never races an operator committing
-        to the target. A move after this check makes the `--ff-only` advance refuse
-        (the `MergePreflightError` arm of `merge_local`). Refused in a worker run
-        (`WorkerIntegrationRefused`)."""
+        (`target-moved`, at=advance), the first candidate parked for that recompose
+        to re-point (`release_candidate_worktree`). A second move keeps the unit
+        branch, preserves the last candidate and escalates — the run never races an
+        operator committing to the target. A move after this check makes the
+        `--ff-only` advance refuse (the `MergePreflightError` arm of `merge_local`).
+        Refused in a worker run (`WorkerIntegrationRefused`)."""
         self._refuse_worker_integration(task)
         repo = self.paths.repo_root
         target = self.state.target_branch
@@ -4246,6 +4268,14 @@ class WorktreeFlow:
                 head=head,
                 at="advance",
             )
+            if _round == 0:
+                # composed fine, only stale: park it for the recompose to re-point
+                release_candidate_worktree(
+                    repo,
+                    cand.path,
+                    self.run_dir,
+                    on_degraded=self._candidate_reuse_degraded(task),
+                )
         assert cand is not None
         self.keep_branch_and_escalate(
             task,
@@ -4326,6 +4356,8 @@ class WorktreeFlow:
         (`_integration_candidate`), then the main checkout fast-forwards to it
         (`--ff-only`). The target therefore never advances to anything but a
         composed candidate, and a compose failure never touches the main checkout.
+        A candidate that landed is parked for the run's next compose to reuse
+        (`release_candidate_worktree`); a failed one stays preserved at its path.
         A ``dw_ids`` (sweep bundle) unit merges its commit directly with the
         configured strategy, as its integration receipt binds that strategy and
         source to the target's reflog transition. When its target moved since
@@ -5550,7 +5582,12 @@ class WorktreeFlow:
             self._save()
             verify.discard_integration_state(self.run_dir, completed_attempt)
             if precheck is not None:
-                discard_candidate_worktree(repo, precheck.path, self.run_dir)
+                release_candidate_worktree(
+                    repo,
+                    precheck.path,
+                    self.run_dir,
+                    on_degraded=self._candidate_reuse_degraded(task),
+                )
         else:
             if candidate is not None:
                 self.journal.append(
@@ -5561,7 +5598,12 @@ class WorktreeFlow:
                     target_before=candidate.target_before,
                     candidate=candidate.sha,
                 )
-                discard_candidate_worktree(self.paths.repo_root, candidate.path, self.run_dir)
+                release_candidate_worktree(
+                    self.paths.repo_root,
+                    candidate.path,
+                    self.run_dir,
+                    on_degraded=self._candidate_reuse_degraded(task),
+                )
             self.journal.append(
                 "unit-merged",
                 story_key=task.story_key,
@@ -6255,10 +6297,14 @@ class WorktreeFlow:
         teardown, plus it prunes stale git admin entries and removes the now-empty
         run worktree dir.
         Worktrees deliberately kept for inspection (a kept-failed/escalated unit)
-        are left in place and journaled so the operator can find them."""
-        if not self.isolated:
-            return
+        are left in place and journaled so the operator can find them. The run's
+        parked candidate (`release_candidate_worktree`) only ever held a successful
+        compose, so it is removed — even when the policy is no longer isolated (a
+        unit resumed in place still integrates through a candidate)."""
         repo = self.paths.repo_root
+        if not self.isolated:
+            self.drop_candidate_pool()
+            return
         for task in self.state.tasks.values():
             if task.phase in (Phase.DONE, Phase.AWAITING_OPERATOR) and task.worktree_path:
                 wt = Path(task.worktree_path)
@@ -6277,6 +6323,9 @@ class WorktreeFlow:
                         task.branch,
                         run_dir=self.run_dir,
                         root=self.mount_confinement_root(task),
+                        on_teardown_degraded=lambda msg, key=task.story_key: self.journal.append(
+                            "worktree-teardown-degraded", story_key=key, error=msg
+                        ),
                     )
                 # also once the operator removed a refused worktree by hand
                 self._drop_pinned_config_record(task)
@@ -6299,10 +6348,19 @@ class WorktreeFlow:
                 discard_candidate_worktree(repo, cand_path, self.run_dir)
             elif task.terminal:
                 self.journal.append("worktree-kept", story_key=task.story_key, path=str(cand_path))
+        discard_candidate_pool(repo, self.run_dir)
         verify.worktree_prune(repo)
         worktrees_parent = unit_worktrees_dir(self.run_dir)
         if worktrees_parent.is_dir() and not any(worktrees_parent.iterdir()):
             worktrees_parent.rmdir()
+
+    def drop_candidate_pool(self) -> None:
+        """Remove the run's parked candidate (`release_candidate_worktree`), if any;
+        never raises. Called as the engine leaves its run loop for any reason
+        (finish, pause, stop, crash): reuse spans one engine process, and a paused
+        run must not hold a full checkout of the target until it resumes."""
+        if candidate_pool_dir(self.run_dir).exists():
+            discard_candidate_pool(self.paths.repo_root, self.run_dir)
 
     def reopen_unit(self, task: StoryTask) -> UnitWorkspace:
         """Reconstruct the UnitWorkspace for an in-flight unit on resume, from

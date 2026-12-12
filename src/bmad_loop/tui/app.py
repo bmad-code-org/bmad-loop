@@ -1592,8 +1592,8 @@ class BmadLoopApp(App[None]):
                         severity="warning",
                     )
                     return
-                # The resume's parallel fan-out refusal (a chained child, or
-                # unlanded parallel units under a config that cannot coordinate them),
+                # The resume's parallel fan-out refusal (for a tickets run, unlanded
+                # parallel units under a config that cannot coordinate them),
                 # judged before the plan is re-opened, on the state the mark writes.
                 if refusal := runsetup.parallel_source_conflict(fresh, pol.scm):
                     self.call_from_thread(
@@ -2362,10 +2362,27 @@ class BmadLoopApp(App[None]):
                 severity="warning",
             )
             return
+        # Same wording as the CLI's `stop --graceful`: a parallel coordinator
+        # finishes its running worker runs, not one "current item". The request
+        # stands either way; an unreadable state.json only loses the detail, and
+        # the toast says so (wording that holds for either kind of run).
+        unreadable = False
+        try:
+            state = load_state(run_dir)
+        except (OSError, KeyError, ValueError) as e:
+            after = f"its in-flight work finishes (state unreadable: {e})"
+            unreadable = True
+        else:
+            if state.is_coordinator():
+                in_flight = ", ".join(state.in_flight_keys()) or "none"
+                after = f"its in-flight work finishes (in flight: {in_flight})"
+            else:
+                after = "the current item completes"
         self.call_from_thread(
             self.notify,
-            f"graceful stop requested — run {run_id} will stop after the current item "
-            f"completes; continue later with `bmad-loop resume {run_id}`",
+            f"graceful stop requested — run {run_id} will stop after {after}; "
+            f"continue later with `bmad-loop resume {run_id}`",
+            severity="warning" if unreadable else "information",
         )
 
     def action_delete_run(self) -> None:

@@ -4314,8 +4314,10 @@ def _archive_run_locked(project: Path, run_dir: Path) -> Path:
 # Heavy per-run scaffolding trimmed from a concluded run dir while the
 # TUI-visible core (state.json, journal.jsonl, logs/, ATTENTION) is preserved,
 # so the run still lists and renders in the dashboard. "worktrees" mirrors
-# workspace.WORKTREE_DIRNAME and "candidates" workspace.CANDIDATE_DIRNAME (the
-# integration-candidate worktrees); kept literal here to avoid an import cycle
+# workspace.WORKTREE_DIRNAME, "candidates" workspace.CANDIDATE_DIRNAME (the
+# integration-candidate worktrees) and "candidate-pool"
+# workspace.CANDIDATE_POOL_DIRNAME (the parked candidate a later compose reuses);
+# kept literal here to avoid an import cycle
 # (workspace imports nothing from runs, but runs stays leaf-light on purpose).
 #
 # VERIFY_DIR is the retained verifier stdout/stderr store. It qualifies as heavy
@@ -4327,7 +4329,7 @@ def _archive_run_locked(project: Path, run_dir: Path) -> Path:
 # still see and resume, not one you can still re-read every artifact of. Imported
 # from the writer rather than re-spelled, so the reclaim cannot drift from the
 # directory `Journal.write_verify_stream` actually creates.
-_HEAVY_RUN_ENTRIES = ("worktrees", "candidates", VERIFY_DIR)
+_HEAVY_RUN_ENTRIES = ("worktrees", "candidates", "candidate-pool", VERIFY_DIR)
 
 
 def heavy_run_entries(run_dir: Path) -> list[Path]:
@@ -4606,7 +4608,17 @@ def reconcile_orphan_worktrees(
     unlisted repo let `clean` go on to trim the run's ``worktrees/`` tree with
     git's admin entries for it still registered, and say nothing. A worktree
     whose fallback ``rmtree`` left it on disk is named too, and is not in
-    ``handled`` — reporting it removed would be false."""
+    ``handled`` — reporting it removed would be false.
+
+    Before each removal (never under dry_run), every worktree-private submodule
+    clone it is about to destroy is journaled to ``run_dir`` as a
+    ``worktree-teardown-degraded`` record
+    (:func:`~bmad_loop.workspace.private_submodule_clone_degrades`), pinned to the
+    run's state; a line that cannot be journaled (state unreadable, append failed)
+    joins ``fault`` rather than raising."""
+    # lazy: workspace -> recovery_flow -> runs
+    from .workspace import private_submodule_clone_degrades
+
     run_res = run_dir.resolve()
     try:
         worktrees = verify.worktree_list(repo)
@@ -4614,12 +4626,25 @@ def reconcile_orphan_worktrees(
         return [], f"cannot list git worktrees, so none were reconciled: {exc}"
     handled: list[Path] = []
     left: list[str] = []
+    unjournaled: list[str] = []
+    journal: Journal | None = None
     for wt in worktrees:
         try:
             wt.resolve().relative_to(run_res)
         except (ValueError, OSError):
             continue  # not this run's worktree (incl. the main checkout)
         if not dry_run:
+            for line in private_submodule_clone_degrades(repo, wt):
+                if journal is None:
+                    try:
+                        journal = Journal(run_dir, pin=load_state(run_dir))
+                    except Exception as exc:  # unreadable/corrupt state: no pin to write under
+                        unjournaled.append(f"{line} (unjournaled, run state unreadable: {exc})")
+                        continue
+                try:
+                    journal.append("worktree-teardown-degraded", path=str(wt), error=line)
+                except OSError as exc:
+                    unjournaled.append(f"{line} (journal append failed: {exc})")
             try:
                 verify.worktree_remove(repo, wt, force=True)
             except verify.GitError:
@@ -4630,9 +4655,11 @@ def reconcile_orphan_worktrees(
         handled.append(wt)
     if (handled or left) and not dry_run:
         verify.worktree_prune(repo)
+    faults: list[str] = []
     if left:
-        return handled, "worktree(s) still on disk after a failed removal: " + ", ".join(left)
-    return handled, None
+        faults.append("worktree(s) still on disk after a failed removal: " + ", ".join(left))
+    faults.extend(unjournaled)
+    return handled, "; ".join(faults) or None
 
 
 def reconcile_stale_worktrees(

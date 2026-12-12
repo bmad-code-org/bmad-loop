@@ -2410,6 +2410,43 @@ def test_gc_reclaims_published_awaiting_operator_source(project, tmp_path, monke
     assert not mount.exists()
 
 
+def test_gc_discard_journals_what_the_teardown_degrades(project, tmp_path, monkeypatch):
+    """`gc_run_worktrees` wires `discard_worktree`'s teardown callback to the journal,
+    so a destroyed worktree-private submodule clone is recorded.
+
+    Ablation (performed): drop `on_teardown_degraded=` from the gc's
+    `discard_worktree` call and this FAILS."""
+    import bmad_loop.worktree_flow as worktree_flow
+
+    mount = tmp_path / "mounted-unit"
+    mount.mkdir()
+    task = StoryTask(story_key="1-1-a", epic=1, phase=Phase.DONE, worktree_path=str(mount))
+    state = SimpleNamespace(
+        worker_of=None, target_branch="main", run_id="run-1", tasks={task.story_key: task}
+    )
+    journal = _RecordingJournal()
+    flow = _make_flow(
+        tmp_path,
+        paths=project,
+        state=state,
+        journal=journal,
+        policy=_policy(isolation="worktree"),
+    )
+
+    def discard(_repo, path, _branch, *, on_teardown_degraded=None, **_kwargs):
+        assert on_teardown_degraded is not None, "gc passed no teardown callback"
+        on_teardown_degraded("probe line")
+        Path(path).rmdir()
+
+    monkeypatch.setattr(worktree_flow, "discard_worktree", discard)
+    monkeypatch.setattr(worktree_flow.verify, "worktree_prune", lambda *_: None)
+    flow.gc_run_worktrees()
+
+    assert [f for e, f in journal.entries if e == "worktree-teardown-degraded"] == [
+        {"story_key": "1-1-a", "error": "probe line"}
+    ]
+
+
 def test_gc_legacy_bundle_with_already_removed_mount_stays_compatible(project, tmp_path):
     task = StoryTask(
         story_key="dw-old",

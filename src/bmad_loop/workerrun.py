@@ -24,10 +24,10 @@ task. The contract:
   merges, never enqueues into the integration lane and never assigns a
   ``dispatch_seq``: every landing is the coordinator's. An integration attempt
   inside a worker is an invariant violation and raises `WorkerIntegrationRefused`.
-  The one main-checkout write a tickets worker can make is a DEFERRED unit's
-  ledger carry, which the cross-run integration lock serializes. A sweep worker
-  makes none: it leaves that carry, like every ledger publication, to its
-  coordinator.
+  A worker never commits to or advances the target (no carry commit, no
+  landing): a DEFERRED unit's harvested-findings carry, like every ledger
+  publication, is its coordinator's, made in the integration lane in dispatch
+  order (`Engine._settle_deferred_head`).
 * **No run-level work.** No pick loop, epic boundary, run-end retrospective,
   auto-sweep, preserve-ref prune or run-summary notification. Pick-time admission
   (hitl, refine, plan checkpoint, dependencies, a dirty initiative, the ledger
@@ -121,8 +121,10 @@ class WorkerSeed:
 def parent_refusal(parent: RunState) -> str | None:
     """Why ``parent`` cannot coordinate a worker, or None when it can: a tickets
     story run, or a v7 sweep (one that recorded its initiative and store
-    topology), that is unfinished, not itself a worker, a replay or a chained
-    child, and holds a pinned target branch."""
+    topology), that is unfinished, not itself a worker or a replay, and holds a
+    pinned target branch. A chained initiative child's story run coordinates
+    its child's tickets; a chained child's sweep stays sequential
+    (``SweepEngine._coordination_unavailable_reason``), so it is refused."""
     if parent.run_type == "sweep":
         # A v7 sweep records its initiative and store topology at launch
         # (`runsetup.compose_sweep`); its bundles are the units a worker builds.
@@ -138,8 +140,8 @@ def parent_refusal(parent: RunState) -> str | None:
         return f"run {parent.run_id} is itself a worker; a worker run cannot coordinate workers"
     if parent.replay_of:
         return f"run {parent.run_id} is a kept-unit replay run; it cannot coordinate workers"
-    if parent.parent_initiative:
-        return f"run {parent.run_id} is a chained child run; it cannot coordinate workers"
+    if parent.run_type == "sweep" and parent.parent_initiative:
+        return f"run {parent.run_id} is a chained child run's sweep; it cannot coordinate workers"
     if not parent.target_branch:
         return f"run {parent.run_id} has no pinned target branch"
     return None

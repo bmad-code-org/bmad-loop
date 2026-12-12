@@ -59,7 +59,7 @@ type = "select"
 options = ["shared", "per_worktree"]
 default = "shared"
 label = "Editor mode"
-help = "shared = agent works in place on the live Editor's checkout (requires scm.isolation = none); per_worktree = one managed Editor per worktree (requires scm.isolation = worktree)"
+help = "shared = agent works in place on the live Editor's checkout (requires scm.isolation = none); per_worktree = one managed Editor per worktree (requires scm.isolation = worktree and scm.max_parallel = 1)"
 
 [[settings]]
 key = "mcp"

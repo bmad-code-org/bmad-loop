@@ -4,10 +4,11 @@ artifact trim, and the `clean` CLI command."""
 import argparse
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import install_bmad_config, machine_json
+from conftest import git, install_bmad_config, machine_json, submodule_source
 
 from bmad_loop import cli, platform_util, runs, verify
 from bmad_loop.journal import STATE_FILE, VERIFY_DIR, save_state
@@ -179,6 +180,82 @@ def test_reconcile_orphan_worktrees_dry_run(project):
     assert [p.name for p in handled] == ["unit"]
     assert fault is None
     assert wt.exists()  # dry run removes nothing
+
+
+def _run_worktree_with_committed_submodule(project, tmp_path):
+    """``(repo, run_dir, wt, clone, sha)``: a run worktree whose build added and
+    committed ``vendor/sub`` — a clone private to the worktree's admin dir."""
+    repo = project.project
+    run_dir = _state_run(repo, "20260101-000000-aaaa")
+    wt = run_dir / "worktrees" / "unit"
+    wt.parent.mkdir(parents=True)
+    verify.worktree_add(repo, wt, "feat", "main")
+    source = submodule_source(tmp_path / "sub", "README", "sub\n")
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "-C", str(wt)]
+        + ["submodule", "add", "-q", str(source), "vendor/sub"],
+        check=True,
+        capture_output=True,
+    )
+    git(wt, "commit", "-q", "-m", "add submodule")
+    admin = Path(git(wt, "rev-parse", "--absolute-git-dir")).resolve()
+    return (
+        repo,
+        run_dir,
+        wt,
+        admin / "modules" / "vendor" / "sub",
+        git(wt, "rev-parse", "HEAD:vendor/sub"),
+    )
+
+
+def _journal_records(run_dir, kind):
+    path = run_dir / "journal.jsonl"
+    if not path.exists():
+        return []
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return [row for row in rows if row.get("kind") == kind]
+
+
+def test_reconcile_orphan_worktrees_journals_destroyed_submodule_clone(project, tmp_path):
+    """Ablation (performed): remove the probe from reconcile_orphan_worktrees —
+    no record lands and this FAILS."""
+    repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+
+    handled, fault = runs.reconcile_orphan_worktrees(repo, run_dir)
+
+    assert [p.name for p in handled] == ["unit"]
+    assert fault is None
+    assert not wt.exists()
+    (record,) = _journal_records(run_dir, "worktree-teardown-degraded")
+    assert record["path"] == str(wt)
+    assert str(clone) in record["error"]
+    assert f"gitlink commit {sha}" in record["error"]
+
+
+def test_reconcile_orphan_worktrees_unjournalable_clone_line_is_a_fault(project, tmp_path):
+    """No state to pin the journal to: the clone line is not dropped, it is the
+    reconcile's fault — the worktree is still removed."""
+    repo, run_dir, wt, clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+    (run_dir / STATE_FILE).unlink()
+
+    handled, fault = runs.reconcile_orphan_worktrees(repo, run_dir)
+
+    assert [p.name for p in handled] == ["unit"]
+    assert not wt.exists()
+    assert fault is not None
+    assert str(clone) in fault and "unjournaled" in fault
+    assert _journal_records(run_dir, "worktree-teardown-degraded") == []
+
+
+def test_reconcile_orphan_worktrees_dry_run_journals_no_clone(project, tmp_path):
+    repo, run_dir, wt, clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+
+    handled, fault = runs.reconcile_orphan_worktrees(repo, run_dir, dry_run=True)
+
+    assert [p.name for p in handled] == ["unit"]
+    assert fault is None
+    assert wt.exists() and clone.is_dir()
+    assert _journal_records(run_dir, "worktree-teardown-degraded") == []
 
 
 def test_reconcile_orphan_worktrees_spawn_fault_degrades_to_noop(project, monkeypatch):
@@ -389,6 +466,23 @@ def test_trim_run_dir_reclaims_integration_candidates(tmp_path):
     assert [p.name for p in removed] == ["worktrees", CANDIDATE_DIRNAME]
     assert not (run_dir / CANDIDATE_DIRNAME).exists()
     assert run_dir / CANDIDATE_DIRNAME in runs.heavy_run_entries(run_dir)
+
+
+def test_trim_run_dir_reclaims_the_candidate_pool(tmp_path):
+    """The parked integration candidate (`candidate-pool/parked`, the worktree the
+    run's next compose re-points) is heavy scaffolding too, and the literal mirrors
+    `workspace.CANDIDATE_POOL_DIRNAME`. Ablation: drop "candidate-pool" from
+    `_HEAVY_RUN_ENTRIES` and it stays on disk."""
+    from bmad_loop.workspace import CANDIDATE_POOL_DIRNAME, candidate_pool_path
+
+    run_dir = _state_run(tmp_path, "20260101-000000-aaaa", finished=True)
+    candidate_pool_path(run_dir).mkdir(parents=True)
+
+    removed = runs.trim_run_dir(run_dir)
+
+    assert [p.name for p in removed] == [CANDIDATE_POOL_DIRNAME]
+    assert not (run_dir / CANDIDATE_POOL_DIRNAME).exists()
+    assert run_dir / CANDIDATE_POOL_DIRNAME in runs.heavy_run_entries(run_dir)
 
 
 def test_trim_run_dir_reclaims_the_verifier_stream_store(tmp_path):

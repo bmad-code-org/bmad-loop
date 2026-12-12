@@ -116,13 +116,14 @@ bind one Editor per folder and can't be repointed live. So an engine's
   the Editor stays open across stories. The recommended starting point.
 - **`per_worktree`** requires `[scm] isolation = "worktree"` — one **managed Editor
   per worktree**, run one at a time, each launched by your `pre_worktree_setup` hook.
-  Keep `[scm] max_parallel = 1` with it: parallel workers' Editors share ports and
-  the MCP endpoint, and the parent moves a worker's worktree while its Editor is open.
+  It also requires `[scm] max_parallel = 1`: parallel workers' Editors would share
+  ports and the MCP endpoint, and the parent moves a worker's worktree while its
+  Editor is open.
 
 The bundled Unity plugin **enforces** this coupling in its `validate(policy)`
 (raising at startup on a mismatch — e.g. `editor_mode = "per_worktree"` with
-`isolation = "none"`), and the TUI surfaces it on save. An engine plugin you write
-should validate the same way (see
+`isolation = "none"`, or with `max_parallel = 2`), and the TUI surfaces it on save.
+An engine plugin you write should validate the same way (see
 [`Plugin.validate`](plugin-authoring-guide.md#in-process-hooks)).
 
 **Start with `shared` only.** A new engine plugin can support just `shared` and a

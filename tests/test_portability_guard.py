@@ -366,10 +366,9 @@ REFUSAL_HELPER_DEFS = {
     # test_run_refuses_an_enabled_ungranted_project_plugin and
     # test_resume_refuses_a_mismatched_plugin_before_any_side_effect
     ("cli.py", "_reject_plugin_trust"),
-    # #229: resume/resolve of a non-tickets or chained run under max_parallel > 1;
-    # test_cli.py test_resume_refuses_a_non_tickets_run_under_max_parallel,
-    # test_resolve_config_refusal_refuses_a_non_tickets_run_under_max_parallel and
-    # test_reject_parallel_source_refuses_a_chained_child_run_only
+    # #229: resume/resolve of a non-tickets run under max_parallel > 1;
+    # test_cli.py test_resume_refuses_a_non_tickets_run_under_max_parallel and
+    # test_resolve_config_refusal_refuses_a_non_tickets_run_under_max_parallel
     ("cli.py", "_reject_parallel_source"),
     ("cli.py", "_reject_under_floor_git"),
     # a resumed coordinator's parallel units under an [scm] config that cannot
@@ -2647,6 +2646,9 @@ JOURNAL_KINDS = frozenset(
         "candidate-advanced",
         "candidate-composed",
         "candidate-precheck-mismatch",
+        # the run's parked candidate could not be reused or parked: the compose
+        # fell back to a fresh worktree / the candidate was discarded.
+        "candidate-reuse-degraded",
         "candidate-verify",
         "target-moved",
         # `[parallel] shared_append`: a listed path a repository attributes source

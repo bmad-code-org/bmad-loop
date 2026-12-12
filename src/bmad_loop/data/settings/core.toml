@@ -470,7 +470,7 @@ kind = "int"
 minimum = 1
 default_ref = "ScmPolicy.integration_lock_timeout_min"
 label = "integration lock wait (min)"
-description = "worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries)"
+description = "worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries) · the integrating run holds the lock through each landing's merge hooks and candidate [verify] pass (unless its verify_candidate is never) and may retake it for several landings in a row, so set this well above that run's [verify] duration · each [verify] command can run up to [verify] command_timeout_min (also 30 by default)"
 [[section.field]]
 key = "delete_branch"
 kind = "switch"
@@ -556,7 +556,7 @@ key = "trim_artifacts"
 kind = "switch"
 default_ref = "CleanupPolicy.trim_artifacts"
 label = "trim heavy artifacts"
-description = "drop the heavy worktrees/, candidates/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs"
+description = "drop the heavy worktrees/, candidates/, candidate-pool/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs"
 [[section.field]]
 key = "archive_old"
 kind = "switch"

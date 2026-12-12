@@ -42311,10 +42311,13 @@ def test_moved_target_bundle_prechecks_then_lands_with_receipt(project, monkeypa
     """A bundle whose target moved since dispatch is composed onto the new head and
     verified there before its receipt is armed, then lands through the unchanged
     receipt-bound direct merge. The pre-check persists nothing and its candidate
-    is discarded once the merge is validated.
+    is parked for reuse once the merge is validated (DW-660), then dropped with the
+    run.
 
     Ablation: remove the `_receipt_precheck` call site in `merge_local` and no
-    `candidate-composed` / `candidate-verify` rows appear (FAILS)."""
+    `candidate-composed` / `candidate-verify` rows appear (FAILS). Turn the
+    receipt arm's `release_candidate_worktree` back into a discard and the park
+    assertion FAILS."""
     write_ledger(project, {"DW-1": "open"})
     diverged = _diverge_bundle_after_open(project, monkeypatch)
     engine, _ = make_sweep(
@@ -42332,6 +42335,14 @@ def test_moved_target_bundle_prechecks_then_lands_with_receipt(project, monkeypa
         return real_append(kind, **fields)
 
     monkeypatch.setattr(engine.journal, "append", capture)
+    moved_to: list[Path] = []
+    real_move = verify.worktree_move
+
+    def spy_move(repo, src, dst):
+        moved_to.append(Path(dst))
+        return real_move(repo, src, dst)
+
+    monkeypatch.setattr(verify, "worktree_move", spy_move)
 
     summary = engine.run()
 
@@ -42339,6 +42350,10 @@ def test_moved_target_bundle_prechecks_then_lands_with_receipt(project, monkeypa
     task = engine.state.tasks["dw-fix"]
     assert task.phase == Phase.DONE
     assert task.integration_candidate is None and task.integration_attempt is None
+    from bmad_loop.workspace import candidate_pool_dir, candidate_pool_path
+
+    assert moved_to == [candidate_pool_path(engine.run_dir)]
+    assert not candidate_pool_dir(engine.run_dir).exists()
     kinds = [
         k
         for k in journal_kinds(engine)
@@ -42864,7 +42879,7 @@ def test_bundle_worker_defer_leaves_harvest_and_close_for_coordinator(
     reopened), and the store repository gets no commit. The reopen, the carry and the publish
     are the coordinator's, in dispatch order.
     Ablations (performed): (1) delete the `worker_of` early return in
-    `SweepEngine._carry_harvest_before_defer` -> FAILED (the worker carries the
+    `Engine._carry_harvest_before_defer` -> FAILED (the worker carries the
     harvest); (2) delete the `worker_of` arm in `SweepEngine._defer` -> FAILED
     (the close is reopened and the deferred ledger published)."""
     paths, store, ledger_rel, topology = _bw_store(project_v7_store_repo)
@@ -42904,7 +42919,7 @@ def test_bundle_worker_resume_replays_no_deferred_carry(project_v7_store_repo):
     `harvest-carried` row, the ledger and the store untouched, and the settled
     bundle runs no session.
     Ablation (performed): delete the `worker_of` early return in
-    `SweepEngine._replay_unlatched_ledger_carries` -> FAILED (the base replay
+    `Engine._replay_unlatched_ledger_carries` -> FAILED (the replay
     journals `resume-ledger-carry` and carries the harvest)."""
     paths, store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
     _bw_coordinator(paths, topology)

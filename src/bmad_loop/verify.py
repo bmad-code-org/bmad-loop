@@ -7096,6 +7096,33 @@ def worktree_add_detached(repo: Path, path: Path, revision: str) -> None:
         raise GitError(f"git worktree add --detach {path} {revision} failed: {out}")
 
 
+def worktree_move(repo: Path, src: Path, dst: Path) -> None:
+    """Move the linked worktree at ``src`` to ``dst``, keeping its admin dir.
+
+    ``dst`` must not exist (git treats an existing directory as the parent to move
+    into) and its parent must. git refuses a locked worktree and one holding
+    initialized submodules."""
+    rc, out = _git(repo, "worktree", "move", str(src), str(dst))
+    if rc != 0:
+        raise GitError(f"git worktree move {src} {dst} failed: {out}")
+
+
+def checkout_detach_force(wt: Path, revision: str) -> None:
+    """Detach ``wt``'s HEAD at ``revision``, discarding tracked changes and any
+    in-progress merge state (``MERGE_HEAD``, ``AUTO_MERGE``, ``MERGE_MSG``)."""
+    rc, out = _git(wt, "checkout", "--detach", "--force", revision)
+    if rc != 0:
+        raise GitError(f"git checkout --detach --force {revision} failed in {wt}: {out}")
+
+
+def clean_untracked_all(wt: Path) -> None:
+    """Remove every untracked AND ignored file and directory in ``wt``, nested
+    repositories included (``clean -ffdxq``)."""
+    rc, out = _git(wt, "clean", "-ffdxq")
+    if rc != 0:
+        raise GitError(f"git clean -ffdx failed in {wt}: {out}")
+
+
 def checkout_branch(repo: Path, name: str) -> None:
     """Switch the repo's checkout to `name`. Requires a clean tree."""
     rc, out = _git(repo, "checkout", name)

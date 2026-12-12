@@ -203,9 +203,10 @@ class CoordinatorFlowMixin(_MixinBase):
         """Whether this run coordinates worker runs: ``max_parallel > 1``, or
         parallel units a resume found not landed yet (`_settling`), under
         worktree isolation, one branch per story and a non-ff merge
-        (`coordination_config_ok`), in an ordinary run (not a worker, a replay or
-        a chained child), when the engine allows it (`_coordination_eligible`).
-        Otherwise `_loop` is the sequential base loop."""
+        (`coordination_config_ok`), in a run that is not a worker or a replay (a
+        chained initiative child run coordinates its own child's tickets), when
+        the engine allows it (`_coordination_eligible`). Otherwise `_loop` is the
+        sequential base loop."""
         scm = self.policy.scm
         return (
             (scm.max_parallel > 1 or self._settling)
@@ -216,7 +217,6 @@ class CoordinatorFlowMixin(_MixinBase):
             )
             and self.state.worker_of is None
             and not self.state.replay_of
-            and not self.state.parent_initiative
             and self._coordination_eligible()
         )
 

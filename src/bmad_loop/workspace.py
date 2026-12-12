@@ -18,6 +18,7 @@ lives in the main repo and is passed separately — it never moves.
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -57,6 +58,27 @@ def candidate_worktree_path(run_dir: Path, unit_key: str) -> Path:
     """Where `unit_key`'s integration candidate is composed. Derived, never stored:
     the same segment function `open_unit_workspace` uses for the unit's mount."""
     return candidate_worktrees_dir(run_dir) / safe_segment(unit_key)
+
+
+# The candidate pool: at most one parked candidate worktree per run, which the
+# next compose re-points instead of checking the target out afresh
+# (`open_candidate_worktree`). It sits beside ``candidates/``, never under it: any
+# segment name there could collide with ``safe_segment(unit_key)``. Never stored in
+# run state; derived from the run dir like the candidate paths. The engine drops
+# it on leaving its run loop (`WorktreeFlow.drop_candidate_pool`); a killed
+# process skips that, and the next compose adopts it (it only ever held a landed
+# compose) or trim/abandon removes it.
+CANDIDATE_POOL_DIRNAME = "candidate-pool"
+
+
+def candidate_pool_dir(run_dir: Path) -> Path:
+    """The parent dir holding this run's parked integration candidate."""
+    return run_dir / CANDIDATE_POOL_DIRNAME
+
+
+def candidate_pool_path(run_dir: Path) -> Path:
+    """Where a successfully composed candidate is parked between integrations."""
+    return candidate_pool_dir(run_dir) / "parked"
 
 
 def _rmtree_confined(wt: Path, run_dir: Path, *, root: Path | None = None) -> bool:
@@ -659,7 +681,10 @@ def close_unit_workspace(
     before it runs, so no git teardown failure escapes it. Every `GitError` from
     the worktree removal or branch deletion degrades to a call of
     on_teardown_degraded (given the failure message) instead of crashing the run;
-    a clean or force-retried removal is silent (see the teardown tail below). A
+    a clean or force-retried removal is silent (see the teardown tail below).
+    Before the removal, each worktree-private submodule clone it will destroy is
+    reported the same way (private_submodule_clone_degrades) — never on the keep
+    arm, which removes nothing. A
     failed diff *capture* breaks the tail's premise instead — the worktree would
     then hold the only copy of the unit's changes — so it is reported the same
     way but preserves the worktree + branch rather than tearing them down. The
@@ -729,6 +754,11 @@ def close_unit_workspace(
     # success, or a failure we are not keeping: remove the worktree. A failed
     # tree is dirty, so force; a successful unit was committed + merged, so its
     # tree is clean, but force is harmless and tolerant of stray artifacts.
+    # First record what the forced removal destroys that neither the merge nor
+    # the patch carried: a submodule clone private to this worktree's admin dir.
+    if on_teardown_degraded is not None:
+        for line in private_submodule_clone_degrades(unit.repo_root, unit.path):
+            on_teardown_degraded(line)
     try:
         verify.worktree_remove(unit.repo_root, unit.path, force=not success)
     except verify.GitError as first_err:
@@ -781,14 +811,177 @@ def close_unit_workspace(
     return patch
 
 
-def open_candidate_worktree(repo_root: Path, run_dir: Path, unit_key: str, revision: str) -> Path:
-    """Mount a fresh DETACHED worktree at ``revision`` for `unit_key`'s integration
+def _git_path_out(repo: Path, *args: str) -> tuple[int, str]:
+    """``(rc, stdout)`` of one path-valued git query in ``repo``, decoded with
+    ``os.fsdecode`` (a path is bytes) minus exactly git's own terminating
+    newline (a path's own trailing whitespace is data)."""
+    proc = verify.git_bytes(repo, *args)
+    return proc.returncode, os.fsdecode(proc.stdout).removesuffix("\n")
+
+
+def _git_path_checked(repo: Path, *args: str) -> str:
+    """`_git_path_out`'s value, raising `verify.GitError` (the command and git's
+    output) on a nonzero rc — for a query whose refusal is a fault, not an answer."""
+    proc = verify.git_bytes(repo, *args)
+    if proc.returncode != 0:
+        detail = os.fsdecode(proc.stdout + proc.stderr).strip()
+        raise verify.GitError(f"git {' '.join(args)} failed in {repo}: {detail}")
+    return os.fsdecode(proc.stdout).removesuffix("\n")
+
+
+def _admin_dir_gone(wt: Path) -> bool:
+    """Whether ``wt`` provably has no admin dir for a teardown to destroy: no
+    ``.git`` at all (not a checkout), or a ``.git`` gitfile naming a dir that no
+    longer exists (git already dropped the worktree's admin entry). Anything
+    else — a ``.git`` dir, a gitfile naming a live dir, an unparseable gitfile —
+    is False, so the caller's git refusal stays a fault. OSError propagates."""
+    marker = wt / ".git"
+    if not os.path.lexists(marker):
+        return True
+    if not marker.is_file():
+        return False
+    text = os.fsdecode(marker.read_bytes()).strip()
+    if not text.startswith("gitdir:"):
+        return False
+    target = Path(text.removeprefix("gitdir:").strip())
+    return not (target if target.is_absolute() else wt / target).exists()
+
+
+def _submodule_clone_dirs(modules: Path) -> list[Path]:
+    """Every submodule clone under a ``modules/`` admin dir, sorted. A clone is a
+    dir holding a ``HEAD`` file and an ``objects`` dir; a submodule name may
+    contain slashes, so a non-clone dir is searched further, while a clone is
+    descended only through its own ``modules/`` (its nested submodules). Symlinks
+    are never followed. An unreadable dir raises OSError — the caller's fault."""
+    found: list[Path] = []
+    pending = [modules]
+    while pending:
+        current = pending.pop()
+        with os.scandir(current) as entries:
+            subdirs = sorted(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
+        for sub in subdirs:
+            if (sub / "HEAD").is_file() and (sub / "objects").is_dir():
+                found.append(sub)
+                nested = sub / "modules"
+                if nested.is_dir() and not nested.is_symlink():
+                    pending.append(nested)
+            else:
+                pending.append(sub)
+    return sorted(found)
+
+
+def private_submodule_clone_degrades(repo_root: Path, wt: Path) -> list[str]:
+    """One operator-facing line per worktree-private submodule clone that tearing
+    down the linked worktree ``wt`` is about to destroy; ``[]`` when there is none.
+
+    A submodule initialized inside a linked worktree is cloned into that
+    worktree's own admin dir (``<common-dir>/worktrees/<id>/modules/<name>``), not
+    the shared ``<common-dir>/modules/``, and ``git worktree remove --force`` —
+    which every unit teardown ends in, since a plain remove refuses a tree with
+    submodules — deletes it, with any submodule commit nobody pushed. The loss is
+    not refused or rescued here; it is recorded before it happens. Each line names
+    the clone, its checkout path in ``wt``, and, when the clone holds it, the
+    gitlink commit ``wt``'s HEAD records for that path.
+
+    Never raises: a fault (GitError — including git refusing the admin-dir
+    queries — OSError, RuntimeError, ValueError) is not "no clones" — it becomes
+    one line saying ``wt`` could not be inspected. Nothing is reported for a
+    missing ``wt``, for one whose admin dir is provably gone already
+    (_admin_dir_gone: git refused, and there is nothing left to destroy), or for
+    the main worktree's shared modules (admin dir equal to the common dir, as for
+    a plain dir that resolves to the enclosing checkout).
+    ``repo_root`` anchors nothing but the fault line's subject."""
+    try:
+        if not wt.is_dir():
+            return []
+        try:
+            admin_raw = _git_path_checked(wt, "rev-parse", "--absolute-git-dir")
+        except verify.GitError:
+            if _admin_dir_gone(wt):
+                return []  # no admin dir left for the teardown to destroy
+            raise
+        common_raw = _git_path_checked(wt, "rev-parse", "--git-common-dir")
+        admin = Path(admin_raw).resolve()
+        common = Path(common_raw)
+        common = (common if common.is_absolute() else wt / common).resolve()
+        if admin == common:
+            return []
+        modules = admin / "modules"
+        if not modules.is_dir() or modules.is_symlink():
+            return []
+        clones = _submodule_clone_dirs(modules)
+        if not clones:
+            return []
+        gitlinks: dict[str, str] = {}
+        rc, _ = _git_path_out(wt, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+        if rc == 0:  # an unborn HEAD records no gitlink
+            proc = verify.git_bytes(wt, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
+            if proc.returncode != 0:
+                detail = os.fsdecode(proc.stdout + proc.stderr).strip()
+                raise verify.GitError(f"git ls-tree HEAD failed in {wt}: {detail}")
+            for record in os.fsdecode(proc.stdout).split("\0"):
+                meta, sep, path = record.partition("\t")
+                fields = meta.split()
+                if sep and len(fields) == 3 and fields[0] == "160000":
+                    gitlinks[path] = fields[2]
+        wt_res = wt.resolve()
+        lines: list[str] = []
+        for clone in clones:
+            checkout = clone.relative_to(modules).as_posix()
+            # the clone is addressed as a git dir: `core.worktree` is relative to it
+            rc, worktree_raw = _git_path_out(
+                clone, "--git-dir", str(clone), "config", "--get", "core.worktree"
+            )
+            if rc == 0 and worktree_raw:
+                try:
+                    checkout = (clone / worktree_raw).resolve().relative_to(wt_res).as_posix()
+                except ValueError:
+                    pass  # points outside wt: keep the clone's name
+            line = (
+                f"worktree teardown destroys worktree-private submodule clone {clone} "
+                f"(checkout {checkout}) of {wt}"
+            )
+            sha = gitlinks.get(checkout)
+            if sha is not None:
+                held = verify.git_bytes(
+                    clone, "--git-dir", str(clone), "cat-file", "-e", f"{sha}^{{commit}}"
+                )
+                if held.returncode == 0:
+                    line += (
+                        f"; it holds gitlink commit {sha} recorded at the worktree HEAD"
+                        " — unless pushed, it may exist nowhere else"
+                    )
+            lines.append(line)
+        return lines
+    except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+        return [
+            f"cannot inspect {wt} (worktree of {repo_root}) for worktree-private "
+            f"submodule clones before its teardown ({e}); any such clone is destroyed "
+            "unrecorded"
+        ]
+
+
+def open_candidate_worktree(
+    repo_root: Path,
+    run_dir: Path,
+    unit_key: str,
+    revision: str,
+    *,
+    on_degraded: Callable[[str], None] | None = None,
+) -> Path:
+    """Mount a DETACHED worktree at ``revision`` for `unit_key`'s integration
     candidate and return its path.
 
     Detached so it never contends for the target branch the main checkout holds. A
     stale candidate at the same path (a crash, an earlier escalation's preserved
-    one, the first round of a recompose) is reclaimed first: candidates are
-    disposable, a compose always starts over. Faults raise `verify.GitError`."""
+    one) is reclaimed first: candidates are disposable, a compose always starts
+    over. The run's parked candidate (`release_candidate_worktree`), when there is
+    one, is moved into place and re-pointed at ``revision`` (forced checkout,
+    untracked and ignored files cleaned) instead of checking the target out afresh;
+    if any step of that fails, both it and the pool are discarded, ``on_degraded``
+    is handed one line, and a fresh worktree is added. Only a successful compose is
+    ever parked, so a preserved failure is never adopted. Faults raise
+    `verify.GitError`."""
     unresolved = candidate_worktree_path(run_dir, unit_key)
     try:
         path = unresolved.resolve()
@@ -798,6 +991,8 @@ def open_candidate_worktree(repo_root: Path, run_dir: Path, unit_key: str, revis
         ) from e
     if path.exists() or verify.worktree_is_registered(repo_root, path):
         discard_candidate_worktree(repo_root, path, run_dir)
+    if _adopt_candidate_pool(repo_root, run_dir, path, revision, on_degraded):
+        return path
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
@@ -806,6 +1001,102 @@ def open_candidate_worktree(repo_root: Path, run_dir: Path, unit_key: str, revis
         ) from e
     verify.worktree_add_detached(repo_root, path, revision)
     return path
+
+
+def _adopt_candidate_pool(
+    repo_root: Path,
+    run_dir: Path,
+    path: Path,
+    revision: str,
+    on_degraded: Callable[[str], None] | None,
+) -> bool:
+    """Move the run's parked candidate to ``path`` and re-point it at ``revision``;
+    True when ``path`` is then a clean worktree whose HEAD is ``revision``. False
+    silently only when no pool path exists; when reuse failed (an unregistered
+    pool path included) ``path`` and the pool are discarded and ``on_degraded``
+    (if given) is handed one line."""
+    if not os.path.lexists(candidate_pool_path(run_dir)):
+        return False
+    try:
+        pool = candidate_pool_path(run_dir).resolve()
+        if not verify.worktree_is_registered(repo_root, pool):
+            raise verify.GitError(f"{pool} is not a registered worktree")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        verify.worktree_move(repo_root, pool, path)
+        verify.checkout_detach_force(path, revision)
+        verify.clean_untracked_all(path)
+        head = verify.rev_parse_head(path)
+        if head != revision:
+            raise verify.GitError(f"HEAD of {path} is {head} after its re-point, not {revision}")
+    except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+        discard_candidate_worktree(repo_root, path, run_dir)
+        discard_candidate_pool(repo_root, run_dir)
+        if on_degraded is not None:
+            on_degraded(
+                f"cannot reuse the parked integration candidate for {path} ({e}); "
+                "composing in a fresh worktree"
+            )
+        return False
+    try:
+        candidate_pool_dir(run_dir).rmdir()
+    except OSError:
+        pass  # already gone, or holds something else the next release discards
+    return True
+
+
+def release_candidate_worktree(
+    repo_root: Path,
+    path: Path,
+    run_dir: Path,
+    *,
+    on_degraded: Callable[[str], None] | None = None,
+) -> None:
+    """Park an integration candidate that composed (and landed, or is about to be
+    recomposed) for the next compose to reuse (`open_candidate_worktree`).
+
+    Only success paths call this; a failed candidate stays preserved at
+    ``candidates/<unit>``. Any stale pool is discarded first, so the pool holds at
+    most one worktree, and the ``candidates/`` dir is removed once empty. When the
+    move fails (git refuses a locked worktree or one holding submodules) the
+    candidate is discarded as before and ``on_degraded`` (if given) is handed one
+    line. Never raises on its own; ``on_degraded``'s faults propagate."""
+    try:
+        pool = candidate_pool_path(run_dir)
+        if os.path.lexists(pool):
+            discard_candidate_pool(repo_root, run_dir)
+        candidate_pool_dir(run_dir).mkdir(parents=True, exist_ok=True)
+        verify.worktree_move(repo_root, path, pool)
+    except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+        discard_candidate_worktree(repo_root, path, run_dir)
+        discard_candidate_pool(repo_root, run_dir)
+        if on_degraded is not None:
+            on_degraded(
+                f"cannot park the integration candidate {path} for reuse ({e}); "
+                "it was discarded and the next compose checks the target out afresh"
+            )
+        return
+    try:
+        candidate_worktrees_dir(run_dir).rmdir()
+    except OSError:
+        pass  # not empty (another preserved candidate) or already gone
+
+
+def discard_candidate_pool(repo_root: Path, run_dir: Path) -> None:
+    """Best-effort teardown of the run's parked candidate; never raises.
+
+    The rmtree fallback is confined to this run's ``candidate-pool/`` dir, and that
+    dir is removed once empty."""
+    pool = candidate_pool_path(run_dir)
+    if os.path.lexists(pool):
+        try:
+            verify.worktree_remove(repo_root, pool, force=True)
+        except verify.GitError:
+            _rmtree_confined(pool, run_dir, root=candidate_pool_dir(run_dir))
+    verify.worktree_prune(repo_root)  # never raises
+    try:
+        candidate_pool_dir(run_dir).rmdir()
+    except OSError:
+        pass  # not empty or already gone
 
 
 def discard_candidate_worktree(repo_root: Path, path: Path, run_dir: Path) -> None:
@@ -831,16 +1122,25 @@ def discard_worktree(
     *,
     run_dir: Path,
     root: Path | None = None,
+    on_teardown_degraded: Callable[[str], None] | None = None,
 ) -> None:
     """Best-effort force teardown of a worktree + branch by path/name, for
     resume-restart of a crashed/interrupted unit. Tolerant of partial state.
     `worktree_path` arrives from persisted task state, so the rmtree fallback is
     confined to `run_dir`'s worktrees dir, or to ``root`` when given (a lending
-    worker run's, see close_unit_workspace; _rmtree_confined)."""
+    worker run's, see close_unit_workspace; _rmtree_confined).
+
+    on_teardown_degraded, when given, is handed one line per worktree-private
+    submodule clone the forced removal is about to destroy
+    (private_submodule_clone_degrades) before it runs; the teardown itself is
+    unchanged and stays silent on its own fallbacks."""
     if worktree_path:
         wt = Path(worktree_path)
         try:
             if wt.exists():
+                if on_teardown_degraded is not None:
+                    for line in private_submodule_clone_degrades(repo_root, wt):
+                        on_teardown_degraded(line)
                 verify.worktree_remove(repo_root, wt, force=True)
         except verify.GitError:
             # same gh-139 hazard as close_unit_workspace: a stray process (or a

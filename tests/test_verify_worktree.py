@@ -344,6 +344,306 @@ def test_discard_candidate_worktree_never_rmtrees_outside_candidates(
     assert (outside / "keep.txt").read_text() == "operator bytes\n"
 
 
+# ------------------------------------------- candidate reuse (DW-660)
+
+
+def _gitdir_of(wt):
+    """The `.git/worktrees/<name>` admin dir a linked worktree's gitfile names."""
+    return (wt / ".git").read_text().strip()
+
+
+def _count_adds(monkeypatch):
+    added = []
+    real = verify.worktree_add_detached
+
+    def spy(repo, path, revision):
+        added.append(path)
+        return real(repo, path, revision)
+
+    monkeypatch.setattr(verify, "worktree_add_detached", spy)
+    return added
+
+
+def test_worktree_move_keeps_the_admin_dir(project, tmp_path):
+    repo = project.project
+    src = tmp_path / "a"
+    verify.worktree_add_detached(repo, src, verify.rev_parse_head(repo))
+    before = _gitdir_of(src)
+    dst = tmp_path / "pool" / "parked"
+    dst.parent.mkdir()
+
+    verify.worktree_move(repo, src, dst)
+
+    assert not src.exists()
+    assert _gitdir_of(dst) == before
+    assert verify.worktree_is_registered(repo, dst.resolve())
+
+
+def test_worktree_move_failure_raises_git_error(project, tmp_path):
+    with pytest.raises(verify.GitError, match="worktree move"):
+        verify.worktree_move(project.project, tmp_path / "nope", tmp_path / "dst")
+
+
+def test_checkout_detach_force_and_clean_failures_raise_git_error(project, tmp_path):
+    with pytest.raises(verify.GitError, match="checkout --detach --force"):
+        verify.checkout_detach_force(project.project, "no-such-rev")
+    with pytest.raises(verify.GitError, match="clean -ffdx"):
+        verify.clean_untracked_all(tmp_path)  # not a repository
+
+
+def test_parked_candidate_is_reused_and_left_without_residue(project, tmp_path, monkeypatch):
+    """A released candidate is parked under `candidate-pool/` and the next open moves
+    it to the new unit's path and re-points it: same admin dir, no `worktree add`,
+    HEAD at the new revision and `status --porcelain --ignored` empty — tracked
+    edits, untracked files, ignored files (verify seeds and artifacts) and an
+    in-progress merge are all gone. Ablation: drop `clean_untracked_all` from the
+    adopt and the residue assertion FAILS."""
+    from bmad_loop.workspace import (
+        candidate_pool_dir,
+        candidate_pool_path,
+        candidate_worktree_path,
+        candidate_worktrees_dir,
+        open_candidate_worktree,
+        release_candidate_worktree,
+    )
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    first = verify.rev_parse_head(repo)
+    a = open_candidate_worktree(repo, run_dir, "1-1-a", first)
+    admin = _gitdir_of(a)
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    with (repo / ".git" / "info" / "exclude").open("a") as fh:
+        fh.write("seeded.env\nartifacts/\n")
+    (a / "seeded.env").write_text("SECRET=1\n")
+    (a / "artifacts").mkdir()
+    (a / "artifacts" / "out.bin").write_bytes(b"x")
+    (a / "untracked.txt").write_text("u\n")
+    tracked = next(p for p in a.iterdir() if p.is_file() and p.name != ".git")
+    tracked.write_text("edited\n")
+    merge_head = Path(git(a, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"))
+    merge_head.write_text(first + "\n")  # simulated in-progress merge state
+    assert git(a, "rev-parse", "-q", "--verify", "MERGE_HEAD") == first
+
+    release_candidate_worktree(repo, a, run_dir)
+
+    pool = candidate_pool_path(run_dir)
+    assert not a.exists() and not candidate_worktrees_dir(run_dir).exists()
+    assert verify.worktree_is_registered(repo, pool.resolve())
+    commit(repo, "moved.txt", msg="target moved")
+    second = verify.rev_parse_head(repo)
+    added = _count_adds(monkeypatch)
+    degraded = []
+
+    b = open_candidate_worktree(repo, run_dir, "1-2-b", second, on_degraded=degraded.append)
+
+    assert b.resolve() == candidate_worktree_path(run_dir, "1-2-b").resolve()
+    assert added == [] and degraded == []
+    assert _gitdir_of(b) == admin
+    assert verify.rev_parse_head(b) == second
+    assert git(b, "status", "--porcelain", "--ignored") == ""
+    assert (
+        subprocess.run(
+            ["git", "-C", str(b), "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+            capture_output=True,
+        ).returncode
+        != 0
+    )
+    assert not candidate_pool_dir(run_dir).exists()
+    listed = [p.resolve() for p in verify.worktree_list(repo)]
+    assert listed == [repo.resolve(), b.resolve()]
+
+
+def test_release_replaces_a_stale_pool_so_it_holds_one_worktree(project, tmp_path):
+    from bmad_loop.workspace import (
+        candidate_pool_path,
+        open_candidate_worktree,
+        release_candidate_worktree,
+    )
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    head = verify.rev_parse_head(repo)
+    a = open_candidate_worktree(repo, run_dir, "1-1-a", head)
+    release_candidate_worktree(repo, a, run_dir)
+    verify.worktree_add_detached(repo, tmp_path / "b", head)  # a fresh one beside it
+    b_admin = _gitdir_of(tmp_path / "b")
+
+    release_candidate_worktree(repo, tmp_path / "b", run_dir)
+
+    pool = candidate_pool_path(run_dir)
+    assert _gitdir_of(pool) == b_admin
+    assert [p.resolve() for p in verify.worktree_list(repo)] == [repo.resolve(), pool.resolve()]
+
+
+def test_a_preserved_failure_is_never_adopted(project, tmp_path, monkeypatch):
+    """A failed compose's candidate stays at `candidates/<unit>`, mid-merge, and is
+    never the pool: the next unit's open adopts the parked worktree (or adds a fresh
+    one), and the preserved one is untouched, still conflicted."""
+    from bmad_loop.workspace import open_candidate_worktree, release_candidate_worktree
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    base = verify.rev_parse_head(repo)
+    git(repo, "checkout", "-q", "-b", "side")
+    commit(repo, "clash.txt", "side\n", msg="side")
+    git(repo, "checkout", "-q", "main")
+    commit(repo, "clash.txt", "main\n", msg="main")
+    head = verify.rev_parse_head(repo)
+    failed = open_candidate_worktree(repo, run_dir, "1-1-a", head)
+    subprocess.run(["git", "-C", str(failed), "merge", "--no-edit", "side"], capture_output=True)
+    assert git(failed, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+    parked = open_candidate_worktree(repo, run_dir, "1-2-b", base)
+    parked_admin = _gitdir_of(parked)
+    release_candidate_worktree(repo, parked, run_dir)
+    added = _count_adds(monkeypatch)
+
+    c = open_candidate_worktree(repo, run_dir, "1-3-c", head)
+
+    assert added == [] and _gitdir_of(c) == parked_admin
+    assert git(failed, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+    assert "AA clash.txt" in git(failed, "status", "--porcelain")
+    assert verify.worktree_is_registered(repo, failed.resolve())
+
+    d = open_candidate_worktree(repo, run_dir, "1-4-d", head)  # no pool now: fresh
+
+    assert [p.name for p in added] == ["1-4-d"]
+    assert "AA clash.txt" in git(failed, "status", "--porcelain")
+    assert d.resolve() != failed.resolve()
+
+
+@pytest.mark.parametrize("step", ["worktree_move", "checkout_detach_force", "clean_untracked_all"])
+def test_failed_repoint_discards_the_pool_and_adds_fresh(project, tmp_path, monkeypatch, step):
+    from bmad_loop.workspace import (
+        candidate_pool_dir,
+        open_candidate_worktree,
+        release_candidate_worktree,
+    )
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    head = verify.rev_parse_head(repo)
+    release_candidate_worktree(repo, open_candidate_worktree(repo, run_dir, "1-1-a", head), run_dir)
+    commit(repo, "moved.txt", msg="target moved")
+    second = verify.rev_parse_head(repo)
+
+    def refuse(*_a, **_k):
+        raise verify.GitError(f"{step} refused")
+
+    monkeypatch.setattr(verify, step, refuse)
+    added = _count_adds(monkeypatch)
+    degraded = []
+
+    b = open_candidate_worktree(repo, run_dir, "1-2-b", second, on_degraded=degraded.append)
+
+    assert len(degraded) == 1 and f"{step} refused" in degraded[0]
+    assert [p.name for p in added] == ["1-2-b"]
+    assert verify.rev_parse_head(b) == second
+    assert not candidate_pool_dir(run_dir).exists()
+    assert [p.resolve() for p in verify.worktree_list(repo)] == [repo.resolve(), b.resolve()]
+
+
+def test_an_unregistered_pool_path_is_a_visible_degrade(project, tmp_path, monkeypatch):
+    """A pool path on disk that git does not list (an interrupted move, a damaged
+    gitfile) is a failed reuse, not "no pool": it is reported, removed, and the
+    compose adds a fresh worktree. Ablation: return False silently on an
+    unregistered pool in `_adopt_candidate_pool` and the degraded and pool-gone
+    assertions FAIL."""
+    from bmad_loop.workspace import (
+        candidate_pool_dir,
+        candidate_pool_path,
+        open_candidate_worktree,
+    )
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    candidate_pool_path(run_dir).mkdir(parents=True)
+    (candidate_pool_path(run_dir) / "stray.txt").write_text("orphan\n")
+    head = verify.rev_parse_head(repo)
+    added = _count_adds(monkeypatch)
+    degraded = []
+
+    b = open_candidate_worktree(repo, run_dir, "1-2-b", head, on_degraded=degraded.append)
+
+    assert len(degraded) == 1 and "not a registered worktree" in degraded[0]
+    assert [p.name for p in added] == ["1-2-b"]
+    assert verify.rev_parse_head(b) == head
+    assert not candidate_pool_dir(run_dir).exists()
+
+
+def test_repoint_head_mismatch_falls_back(project, tmp_path, monkeypatch):
+    """HEAD is checked after the re-point: a HEAD other than the requested revision
+    is a failed reuse too (here the revision handed in is HEAD's own abbreviation,
+    which `checkout` accepts but the full-SHA comparison refuses)."""
+    from bmad_loop.workspace import open_candidate_worktree, release_candidate_worktree
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    head = verify.rev_parse_head(repo)
+    release_candidate_worktree(repo, open_candidate_worktree(repo, run_dir, "1-1-a", head), run_dir)
+    degraded = []
+
+    b = open_candidate_worktree(repo, run_dir, "1-2-b", head[:12], on_degraded=degraded.append)
+
+    assert len(degraded) == 1 and "after its re-point" in degraded[0]
+    assert verify.rev_parse_head(b) == head
+
+
+def test_release_failure_discards_the_candidate_and_reports(project, tmp_path, monkeypatch):
+    from bmad_loop.workspace import (
+        candidate_pool_dir,
+        candidate_worktrees_dir,
+        open_candidate_worktree,
+        release_candidate_worktree,
+    )
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    a = open_candidate_worktree(repo, run_dir, "1-1-a", verify.rev_parse_head(repo))
+
+    def refuse(*_a, **_k):
+        raise verify.GitError("worktree move refused")
+
+    monkeypatch.setattr(verify, "worktree_move", refuse)
+    degraded = []
+
+    release_candidate_worktree(repo, a, run_dir, on_degraded=degraded.append)  # never raises
+
+    assert len(degraded) == 1 and "worktree move refused" in degraded[0]
+    assert not a.exists()
+    assert not candidate_worktrees_dir(run_dir).exists()
+    assert not candidate_pool_dir(run_dir).exists()
+    assert [p.resolve() for p in verify.worktree_list(repo)] == [repo.resolve()]
+
+
+def test_discard_candidate_pool_removes_it_and_never_raises(project, tmp_path):
+    from bmad_loop.workspace import (
+        candidate_pool_dir,
+        discard_candidate_pool,
+        open_candidate_worktree,
+        release_candidate_worktree,
+    )
+
+    repo = project.project
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    discard_candidate_pool(repo, run_dir)  # no pool: a no-op
+    a = open_candidate_worktree(repo, run_dir, "1-1-a", verify.rev_parse_head(repo))
+    release_candidate_worktree(repo, a, run_dir)
+    assert candidate_pool_dir(run_dir).exists()
+
+    discard_candidate_pool(repo, run_dir)
+
+    assert not candidate_pool_dir(run_dir).exists()
+    assert [p.resolve() for p in verify.worktree_list(repo)] == [repo.resolve()]
+
+
 # ---------------------------------------------------------------- merge
 
 
