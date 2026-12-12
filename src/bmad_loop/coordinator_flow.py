@@ -289,7 +289,7 @@ class CoordinatorFlowMixin(_MixinBase):
     def _inflight_owned_elsewhere(self, task: StoryTask) -> bool:
         """A coordinator's placeholder for a unit a worker run still holds
         (running, paused, dead, stopped or faulted) is that worker's to finish,
-        never `_finish_inflight`'s."""
+        never `_finish_inflight`'s; a ``recut`` one is `_redispatch_recut`'s."""
         record = self.state.workers.get(task.story_key)
         return record is not None and record.get("state") not in (
             "built",
