@@ -11047,17 +11047,32 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         with the reason in ``error`` and left for the operator: the next landing
         then refuses loudly on the dirty ledger instead of a commit sweeping a
         foreign edit under this bundle's subject. A git or OS fault while reading
-        that proof is journaled the same way and RAISED, so the caller leaves
-        ``isolated_ledger_carried`` False and the resume proves the close again
-        once the read succeeds."""
+        that proof, or while resolving the ledger's path, is journaled the same
+        way and RAISED, so the caller leaves ``isolated_ledger_carried`` False and
+        the resume proves the close again once the read succeeds."""
         if not self._bundle_close_carry_sole_committer(task):
             return
         repo = self.paths.repo_root
-        try:
-            rel = ledger.resolve().relative_to(repo.resolve()).as_posix()
-        except (OSError, RuntimeError, ValueError):
-            return  # outside the repo, or unresolvable: no commit could own it
         ids = list(task.bundle_closes_intended)
+        try:
+            resolved_ledger, resolved_repo = ledger.resolve(), repo.resolve()
+        except ValueError:
+            return  # an embedded NUL: durable, and no commit could own it
+        except (OSError, RuntimeError) as e:
+            # The flips just read this ledger, so a resolve fault is no proof it
+            # sits outside the repo: RAISE like the proof-read arm below, so the
+            # latch stays False and the resume proves the close again.
+            self.journal.append(
+                "sweep-bundle-close-carry-uncommitted",
+                story_key=task.story_key,
+                dw_ids=ids,
+                error=f"could not resolve the main ledger {ledger}: {e}",
+            )
+            raise verify.GitError(f"cannot resolve the main ledger {ledger}: {e}") from e
+        try:
+            rel = resolved_ledger.relative_to(resolved_repo).as_posix()
+        except ValueError:
+            return  # outside the repo: no commit could own it
         try:
             head = verify.file_bytes_at_revision(repo, "HEAD", rel)
             if head is None or verify.file_holds_content(repo, rel, ledger, head):

@@ -23,6 +23,8 @@ resume that settles worker-held bundles and an owed publish before its cycle.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from conftest import git, triage_effect, write_ledger
 from test_coordinator_engine import Digest, FakeWorkerSpawner, TickClock
@@ -687,6 +689,45 @@ def test_t1_close_carry_replay_proof_read_fault_raises_and_a_later_replay_commit
     assert git(repo, "rev-parse", "HEAD") == before
 
     monkeypatch.setattr(verify, "file_bytes_at_revision", real_read)
+    engine._carry_isolated_ledger_writes(task)
+
+    assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
+    assert git(repo, "rev-parse", "HEAD~1") == before
+    assert not deferredwork.parse_ledger(git(repo, "show", f"HEAD:{ledger_rel}"))[0].open
+
+
+def test_t1_close_carry_replay_resolve_fault_raises_and_a_later_replay_commits(
+    project_v7, monkeypatch
+):
+    """An OS fault while the replay resolves the main ledger is no proof the
+    ledger sits outside the repo: `_commit_replayed_bundle_close` journals
+    `sweep-bundle-close-carry-uncommitted` and RAISES, so the caller never
+    latches ``isolated_ledger_carried``, and the next replay commits the close.
+    Ablation (performed): fold the resolve ``OSError`` back into the silent
+    outside-the-repo return -> FAILED (no raise, no row, the close uncommitted)."""
+    paths, engine, ledger_rel = _t1_close_carry_crashed(project_v7)
+    repo = paths.repo_root
+    before = git(repo, "rev-parse", "HEAD")
+    ledger = paths.deferred_work
+    real_resolve = Path.resolve
+
+    def failing_resolve(self, *args, **kwargs):
+        if self == ledger:
+            raise OSError(64, "The specified network name is no longer available")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", failing_resolve)
+    task = engine.state.tasks[KA]
+
+    with pytest.raises(verify.GitError, match="no longer available"):
+        engine._commit_replayed_bundle_close(task, ledger)
+
+    rows = _records(engine, "sweep-bundle-close-carry-uncommitted")
+    assert [(r["story_key"], r["dw_ids"]) for r in rows] == [(KA, ["DW-1"])]
+    assert "could not resolve" in rows[0]["error"]
+    assert git(repo, "rev-parse", "HEAD") == before
+
+    monkeypatch.setattr(Path, "resolve", real_resolve)
     engine._carry_isolated_ledger_writes(task)
 
     assert git(repo, "status", "--porcelain", "--", ledger_rel) == ""
