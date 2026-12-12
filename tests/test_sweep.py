@@ -42983,6 +42983,35 @@ def test_bundle_worker_builds_to_built_without_triage_or_dispatch_seq(project_v7
     )
 
 
+def test_bundle_worker_of_a_recut_bundle_starts_from_its_carried_spend(project_v7_store_repo):
+    """A worker run of a bundle its coordinator re-cut carries the earlier
+    attempts' spend (`RunState.worker_carry`, stamped by
+    `runsetup.compose_sweep`): the task it registers starts from those tokens
+    and that worked time, so its token budget and worked time count every
+    attempt, and its own session adds on top.
+    Ablation (performed): drop the `apply_spend_carry` call in
+    `SweepEngine._bundle_worker_loop` -> FAILED (the task counts only this
+    attempt's session)."""
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    _bw_coordinator(paths, topology)
+    engine, _adapter = _bw_engine(
+        paths, topology, [_bw_dev_effect(paths, "fix-things")], _bw_policy()
+    )
+    engine.state.worker_carry = {
+        "tokens": TokenUsage(input_tokens=100, output_tokens=50).to_dict(),
+        "sessions": [],
+        "token_budget_warned": False,
+        "worked_s": 30.0,
+    }
+
+    engine.run()
+
+    task = load_state(engine.run_dir).tasks[_BW_KEY]
+    assert task.phase == Phase.BUILT
+    assert (task.tokens.input_tokens, task.tokens.output_tokens) == (110, 55)
+    assert task.worked_s is not None and task.worked_s >= 30.0
+
+
 def test_bundle_worker_binds_its_readback_to_its_plan_slug(project_v7_store_repo):
     """A worker run on a shared store names the exact plan slug
     `<key>-bundle` in its bundle prompt, and binds the session's read-back
