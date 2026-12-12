@@ -300,7 +300,9 @@ breaking changes may land in a minor release.
   a unit-worktree teardown (close, resume discard, abandon, `clean`) destroys, naming the
   clone and the gitlink commit it holds, instead of deleting it unrecorded.
 - Warn, after `delete` removes a run, about each worktree-private submodule clone its kept
-  unit worktrees held, naming the clone and gitlink commit; the delete is never refused.
+  unit worktrees held, naming the clone and gitlink commit, also for any checkout already
+  gone that the repository-wide prune takes, and saying it may remain when the prune is
+  unconfirmed; the delete is never refused.
 - Replay a finished run's kept unit (`resolve <run> --reverify --story`) in place when its
   build initialized a submodule, instead of failing on `git worktree move`; the run that
   holds the kept worktree is held from cleanup until the replay finishes.

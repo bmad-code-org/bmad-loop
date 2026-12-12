@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -870,6 +870,69 @@ def _submodule_clone_dirs(modules: Path) -> list[Path]:
     return sorted(found)
 
 
+def _head_gitlinks(cwd: Path, *git_dir: str) -> dict[str, str]:
+    """``{path: sha}`` of every gitlink in the tree at HEAD, for git run in ``cwd``
+    (with ``git_dir`` options, e.g. ``--git-dir <admin>``, ahead of each command);
+    ``{}`` for an unborn HEAD, which records none. A failed tree read raises
+    `verify.GitError`."""
+    gitlinks: dict[str, str] = {}
+    rc, _ = _git_path_out(cwd, *git_dir, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+    if rc != 0:  # an unborn HEAD records no gitlink
+        return gitlinks
+    proc = verify.git_bytes(cwd, *git_dir, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
+    if proc.returncode != 0:
+        detail = os.fsdecode(proc.stdout + proc.stderr).strip()
+        raise verify.GitError(f"git ls-tree HEAD failed in {cwd}: {detail}")
+    for record in os.fsdecode(proc.stdout).split("\0"):
+        meta, sep, path = record.partition("\t")
+        fields = meta.split()
+        if sep and len(fields) == 3 and fields[0] == "160000":
+            gitlinks[path] = fields[2]
+    return gitlinks
+
+
+def _clone_degrade_lines(
+    clones: list[Path],
+    modules: Path,
+    wt: Path,
+    gitlinks: dict[str, str],
+    lead: str,
+    subject_note: str,
+) -> list[str]:
+    """One line per clone in ``clones`` (under ``modules``), each opening with
+    ``lead``: the clone, its checkout path in ``wt`` (from its ``core.worktree``,
+    else its name), ``wt`` plus ``subject_note``, and — when the clone holds it —
+    the gitlink commit ``gitlinks`` records for that checkout path."""
+    wt_res = wt.resolve()
+    lines: list[str] = []
+    for clone in clones:
+        checkout = clone.relative_to(modules).as_posix()
+        # the clone is addressed as a git dir: `core.worktree` is relative to it.
+        # `--work-tree` overrides that setting for these read-only queries, which
+        # git otherwise refuses once the checkout it names is gone.
+        bare = ("--git-dir", str(clone), "--work-tree", str(clone))
+        rc, worktree_raw = _git_path_out(clone, *bare, "config", "--get", "core.worktree")
+        if rc == 0 and worktree_raw:
+            try:
+                checkout = (clone / worktree_raw).resolve().relative_to(wt_res).as_posix()
+            except ValueError:
+                pass  # points outside wt: keep the clone's name
+        line = (
+            f"{lead} worktree-private submodule clone {clone} "
+            f"(checkout {checkout}) of {wt}{subject_note}"
+        )
+        sha = gitlinks.get(checkout)
+        if sha is not None:
+            held = verify.git_bytes(clone, *bare, "cat-file", "-e", f"{sha}^{{commit}}")
+            if held.returncode == 0:
+                line += (
+                    f"; it holds gitlink commit {sha} recorded at the worktree HEAD"
+                    " — unless pushed, it may exist nowhere else"
+                )
+        lines.append(line)
+    return lines
+
+
 def private_submodule_clone_degrades(repo_root: Path, wt: Path) -> list[str]:
     """One operator-facing line per worktree-private submodule clone that tearing
     down the linked worktree ``wt`` is about to destroy; ``[]`` when there is none.
@@ -912,53 +975,106 @@ def private_submodule_clone_degrades(repo_root: Path, wt: Path) -> list[str]:
         clones = _submodule_clone_dirs(modules)
         if not clones:
             return []
-        gitlinks: dict[str, str] = {}
-        rc, _ = _git_path_out(wt, "rev-parse", "--verify", "-q", "HEAD^{commit}")
-        if rc == 0:  # an unborn HEAD records no gitlink
-            proc = verify.git_bytes(wt, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
-            if proc.returncode != 0:
-                detail = os.fsdecode(proc.stdout + proc.stderr).strip()
-                raise verify.GitError(f"git ls-tree HEAD failed in {wt}: {detail}")
-            for record in os.fsdecode(proc.stdout).split("\0"):
-                meta, sep, path = record.partition("\t")
-                fields = meta.split()
-                if sep and len(fields) == 3 and fields[0] == "160000":
-                    gitlinks[path] = fields[2]
-        wt_res = wt.resolve()
-        lines: list[str] = []
-        for clone in clones:
-            checkout = clone.relative_to(modules).as_posix()
-            # the clone is addressed as a git dir: `core.worktree` is relative to it
-            rc, worktree_raw = _git_path_out(
-                clone, "--git-dir", str(clone), "config", "--get", "core.worktree"
-            )
-            if rc == 0 and worktree_raw:
-                try:
-                    checkout = (clone / worktree_raw).resolve().relative_to(wt_res).as_posix()
-                except ValueError:
-                    pass  # points outside wt: keep the clone's name
-            line = (
-                f"worktree teardown destroys worktree-private submodule clone {clone} "
-                f"(checkout {checkout}) of {wt}"
-            )
-            sha = gitlinks.get(checkout)
-            if sha is not None:
-                held = verify.git_bytes(
-                    clone, "--git-dir", str(clone), "cat-file", "-e", f"{sha}^{{commit}}"
-                )
-                if held.returncode == 0:
-                    line += (
-                        f"; it holds gitlink commit {sha} recorded at the worktree HEAD"
-                        " — unless pushed, it may exist nowhere else"
-                    )
-            lines.append(line)
-        return lines
+        return _clone_degrade_lines(
+            clones, modules, wt, _head_gitlinks(wt), "worktree teardown destroys", ""
+        )
     except (verify.GitError, OSError, RuntimeError, ValueError) as e:
         return [
             f"cannot inspect {wt} (worktree of {repo_root}) for worktree-private "
             f"submodule clones before its teardown ({e}); any such clone is destroyed "
             "unrecorded"
         ]
+
+
+def _gitfile_admin(wt: Path) -> Path | None:
+    """The admin dir ``wt``'s ``.git`` gitfile names, resolved (a relative value
+    against ``wt``); ``None`` when ``.git`` is no gitfile or names nothing.
+    OSError propagates."""
+    marker = wt / ".git"
+    if marker.is_symlink() or not marker.is_file():
+        return None
+    text = os.fsdecode(marker.read_bytes()).rstrip("\r\n")
+    if not text.startswith("gitdir:"):
+        return None
+    value = text.removeprefix("gitdir:").strip()
+    return (wt / value).resolve() if value else None
+
+
+def stranded_submodule_clone_degrades(repo_root: Path, probed: Iterable[Path] = ()) -> list[str]:
+    """One operator-facing line per worktree-private submodule clone held by an
+    admin entry of ``repo_root`` whose checkout has no ``.git`` left; ``[]`` when
+    there is none.
+
+    A checkout removed by hand — or by an interrupted delete that took its
+    ``.git`` before failing, or left behind at the old path of a renamed project —
+    leaves its admin dir in place, clones included, and ``git worktree prune``
+    deletes it all. That prune is repository-wide, so every such entry is
+    reported, whichever run held it. :func:`private_submodule_clone_degrades`
+    cannot see these clones, since there is no checkout to ask git from, so the
+    admin entries are read directly: each ``<common-dir>/worktrees/<id>/gitdir``
+    back-pointer names its checkout's ``.git`` (a relative one resolved against the
+    admin dir, as ``worktree.useRelativePaths`` writes it). An entry whose ``.git``
+    still exists is left to that checkout's own probe, and so is one whose admin
+    dir the gitfile of a checkout in ``probed`` names (a checkout moved by hand,
+    which that probe already reported). The gitlink commits are read from the
+    admin dir's HEAD.
+
+    Never raises: a fault (GitError, OSError, RuntimeError, ValueError) becomes a
+    line saying what could not be inspected — one entry, or all of them."""
+    try:
+        admins = verify.git_common_dir(repo_root) / "worktrees"
+        if not admins.is_dir() or admins.is_symlink():
+            return []
+        with os.scandir(admins) as entries:
+            admin_dirs = sorted(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False))
+        claimed: set[Path] = set()
+        for wt in probed:
+            admin = _gitfile_admin(wt)
+            if admin is not None:
+                claimed.add(admin)
+    except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+        return [
+            f"cannot inspect the worktree admin entries of {repo_root} for submodule "
+            f"clones of checkouts already gone ({e}); any such clone is destroyed "
+            "unrecorded"
+        ]
+    lines: list[str] = []
+    for admin in admin_dirs:
+        try:
+            lines.extend(_stranded_entry_lines(admin, claimed))
+        except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+            lines.append(
+                f"cannot inspect worktree admin entry {admin} of {repo_root} for "
+                f"submodule clones ({e}); any such clone is destroyed unrecorded"
+            )
+    return lines
+
+
+def _stranded_entry_lines(admin: Path, claimed: set[Path]) -> list[str]:
+    """:func:`stranded_submodule_clone_degrades`'s lines for one admin entry."""
+    pointer = admin / "gitdir"
+    if pointer.is_symlink() or not pointer.is_file():
+        return []
+    back = os.fsdecode(pointer.read_bytes()).rstrip("\r\n")
+    if not back:
+        return []
+    marker = admin / back  # an absolute back-pointer replaces the base
+    if os.path.lexists(marker) or admin.resolve() in claimed:
+        return []  # a live checkout: its own probe answers for it
+    modules = admin / "modules"
+    if not modules.is_dir() or modules.is_symlink():
+        return []
+    clones = _submodule_clone_dirs(modules)
+    if not clones:
+        return []
+    return _clone_degrade_lines(
+        clones,
+        modules,
+        marker.parent,
+        _head_gitlinks(admin, "--git-dir", str(admin)),
+        "worktree prune destroys",
+        ", whose checkout is already gone",
+    )
 
 
 def open_candidate_worktree(

@@ -4110,7 +4110,9 @@ def delete_run(
     That prune deletes each kept worktree's admin dir and the worktree-private
     submodule clones in it, so before the removal those clones are listed
     (:func:`_kept_worktree_clone_degrades`), and once the run is deleted each one
-    is reported through ``warn``. Listing them never refuses or fails the delete."""
+    is reported through ``warn`` — as possibly remaining when the prune could not
+    be confirmed (a locked entry survives it). Listing them never refuses or fails
+    the delete."""
     _refuse_uncontained_run_dir(project, run_dir, "delete")
     with state_lock(run_dir, blocking=wait_for_lock):
         if _expected_composer_claim is not None:
@@ -4165,6 +4167,7 @@ def delete_run(
         )
         retrying_rmtree(run_dir)
         notes: list[str] = []
+        fault: str | None = None
         if held_worktrees:
             if state is not None:
                 # A project-owned code root moves with a renamed project, an ancestor
@@ -4181,7 +4184,15 @@ def delete_run(
                 )
             if fault is not None:
                 notes.append(f"run {run_dir.name} deleted, but {fault}")
-        notes.extend(f"run {run_dir.name} deleted; {line}" for line in clone_lines)
+        # A prune that is unconfirmed may have kept an admin dir, clones and all (git
+        # never prunes a locked entry), so its clones are named as possibly remaining.
+        lead = (
+            f"run {run_dir.name} deleted; "
+            if fault is None
+            else f"run {run_dir.name} deleted with its worktree prune unconfirmed (see "
+            "above), so this clone may remain until that prune runs: "
+        )
+        notes.extend(lead + line for line in clone_lines)
         for note in notes:
             if warn is None:
                 print(f"warning: {note}", file=sys.stderr)
@@ -4198,14 +4209,21 @@ def _kept_worktree_clone_degrades(
     """The :func:`~bmad_loop.workspace.private_submodule_clone_degrades` lines of
     every kept unit worktree under ``run_dir``, read before :func:`delete_run`
     removes it (DW-700): the entries of ``worktrees/`` and each recorded
-    ``worktree_path`` that resolves under ``run_res``, once each.
+    ``worktree_path`` that resolves under ``run_res``, once each — plus
+    (:func:`~bmad_loop.workspace.stranded_submodule_clone_degrades`) the clones of
+    any admin entry of the code root whose checkout has lost its ``.git``, this
+    run's or not, which the repository-wide prune deletes all the same.
 
     Never raises — the delete goes ahead whatever this finds. A fault while
     enumerating is one line saying the run's worktrees could not be inspected; the
     probe turns its own faults into lines. ``project`` and ``state`` only name the
     code root in the probe's fault lines."""
     # lazy: workspace -> recovery_flow -> runs
-    from .workspace import private_submodule_clone_degrades, unit_worktrees_dir
+    from .workspace import (
+        private_submodule_clone_degrades,
+        stranded_submodule_clone_degrades,
+        unit_worktrees_dir,
+    )
 
     try:
         code_root = rebase_recorded_code_root(state, project) if state is not None else project
@@ -4234,6 +4252,9 @@ def _kept_worktree_clone_degrades(
                 continue
             seen.add(resolved)
             lines.extend(private_submodule_clone_degrades(code_root, wt))
+        # The prune below is repository-wide: it also takes any other admin entry
+        # whose checkout lost its `.git`. Those probed above are not reported twice.
+        lines.extend(stranded_submodule_clone_degrades(code_root, seen))
         return lines
     except (OSError, RuntimeError, ValueError) as e:
         return [

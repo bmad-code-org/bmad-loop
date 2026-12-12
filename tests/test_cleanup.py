@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import git, install_bmad_config, machine_json, submodule_source
+from conftest import git, install_bmad_config, machine_json, remove_tree, submodule_source
 
 from bmad_loop import cli, platform_util, runs, verify, workspace
 from bmad_loop.journal import STATE_FILE, VERIFY_DIR, save_state
@@ -330,6 +330,88 @@ def test_delete_run_skips_a_kept_dir_without_its_own_git(project, tmp_path):
 
     assert not run_dir.exists()
     assert notes == []
+
+
+def test_delete_run_qualifies_clones_a_locked_worktree_keeps(project, tmp_path):
+    """A locked entry survives `git worktree prune`, and with it the admin dir's
+    clone: the warning says the prune is unconfirmed and the clone may remain,
+    never that it was destroyed, beside the existing unlock-and-prune remedy.
+
+    Ablation (performed): emit the clone line with the confirmed-prune lead
+    whatever the fault — the clone note lacks "may remain" and this FAILS."""
+    repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+    git(repo, "worktree", "lock", str(wt))
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert clone.is_dir()  # premise: the locked admin dir kept its clone
+    fault, clone_note = notes
+    assert "git still registers" in fault and "git worktree unlock" in fault
+    assert "prune unconfirmed" in clone_note and "may remain" in clone_note
+    assert str(clone) in clone_note and f"gitlink commit {sha}" in clone_note
+
+
+@pytest.mark.parametrize("what", ["checkout", "gitfile"])
+def test_delete_run_warns_of_a_clone_whose_checkout_is_already_gone(project, tmp_path, what):
+    """A kept checkout removed by hand, or one an interrupted delete stripped of
+    its ``.git``, leaves its admin dir and clone behind; the prune still destroys
+    them, so the warning still names the clone and its gitlink.
+
+    Ablation (performed): drop the `stranded_submodule_clone_degrades` call from
+    `_kept_worktree_clone_degrades` — `notes` is empty and this FAILS."""
+    repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+    if what == "checkout":
+        remove_tree(wt)
+    else:
+        (wt / ".git").unlink()
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert not run_dir.exists()
+    assert not clone.exists()  # the prune took the stranded admin dir
+    (note,) = notes
+    assert note.startswith(f"run {run_dir.name} deleted; worktree prune destroys")
+    assert str(clone) in note and f"gitlink commit {sha}" in note
+
+
+def test_delete_run_warns_of_another_runs_stranded_clone(project, tmp_path):
+    """`git worktree prune` is repository-wide: deleting one run also prunes another
+    run's admin entry whose checkout is gone, so that clone is named too.
+
+    Ablation (performed): drop the `stranded_submodule_clone_degrades` call — no
+    note, and this FAILS."""
+    repo, other_run, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+    remove_tree(wt)
+    run_dir = _state_run(repo, "20260101-000000-bbbb")
+    (run_dir / "worktrees").mkdir()
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    assert other_run.exists() and not run_dir.exists()
+    assert not clone.exists()  # premise: this delete's prune took the other run's entry
+    (note,) = notes
+    assert str(clone) in note and f"gitlink commit {sha}" in note
+
+
+def test_delete_run_reports_a_moved_checkouts_clone_once(project, tmp_path):
+    """A kept checkout moved by hand within the run dir is probed in its new place;
+    its admin entry, whose back-pointer names the old path, is not reported again
+    as already gone.
+
+    Ablation (performed): pass no probed checkouts to the stranded scan — two
+    notes, and this FAILS."""
+    repo, run_dir, wt, clone, _ = _run_worktree_with_committed_submodule(project, tmp_path)
+    wt.rename(wt.with_name("moved"))
+    notes: list[str] = []
+
+    runs.delete_run(repo, run_dir, warn=notes.append)
+
+    (note,) = notes
+    assert str(clone) in note and "already gone" not in note
 
 
 def test_delete_run_without_worktrees_runs_no_probe(project, monkeypatch):
