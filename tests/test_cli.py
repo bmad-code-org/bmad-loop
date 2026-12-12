@@ -24572,6 +24572,32 @@ def test_validate_warns_when_renderer_output_is_already_tracked(project, monkeyp
     assert "git rm -r --cached _bmad/render" in warning["message"]
 
 
+def test_validate_is_silent_when_only_the_bmad_render_stub_is_tracked(
+    project, monkeypatch, capsys
+):
+    """#1087: BMad's own `_bmad/render/.gitignore` stub is not rendered output."""
+    _make_validate_pass(project, monkeypatch, capsys)
+    render = project.project / "_bmad" / "render"
+    render.mkdir(parents=True, exist_ok=True)
+    (render / ".gitignore").write_text("*\n!.gitignore\n", encoding="utf-8")
+    git(project.project, "add", "-f", "_bmad/render/.gitignore")
+    git(project.project, "commit", "-q", "-m", "keep render stub")
+
+    assert "git.render-tracked" not in _validate_findings(project, capsys)
+
+
+def test_validate_warns_when_the_render_stub_is_tracked_beside_rendered_output(
+    project, monkeypatch, capsys
+):
+    _make_validate_pass(project, monkeypatch, capsys)
+    _render_snapshot(project)
+    (project.project / "_bmad" / "render" / ".gitignore").write_text("*\n!.gitignore\n", encoding="utf-8")
+    git(project.project, "add", "-f", "_bmad/render")
+    git(project.project, "commit", "-q", "-m", "track stub and output")
+
+    assert "git.render-tracked" in _validate_findings(project, capsys)
+
+
 def test_validate_is_silent_for_renderer_output_only_present_on_disk(project, monkeypatch, capsys):
     """Clearing leg: filesystem presence is not index membership."""
     _make_validate_pass(project, monkeypatch, capsys)
@@ -24672,7 +24698,7 @@ def test_validate_ledger_tracking_probe_skips_a_hung_git(project, monkeypatch, c
 
     probes = []
 
-    def counted_tracked(_repo, rel):
+    def counted_tracked(_repo, rel, **_kwargs):
         probes.append(rel)
         return False
 
@@ -27695,7 +27721,7 @@ def test_validate_pays_a_hung_git_once(project, capsys, monkeypatch):
             args=["git", *args], returncode=0, stdout=b"git version 2.55.0\n", stderr=b""
         )
 
-    def counted_tracked(_repo, rel):
+    def counted_tracked(_repo, rel, **_kwargs):
         render_probes.append(rel)
         return False
 

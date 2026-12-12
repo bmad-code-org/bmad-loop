@@ -285,6 +285,8 @@ breaking changes may land in a minor release.
 
 ### Fixed
 
+- Stop `validate` warning `git.render-tracked` when the only tracked path under
+  `_bmad/render/` is BMad's own `.gitignore` stub (#1087).
 - Replay a finished run's kept unit (`resolve <run> --reverify --story`) in place when its
   build initialized a submodule, instead of failing on `git worktree move`; the run that
   holds the kept worktree is held from cleanup until the replay finishes.
