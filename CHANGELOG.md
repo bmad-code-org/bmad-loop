@@ -48,10 +48,10 @@ breaking changes may land in a minor release.
   under `ff`.
 - Answer a parallel run's usage-limit `worker-drain` pause in one gesture:
   `bmad-loop resolve <run-id>` on the parent re-arms every usage-limited worker run through
-  its own resolve, then resumes the parent; the pause reason names it. A worker re-arm
-  that holds the resume names its two exits (resume from the pinned dispatch base as it
-  stands, or abandon the worker) in its warning, both `resolve` hold lines and the resolve
-  session's context, never a commit on the target branch.
+  its own resolve, then resumes the parent; the pause reason names it. When a worker
+  re-arm holds the resume, its warning, both `resolve` hold lines and the resolve
+  session's context name the worker's two exits (resume from the pinned dispatch base as
+  it stands, or abandon the worker) instead of advising a commit on the target branch.
 - Show parallel workers: `status --json` `max_parallel`, `in_flight`, `draining`,
   `worker_of`, `worker_slot` and a per-task `worker`; `list` nests worker runs under their
   run; `attach --story KEY`; the TUI lists every live agent, badges a `worker-drain` pause
