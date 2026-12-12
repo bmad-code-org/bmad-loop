@@ -1396,6 +1396,74 @@ def test_stop_run_does_not_loop_on_an_engine_whose_identity_cannot_be_read(tmp_p
     assert load_state(run_dir).stopped is True
 
 
+def test_stop_run_collects_an_engine_that_exited_as_this_processs_zombie(tmp_path, monkeypatch):
+    """An engine this process spawned and no longer polls (a nested sweep's
+    worker, stopped by its owner's engine) that honors the stop is a zombie
+    `is_alive` reads alive until it is collected. The stop collects it before
+    each read, so it reads gone at once: no wait out the grace window, no
+    force-kill of a process that already stopped itself.
+    Ablation (performed): drop the reap from `_stop_run_once`'s liveness reads
+    — the zombie reads alive to the deadline and is force-killed."""
+    run_dir = _make_state_run(tmp_path, "r1")
+    (run_dir / "engine.pid").write_text("4242 100.0", encoding="utf-8")
+    monkeypatch.setattr(runs, "kill_session", lambda _rid: None)
+    monkeypatch.setattr(runs, "_STOP_WAIT_S", 0.3)
+    status = {"exited": False, "reaped": False}
+
+    def honor(_pid):  # the engine records its own stop and exits
+        state = load_state(run_dir)
+        state.stopped = True
+        save_state(run_dir, state)
+        status["exited"] = True
+
+    class ZombieHost(_FakeHost):
+        def reap_exited_child(self, pid):
+            if status["exited"]:
+                status["reaped"] = True
+
+    host = ZombieHost(alive=lambda: not status["reaped"], identity=100.0, on_terminate=honor)
+    monkeypatch.setattr(runs, "get_process_host", lambda: host)
+
+    assert runs.stop_run(run_dir) is True
+    assert host.terminated == [4242]
+    assert host.force_killed == []
+    journal = run_dir / "journal.jsonl"
+    assert not journal.exists() or '"fallback": true' not in journal.read_text()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX zombies; Windows keeps none")
+def test_stop_run_collects_a_real_child_engine_that_exited_on_the_signal(tmp_path, monkeypatch):
+    """The same with a real child process whose `Popen` nobody polls: once the
+    SIGTERM lands it is a zombie whose ``/proc`` identity still matches, and
+    only collecting it makes it read gone before the grace window ends.
+    Ablation (performed): drop the reap from `_stop_run_once` — the child is
+    force-killed past the (shortened) window."""
+    from bmad_loop.process_host import get_process_host
+
+    run_dir = _make_state_run(tmp_path, "r1")
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        host = get_process_host()
+        identity = host.identity(child.pid)
+        assert identity is not None
+        (run_dir / "engine.pid").write_text(f"{child.pid} {identity}", encoding="utf-8")
+        monkeypatch.setattr(runs, "kill_session", lambda _rid: None)
+        monkeypatch.setattr(runs, "_STOP_WAIT_S", 2.0)
+        force_killed: list[int] = []
+        monkeypatch.setattr(host, "force_kill", force_killed.append)
+        monkeypatch.setattr(runs, "get_process_host", lambda: host)
+
+        assert runs.stop_run(run_dir) is True
+
+        assert force_killed == []
+        assert not host.is_alive(child.pid)
+        assert load_state(run_dir).stopped is True
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
 def test_stop_run_engine_confirmed_leaves_nothing_pending(tmp_path, monkeypatch):
     """When the engine confirms the stop itself the request is consumed too. The
     engine normally clears it on the way out; this is the belt-and-braces half, and

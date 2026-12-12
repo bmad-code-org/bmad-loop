@@ -3269,7 +3269,11 @@ def _stop_run_once(run_dir: Path) -> bool | None:
     in time. A wedged engine that ignores both channels past the grace window is
     force-killed — but only while we can still prove the pid is the same process we
     signalled (a pid-reuse guard); otherwise we raise StopRunError rather than risk
-    killing an unrelated process.
+    killing an unrelated process. Each liveness read first collects the pid if
+    it is an exited child of this process (`ProcessHost.reap_exited_child`): a
+    run this process spawned and no longer polls, such as a nested sweep's
+    worker stopped by its owner's engine, would otherwise read alive as a
+    zombie through the whole grace window.
 
     The lodged file is consumed by whoever settles the run: the engine when it
     honors the request, or this function on the paths where nothing is left alive to
@@ -3334,6 +3338,18 @@ def _stop_run_once(run_dir: Path) -> bool | None:
     # was unchanged, its liveness `"unknown"` (not `"dead"`), and `stop_run`'s
     # retry loop re-entered forever. A rival is a CHANGED pid file, nothing else.
     recorded_engine = (pid, identity)
+
+    def _gone(pid: int) -> bool:
+        # A run this process spawned (a coordinator's worker run, a nested
+        # sweep's) and nothing ``poll()``s any more is a zombie once it exits,
+        # which ``is_alive`` reads alive until collected: collect it first, or
+        # an engine that honored the stop burns the whole grace window and is
+        # "force-killed" for nothing. A no-op for any other pid.
+        host.reap_exited_child(pid)
+        return not host.is_alive(pid)
+
+    if pid is not None:
+        host.reap_exited_child(pid)
     if pid is not None and identity is not None and not host.alive_and_ours(pid, identity):
         # the pid we recorded is already gone, or was reused by an unrelated
         # process before stop_run ran — never signal a stranger; mark stopped below.
@@ -3359,10 +3375,10 @@ def _stop_run_once(run_dir: Path) -> bool | None:
     if pid is not None:
         deadline = time.monotonic() + _STOP_WAIT_S
         while time.monotonic() < deadline:
-            if not host.is_alive(pid):
+            if _gone(pid):
                 break  # exited
             time.sleep(_STOP_POLL_S)
-        if host.is_alive(pid):
+        if not _gone(pid):
             # still wedged past the grace window — escalate to a force-kill, but
             # only if this is provably the same process we signalled (never SIGKILL
             # a pid the kernel may have recycled to an unrelated process). For a
@@ -3390,9 +3406,9 @@ def _stop_run_once(run_dir: Path) -> bool | None:
                     # as "still alive" would strand the file on the ordinary
                     # wedged-engine path.
                     confirm_deadline = time.monotonic() + _KILL_CONFIRM_S
-                    while host.is_alive(pid) and time.monotonic() < confirm_deadline:
+                    while not _gone(pid) and time.monotonic() < confirm_deadline:
                         time.sleep(_STOP_POLL_S)
-                    engine_may_live = host.is_alive(pid)
+                    engine_may_live = not _gone(pid)
             else:
                 # Refusing to kill leaves the hard request lodged on purpose: if that
                 # pid *is* still our engine, the file is the only channel left that

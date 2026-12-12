@@ -432,11 +432,19 @@ def _stop_launched(pid: int, *, alive: Callable[[], bool], ours: Callable[[], bo
     from .process_host import get_process_host
 
     host = get_process_host()
+
+    def still_alive() -> bool:
+        # This process's own child, once exited, is a zombie ``alive()`` may
+        # read alive until it is collected (its ``Popen`` dropped, or never
+        # polled here): collect it first. A no-op for any other pid.
+        host.reap_exited_child(pid)
+        return alive()
+
     try:
         host.terminate(pid)
     except ProcessLookupError:
         return
-    if _gone_within(alive):
+    if _gone_within(still_alive):
         return
     if not ours():
         raise runs.StopRunError(
@@ -447,7 +455,7 @@ def _stop_launched(pid: int, *, alive: Callable[[], bool], ours: Callable[[], bo
         host.force_kill(pid)
     except ProcessLookupError:
         return
-    if not _gone_within(alive):
+    if not _gone_within(still_alive):
         raise runs.StopRunError(
             f"worker pid {pid} did not exit after a terminate and a force-kill; stop it yourself"
         )

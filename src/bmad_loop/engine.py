@@ -13444,7 +13444,11 @@ class Engine:
         when the stop landed before discovery), as ``bmad-loop stop`` does
         (`coordinator_io.workers_that_may_run`, then `stop_worker_runs` through
         a `ProcessWorkerSpawner`, which fences a launch whose pid was never
-        saved). A sweep that now runs on its own is left out. Each worker
+        saved). Those workers are this process's children with no ``Popen``
+        left to poll them; the stop collects each one that exits on it
+        (`runs.stop_run`, `ProcessHost.reap_exited_child`), so a worker that
+        honors the stop reads gone at once rather than as a zombie through the
+        grace window. A sweep that now runs on its own is left out. Each worker
         journals ``worker-stop`` (and ``worker-stop-error`` on a failure); a run
         or worker that cannot be read journals ``nested-sweep-workers-unread``.
         No nested sweep's ``state.json`` is written: its engine stays its single
