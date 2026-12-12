@@ -5031,6 +5031,235 @@ def test_cmd_stop_fans_out_to_a_live_worker_of_a_sweep_parent(tmp_path, monkeypa
     assert worker_lines == [f"worker run {w1} (dw-fix-a): stopped"]
 
 
+def test_cmd_stop_reaches_a_live_worker_of_a_nested_sweep(tmp_path, monkeypatch, capsys):
+    """DW-694: a hard stop of a run whose process died reaches the worker runs
+    of the auto-sweep it composed in its own process. The parent records no
+    worker; the nested sweep run, linked only by its `owner_run`, holds a
+    running bundle worker that reads alive: it is stopped and gets its line. A
+    sweep owned by another run is left alone, and nothing is written to either
+    sweep's state.
+
+    Ablation (performed): drop the nested-sweep walk from `_stop_live_workers`
+    -> only the parent was stopped and this FAILED; in `runs.nested_sweep_runs`
+    keep every sweep run regardless of `owner_run` -> the foreign sweep's
+    worker was stopped too and this FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, nested, other = (
+        "20260101-000000-aaaa",
+        "20260101-000001-bbbb",
+        "20260101-000002-cccc",
+    )
+    w1, w2 = "20260101-000003-dddd", "20260101-000004-eeee"
+    _make_run_with_state(tmp_path, parent, source="tickets")
+    nested_dir = _make_run_with_state(
+        tmp_path,
+        nested,
+        run_type="sweep",
+        owner_run=parent,
+        workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+    )
+    _make_run_with_state(
+        tmp_path,
+        other,
+        run_type="sweep",
+        owner_run="20260101-000009-ffff",
+        workers={"dw-fix-b": _worker_rec(w2, 1, "running", pid=4202)},
+    )
+    before = (nested_dir / "state.json").read_bytes()
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name in (w1, w2) else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert stopped == [parent, w1]
+    worker_lines = [ln for ln in captured.out.splitlines() if ln.startswith("worker run ")]
+    assert worker_lines == [f"worker run {w1} (dw-fix-a): stopped"]
+    assert f"run {parent} stopped" in captured.out
+    assert (nested_dir / "state.json").read_bytes() == before
+
+
+def test_cmd_stop_leaves_a_nested_sweep_resumed_on_its_own_after_the_scan(
+    tmp_path, monkeypatch, capsys
+):
+    """A nested sweep found dead by the scan (`runs.nested_sweep_runs`) but
+    resumed on its own before its workers are stopped (its engine.pid now names
+    another live engine) is left to that engine: the stop re-reads the
+    exclusion right before it stops the sweep's workers, so the standalone
+    sweep's running worker is not stopped.
+
+    Ablation (performed): drop the `runs.sweep_runs_on_its_own` re-check from
+    `_stop_live_workers` -> the resumed sweep's worker was stopped and this
+    FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, nested = "20260101-000000-aaaa", "20260101-000001-bbbb"
+    w1 = "20260101-000003-dddd"
+    _make_run_with_state(tmp_path, parent, source="tickets")
+    nested_dir = _make_run_with_state(
+        tmp_path,
+        nested,
+        run_type="sweep",
+        owner_run=parent,
+        workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+    )
+    resumed = {"done": False}
+    real_scan = runs.nested_sweep_runs
+
+    def scan_then_resume(project, owner_dir):
+        found = real_scan(project, owner_dir)
+        (nested_dir / "engine.pid").write_text("999 1.0", encoding="utf-8")
+        resumed["done"] = True
+        return found
+
+    def liveness(run_dir):
+        if run_dir.name == w1 or (run_dir.name == nested and resumed["done"]):
+            return "alive"
+        return "dead"
+
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "nested_sweep_runs", scan_then_resume)
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(runs, "engine_liveness", liveness)
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert resumed["done"]
+    assert stopped == [parent]
+    assert not [ln for ln in captured.out.splitlines() if ln.startswith("worker run ")]
+
+
+def test_cmd_stop_exits_1_when_a_run_that_may_be_a_nested_sweep_cannot_be_read(
+    tmp_path, monkeypatch, capsys
+):
+    """A run dir whose `state.json` does not parse may be a nested sweep of the
+    stopped run with live worker runs: `stop` names it on stderr, says its
+    worker runs may still run and exits 1 — never 0 over "no nested sweeps".
+    Every worker it could read is still stopped.
+
+    Ablation (performed): skip the `fault` print of `_stop_live_workers`' nested
+    walk -> rc 0 and this FAILED; in `runs.nested_sweep_runs`, skip a run whose
+    header does not parse (`run_type == "?"`) -> rc 0 and this FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, nested, torn = (
+        "20260101-000000-aaaa",
+        "20260101-000001-bbbb",
+        "20260101-000002-cccc",
+    )
+    w1 = "20260101-000003-dddd"
+    _make_run_with_state(tmp_path, parent, source="tickets")
+    _make_run_with_state(
+        tmp_path,
+        nested,
+        run_type="sweep",
+        owner_run=parent,
+        workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+    )
+    torn_dir = tmp_path / ".bmad-loop" / "runs" / torn
+    torn_dir.mkdir(parents=True)
+    (torn_dir / "state.json").write_text("{", encoding="utf-8")
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert stopped == [parent, w1]
+    assert f"worker run {w1} (dw-fix-a): stopped" in captured.out
+    [line] = [ln for ln in captured.err.splitlines() if "nested sweeps" in ln]
+    assert f"run {torn}: cannot read its state" in line
+    assert "may still run" in line
+
+
+@pytest.mark.parametrize("stopped_kind", ["sweep", "worker"])
+def test_cmd_stop_of_a_sweep_or_worker_never_scans_for_nested_sweeps(
+    tmp_path, monkeypatch, capsys, stopped_kind
+):
+    """A sweep run and a worker run never auto-sweep, so their stop never scans
+    the project for nested sweeps: an unrelated run whose `state.json` does not
+    parse leaves `stop <sweep>` and `stop <worker>` printing and exiting 0 as
+    they did before nested sweeps coordinated, a sweep's own live worker still
+    stopped with its line.
+
+    Ablation (performed): drop the sweep/worker early return in
+    `_stop_live_workers` -> both cases exited 1 over the torn run and this
+    FAILED; drop only its `or state.worker_of` -> the ``worker`` case FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    target, w1, torn = (
+        "20260101-000000-aaaa",
+        "20260101-000001-bbbb",
+        "20260101-000002-cccc",
+    )
+    if stopped_kind == "sweep":
+        _make_run_with_state(
+            tmp_path,
+            target,
+            run_type="sweep",
+            workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+        )
+    else:
+        # a story-type worker (a tickets coordinator's), so only `worker_of` returns early
+        _make_run_with_state(tmp_path, target, worker_of="20260101-000009-ffff", worker_slot=1)
+    torn_dir = tmp_path / ".bmad-loop" / "runs" / torn
+    torn_dir.mkdir(parents=True)
+    (torn_dir / "state.json").write_text("{", encoding="utf-8")
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = _stop_parent(tmp_path, target)
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "nested sweeps" not in captured.err
+    worker_lines = [ln for ln in captured.out.splitlines() if ln.startswith("worker run ")]
+    if stopped_kind == "sweep":
+        assert stopped == [target, w1]
+        assert worker_lines == [f"worker run {w1} (dw-fix-a): stopped"]
+    else:
+        assert stopped == [target]
+        assert worker_lines == []
+
+
 def _worker_rec(run_id, slot, state, *, pid=0):
     return {
         "run_id": run_id,
@@ -5055,8 +5284,8 @@ def test_cmd_stop_reaches_a_worker_that_has_not_published_its_pid(tmp_path, monk
     """A worker of a dead coordinator still composing (its run reads dead: no
     pid file yet) while the pid its record names is alive is still stopped,
     handed that recorded pid; a worker whose recorded pid is gone is skipped.
-    Ablation (performed): revert `_stop_live_workers`' filter to
-    `runs.engine_liveness(...) != "dead"` — no worker is stopped and this FAILS."""
+    Ablation (performed): revert `coordinator_io.workers_that_may_run`'s filter
+    to `runs.engine_liveness(...) != "dead"` — no worker is stopped and this FAILS."""
     from bmad_loop import coordinator_io, runs
 
     parent = "20260101-000000-aaaa"
@@ -5255,8 +5484,9 @@ def test_cmd_stop_fences_a_worker_whose_launch_pid_was_never_recorded(
     interrupted before the pid was saved, so nothing proves it gone. `stop`
     fences its run id (that launch can never compose it) and reports it
     ``already-finished``, rather than skipping it as dead.
-    Ablation (performed): drop the no-pid clause of `_stop_live_workers`'
-    filter — the worker is skipped, no fence is written, and this FAILS."""
+    Ablation (performed): drop the no-pid clause of
+    `coordinator_io.workers_that_may_run`'s filter — the worker is skipped, no fence is written, and this FAILS.
+    """
     from bmad_loop import coordinator_io, runs
 
     parent = "20260101-000000-aaaa"
@@ -5285,7 +5515,7 @@ def test_cmd_stop_waits_out_a_worker_composed_but_not_yet_pid_published(
     (the composer died before its pid) the worker stays skipped and `stop`
     still exits 0.
     Ablation (performed): drop the `composed_worker_engine` re-read in
-    `_stop_live_workers` — the publishing worker is skipped, only the parent
+    `coordinator_io.workers_that_may_run` — the publishing worker is skipped, only the parent
     is stopped, and the ``publishes`` case FAILS."""
     import threading
     import time
@@ -6248,11 +6478,13 @@ def test_resolve_parent_usage_drain_holds_the_parent_resume_on_a_held_worker(
     assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
     assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
     assert resumed == []
-    assert "NOT resuming run parent — worker w1's re-arm warned" in out.out
+    assert "NOT resuming run parent — worker w1's re-arm held the resume" in out.out
     # A worker re-drives from its pinned dispatch base, so the line must not send the
     # operator to land the correction on the target branch.
     assert "re-drives from its pinned dispatch base base, not from the target branch" in (out.out)
     assert "`bmad-loop resume parent` re-drives s1 from that base as it stands" in out.out
+    # ...and the second exit, abandoning the worker, is named beside it
+    assert "or abandon worker w1 by leaving run parent paused." in out.out
 
 
 def test_resolve_parent_usage_drain_rerun_keeps_an_earlier_workers_hold(
@@ -6300,7 +6532,7 @@ def test_resolve_parent_usage_drain_rerun_keeps_an_earlier_workers_hold(
     assert "worker run w1 for s1 is no longer escalated — skipped" in out.out
     assert "worker run w1 for s1: its re-arm held the resume" in out.out
     assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
-    assert "NOT resuming run parent — worker w1's re-arm warned" in out.out
+    assert "NOT resuming run parent — worker w1's re-arm held the resume" in out.out
     assert resumed == []
 
 
@@ -6720,8 +6952,10 @@ def test_resolve_parent_usage_drain_no_resume_names_a_held_workers_dispatch_base
     )
     out = capsys.readouterr()
     assert rc == 0, out.err
-    assert "run parent left paused (--no-resume) — worker w1's re-arm warned" in out.out
+    assert "run parent left paused (--no-resume) — worker w1's re-arm held the resume" in out.out
     assert "re-drives from its pinned dispatch base base, not from the target branch" in out.out
+    assert "`bmad-loop resume parent` re-drives s1 from that base as it stands" in out.out
+    assert "or abandon worker w1 by leaving run parent paused." in out.out
     assert "resume when ready" not in out.out
     assert resumed == []
 
@@ -9428,6 +9662,51 @@ def test_resolve_holds_the_resume_when_the_correction_cannot_reach_the_redrive(
     out, _err = capsys.readouterr()
     assert "NOT resuming in this gesture" in out
     assert resumed == ["r2"]  # a hold is authoritative even when it has no notice
+
+
+def test_resolve_alone_names_a_held_workers_two_exits(tmp_path, monkeypatch, capsys):
+    """`resolve <worker>` run alone: a worker's re-drive mounts from the commit its
+    coordinator pinned at dispatch, which no correction can reach, so the hold line
+    names its two exits — resume from that base as it stands, or abandon the worker —
+    instead of telling the operator to land the correction first. A non-worker run
+    under the same isolation keeps the old line.
+
+    Ablation: drop the worker arm of `cmd_resolve`'s hold print and the worker leg
+    reddens on the "re-drives s1 from that base" assertion (the old line prints).
+    """
+    from bmad_loop import runs
+    from bmad_loop.journal import load_state, save_state
+
+    _write_policy(tmp_path, '[scm]\nisolation = "worktree"\n')
+    resumed: list[str] = []
+    monkeypatch.setattr(cli, "_resume_paused_run", lambda proj, rd: resumed.append(rd.name) or 0)
+    monkeypatch.setattr(
+        runs, "rearm_escalation", lambda rd, key, **kwargs: runs.RearmOutcome(key, (), True)
+    )
+
+    worker_dir = _escalated_run(tmp_path, "w1")
+    state = load_state(worker_dir)
+    state.worker_of = "parent"
+    state.tasks["s1"].dispatch_base = "0123456789ab" + "c" * 28
+    save_state(worker_dir, state)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "w1", "--no-interactive", "--resume"])
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert resumed == []  # the hold still stands for a worker
+    assert "NOT resuming in this gesture" in out
+    assert "pinned at dispatch (0123456789ab)" in out
+    assert "`bmad-loop resume w1` re-drives s1 from that base as it stands" in out
+    assert "abandon the worker by leaving run w1 (and its coordinator run parent) un-resumed" in out
+    # negative: no "land the correction first" for a base no correction reaches
+    assert "the correction has to reach the re-drive" not in out
+
+    _escalated_run(tmp_path, "r2")
+    rc = cli.main(["resolve", "--project", str(tmp_path), "r2", "--no-interactive", "--resume"])
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert "the correction has to reach the re-drive first" in out
+    assert "abandon" not in out
+    assert resumed == []
 
 
 def test_resolve_appends_the_next_step_imperative(tmp_path, monkeypatch, capsys):
@@ -27412,6 +27691,34 @@ def test_auto_sweep_proceeds_after_a_plugin_settings_edit(project, monkeypatch):
 
     assert signalled == ["started"]
     assert not _no_run_dirs(project)
+
+
+def test_auto_sweep_pins_the_launching_run_as_its_owner(project, monkeypatch):
+    """The factory runs inside the launching run's engine, which claimed its run
+    dir as the owner: the composed child sweep's `state.json` carries that run's
+    id as `owner_run`, the one link `stop <parent>` and the parent's wait use to
+    find the nested sweep's worker runs.
+
+    ABLATION (performed): drop `owner_run=...` from `factory`'s `_start_sweep`
+    call -> FAILED (the child reads `owner_run` None)."""
+    from bmad_loop.journal import load_state
+
+    real_start_sweep = cli._start_sweep
+    factory, _launched = _pinned_sweep_factory(project, monkeypatch)
+    monkeypatch.setattr(cli, "_start_sweep", real_start_sweep)
+    _real_child_sweep(monkeypatch)
+    owner_dir = runs.run_dir_for(project.project, "20261210-000000-0wner")
+
+    token = runs.set_owner_run_dir(owner_dir)
+    try:
+        factory("run-end", started=lambda: None)
+    finally:
+        runs.reset_owner_run_dir(token)
+
+    infos, fault = runs.discover_runs(project.project)
+    assert fault is None
+    [child] = [info for info in infos if info.run_type == "sweep"]
+    assert load_state(child.run_dir).owner_run == "20261210-000000-0wner"
 
 
 def test_dry_run_banner_names_a_fatal_plugin_refusal(project, monkeypatch, capsys):

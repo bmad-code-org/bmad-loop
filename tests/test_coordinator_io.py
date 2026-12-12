@@ -1377,12 +1377,36 @@ class _FakeHost:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.reaped = 0  # reaps after the terminate
 
     def terminate(self, pid: int) -> None:
         self.calls.append("terminate")
 
     def force_kill(self, pid: int) -> None:
         self.calls.append("force_kill")
+
+    def reap_exited_child(self, pid: int) -> None:
+        if "terminate" in self.calls:
+            self.reaped += 1
+
+
+def test_stop_launched_collects_a_worker_that_exited_as_this_processs_zombie(monkeypatch):
+    """A launched worker that honors the terminate but is this process's child
+    with nobody polling it stays a zombie its liveness probe reads alive until
+    it is collected: the stop collects it before each read, so it reads gone
+    at once and is never force-killed.
+    Ablation (performed): poll ``alive`` without the reap in `_stop_launched`
+    — the zombie reads alive past the grace window, is force-killed, and the
+    stop raises."""
+    host = _FakeHost()
+    monkeypatch.setattr("bmad_loop.process_host.get_process_host", lambda: host)
+    monkeypatch.setattr(coordinator_io, "WORKER_STOP_WAIT_S", 0.05)
+
+    def alive() -> bool:  # exited on the terminate, alive until reaped
+        return not host.reaped
+
+    coordinator_io._stop_launched(4242, alive=alive, ours=lambda: True)
+    assert "force_kill" not in host.calls
 
 
 @pytest.mark.parametrize("ours", [True, False])

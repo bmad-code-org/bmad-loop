@@ -318,8 +318,14 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
         "candidate": "commit",
     },
     # A receipt-bound merge whose tree differs from its pre-check candidate
-    # (`head`, the merged revision, is routed by name).
-    "candidate-precheck-mismatch": {"target": "branch", "candidate": "commit"},
+    # (`head`, the merged revision, is routed by name). `candidate_tree` is the
+    # candidate's tree oid the receipt recorded; `candidate` is absent when a
+    # resume finds the merge already landed.
+    "candidate-precheck-mismatch": {
+        "target": "branch",
+        "candidate": "commit",
+        "candidate_tree": "commit",
+    },
     "target-moved": {"target": "branch", "expected": "commit"},
     "candidate-verify": {
         "target_before": "commit",
@@ -337,6 +343,10 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
     # base it pinned for a worker, and the unit commit a finished worker reported.
     "worker-dispatched": {"dispatch_base": "commit"},
     "worker-finished": {"commit_sha": "commit"},
+    # A held WORKER re-arm (`runs.rearm_escalation`, `redrive="worker"`): the dispatch
+    # base its re-drive mounts from, which the notice names in place of a branch.
+    "rearm-spec-write-unreachable": {"dispatch_base": "commit"},
+    "rearm-upstream-write-unreachable": {"dispatch_base": "commit"},
     "sentinel-cleared": {"sentinel": "spec"},
     # A BMAD v7 ticket key (`story-acme-vault-rotation`, `1.3`): the plan's title
     # slug, identifier-shaped, so `scrub_json` would ship it verbatim. Kind-scoped

@@ -39,7 +39,7 @@ from . import deferredwork, devcontract, gates, sprintstatus, ticketstore, verif
 from .adapters.generic import _result_path, load_result_document, parse_result_document
 from .bmadconfig import ProjectPaths
 from .codex_trust import DAEMON_ENV_HINT
-from .coordinator import HOLD_LEDGER_IN_CHECKOUT, HOLD_PREREQUISITE_PENDING, free_slot
+from .coordinator import HOLD_PREREQUISITE_PENDING, free_slot
 from .coordinator_flow import CoordinatorFlowMixin
 from .coordinator_io import WorkerSpawner
 from .engine import (
@@ -1657,9 +1657,11 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
 
     A v7 sweep under ``[scm] max_parallel > 1`` fans a cycle's bundles out to
     worker runs through the coordinator (:class:`CoordinatorFlowMixin`,
-    `_coordinate_bundles`): admission honors ``after``, serializes when the
-    code repository tracks the ledger, and the lane lands bundles in dispatch
-    order. Every other sweep runs its bundles one after another."""
+    `_coordinate_bundles`): admission honors ``after`` and the lane lands
+    bundles in dispatch order. When the code repository tracks the ledger (T1)
+    a worker leaves it out of its unit commit, and the lane carries each landed
+    bundle's close and harvest onto the target. Every other sweep runs its
+    bundles one after another."""
 
     def __init__(
         self,
@@ -2907,7 +2909,19 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         PENDING with its name, ids and attempt intact, the run stays un-finished,
         and `bmad-loop resume` after the repair re-enters this pass, recovers the
         same task, regenerates and re-drives it. Every refusal raises; a `True`
-        return from `_ensure_bundle_intent` is the only way out."""
+        return from `_ensure_bundle_intent` is the only way out.
+
+        In a coordinating sweep this is the pass that settles every unsettled
+        bundle no worker record holds (one `resolve` re-armed, a dispatch
+        placeholder a crash left without its worker record, a sequential-origin
+        receipt) in-process, before any admission: `_loop` runs it after
+        `_settle_parallel_units` with nothing in flight. Under ledger doubt
+        `_loop` skips this pass and leaves such bundles unsettled, and `_admit`'s
+        whole-queue withhold under the same verdict keeps them from admission.
+        Between the two guards, coordinated admission (`_prepare_bundle_task`
+        with ``for_worker``) never meets an unsettled task, and it refuses one
+        if it does (DW-697). A bundle a worker record still holds is skipped:
+        the coordinator lands it."""
         recovered = 0
         for task in list(self.state.tasks.values()):
             if task.settled or not BUNDLE_KEY_RE.match(task.story_key):
@@ -3598,10 +3612,11 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
           exception: the caller OVERWRITES it two lines later with this bundle's
           freshly written ``intent.md``, so clearing it would be dead code. Nothing
           reads it in between.
-        - ``isolated_ledger_carried`` / ``harvest_carry_commit_pending`` -- the
-          ledger-carry replay latches (``Engine._replay_unlatched_ledger_carries``
+        - ``isolated_ledger_carried`` / ``harvest_carry_commit_pending`` /
+          ``bundle_close_carry_date`` -- the ledger-carry replay latches and the
+          close carry's date (``Engine._replay_unlatched_ledger_carries``
           skips a task already latched, which WOULD strand the replacement
-          bundle's own close). Safe because both are set only on legs that have
+          bundle's own close). Safe because all three are set only on legs that have
           already reached a TERMINAL phase -- the ``_defer`` leg (DEFERRED) and
           past a unit merge (DONE / AWAITING_OPERATOR) -- and ``_run_bundle``
           returns on a terminal task before ever reaching this branch.
@@ -3695,15 +3710,14 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
 
     def _coordination_unavailable_reason(self) -> str | None:
         """Why this sweep may not fan bundles out to worker runs, or None when it
-        may: only a top-level v7 sweep coordinates. A v6 sweep has no worker run
-        to hand a bundle to; a nested auto-sweep runs inside its parent's
-        process, whose stop reaches only the parent's own workers; a chained
-        child's sweep stays sequential, though its chained story run fans out;
-        a replay stays sequential, as its story run does."""
+        may: a v7 sweep coordinates, a nested auto-sweep included (its owner's
+        ``stop`` reaches its worker runs through its ``owner_run`` pin, and the
+        owner waits for them before it goes on). A v6 sweep has no worker run to
+        hand a bundle to; a chained child's sweep stays sequential, though its
+        chained story run fans out; a replay stays sequential, as its story run
+        does."""
         if not self.state.store_topology:
             return "v6-sweep"
-        if self._is_nested:
-            return "nested-sweep"
         if self.state.parent_initiative:
             return "chained-sweep"
         if self.state.replay_of:
@@ -3907,8 +3921,49 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
 
     def _ledger_in_checkout(self) -> bool:
         """Whether the code repository's checkouts carry the ledger (T1): each
-        worktree then writes its own copy, and a bundle's close lands with it."""
+        worktree then writes its own copy. A worker run leaves that copy out of
+        its unit commit (:meth:`_unit_commit_excluded_paths`), and its coordinator
+        carries the bundle's close and harvest onto the target after the merge."""
         return self._isolated and not self.paths.in_shared_store(self.paths.deferred_work)
+
+    def _ledger_left_out_of_unit_commit(self) -> bool:
+        """A T1 worker run's unit commit leaves the ledger out
+        (:meth:`_unit_commit_excluded_paths`). A ledger outside the workspace, or
+        one whose place cannot be resolved, is never left out, so it is not
+        snapshotted either."""
+        return (
+            bool(self.state.worker_of)
+            and self._ledger_in_checkout()
+            and self._ledger_rel()[0] is not None
+        )
+
+    def _unit_commit_excluded_paths(self, task: StoryTask) -> tuple[str, ...]:
+        """The ledger, for a T1 worker's isolated unit: two in-flight bundles each
+        committing a whole-file ledger would conflict, or drop the first close, on
+        landing. The worktree copy keeps its close and harvest on disk for the
+        gates that read it, and the coordinator's post-merge carry
+        (:meth:`_carry_isolated_ledger_writes`) applies them to the main ledger
+        in lane order. Any other run — sequential, a shared-store ledger, a
+        ledger outside the workspace or a ``_ledger_rel`` fault — excludes
+        nothing, so its unit commit is unchanged.
+
+        A ledger that is a symlink to another file inside the workspace is
+        written THROUGH the link (``atomic_write_text`` replaces the target), so
+        the target is excluded too; a resolve fault keeps the single rel."""
+        if not (self.state.worker_of and task.worktree_path and self._ledger_in_checkout()):
+            return ()
+        rel, fault = self._ledger_rel()
+        if rel is None or fault is not None:
+            return ()
+        try:
+            target = (
+                self.workspace.paths.deferred_work.resolve()
+                .relative_to(self.workspace.root.resolve())
+                .as_posix()
+            )
+        except (OSError, RuntimeError, ValueError):
+            return (rel,)
+        return (rel,) if target == rel else (rel, target)
 
     def _admit(self) -> bool:
         """One admission round over the cycle's queued bundles, in plan order;
@@ -3920,13 +3975,17 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         graded and dropped; one whose ``after`` prerequisite did not land is
         skipped with its ids open (`sweep-bundle-prerequisite-unmet`, which in
         turn skips its own dependents); one whose prerequisite is still pending
-        waits (`admission-held`, ``prerequisite-pending``). When the code
-        repository tracks the ledger, a bundle is admitted only with nothing
-        pending (``ledger-in-checkout``). An admitted bundle needs a free slot,
-        and every dispatch after the first in a round re-probes the config
-        digest (a drift starts the ``policy-drift`` drain); its task is prepared
-        (`_prepare_bundle_task`) and dispatched to a worker run, which stamps its
-        dispatch order: the lane lands bundles in admission order."""
+        waits (`admission-held`, ``prerequisite-pending``). An admitted bundle
+        needs a free slot, and every dispatch after the first in a round
+        re-probes the config digest (a drift starts the ``policy-drift`` drain);
+        its task is prepared (`_prepare_bundle_task`) and dispatched to a worker
+        run, which stamps its dispatch order: the lane lands bundles in admission
+        order. Bundles fan out whatever ledger tier the run has: a T1 worker
+        leaves the ledger out of its unit commit, so in-flight bundles never
+        compete over it. A prepared task is always new here: settled keys are
+        dropped above, and an unsettled one was settled by the resume pass
+        (`_finish_inflight_bundles`) or, under ledger doubt, withheld with the
+        whole queue."""
         cycle = self._bundle_cycle
         if self._bundle_queue and self._ledger_unfit_to_publish():
             withheld = list(self._bundle_queue)
@@ -3962,9 +4021,6 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                     after=list(prerequisites),
                 )
                 continue
-            if self._ledger_in_checkout() and self._pending_work():
-                self._note_hold(key, HOLD_LEDGER_IN_CHECKOUT)
-                break
             if (
                 len(self.state.in_flight_keys()) >= max_parallel
                 or free_slot(self._worker_records(), max_parallel) is None
@@ -4017,7 +4073,14 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         task ready to dispatch, with its ``bundle_file`` written and nothing
         saved. ``landed`` None skips the ``after`` gate: the coordinator gates
         admission itself (`_admit`). ``for_worker`` leaves a new task's work
-        clock closed, since the worker run that builds it owns that clock."""
+        clock closed, since the worker run that builds it owns that clock, and
+        refuses a persisted unsettled task with `RuntimeError` instead of
+        recovering it: in a coordinating sweep the resume pass
+        (`_finish_inflight_bundles`) has already settled every bundle no worker
+        holds, or under ledger doubt `_admit` withholds its whole queue, so
+        admission never meets an unsettled task (DW-697).
+        Without ``for_worker`` an existing unsettled task takes
+        `_recover_inflight_bundle`, as the sequential paths need."""
         if resolved is None:
             resolved = self._bundle_name_for(bundle, cycle)
         if resolved is None:
@@ -4058,6 +4121,22 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
             if not for_worker:
                 self._work_clock_open(task, restart=True)
             self.journal.append("bundle-start", story_key=key, dw_ids=list(bundle.dw_ids))
+        elif for_worker:
+            # DW-697: coordinated admission never recovers in-process. The resume
+            # pass (`_finish_inflight_bundles`) settles every unsettled bundle no
+            # worker record holds before any admission; under ledger doubt that
+            # pass is skipped and `_admit` withholds its whole queue instead; and
+            # `_admit` drops the worker-held and settled keys. Reaching here is an
+            # invariant breach. Recovery here would drive a PROCEED receipt (accepted
+            # DEV_VERIFY, COMMITTING, an env-review replay, an interrupted defer)
+            # through commit inside the coordinator, outside the worker lane, and
+            # routing it to a fresh worker would drop the human's resolution and
+            # the accepted work, since a worker binds only ids and intent.
+            raise RuntimeError(
+                f"sweep admission met unsettled bundle task {key}: the resume pass "
+                "(_finish_inflight_bundles) settles a bundle no worker holds, and "
+                "admission never recovers one in-process"
+            )
         elif self._recover_inflight_bundle(task):
             return key, None
         else:
@@ -10044,8 +10123,9 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         itself (:meth:`_store_publishes_harvest_carry`, DW-570). Elsewhere the
         close rides the bundle's own code commit (``commit_story``'s
         ``git add -A``, or the merge-back and ``_carry_isolated_ledger_writes``
-        under isolation); a store repository's ledger is in no tree that commit can
-        reach.
+        under isolation — a T1 worker's unit commit leaves the ledger out, so
+        there the carry alone commits it); a store repository's ledger is in no
+        tree that commit can reach.
 
         Keyed on ``task.bundle_closes_intended``, as the isolated carry is: a
         bundle that wrote no close publishes nothing. Withheld while the run holds
@@ -10696,6 +10776,12 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         later sweep re-triages work that is already done — an unbounded loop rather
         than a one-time drop, which is what makes this worth a carry.
 
+        A TRACKED ledger takes the same route in a coordinated T1 sweep: a worker's
+        unit commit leaves it out (:meth:`_unit_commit_excluded_paths`), so two
+        in-flight bundles never merge competing whole-file copies, and this carry,
+        run by the coordinator after each merge in lane order, is what files the
+        bundle's harvest and close on the target, each in its own commit.
+
         An UNSEEDED gitignored ledger is a different, still-open hole this cannot
         reach: a worktree checks out tracked files only, so the ledger is absent
         there entirely, ``verify_review_bundle`` (which reads the WORKTREE's copy)
@@ -10728,10 +10814,28 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         a ledger git can own. The asymmetry is deliberate: that method's raise is
         backed by ``harvest_carry_commit_pending``, so a replay still owes the commit
         after dedup empties its carried list. This carry has no such latch and its
-        flips are idempotent, so a replay finds nothing left to commit — raising here
-        would cost the run its ``integrate_unit`` over bookkeeping whose real work is
+        flips are idempotent, so for a ledger whose close also rides the merge (a
+        seeded gitignored ledger git cannot commit, or a tracked one the unit
+        commit carried) a replay finds nothing left to commit — raising here would
+        cost the run its ``integrate_unit`` over bookkeeping whose real work is
         already done. The flips themselves are unguarded: losing them is the hazard
         this exists to prevent.
+
+        A T1 worker bundle is the exception, because this carry is the ONLY
+        committer of its close: a crash between the flips and the commit leaves an
+        uncommitted ``done`` the replay's idempotent flips cannot see (``carried``
+        is empty), and that dirty ledger then refuses every later landing that
+        carries a ledger payload. So when the flips are a no-op on a landed worker
+        bundle's tracked ledger that still differs from HEAD, the replay commits it
+        (:meth:`_commit_replayed_bundle_close`) — but only content it can prove is
+        its own close: HEAD's blob plus this bundle's reopenable close, under the
+        date the carry persisted before its first write
+        (``bundle_close_carry_date``). Anything more is journaled
+        ``sweep-bundle-close-carry-uncommitted`` and left for the operator. For
+        the same reason a ``GitError`` from that bundle's close commit RAISES
+        rather than degrading when git can own the ledger
+        (:meth:`_commit_bundle_close_carry`), so the latch stays False and the
+        resume retries the close's commit alone.
 
         One fault here RAISES, as a pause rather than a crash — the mutator's own
         locked read (DW-280). ``mark_done_many_reopenable`` takes ``read_for_write``
@@ -10775,11 +10879,16 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         if not task.bundle_closes_intended:
             return
         ledger = self.paths.deferred_work
+        if not task.bundle_close_carry_date:
+            # Durable before the first write: a replay on a later day re-applies
+            # and proves the close under the date this carry wrote, not today's.
+            task.bundle_close_carry_date = self._today()
+            self._save()
         try:
             carried = deferredwork.mark_done_many_reopenable(
                 ledger,
                 task.bundle_closes_intended,
-                self._today(),
+                task.bundle_close_carry_date,
                 self._bundle_close_note(task),
                 self._bundle_close_operation_id(task),
             )
@@ -10796,37 +10905,141 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                 dw_ids=list(task.bundle_closes_intended),
             )
         if carried:
-            # The DW-237 publishable-target guard, before any git runs: `commit_paths`
-            # forces every operand LITERAL, so a ledger replaced by a DIRECTORY is
-            # handed to `git add` as a pathspec and staged RECURSIVELY under this
-            # `chore(deferred-work):` message. Refused, never raised, on every cause
-            # — see the docstring's best-effort argument, which covers this arm too.
-            refusal = _publication_refusal(ledger, "ledger")
-            if refusal is not None:
-                cause, error = refusal
-                extra = {} if error is None else {"error": error}
-                self.journal.append(
-                    "sweep-bundle-close-carry-refused",
-                    story_key=task.story_key,
-                    dw_ids=carried,
-                    refuse_cause=cause,
-                    **extra,
-                )
-            else:
-                try:
-                    verify.commit_paths(
-                        self.paths.repo_root,
-                        f"chore(deferred-work): close {task.story_key}'s bundle ids",
-                        [ledger],
-                    )
-                except verify.GitError as e:
-                    self.journal.append(
-                        "sweep-bundle-close-carry-uncommitted",
-                        story_key=task.story_key,
-                        dw_ids=carried,
-                        error=str(e),
-                    )
+            self._commit_bundle_close_carry(task, ledger, carried)
+        else:
+            self._commit_replayed_bundle_close(task, ledger)
         self.journal.append("sweep-bundle-close-carried", story_key=task.story_key, dw_ids=carried)
+
+    def _bundle_close_carry_sole_committer(self, task: StoryTask) -> bool:
+        """Whether the close carry is the only committer of ``task``'s close: a
+        bundle landed from a worker run (``task.story_key in self.state.workers``)
+        whose code repository tracks the ledger (:meth:`_ledger_in_checkout`), so
+        the worker's unit commit left the ledger out
+        (:meth:`_unit_commit_excluded_paths`)."""
+        return task.story_key in self.state.workers and self._ledger_in_checkout()
+
+    def _commit_bundle_close_carry(self, task: StoryTask, ledger: Path, dw_ids: list[str]) -> None:
+        """Commit the main ledger as ``task``'s bundle close carry, best effort
+        (:meth:`_carry_isolated_ledger_writes`' docstring has the argument).
+
+        Except where this carry is the close's only committer
+        (:meth:`_bundle_close_carry_sole_committer`) and git can own the ledger
+        (``_harvest_carry_commit_may_degrade`` False): there a ``GitError`` is
+        journaled ``sweep-bundle-close-carry-uncommitted`` and RAISED, so the
+        caller never latches ``isolated_ledger_carried`` and the resume's
+        ``_replay_unlatched_ledger_carries`` runs the carry again, whose
+        idempotent flips hand the commit to :meth:`_commit_replayed_bundle_close`
+        — the close alone, not the code. Swallowed there, the uncommitted
+        ``done`` would stay on the main ledger with no pass left to commit it."""
+        # The DW-237 publishable-target guard, before any git runs: `commit_paths`
+        # forces every operand LITERAL, so a ledger replaced by a DIRECTORY is
+        # handed to `git add` as a pathspec and staged RECURSIVELY under this
+        # `chore(deferred-work):` message. Refused, never raised, on every cause
+        # — see the carry's best-effort argument, which covers this arm too.
+        refusal = _publication_refusal(ledger, "ledger")
+        if refusal is not None:
+            cause, error = refusal
+            extra = {} if error is None else {"error": error}
+            self.journal.append(
+                "sweep-bundle-close-carry-refused",
+                story_key=task.story_key,
+                dw_ids=dw_ids,
+                refuse_cause=cause,
+                **extra,
+            )
+            return
+        try:
+            verify.commit_paths(
+                self.paths.repo_root,
+                f"chore(deferred-work): close {task.story_key}'s bundle ids",
+                [ledger],
+            )
+        except verify.GitError as e:
+            self.journal.append(
+                "sweep-bundle-close-carry-uncommitted",
+                story_key=task.story_key,
+                dw_ids=dw_ids,
+                error=str(e),
+            )
+            if self._bundle_close_carry_sole_committer(
+                task
+            ) and not self._harvest_carry_commit_may_degrade(ledger):
+                raise
+
+    def _commit_replayed_bundle_close(self, task: StoryTask, ledger: Path) -> None:
+        """Commit a landed T1 worker bundle's close an earlier carry flipped but
+        never committed, when this pass's flips found nothing to do.
+
+        The owned case only: ``task`` landed from a worker run
+        (``task.story_key in self.state.workers``), the code repository tracks the
+        ledger (:meth:`_ledger_in_checkout`) and HEAD carries it. There this
+        carry is the sole committer of the bundle's close — the worker's unit
+        commit left the ledger out (:meth:`_unit_commit_excluded_paths`) — so a
+        crash between the flips and their commit would otherwise leave an
+        uncommitted ``done`` on the main ledger for good, and that dirty ledger
+        refuses every later landing whose task carries a ledger payload
+        (``WorktreeFlow._carried_artifact_rels``). Every other case — a
+        sequential bundle, a shared-store or untracked ledger, a ledger outside
+        the repo, or one that already matches HEAD — returns untouched.
+
+        The commit runs only when both places git holds the ledger prove to be
+        this bundle's close and nothing else (``_harvest_carry_holds_only_this_carry``
+        is the model): the working tree holds
+        ``deferredwork.apply_reopenable_close`` of HEAD's blob under this close's
+        ids, date, note and operation id, and the index holds no content the
+        commit would lose (HEAD's blob or that same text). The date is the one
+        the carry persisted before its first write (``bundle_close_carry_date``),
+        so a replay on a later day still proves the close that carry wrote; a
+        task saved before that record existed falls back to today. An unproven
+        ledger — an operator's edit beside the close, or a probe fault — is
+        journaled ``sweep-bundle-close-carry-uncommitted`` with the reason in
+        ``error`` and left for the operator: the next landing then refuses loudly
+        on the dirty ledger instead of a commit sweeping a foreign edit under this
+        bundle's subject."""
+        if not self._bundle_close_carry_sole_committer(task):
+            return
+        repo = self.paths.repo_root
+        try:
+            rel = ledger.resolve().relative_to(repo.resolve()).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            return  # outside the repo, or unresolvable: no commit could own it
+        ids = list(task.bundle_closes_intended)
+        try:
+            head = verify.file_bytes_at_revision(repo, "HEAD", rel)
+            if head is None or verify.file_holds_content(repo, rel, ledger, head):
+                return  # untracked (not T1's carry to commit), or nothing owed
+            head_text = head.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            expected = deferredwork.apply_reopenable_close(
+                head_text,
+                ids,
+                task.bundle_close_carry_date or self._today(),
+                self._bundle_close_note(task),
+                self._bundle_close_operation_id(task),
+            )
+            intended = expected.replace("\n", os.linesep).encode("utf-8")
+            proven = (
+                expected != head_text
+                and verify.file_holds_content(repo, rel, ledger, intended)
+                and verify.index_holds_no_foreign_content(repo, rel, intended)
+            )
+            error = (
+                None
+                if proven
+                else "the main ledger holds more than this bundle's close over HEAD;"
+                " left uncommitted for the operator"
+            )
+        except (verify.GitError, OSError, ValueError) as e:
+            # `UnicodeDecodeError` is a `ValueError`: HEAD's blob does not decode.
+            error = f"could not prove the main ledger holds only this bundle's close: {e}"
+        if error is not None:
+            self.journal.append(
+                "sweep-bundle-close-carry-uncommitted",
+                story_key=task.story_key,
+                dw_ids=ids,
+                error=error,
+            )
+            return
+        self._commit_bundle_close_carry(task, ledger, ids)
 
     def _artifact_baseline(self, task: StoryTask) -> dict[str, list[int] | None] | None:
         """Fingerprint the ignored entries under `implementation_artifacts` at the

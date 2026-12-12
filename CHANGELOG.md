@@ -29,11 +29,16 @@ breaking changes may land in a minor release.
 - Sweeps on v7 build up to `[scm] max_parallel` bundles at once, each in a worker run,
   landed in dispatch order. Triage may order bundles with `after`; a dependent of a
   bundle that did not land is skipped with its entries open. A bundle landing on a target
-  that moved since its dispatch is first composed and verified in a pre-check candidate.
-  A ledger store commit waits until no bundle is in flight; a ledger the code repository
-  tracks runs one bundle at a time. A worker on a shared store names its exact plan slug
-  and reads back only that plan, never a sibling bundle's. The Unity plugin's
-  `per_worktree` refusal applies to sweeps too.
+  that moved since its dispatch is first composed and verified in a pre-check candidate,
+  and a landed tree other than the candidate's is restored and pauses the run, also when
+  a resume finds a crashed merge already landed. A ledger store commit waits until no
+  bundle is in flight; under a ledger the code repository tracks, each worker leaves the
+  ledger out of its unit commit and the sweep run carries each landed bundle's close and
+  harvested deferrals onto the target in landing order. A worker on a shared store names
+  its exact plan slug and reads back only that plan, never a sibling bundle's. An
+  auto-sweep started inside a run fans out too: a hard `stop` of that run reaches the
+  sweep's worker runs, and the run waits for any still running after the sweep returns
+  or crashes. The Unity plugin's `per_worktree` refusal applies to sweeps too.
 - Compose append-only files listed in `[parallel] shared_append` (a changelog, an index)
   with git's `union` merge driver in the integration candidate, so two units appending to
   the same file land with the target's lines first instead of escalating a conflict. The
@@ -43,7 +48,10 @@ breaking changes may land in a minor release.
   under `ff`.
 - Answer a parallel run's usage-limit `worker-drain` pause in one gesture:
   `bmad-loop resolve <run-id>` on the parent re-arms every usage-limited worker run through
-  its own resolve, then resumes the parent; the pause reason names it.
+  its own resolve, then resumes the parent; the pause reason names it. When a worker
+  re-arm holds the resume, its warning, both `resolve` hold lines and the resolve
+  session's context name the worker's two exits (resume from the pinned dispatch base as
+  it stands, or abandon the worker) instead of advising a commit on the target branch.
 - Show parallel workers: `status --json` `max_parallel`, `in_flight`, `draining`,
   `worker_of`, `worker_slot` and a per-task `worker`; `list` nests worker runs under their
   run; `attach --story KEY`; the TUI lists every live agent, badges a `worker-drain` pause

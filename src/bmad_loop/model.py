@@ -702,6 +702,11 @@ class StoryTask:
     # JSON-native containers only; callers persist these through state.json.
     harvested_deferrals: list[dict[str, Any]] = field(default_factory=list)
     bundle_closes_intended: list[str] = field(default_factory=list)
+    # The date (YYYY-MM-DD) the post-merge bundle close carry stamps on the main
+    # ledger, persisted before its first write so a replay on a later day proves
+    # and commits the close that carry wrote rather than one dated today. "" until
+    # the first carry pass.
+    bundle_close_carry_date: str = ""
     # Deferred-work ids a story DECLARED it closes (`closes_deferred:`), recorded at
     # the commit boundary. Same ledger, same isolation problem: a gitignored path
     # never merges out of the unit worktree, so the flip has to be re-applied.
@@ -771,7 +776,10 @@ class StoryTask:
     # of truth for crash replay.  This JSON-native receipt is saved atomically
     # before Git may move the target ref.  Its operation identity is coupled to
     # Git's reflog action; ``old_revision``/``new_revision`` are filled from that
-    # ref update after it is observed.  None is legacy/no active integration.
+    # ref update after it is observed.  An optional ``precheck_tree`` holds the
+    # tree oid of the verified pre-check candidate (sweep bundles on a moved
+    # target), asserted against the landed tree on live and replayed merges.
+    # None is legacy/no active integration.
     integration_attempt: dict[str, Any] | None = None
     # The target SHA the unit's worktree was cut from. Stamped once, only while
     # None, by `WorktreeFlow.run_isolated` and never re-stamped per attempt
@@ -1218,6 +1226,7 @@ class StoryTask:
             "bookkeeping_ledger": deepcopy(self.bookkeeping_ledger),
             "harvested_deferrals": self.harvested_deferrals,
             "bundle_closes_intended": self.bundle_closes_intended,
+            "bundle_close_carry_date": self.bundle_close_carry_date,
             "story_closes_intended": self.story_closes_intended,
             "ledger_seed_text": self.ledger_seed_text,
             "pinned_config_rewrites": deepcopy(self.pinned_config_rewrites),
@@ -1522,6 +1531,7 @@ class StoryTask:
             bookkeeping_ledger=_bookkeeping_ledger_from(d.get("bookkeeping_ledger")),
             harvested_deferrals=[deepcopy(dict(item)) for item in d.get("harvested_deferrals", [])],
             bundle_closes_intended=[str(i) for i in d.get("bundle_closes_intended", [])],
+            bundle_close_carry_date=str(d.get("bundle_close_carry_date", "") or ""),
             story_closes_intended=[str(i) for i in d.get("story_closes_intended", [])],
             ledger_seed_text=(
                 str(d.get("ledger_seed_text")) if d.get("ledger_seed_text") is not None else None
@@ -1890,6 +1900,16 @@ class RunState:
     worker_slot: int | None = None
     worker_slots: int | None = None
     worker_base: str | None = None
+    # A NESTED auto-sweep's pin: the id of the run whose engine composed this
+    # sweep in its own process (`runsetup.compose_sweep`, from
+    # `runs.owner_run_dir()`), or None for a top-level `bmad-loop sweep`, a worker
+    # run and every story run. Pinned at compose like `worker_of` — resume never
+    # re-derives it. `runs.nested_sweep_runs` scans sweep runs for it, so `stop`
+    # of the owner reaches this sweep's worker runs and the owner's engine waits
+    # for them; the owner's own `state.json` never records the link (its engine
+    # stays that file's single writer). Deliberately absent from `documents.py`'s
+    # `--json` projection (schema 1).
+    owner_run: str | None = None
     # Version of the separately persisted sweep.json options format. Zero means
     # a pre-marker run, where a missing options file is the legacy unrestricted
     # shape. Selector-capable sweeps stamp the current nonzero version at launch,
@@ -2238,6 +2258,7 @@ class RunState:
             "worker_slot": self.worker_slot,
             "worker_slots": self.worker_slots,
             "worker_base": self.worker_base,
+            "owner_run": self.owner_run,
             "sweep_options_version": self.sweep_options_version,
             "sweep_options_digest": self.sweep_options_digest,
             "source": self.source,
@@ -2301,6 +2322,7 @@ class RunState:
             worker_slot=_optional_int(d.get("worker_slot")),
             worker_slots=_optional_int(d.get("worker_slots")),
             worker_base=_optional_str(d.get("worker_base")),
+            owner_run=_optional_str(d.get("owner_run")),
             sweep_options_version=int(d.get("sweep_options_version", 0)),
             sweep_options_digest=str(d.get("sweep_options_digest", "")),
             source=str(d.get("source", "sprint-status")),

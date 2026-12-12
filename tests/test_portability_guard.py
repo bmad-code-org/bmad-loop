@@ -732,6 +732,10 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # rides the by-name benign row.
     "integration-lock-wait": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
     "integration-lock-timeout": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
+    # engine.py `_await_nested_sweep_workers` (DW-694): the worker run ids a
+    # nested sweep's owner waits on — each the `run_id` shape, benign by name.
+    # Kind-scoped because `runs` is generic.
+    "nested-sweep-workers-wait": frozenset({"runs"}),
     # worktree_flow.py candidate integration: where the move was seen (`compose`
     # or `advance`), a fixed enum. Kind-scoped because `at` is generic.
     "target-moved": frozenset({"at"}),
@@ -1941,6 +1945,13 @@ JOURNAL_KINDS = frozenset(
         # sweep.py `_note_coordinator_unavailable`: a sweep whose policy asks for
         # parallel bundles it cannot coordinate (the closed `reason` token).
         "coordinator-unavailable",
+        # engine.py `_await_nested_sweep_workers` (DW-694): the owner run waiting
+        # for a nested auto-sweep's worker runs that may still run (`runs`, the
+        # worker run ids), the wait settled, or the nested runs unreadable
+        # (`error` routed by name); `trigger` names the auto-sweep trigger.
+        "nested-sweep-workers-wait",
+        "nested-sweep-workers-settled",
+        "nested-sweep-workers-unread",
         "resume-ledger-carry",
         "resume-review",
         "resume-unit-merge",

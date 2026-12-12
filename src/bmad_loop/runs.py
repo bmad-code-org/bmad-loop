@@ -1865,6 +1865,65 @@ def discover_runs(project: Path) -> tuple[list[RunInfo], str | None]:
     return out, fault
 
 
+def nested_sweep_runs(project: Path, owner_dir: Path) -> tuple[list[Path], str | None]:
+    """``(run_dirs, fault)``: the dirs of the sweep runs of ``project`` whose
+    ``RunState.owner_run`` names the run at ``owner_dir`` — the auto-sweeps that
+    run's engine composed in its own process — oldest first, and what could not
+    be read, or None.
+
+    The one discovery path from a run to its nested sweeps, for ``bmad-loop
+    stop`` of that run and its engine's wait for their worker runs: the link
+    lives only on the nested sweep (the owner's engine stays the single writer
+    of the owner's ``state.json``). The owner itself and every worker run
+    (``worker_of`` set) are skipped; only sweep runs are loaded, plus any run
+    whose header does not parse, which may be one. A fault — an incomplete
+    listing (:func:`discover_runs`) or a candidate whose state cannot be read
+    — is joined into ``fault``, never folded into "no nested sweeps": a run it
+    names may be a nested sweep with worker runs still running. The scan is one
+    level deep, because a sweep never auto-sweeps.
+
+    "Nested" means the sweep still runs, or last ran, under its owner: composed
+    in the owner's process, its ``engine.pid`` is the owner's. A sweep whose
+    recorded pid differs from the owner's and whose engine is not ``dead`` runs
+    on its own (a standalone ``bmad-loop resume`` rewrote its pid file), and
+    its own engine stops its own workers: it is excluded. A dead one is kept
+    whatever its pid, because its worker runs may be orphans only the owner's
+    stop can name. Loads catch only read and parse faults, so a signal-raised
+    ``RunStopped`` is never swallowed in the engine."""
+    infos, listing_fault = discover_runs(project)
+    faults = [] if listing_fault is None else [listing_fault]
+    owner_id = owner_dir.name
+    owner_pid = read_pid(owner_dir)
+    out: list[Path] = []
+    for info in infos:
+        if info.run_type not in ("sweep", "?") or info.run_id == owner_id or info.worker_of:
+            continue
+        try:
+            state = load_state(info.run_dir)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            faults.append(f"run {info.run_id}: cannot read its state ({type(e).__name__}: {e})")
+            continue
+        if state.run_type != "sweep" or state.owner_run != owner_id or state.worker_of:
+            continue
+        if sweep_runs_on_its_own(info.run_dir, owner_pid):
+            continue  # resumed standalone: it runs on its own and stops its own workers
+        out.append(info.run_dir)
+    return out, "; ".join(faults) or None
+
+
+def sweep_runs_on_its_own(sweep_dir: Path, owner_pid: int | None) -> bool:
+    """Whether the nested sweep at ``sweep_dir`` now runs under an engine of its
+    own rather than its owner's, whose recorded pid is ``owner_pid``: its
+    recorded pid differs from the owner's and its engine is not ``dead`` (a
+    standalone ``bmad-loop resume`` rewrote its pid file). Such a sweep stops
+    and settles its own worker runs. The exclusion :func:`nested_sweep_runs`
+    applies at discovery, re-read by an owner's engine each time it looks at a
+    sweep it found earlier (`Engine._await_nested_sweep_workers`) and by
+    ``bmad-loop stop`` right before it stops a found sweep's worker runs."""
+    pid = read_pid(sweep_dir)
+    return pid is not None and pid != owner_pid and engine_liveness(sweep_dir) != "dead"
+
+
 # ----------------------------------------------------------- stop / delete / archive
 
 
@@ -3211,7 +3270,11 @@ def _stop_run_once(run_dir: Path) -> bool | None:
     in time. A wedged engine that ignores both channels past the grace window is
     force-killed — but only while we can still prove the pid is the same process we
     signalled (a pid-reuse guard); otherwise we raise StopRunError rather than risk
-    killing an unrelated process.
+    killing an unrelated process. Each liveness read first collects the pid if
+    it is an exited child of this process (`ProcessHost.reap_exited_child`): a
+    run this process spawned and no longer polls, such as a nested sweep's
+    worker stopped by its owner's engine, would otherwise read alive as a
+    zombie through the whole grace window.
 
     The lodged file is consumed by whoever settles the run: the engine when it
     honors the request, or this function on the paths where nothing is left alive to
@@ -3276,6 +3339,18 @@ def _stop_run_once(run_dir: Path) -> bool | None:
     # was unchanged, its liveness `"unknown"` (not `"dead"`), and `stop_run`'s
     # retry loop re-entered forever. A rival is a CHANGED pid file, nothing else.
     recorded_engine = (pid, identity)
+
+    def _gone(pid: int) -> bool:
+        # A run this process spawned (a coordinator's worker run, a nested
+        # sweep's) and nothing ``poll()``s any more is a zombie once it exits,
+        # which ``is_alive`` reads alive until collected: collect it first, or
+        # an engine that honored the stop burns the whole grace window and is
+        # "force-killed" for nothing. A no-op for any other pid.
+        host.reap_exited_child(pid)
+        return not host.is_alive(pid)
+
+    if pid is not None:
+        host.reap_exited_child(pid)
     if pid is not None and identity is not None and not host.alive_and_ours(pid, identity):
         # the pid we recorded is already gone, or was reused by an unrelated
         # process before stop_run ran — never signal a stranger; mark stopped below.
@@ -3301,10 +3376,10 @@ def _stop_run_once(run_dir: Path) -> bool | None:
     if pid is not None:
         deadline = time.monotonic() + _STOP_WAIT_S
         while time.monotonic() < deadline:
-            if not host.is_alive(pid):
+            if _gone(pid):
                 break  # exited
             time.sleep(_STOP_POLL_S)
-        if host.is_alive(pid):
+        if not _gone(pid):
             # still wedged past the grace window — escalate to a force-kill, but
             # only if this is provably the same process we signalled (never SIGKILL
             # a pid the kernel may have recycled to an unrelated process). For a
@@ -3332,9 +3407,9 @@ def _stop_run_once(run_dir: Path) -> bool | None:
                     # as "still alive" would strand the file on the ordinary
                     # wedged-engine path.
                     confirm_deadline = time.monotonic() + _KILL_CONFIRM_S
-                    while host.is_alive(pid) and time.monotonic() < confirm_deadline:
+                    while not _gone(pid) and time.monotonic() < confirm_deadline:
                         time.sleep(_STOP_POLL_S)
-                    engine_may_live = host.is_alive(pid)
+                    engine_may_live = not _gone(pid)
             else:
                 # Refusing to kill leaves the hard request lodged on purpose: if that
                 # pid *is* still our engine, the file is the only channel left that
@@ -7553,25 +7628,45 @@ def _rearm_escalation_locked(
                 # event: it fires only while this checkout still holds upstream bytes the
                 # ref the re-drive mounts from does not.
                 #
-                # No `redrive` discriminator, unlike the spec record: this one has a single
-                # remedy because it has a single reachable shape. An in-place re-drive reads
-                # the main checkout's working tree, which is exactly where `cwd=project` put
-                # the correction, so `stories_reach_the_redrive` short-circuits that leg to
-                # reachable and no record is written for it at all.
+                # No `redrive` discriminator on the ordinary record, unlike the spec
+                # record: it has a single remedy because it has a single reachable shape.
+                # An in-place re-drive reads the main checkout's working tree, which is
+                # exactly where `cwd=project` put the correction, so
+                # `stories_reach_the_redrive` short-circuits that leg to reachable and no
+                # record is written for it at all. A WORKER re-drive is the one exception
+                # and carries `redrive="worker"`: its base is a pinned commit no
+                # correction reaches, so its record names exits rather than a remedy.
                 if not stories_reach_the_redrive(
                     task, state, isolated_redrive=isolated_redrive
                 ) and not _redrive_reads_the_upstream_artifacts(state, task):
-                    journal.append(
-                        "rearm-upstream-write-unreachable",
-                        story_key=key,
-                        # `task_stories_root` names the tree the RUN owns; the correction
-                        # lands in the checkout the resolve session ran in. Both are the
-                        # project on this leg unless a mount is recorded, and the operator
-                        # needs the folder to act, so the record carries the folder the
-                        # remedy is about rather than the run's read locator.
-                        stories_root=str(_upstream_artifacts_folder(state)),
-                        target_branch=state.target_branch,
-                    )
+                    # `task_stories_root` names the tree the RUN owns; the correction
+                    # lands in the checkout the resolve session ran in. Both are the
+                    # project on this leg unless a mount is recorded, and the operator
+                    # needs the folder to act, so the record carries the folder the
+                    # remedy is about rather than the run's read locator.
+                    stories_root = str(_upstream_artifacts_folder(state))
+                    if isolated_redrive and state.worker_of:
+                        # A parallel WORKER's re-drive mounts from the commit its
+                        # coordinator pinned at dispatch, and no commit moves that
+                        # pin: there is no branch to send a correction to, so the
+                        # record names the worker's base instead of the target branch
+                        # (`_worker_hold_notice` renders its two exits).
+                        journal.append(
+                            "rearm-upstream-write-unreachable",
+                            story_key=key,
+                            stories_root=stories_root,
+                            target_branch="",
+                            redrive="worker",
+                            dispatch_base=task.dispatch_base or "",
+                            worker_of=state.worker_of,
+                        )
+                    else:
+                        journal.append(
+                            "rearm-upstream-write-unreachable",
+                            story_key=key,
+                            stories_root=stories_root,
+                            target_branch=state.target_branch,
+                        )
             else:
                 # A WORKTREE-LOCAL spec's writes below land in the unit's worktree
                 # (`task_spec_path`) — which the re-drive destroys before reading anything.
@@ -7646,13 +7741,20 @@ def _rearm_escalation_locked(
                 # `redrive` is that second shape's discriminator, and it goes ON the record
                 # because the reader is out of process: `rearm_event_notice` renders from a
                 # journal line alone and cannot re-read the policy that produced it. One
-                # kind, two remedies. Isolated: the writes landed in a mount the re-drive
+                # kind, three shapes. Isolated: the writes landed in a mount the re-drive
                 # discards, so the correction must be COMMITTED on the named branch. In
                 # place: the writes landed in the mount the escalated attempt recorded while
                 # the re-drive now reads the main checkout, so the correction must be made
                 # THERE — a commit is neither required nor sufficient. Telling the second
                 # operator to commit sends them to the wrong tree, which is the same class
-                # of silent loss this whole record exists to end.
+                # of silent loss this whole record exists to end. Worker (`isolated_redrive
+                # and state.worker_of`): the re-drive mounts from the commit the
+                # coordinator pinned at dispatch (`task.dispatch_base`, the ref
+                # `redrive_base_ref` proved against), which no commit on any branch moves.
+                # There is no remedy, only two exits — resume from that base as it stands,
+                # or abandon the worker — so the record drops `target_branch` (naming it
+                # would send the operator to commit where the re-drive never reads) and
+                # carries `dispatch_base` and `worker_of` for the notice to name instead.
                 #
                 # Spelled `target_branch` and NOT `base`, because `diagnostics` routes the
                 # scrub by field NAME: `target_branch` is already in `_JOURNAL_ALIAS_FIELDS`
@@ -7671,14 +7773,26 @@ def _rearm_escalation_locked(
                     and _redrive_spec_status(state, task, isolated_redrive=isolated_redrive)
                     != target_status
                 ):
-                    journal.append(
-                        "rearm-spec-write-unreachable",
-                        story_key=key,
-                        spec_file=str(spec_path),
-                        status=target_status,
-                        target_branch=state.target_branch if isolated_redrive else "",
-                        redrive="isolated" if isolated_redrive else "in-place",
-                    )
+                    if isolated_redrive and state.worker_of:
+                        journal.append(
+                            "rearm-spec-write-unreachable",
+                            story_key=key,
+                            spec_file=str(spec_path),
+                            status=target_status,
+                            target_branch="",
+                            redrive="worker",
+                            dispatch_base=task.dispatch_base or "",
+                            worker_of=state.worker_of,
+                        )
+                    else:
+                        journal.append(
+                            "rearm-spec-write-unreachable",
+                            story_key=key,
+                            spec_file=str(spec_path),
+                            status=target_status,
+                            target_branch=state.target_branch if isolated_redrive else "",
+                            redrive="isolated" if isolated_redrive else "in-place",
+                        )
                 # Captured immediately before the FIRST write, so an abort further down can
                 # put the spec back exactly as found.
                 #
@@ -8885,7 +8999,9 @@ def _redrive_status_clause(entry: dict[str, Any]) -> str:
     All FOUR arms call this, so the remedies stay one uniform contract across both
     operator surfaces. `rearm-upstream-write-unreachable` is the fourth and renders
     `""` today, since the sentinel leg it fires on has no spec status at all — see the
-    comment at that arm before concluding the call is dead.
+    comment at that arm before concluding the call is dead. A WORKER record
+    (`redrive="worker"`) skips it in both kinds: it asks for no correction at all
+    (`_worker_hold_notice`).
 
     Read off the record rather than recomputed: the producer writes the very value it
     tried to flip to (`target_status`, `in-review` after a restore and `ready-for-dev`
@@ -8896,6 +9012,30 @@ def _redrive_status_clause(entry: dict[str, Any]) -> str:
     """
     status = str(entry.get("status", "") or "")
     return f" with `status: {status}`" if status else ""
+
+
+def _worker_hold_notice(entry: dict[str, Any], reads: str) -> tuple[Literal["warning"], str, str]:
+    """The notice for a holding record a parallel WORKER's re-arm wrote
+    (`redrive="worker"`): its re-drive mounts from the commit the coordinator pinned at
+    dispatch, which no correction can reach, so it names the two exits instead of a
+    commit. Both exits are in the message too, because the TUI shows the message alone.
+    No `_redrive_status_clause`: no commit is being asked for. A record without a base
+    or a coordinator drops that clause rather than naming a guess."""
+    base = str(entry.get("dispatch_base", "") or "")[:12]
+    of = str(entry.get("worker_of", "") or "")
+    return (
+        "warning",
+        "this worker run re-drives from the commit its coordinator pinned at dispatch"
+        + (f" ({base})" if base else "")
+        + f", which no correction can reach — the re-drive {reads}, so either resume it "
+        "from that base as it stands (it re-drives without your correction and may "
+        "escalate again on the same question) or abandon the worker (leave "
+        + (f"it and coordinator run {of}" if of else "it")
+        + " un-resumed)",
+        "Resume the re-drive from "
+        + (f"dispatch base {base}" if base else "its dispatch base")
+        + " as it stands, or abandon the worker",
+    )
 
 
 def rearm_event_notice(
@@ -8995,7 +9135,15 @@ def rearm_event_notice(
         # in-place arm existed, so the absent field is a known value, not an unknown.
         spec = entry.get("spec_file", "?")
         to = _redrive_status_clause(entry)
-        if str(entry.get("redrive", "isolated") or "isolated") == "in-place":
+        redrive = str(entry.get("redrive", "isolated") or "isolated")
+        if redrive == "worker":
+            # The third shape: a parallel worker's re-drive reads the commit its
+            # coordinator pinned, so no commit is a remedy and no branch is named.
+            return _worker_hold_notice(
+                entry,
+                f"reads the committed spec there as it stands, not the re-arm's writes ({spec})",
+            )
+        if redrive == "in-place":
             # The mirror shape: `isolation` was edited to `"none"` while the escalation
             # was paused, so the writes went into the mount the escalated attempt
             # recorded and the re-drive reads the main checkout instead. Committing is
@@ -9030,7 +9178,8 @@ def rearm_event_notice(
         # The sentinel counterpart, and ONE remedy rather than the two above: the
         # producer only reaches this record on the mounting leg, because an in-place
         # re-drive reads the very checkout `resolve.run_session` ran the agent in. So
-        # there is no `redrive` discriminator to read and no in-place arm to get wrong.
+        # there is no in-place arm to get wrong. The only `redrive` value it writes is
+        # `"worker"`, and that shape has exits rather than a remedy (see above).
         #
         # It names the FOLDER, not a file, because the correction is not one file: the
         # skill sends the agent to `SPEC.md` or to this story's entry in `stories.yaml`,
@@ -9038,6 +9187,14 @@ def rearm_event_notice(
         # reader can recover. Naming both and the folder they sit in is what makes the
         # remedy actionable without claiming more than the record proves.
         root = str(entry.get("stories_root", "?"))
+        if entry.get("redrive") == "worker":
+            # The one exception to the single remedy: a parallel worker's re-drive
+            # re-plans from the commit its coordinator pinned, which no commit reaches.
+            return _worker_hold_notice(
+                entry,
+                "re-plans from the committed `SPEC.md` / `stories.yaml` there as it stands, "
+                f"not the correction in {root}",
+            )
         base = str(entry.get("target_branch", "") or "")
         where = f" on `{base}`" if base else ""
         # The status clause is rendered here for UNIFORMITY with the other three

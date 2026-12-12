@@ -217,6 +217,24 @@ def test_run_state_replay_of_round_trips_and_defaults_empty():
     assert RunState.from_dict(d).replay_of == ""
 
 
+def test_run_state_owner_run_round_trips_and_defaults_none():
+    """A nested auto-sweep's `owner_run` pin survives the state round trip; an
+    ordinary run, and a state.json from before the field existed, read back None.
+
+    Ablation (performed): drop `"owner_run": self.owner_run` from `to_dict` ->
+    the key was missing from the persisted dict and this FAILED."""
+    state = _state(repo_root="/code")
+    assert state.owner_run is None
+    assert state.to_dict()["owner_run"] is None
+    state.owner_run = "20261210-000000-0wner"
+
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert back.owner_run == "20261210-000000-0wner"
+    d = _state(repo_root="/code").to_dict()
+    del d["owner_run"]
+    assert RunState.from_dict(d).owner_run is None
+
+
 def test_run_state_worker_fields_round_trip_and_default_none():
     """A worker run's four pins survive the state round trip, an ordinary run (and
     a state.json from before the fields existed) reads back all None, and a

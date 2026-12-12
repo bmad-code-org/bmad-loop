@@ -3969,7 +3969,9 @@ def _validate_isolated_ledger_ignored(
         f'{ledger} is gitignored and scm.isolation is "worktree", so each unit works on a '
         "seeded copy and only the engine's own recorded ledger writes are carried back — "
         "entries a session writes to that copy itself are lost at teardown (journaled as "
-        "isolated-ledger-writes-uncarried); track the ledger in git to keep them",
+        "isolated-ledger-writes-uncarried); track the ledger in git to keep them, except in "
+        "a parallel v7 sweep, whose workers leave even a tracked ledger out of their unit "
+        "commits",
         {"ledger": str(ledger), "path": rel},
     )
 
@@ -6426,6 +6428,7 @@ def _start_sweep(
     on_started: Callable[[], None] | None = None,
     plugin_grants: GrantSet,
     parent_initiative: str | None = None,
+    owner_run: str | None = None,
 ) -> int:
     # The composition (run dir + state + pid + sweep.json + adapters + engine)
     # lives in runsetup; this stays compose -> render. SweepEngine and
@@ -6448,6 +6451,10 @@ def _start_sweep(
     #
     # `parent_initiative` is a chained child's parent, for its run-end sweep
     # (`_sweep_factory`); `paths` are then the child's. None for every other sweep.
+    #
+    # `owner_run` is the id of the run whose engine launched this auto-sweep in its
+    # own process (`_sweep_factory`), pinned on the child so `stop` of that run and
+    # its engine's wait reach this sweep's worker runs. None for `cmd_sweep`.
     composed = runsetup.compose_sweep(
         project=project,
         paths=paths,
@@ -6468,6 +6475,7 @@ def _start_sweep(
         on_started=on_started,
         plugin_grants=plugin_grants,
         parent_initiative=parent_initiative,
+        owner_run=owner_run,
     )
     _warn_bypass_dropped(
         pol,
@@ -6595,6 +6603,11 @@ def _sweep_factory(
         triage_tree = profiles["triage"].skill_tree
         if sweep_problems := install.missing_sweep_skill(project, [triage_tree]):
             raise RuntimeError("; ".join(p.message for p in sweep_problems))
+        # The launching run: this factory runs inside its engine, which claimed
+        # its run dir as the owner (`runs.set_owner_run_dir`). The child pins it
+        # (`RunState.owner_run`), the one link `stop` and the parent's wait use to
+        # find this nested sweep's worker runs.
+        owner_dir = runs.owner_run_dir()
         # The launch's grants, from the closure — never `store.load_grants` here.
         # ABLATION GUARDS: re-reading the store in this factory must fail
         # test_auto_sweep_holds_the_launch_grants_not_the_store, and deleting the
@@ -6614,6 +6627,7 @@ def _sweep_factory(
             on_started=started,
             plugin_grants=plugin_grants,
             parent_initiative=parent_initiative,
+            owner_run=None if owner_dir is None else owner_dir.name,
         )
 
     return factory
@@ -8801,6 +8815,19 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         # that resuming now spends the escalation on a session that cannot route
         # (`runs.rearm_holds_the_resume`). The escape hatch is the command this prints,
         # which the operator reaches the moment their correction is committed.
+        if state.worker_of and pol.scm.isolation == "worktree":
+            # A parallel WORKER re-drives from the commit its coordinator pinned at
+            # dispatch, which no correction reaches: name its two exits, not a commit.
+            base = f" ({task.dispatch_base[:12]})" if task.dispatch_base else ""
+            print(
+                "NOT resuming in this gesture — this worker run re-drives from the "
+                f"commit its coordinator pinned at dispatch{base}, which no correction "
+                "can reach (see the warning above). Either `bmad-loop resume "
+                f"{args.run_id}` re-drives {story_key} from that base as it stands, or "
+                f"abandon the worker by leaving run {args.run_id} (and its coordinator "
+                f"run {state.worker_of}) un-resumed."
+            )
+            return 0
         print(
             "NOT resuming in this gesture — the correction has to reach the re-drive "
             f"first (see the warning above). Then: bmad-loop resume {args.run_id}"
@@ -9135,11 +9162,12 @@ def _resolve_worker_drain(
             else f"NOT resuming run {run_id}"
         )
         print(
-            f"{lead} — worker {held.run_id}'s re-arm warned that its "
-            "correction must reach the re-drive first (see above). A worker re-drives "
+            f"{lead} — worker {held.run_id}'s re-arm held the resume (see above). "
+            "A worker re-drives "
             f"from its pinned dispatch base{base}, not from the target branch, so a "
-            "correction committed on the target does not reach it. `bmad-loop resume "
-            f"{run_id}` re-drives {held.story_key} from that base as it stands."
+            "correction committed on the target does not reach it. Either `bmad-loop "
+            f"resume {run_id}` re-drives {held.story_key} from that base as it stands, "
+            f"or abandon worker {held.run_id} by leaving run {run_id} paused."
         )
         return 0
     if args.resume is False:
@@ -11608,83 +11636,98 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
 
 def _stop_live_workers(project: Path, run_dir: Path) -> bool:
-    """After a hard stop of a parallel coordinator, stop each of its worker runs
-    that may still run, so a coordinator that died first cannot orphan live
-    workers (a live coordinator stops them itself on its way down; a second
-    stop of a finished worker answers ``already-finished``). One line per
-    worker. A worker may still run when its liveness
-    (`coordinator_io.worker_liveness`) is not ``dead``: ``unknown`` counts, and
-    so does a worker whose run has not published its pid file yet while the
-    process its record names is alive — a hard stop of a worker that may still
-    run is the safe answer. So does a record with no pid and no composed run
-    (its launch was interrupted before the pid was saved): its stop fences the
-    run id against that launch (`coordinator_io.fence_worker_launch`). Such a
-    record whose run is composed but reads dead is re-read once its composer's
-    publication under the worker's state lock is done
-    (`coordinator_io.composed_worker_engine`), so a worker read between its
-    ``state.json`` and its ``engine.pid`` is stopped, not skipped. The
-    parent's state is not written here (its engine stays the single writer of
-    it): its resume reads each stopped worker dead and re-dispatches it.
-    ``--graceful`` never comes here: the coordinator drains instead.
+    """After a hard stop of a run, stop each worker run that may still run of
+    the run itself (a parallel coordinator) and of every nested auto-sweep it
+    composed (`runs.nested_sweep_runs`: each sweep run whose ``owner_run``
+    names it and that does not run on its own under another live engine,
+    re-read right before its workers are stopped), so
+    a coordinator that died first cannot orphan live workers (a
+    live coordinator stops them itself on its way down — a nested one off its
+    owner's hard request; a second stop of a finished worker answers
+    ``already-finished``). One line per worker. Which workers may still run is
+    `coordinator_io.workers_that_may_run`'s judgement: a hard stop of a worker
+    that may still run is the safe answer, and the stop of a record whose
+    launch was interrupted before its pid was saved fences the run id against
+    that launch (`coordinator_io.fence_worker_launch`). A stopped sweep or
+    worker run is never scanned for nested sweeps (neither ever auto-sweeps),
+    so its stop prints and exits as it did before nested sweeps coordinated; a
+    run whose state cannot be read is scanned. No state is written
+    here: the stopped run's engine stays the single writer of its own state,
+    and a nested sweep's engine of its own; each resume reads a stopped worker
+    dead and re-dispatches it. ``--graceful`` never comes here: the
+    coordinator drains instead.
 
     Returns False when any worker could not be stopped or checked (each still
-    attempted, the error on stderr), so ``stop`` exits 1 rather than report success over
-    a worker that may still run. A parent state that cannot be read returns
-    False too, an error on stderr: the parent itself was stopped, but its
-    worker records, and so whether a worker may still run, are unknown."""
-    from .coordinator import WorkerRecord
-    from .coordinator_io import (
-        ProcessWorkerSpawner,
-        composed_worker_engine,
-        stop_worker_runs,
-        worker_liveness,
-    )
+    attempted, the error on stderr), so ``stop`` exits 1 rather than report
+    success over a worker that may still run. So does a run state that cannot
+    be read — the stopped run's own, a nested sweep's, or any the nested-sweep
+    scan could not read — and a runs dir that cannot be listed, each with an
+    error on stderr: the run itself was stopped, but those worker records, and
+    so whether a worker may still run, are unknown."""
+    from .coordinator_io import ProcessWorkerSpawner, stop_worker_runs, workers_that_may_run
 
+    def stop_workers_of(state: RunState) -> bool:
+        if not state.workers:
+            return True
+        keys, check_faults = workers_that_may_run(project, state)
+        ok = True
+        for key, run_id, error in check_faults:
+            ok = False
+            print(f"worker run {run_id} ({key}): could not be checked: {error}", file=sys.stderr)
+        for key, run_id, outcome, error in stop_worker_runs(
+            project, state, spawner=ProcessWorkerSpawner(), keys=keys
+        ):
+            if error is not None:
+                ok = False
+                print(
+                    f"worker run {run_id} ({key}): could not be stopped: {error}", file=sys.stderr
+                )
+            else:
+                print(f"worker run {run_id} ({key}): {outcome}")
+        return ok
+
+    ok = True
     try:
         state = load_state(run_dir)
     except Exception as e:  # noqa: BLE001 — reported, and fails the stop's exit
+        ok = False
         print(
             f"error: cannot read run state to stop its worker runs: {e}; if it is a "
             "parallel coordinator, its worker runs may still run: stop each with "
             "`bmad-loop stop <worker-run>`",
             file=sys.stderr,
         )
-        return False
-    if not state.workers:
-        return True
-    keys: list[str] = []
-    ok = True
-    for key, raw in state.workers.items():
-        record = WorkerRecord.from_dict(key, raw)
-        if record.state in ("built", "deferred", "integrated"):
-            continue
-        worker_dir = runs.run_dir_for(project, record.run_id)
-        liveness = worker_liveness(
-            runs.engine_liveness(worker_dir),
-            worker_dir,
-            pid=record.pid,
-            identity=record.pid_identity,
+    else:
+        ok = stop_workers_of(state) and ok
+        if state.run_type == "sweep" or state.worker_of:
+            # Neither a sweep nor a worker run ever auto-sweeps: no nested sweep
+            # to walk, and an unrelated unreadable run must not change its exit.
+            return ok
+    nested, fault = runs.nested_sweep_runs(project, run_dir)
+    if fault is not None:
+        ok = False
+        print(
+            f"error: cannot read every run to find the nested sweeps of run {run_dir.name}: "
+            f"{fault}; the worker runs of such a sweep may still run: stop each with "
+            "`bmad-loop stop <worker-run>`",
+            file=sys.stderr,
         )
-        if liveness == "dead" and not record.pid and runs.is_run(worker_dir):
-            try:
-                liveness = composed_worker_engine(worker_dir)[0]
-            except Exception as e:  # noqa: BLE001 — reported, and fails the stop's exit
-                ok = False
-                print(
-                    f"worker run {record.run_id} ({key}): could not be checked: {e}",
-                    file=sys.stderr,
-                )
-                continue
-        if liveness != "dead" or (not record.pid and not runs.is_run(worker_dir)):
-            keys.append(key)
-    for key, run_id, outcome, error in stop_worker_runs(
-        project, state, spawner=ProcessWorkerSpawner(), keys=keys
-    ):
-        if error is not None:
+    owner_pid = runs.read_pid(run_dir)
+    for sweep_dir in nested:
+        try:
+            if runs.sweep_runs_on_its_own(sweep_dir, owner_pid):
+                continue  # resumed standalone since the scan: its own engine stops its workers
+            sweep_state = load_state(sweep_dir)
+        except Exception as e:  # noqa: BLE001 — reported, and fails the stop's exit
             ok = False
-            print(f"worker run {run_id} ({key}): could not be stopped: {error}", file=sys.stderr)
-        else:
-            print(f"worker run {run_id} ({key}): {outcome}")
+            print(
+                f"error: cannot read the state of nested sweep run {sweep_dir.name} to stop "
+                f"its worker runs: {e}; its worker runs may still run: stop each with "
+                "`bmad-loop stop <worker-run>`",
+                file=sys.stderr,
+            )
+            continue
+        ok = stop_workers_of(sweep_state) and ok
     return ok
 
 

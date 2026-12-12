@@ -11531,6 +11531,7 @@ def finalize_commit(
     *,
     staged_validator: Callable[[], object] | None = None,
     committed_validator: Callable[[str, object], None] | None = None,
+    exclude_paths: Sequence[str] = (),
 ) -> str | None:
     """Collapse everything since `baseline` into ONE commit with `message`.
 
@@ -11565,6 +11566,22 @@ def finalize_commit(
     true, and a disagreement restores the original chain and index (`reset
     --mixed`) before the refusal propagates.
 
+    ``exclude_paths`` names repo paths (relative to ``repo``) the commit must
+    leave at their ``baseline`` content: right after ``add -A``, and before the
+    staged validator sees the index, each one's index entry is reset to
+    ``baseline`` (``git reset -q <baseline> -- :(literal)<rel>``) — back to the
+    baseline blob, or out of the index when ``baseline`` has no such path. That
+    drops the path's bytes from the whole squashed chain, not just its
+    uncommitted change, so a skill or engine commit that touched it lands
+    nothing either. The working tree is untouched: the path keeps its edits on
+    disk, uncommitted. A T1 sweep worker leaves the ledger out this way, for its
+    coordinator to carry after the merge (``SweepEngine._unit_commit_excluded_paths``).
+    When the excluded paths were the only change, the no-op arm below answers.
+    A commit hook can restage an excluded path (``git add -- <rel>``), so after the
+    commit each one's tree entry must still equal ``baseline``'s; one that differs
+    raises ``GitError`` through the same post-commit restore as a committed
+    validator's refusal.
+
     Residual-artifacts note (BMAD-METHOD #2563): the skill now commits every file
     of the reviewed diff and deliberately leaves unrelated `git status` residue
     uncommitted (files outside the change's scope). The `add -A` here sweeps that
@@ -11583,6 +11600,10 @@ def finalize_commit(
     rc, out = _git(repo, "add", "-A")
     if rc != 0:
         raise GitError(f"git add failed: {out}")
+    for rel in exclude_paths:
+        rc, out = _git(repo, "reset", "-q", baseline, "--", f":(literal){rel}")
+        if rc != 0:
+            raise GitError(f"git reset {baseline} -- {rel} failed: {out}")
     staged_snapshot = staged_validator() if staged_validator is not None else None
     rc, out = _git(repo, "reset", "--soft", baseline)
     if rc != 0:
@@ -11618,6 +11639,12 @@ def finalize_commit(
         raise GitError(f"git commit failed: {out}")
     try:
         committed_head = rev_parse_head(repo)
+        for rel in exclude_paths:
+            if not path_entry_unchanged_between(repo, baseline, committed_head, rel):
+                raise GitError(
+                    f"commit {committed_head[:12]} carries {rel}, which finalize_commit "
+                    "excluded from the unit commit (a commit hook restaged it)"
+                )
         if committed_validator is not None:
             committed_validator(committed_head, staged_snapshot)
     except BaseException as exc:

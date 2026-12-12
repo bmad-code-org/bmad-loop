@@ -93,9 +93,10 @@ class CheckpointFlowMixin(_MixinBase):
     def _graceful_stop_pending(self) -> bool:
         """Whether a graceful stop is pending, so :meth:`_after_story` skips the
         done_checkpoint and lets the stop end the run. Base: the stop-request
-        file is still on disk (the loop-head check consumes it next). An engine
-        that consumes the request earlier and keeps it as state of its own
-        extends this."""
+        file is still on disk (the loop-head check consumes it next), the same
+        check as `Engine._graceful_stop_pending`, repeated here so the mixin
+        answers without an engine under it. An engine that consumes the request
+        earlier and keeps it as state of its own extends this."""
         return graceful_stop_requested(self.run_dir)
 
     # ------------------------------------------------------------ escalations

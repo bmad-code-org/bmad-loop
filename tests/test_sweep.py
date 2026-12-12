@@ -42542,6 +42542,221 @@ def test_host_loss_after_precheck_reprechecks_on_resume(project, monkeypatch):
     assert "unit-merged" in journal_kinds(resumed)
 
 
+def _crash_after_git_merged(project, engine, monkeypatch, *, candidate_extra: bool):
+    """Drive a pre-checked bundle until git has merged it into the main checkout,
+    then lose the host before the post-merge receipt block reads it. With
+    ``candidate_extra`` the pre-check candidate gains a commit the direct merge
+    never sees, so the landed tree differs from the verified candidate's. Returns
+    the crashed run's persisted receipt; the real merge is restored."""
+    from bmad_loop.workspace import candidate_worktrees_dir
+
+    candidates = candidate_worktrees_dir(engine.run_dir).resolve()
+    real_merge = verify.merge_branch
+
+    def merge_then_lose_host(repo, *a, **k):
+        out = real_merge(repo, *a, **k)
+        if Path(repo).resolve().is_relative_to(candidates):
+            if candidate_extra:
+                (Path(repo) / "candidate-only.txt").write_text("x\n", encoding="utf-8")
+                git(Path(repo), "add", "--", "candidate-only.txt")
+                git(Path(repo), "commit", "-q", "-m", "candidate-only")
+            return out
+        raise RuntimeError("host lost after git merged")
+
+    monkeypatch.setattr(verify, "merge_branch", merge_then_lose_host)
+    assert engine.run().crashed
+    monkeypatch.setattr(verify, "merge_branch", real_merge)
+    receipt = load_state(engine.run_dir).tasks["dw-fix"].integration_attempt
+    assert receipt is not None
+    return receipt
+
+
+@pytest.mark.parametrize("mismatch", [True, False], ids=["tree-mismatch", "tree-match"])
+def test_host_loss_after_git_merged_asserts_precheck_tree_on_replay(project, monkeypatch, mismatch):
+    """A host lost after git merged a pre-checked bundle replays as landed and runs
+    no pre-check, so the tree the crashed session verified must ride the receipt
+    (``precheck_tree``, recorded before git ran). A landed tree other than it is
+    restored through the receipt and PAUSES on resume; an equal one lands.
+
+    Ablation: delete the ``precheck_tree`` assertion in `merge_local`'s post-merge
+    receipt block and the tree-mismatch leg lands the unverified tree DONE with no
+    `candidate-precheck-mismatch` row (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    diverged = _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+
+    receipt = _crash_after_git_merged(project, engine, monkeypatch, candidate_extra=mismatch)
+
+    assert receipt["phase"] == "cleanup-applied"
+    [composed] = _records(engine, "candidate-composed")
+    landed_tree = verify.revision_tree_oid(project.project, "HEAD")
+    candidate_tree = verify.revision_tree_oid(project.project, composed["candidate"])
+    assert receipt["precheck_tree"] == candidate_tree
+    assert (candidate_tree != landed_tree) is mismatch
+    assert verify.rev_parse_head(project.project) != diverged[0]
+
+    resumed, adapter = resume_sweep(project, engine, [])
+    summary = resumed.run()
+
+    assert adapter.sessions == []
+    assert len(_records(resumed, "candidate-composed")) == 1
+    task = load_state(resumed.run_dir).tasks["dw-fix"]
+    if mismatch:
+        assert summary.paused and not summary.crashed
+        assert task.phase != Phase.ESCALATED and task.phase != Phase.DONE
+        assert task.integration_attempt is not None
+        assert task.integration_attempt["outcome"] == "refused-restored"
+        assert verify.rev_parse_head(project.project) == diverged[0]
+        [row] = _records(resumed, "candidate-precheck-mismatch")
+        assert row["story_key"] == "dw-fix"
+        assert row["candidate_tree"] == receipt["precheck_tree"]
+        assert "candidate" not in row
+        assert "unit-merged" not in journal_kinds(resumed)
+        assert "pre-check candidate" in (resumed.state.paused_reason or "")
+    else:
+        assert not summary.paused and not summary.crashed
+        assert task.phase == Phase.DONE
+        assert not _records(resumed, "candidate-precheck-mismatch")
+        assert "unit-merged" in journal_kinds(resumed)
+
+
+@pytest.mark.parametrize("bad", ["zz" * 20, "ab" * 10, 42], ids=["non-hex", "short", "non-str"])
+def test_malformed_precheck_tree_receipt_pauses_on_resume(project, monkeypatch, bad):
+    """A persisted ``precheck_tree`` that is not a 40/64-hex string makes the
+    receipt malformed: the resume pauses on the integration evidence rather than
+    asserting against (or skipping) a garbage tree.
+
+    Ablation: drop the ``precheck_tree`` shape check in
+    `_validated_integration_attempt` and the resume compares against the bad
+    value and refuses through the restore arm, so the "missing or malformed"
+    pause reason is absent (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    _crash_after_git_merged(project, engine, monkeypatch, candidate_extra=False)
+    state_path = engine.run_dir / "state.json"
+    raw = json.loads(state_path.read_text(encoding="utf-8"))
+    raw["tasks"]["dw-fix"]["integration_attempt"]["precheck_tree"] = bad
+    state_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    resumed, _adapter = resume_sweep(project, engine, [])
+    summary = resumed.run()
+
+    assert summary.paused and not summary.crashed
+    assert "receipt is missing or malformed" in (resumed.state.paused_reason or "")
+    assert load_state(resumed.run_dir).tasks["dw-fix"].phase != Phase.DONE
+    assert "unit-merged" not in journal_kinds(resumed)
+
+
+def test_precheck_tree_read_fault_leaves_receipt_resumable(project, monkeypatch):
+    """A git fault reading the pre-check candidate's tree, as the cleanup is
+    being armed, pauses with the receipt still ``armed`` and plan-free — the
+    only armed shape `_validated_integration_attempt` accepts — so once git
+    recovers the resume re-checks and lands the bundle.
+
+    Ablation: record ``cleanup_plan`` on the receipt before the tree read and the
+    paused receipt persists ``armed`` with a plan, so the resume pauses on
+    "receipt is missing or malformed" instead of landing (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    real_tree = verify.revision_tree_oid
+
+    def tree_read_fault(repo, revision):
+        raise verify.GitError("injected tree read fault")
+
+    monkeypatch.setattr(verify, "revision_tree_oid", tree_read_fault)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert "target collision cleanup could not be armed" in (engine.state.paused_reason or "")
+    receipt = load_state(engine.run_dir).tasks["dw-fix"].integration_attempt
+    assert receipt is not None
+    assert (receipt["phase"], receipt["cleanup_plan"]) == ("armed", None)
+    assert "precheck_tree" not in receipt
+    assert "unit-merge-started" not in journal_kinds(engine)
+
+    monkeypatch.setattr(verify, "revision_tree_oid", real_tree)
+    resumed, adapter = resume_sweep(project, engine, [])
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed
+    assert adapter.sessions == []
+    assert resumed.state.tasks["dw-fix"].phase == Phase.DONE
+    assert "unit-merged" in journal_kinds(resumed)
+
+
+def test_target_moved_again_after_precheck_escalates_before_any_receipt(project, monkeypatch):
+    """A target that advances after the pre-check returns, before the merge reads
+    its planned target, escalates: nothing is armed or merged, the operator's
+    commit stays the target head, and no reflog row of this run's integration
+    exists. (A move during the candidate's own compose+verify is recomposed by
+    `_integration_candidate`, so the move is made in this window.)
+
+    Ablation: delete the "moved again after the integration pre-check" branch in
+    `merge_local` and the merge runs onto the new head, the post-merge tree
+    assertion restores it and the run pauses with the task BUILT, not ESCALATED
+    (FAILS)."""
+    write_ledger(project, {"DW-1": "open"})
+    _diverge_bundle_after_open(project, monkeypatch)
+    engine, _ = make_sweep(
+        project,
+        [triage_effect(bundle_plan()), wt_bundle_dev(project)],
+        policy=_precheck_policy(),
+    )
+    flow = engine._worktree_flow
+    real_precheck = flow._receipt_precheck
+    moved: list[str] = []
+
+    def precheck_then_operator_commits(*a, **k):
+        out = real_precheck(*a, **k)
+        path = project.project / "operator-late.txt"
+        path.write_text("late\n", encoding="utf-8")
+        git(project.project, "add", "--", "operator-late.txt")
+        git(project.project, "commit", "-q", "-m", "operator commits late")
+        moved.append(verify.rev_parse_head(project.project))
+        return out
+
+    flow._receipt_precheck = precheck_then_operator_commits
+    real_arm = flow._arm_integration_attempt
+    armed: list[str] = []
+
+    def counting_arm(task, **k):
+        armed.append(task.story_key)
+        return real_arm(task, **k)
+
+    flow._arm_integration_attempt = counting_arm
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed
+    assert len(moved) == 1
+    assert armed == []
+    task = load_state(engine.run_dir).tasks["dw-fix"]
+    assert task.phase == Phase.ESCALATED
+    assert task.integration_attempt is None
+    assert verify.rev_parse_head(project.project) == moved[0]
+    kinds = journal_kinds(engine)
+    assert "unit-merge-started" not in kinds and "unit-merged" not in kinds
+    branch = verify.current_branch(project.project)
+    reflog = git(project.project, "reflog", "show", "--format=%gs", f"refs/heads/{branch}")
+    assert "bmad-loop-integrate:" not in reflog
+    assert "moved again after the integration pre-check" in (engine.state.paused_reason or "")
+
+
 # ----------------------------------------------- v7 sweep bundle worker runs
 #
 # A sweep worker (`workerrun`) is a sweep run with `state.worker_of` set: it
@@ -42987,3 +43202,189 @@ def test_bundle_worker_bind_refuses_foreign_worker_record(project_v7_store_repo)
     assert not state.finished
     assert adapter.sessions == []
     assert not (engine.run_dir / "bundles").exists()
+
+
+# ---------------------------------- T1 sweep worker: the ledger left out (DW-692)
+#
+# Under T1 the code repository tracks the ledger. A worker run's unit commit
+# leaves it at its base bytes (`SweepEngine._unit_commit_excluded_paths`), so two
+# in-flight bundles never land competing whole-file copies; the worktree copy
+# keeps the close and harvest for the gates, and the coordinator's post-merge
+# carry files them on the target (driven in test_sweep_coordinator.py).
+
+
+def _t1_bw_dev_effect(paths: ProjectPaths, name: str, *, deferred=None):
+    """`_bw_dev_effect` on T1: the plan lives in the checkout, so the session
+    writes it into the unit worktree's own copy (``spec.cwd``)."""
+
+    def effect(spec):
+        cwd = Path(spec.cwd)
+        baseline = rev_parse_head(cwd)
+        source = cwd / "src.txt"
+        source.write_text(source.read_text(encoding="utf-8") + f"change for dw-{name}\n", "utf-8")
+        plan = _v7_plan(paths.rebased(cwd), name)
+        write_spec(plan, "built", baseline, deferred=deferred)
+        return SessionResult(
+            status="completed",
+            result_json={
+                "workflow": "auto-dev",
+                "story_key": f"dw-{name}",
+                "spec_file": str(plan),
+                "baseline_commit": baseline,
+                "tasks_total": 1,
+                "tasks_done": 1,
+                "verification": [],
+                "escalations": [],
+                "followup_review_recommended": False,
+            },
+        )
+
+    return effect
+
+
+def _t1_paths(v7):
+    """T1: `{DW-1: open}` committed in the code repository. Returns the paths,
+    the topology and the ledger's repo-relative path."""
+    paths = _v7_paths(v7)
+    write_ledger(paths, {"DW-1": "open"})
+    topology = ticketstore.assess_store(paths, "worktree")
+    assert isinstance(topology, ticketstore.StoreTopology) and topology.layout == "T1"
+    return paths, topology, paths.deferred_work.relative_to(paths.repo_root).as_posix()
+
+
+def test_t1_bundle_worker_leaves_the_ledger_out_of_its_unit_commit(project_v7):
+    """A T1 sweep worker drives its bundle to BUILT with a harvested finding: the
+    unit commit carries the code and plan but the ledger at its base blob, while
+    the worktree's ledger copy keeps the close (DW-1 done) and the harvest on
+    disk, and the main checkout's ledger is untouched. Provisioning snapshotted
+    the worktree ledger (`ledger_seed_text`), so an engine write the carry will
+    not bring back (a salvage-style refile) journals
+    `isolated-ledger-writes-uncarried` naming its id, and only it: the close and
+    the harvest are excused.
+    Ablations (performed): (1) pass no `exclude_paths` from
+    `Engine._finalize_commit_phase` -> FAILED (the unit commit carries the
+    worktree ledger); (2) drop `or self._ledger_left_out_of_unit_commit()` from
+    the provisioning snapshot -> FAILED (no snapshot, no uncarried row)."""
+    paths, topology, ledger_rel = _t1_paths(project_v7)
+    _bw_coordinator(paths, topology)
+    base_blob = git(paths.repo_root, "rev-parse", f"HEAD:{ledger_rel}")
+    engine, _ = _bw_engine(
+        paths,
+        topology,
+        [_t1_bw_dev_effect(paths, "fix-things", deferred=[SWEEP_FINDING])],
+        _bw_policy(),
+    )
+
+    engine.run()
+
+    task = engine.state.tasks[_BW_KEY]
+    assert task.phase == Phase.BUILT and task.commit_sha
+    assert task.bundle_closes_intended == ["DW-1"]
+    assert task.harvested_deferrals  # premise: a harvest for the coordinator
+    changed = git(paths.repo_root, "show", "--name-only", "--format=", task.commit_sha).split()
+    assert "src.txt" in changed and ledger_rel not in changed
+    assert git(paths.repo_root, "rev-parse", f"{task.commit_sha}:{ledger_rel}") == base_blob
+    worktree = Path(task.worktree_path)
+    unit_entries = ledger_entries(paths.rebased(worktree))
+    assert not unit_entries["DW-1"].open
+    assert [e.title for e in unit_entries.values() if e.open] == [SWEEP_FINDING["summary"]]
+    # the worker never lands: the main checkout's ledger is as committed
+    assert ledger_entries(paths)["DW-1"].open
+    assert git(paths.repo_root, "status", "--porcelain", "--", ledger_rel) == ""
+    assert task.ledger_seed_text is not None and "status: open" in task.ledger_seed_text
+
+    # an engine refile written to the worktree copy that no carry brings back
+    with (worktree / ledger_rel).open("a", encoding="utf-8") as fh:
+        fh.write(
+            "\n### DW-7: salvaged review finding\n\norigin: review salvage, 2026-12-10\n"
+            "location: src.txt:1\nreason: salvaged.\nstatus: open\n"
+        )
+    flow = engine._worktree_flow
+    flow._warn_isolated_ledger_uncarried(task, flow.reopen_unit(task))
+
+    rows = _records(engine, "isolated-ledger-writes-uncarried")
+    assert [(r["story_key"], r["dw_ids"]) for r in rows] == [(_BW_KEY, ["DW-7"])]
+    assert task.ledger_seed_text is None
+
+
+@pytest.mark.parametrize(
+    "case", ["t1-worker", "sequential", "no-worktree", "ledger-rel-fault", "ledger-external"]
+)
+def test_t1_unit_commit_exclusion_gate(project_v7, monkeypatch, case):
+    """`SweepEngine._unit_commit_excluded_paths` names the ledger only for a T1
+    worker's isolated unit with the ledger inside the workspace; a sequential
+    sweep, a unit without a worktree, a `_ledger_rel` fault and a ledger outside
+    the workspace exclude nothing, which is today's unit commit. The provisioning
+    predicate `_ledger_left_out_of_unit_commit` agrees run-wide.
+    Ablations (performed): (1) drop the `worker_of` clause from
+    `_unit_commit_excluded_paths` -> FAILED (``sequential``); (2) drop the `rel is None` refusal -> FAILED
+    (``ledger-rel-fault`` and ``ledger-external`` exclude `(None,)`)."""
+    paths, topology, ledger_rel = _t1_paths(project_v7)
+    engine, _ = make_sweep(paths, [], policy=_bw_policy(), store_topology=topology.to_dict())
+    if case != "sequential":
+        engine.state.worker_of = _BW_COORD_ID
+    if case == "ledger-rel-fault":
+        monkeypatch.setattr(engine, "_ledger_rel", lambda: (None, OSError("probe fault")))
+    if case == "ledger-external":
+        monkeypatch.setattr(engine, "_ledger_rel", lambda: (None, None))
+    task = StoryTask(
+        story_key=_BW_KEY,
+        epic=0,
+        dw_ids=["DW-1"],
+        worktree_path=None if case == "no-worktree" else str(paths.repo_root.parent / "unit"),
+    )
+
+    excluded = engine._unit_commit_excluded_paths(task)
+
+    assert excluded == ((ledger_rel,) if case == "t1-worker" else ())
+    assert engine._ledger_left_out_of_unit_commit() is (case in ("t1-worker", "no-worktree"))
+
+
+def test_shared_store_worker_excludes_nothing_from_its_unit_commit(project_v7_store_repo):
+    """A worker on a shared-store ledger (T3) writes the one ledger in place, so
+    its unit commit leaves nothing out and provisioning takes no snapshot.
+    Ablation (performed): drop the `_ledger_in_checkout()` clause from
+    `_unit_commit_excluded_paths` -> FAILED (the ledger is excluded)."""
+    paths, _store, _ledger_rel, topology = _bw_store(project_v7_store_repo)
+    engine, _ = make_sweep(paths, [], policy=_bw_policy(), store_topology=topology.to_dict())
+    engine.state.worker_of = _BW_COORD_ID
+    assert engine.paths.in_shared_store(engine.paths.deferred_work)  # premise
+    task = StoryTask(
+        story_key=_BW_KEY,
+        epic=0,
+        dw_ids=["DW-1"],
+        worktree_path=str(paths.repo_root.parent / "unit"),
+    )
+
+    assert engine._unit_commit_excluded_paths(task) == ()
+    assert engine._ledger_left_out_of_unit_commit() is False
+
+
+def test_t1_unit_commit_exclusion_names_a_symlinked_ledgers_target(project_v7):
+    """A tracked T1 ledger that is a symlink to another tracked file in the repo
+    is written THROUGH the link, so the target would still ride the unit commit:
+    the gate excludes both the link and its target.
+    Ablation (performed): return only the unresolved rel from
+    `_unit_commit_excluded_paths` -> FAILED (the target is not excluded)."""
+    paths, topology, ledger_rel = _t1_paths(project_v7)
+    repo = paths.repo_root
+    target = paths.deferred_work.with_name("real-deferred-work.md")
+    target.write_text(paths.deferred_work.read_text(encoding="utf-8"), encoding="utf-8")
+    paths.deferred_work.unlink()
+    try:
+        paths.deferred_work.symlink_to(target.name)
+    except OSError as exc:  # pragma: no cover - win32 without developer mode
+        pytest.skip(f"symlinks unavailable on this host: {exc}")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "symlinked ledger")
+    target_rel = target.relative_to(repo).as_posix()
+    engine, _ = make_sweep(paths, [], policy=_bw_policy(), store_topology=topology.to_dict())
+    engine.state.worker_of = _BW_COORD_ID
+    task = StoryTask(
+        story_key=_BW_KEY,
+        epic=0,
+        dw_ids=["DW-1"],
+        worktree_path=str(paths.repo_root.parent / "unit"),
+    )
+
+    assert engine._unit_commit_excluded_paths(task) == (ledger_rel, target_rel)

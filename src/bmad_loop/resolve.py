@@ -457,9 +457,11 @@ def build_context(
         # from the main checkout cannot include a file that lives in the linked unit
         # worktree, and committing on the unit's own branch does not put it on the ref
         # the replacement worktree is cut from. That ref is this one — the run's
-        # PINNED `target_branch` when the re-drive will MOUNT, `HEAD` otherwise — and
-        # it is the same value `rearm_escalation`'s unreachable-write record names, so
-        # the session and the orchestrator quote one answer.
+        # PINNED `target_branch` when the re-drive will MOUNT, `HEAD` otherwise, and
+        # for a parallel WORKER's mounting re-drive the commit its coordinator pinned
+        # at dispatch (`task.dispatch_base`), which no commit can move — and it is the
+        # ref `rearm_escalation`'s readiness proof reads, so the session and the
+        # orchestrator quote one answer.
         #
         # Keyed on the LIVE isolation mode, not on the recorded mount. This file is
         # written by a SEPARATE process, before the resume runs, so it is the one
@@ -469,8 +471,15 @@ def build_context(
         # `HEAD` in the main checkout and never looks — and answered `HEAD` for the
         # mirror flip, where it mounts and never reads a working tree at all.
         "redrive_base_ref": (
-            redrive_base_ref(state, isolated_redrive=isolated_redrive) if task else None
+            redrive_base_ref(state, isolated_redrive=isolated_redrive, task=task) if task else None
         ),
+        # The coordinator run that dispatched this run as a parallel WORKER, else
+        # None. Beside a non-`HEAD` `redrive_base_ref` it says that ref is a pinned
+        # dispatch commit no commit reaches; while `spec_reaches_the_redrive` is also
+        # false, the session names the worker's two exits (resume from that base as it
+        # stands, or abandon the worker) instead of sending the human to commit on any
+        # branch. A spec shared with the re-drive keeps the ordinary resolution.
+        "worker_of": state.worker_of or None,
     }
     # Stories mode: hand the resolver the manifest intent (the story entry) and a
     # sentinel indicator, so it sees WHAT the story is meant to do and WHETHER the
