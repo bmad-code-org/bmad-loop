@@ -475,9 +475,10 @@ def build_context(
         ),
         # The coordinator run that dispatched this run as a parallel WORKER, else
         # None. Beside a non-`HEAD` `redrive_base_ref` it says that ref is a pinned
-        # dispatch commit no correction reaches, so the session names the worker's two
-        # exits (resume from that base as it stands, or abandon the worker) instead of
-        # sending the human to commit on any branch.
+        # dispatch commit no commit reaches; while `spec_reaches_the_redrive` is also
+        # false, the session names the worker's two exits (resume from that base as it
+        # stands, or abandon the worker) instead of sending the human to commit on any
+        # branch. A spec shared with the re-drive keeps the ordinary resolution.
         "worker_of": state.worker_of or None,
     }
     # Stories mode: hand the resolver the manifest intent (the story entry) and a

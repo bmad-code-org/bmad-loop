@@ -343,9 +343,9 @@ the session's prose, is the evidence. `paused_reason` quotes the claim on its
   re-drive reads it is the HUMAN's step — committing it on `redrive_base_ref` when that
   names a branch, re-applying it in the main checkout when it is `HEAD`. Tell them it
   is required, and which one; do not do it yourself. For a worker (`worker_of` set,
-  `redrive_base_ref` not `HEAD`) do not tell them to commit at all: no commit reaches
-  its re-drive, so name its two exits instead — only when `spec_reaches_the_redrive` is
-  `false`, since a shared spec's edit already reaches it.
+  `redrive_base_ref` not `HEAD`) whose `spec_reaches_the_redrive` is `false`, do not
+  tell them to commit at all: no commit reaches its re-drive, so name its two exits
+  instead. A shared spec's edit already reaches it, so none of this applies there.
 - **Do NOT** widen scope. Resolve exactly the escalated ambiguity; if you notice
   unrelated problems, note them to the human but leave them alone.
 

@@ -294,8 +294,8 @@ def test_skill_names_a_workers_exits_instead_of_a_commit(skill_md):
     ) in normalized
     # the prohibition
     assert (
-        "For a worker (`worker_of` set, `redrive_base_ref` not `HEAD`) do not tell them to "
-        "commit at all"
+        "For a worker (`worker_of` set, `redrive_base_ref` not `HEAD`) whose "
+        "`spec_reaches_the_redrive` is `false`, do not tell them to commit at all"
     ) in normalized
 
 
@@ -326,5 +326,7 @@ def test_skill_keeps_a_shared_spec_workers_ordinary_resolution(skill_md):
     ) in normalized
     # the prohibition
     assert (
-        "name its two exits instead — only when `spec_reaches_the_redrive` is `false`"
+        "whose `spec_reaches_the_redrive` is `false`, do not tell them to commit at all: "
+        "no commit reaches its re-drive, so name its two exits instead. A shared spec's "
+        "edit already reaches it, so none of this applies there."
     ) in normalized

@@ -10991,10 +10991,11 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         the carry persisted before its first write (``bundle_close_carry_date``),
         so a replay on a later day still proves the close that carry wrote; a
         task saved before that record existed falls back to today. An unproven
-        ledger — an operator's edit beside the close, or a probe fault — is journaled ``sweep-bundle-close-carry-uncommitted`` with
-        the reason in ``error`` and left for the operator: the next landing then
-        refuses loudly on the dirty ledger instead of a commit sweeping a foreign
-        edit under this bundle's subject."""
+        ledger — an operator's edit beside the close, or a probe fault — is
+        journaled ``sweep-bundle-close-carry-uncommitted`` with the reason in
+        ``error`` and left for the operator: the next landing then refuses loudly
+        on the dirty ledger instead of a commit sweeping a foreign edit under this
+        bundle's subject."""
         if not self._bundle_close_carry_sole_committer(task):
             return
         repo = self.paths.repo_root
