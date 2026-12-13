@@ -1333,9 +1333,7 @@ def test_crash_after_recut_walk_back_recuts_again_on_resume(project_v7_store_rep
     [row] = _kinds(engine, "unit-recut")
     assert (row["story_key"], row["trigger"], row["attempt"]) == ("1.2", "conflict", 1)
     rollback = [m for m in tree.marks if m.reason == "rollback"]
-    assert [(m.ref, m.target, m.outcome) for m in rollback] == [
-        ("1.2", "ready-for-dev", "written")
-    ]
+    assert [(m.ref, m.target, m.outcome) for m in rollback] == [("1.2", "ready-for-dev", "written")]
     final = load_state(engine.run_dir)
     assert final.tasks["1.2"].phase == Phase.DONE and final.tasks["1.2"].recut_count == 1
     assert _plan_status(plans["1.2"]) in ("built", "done")
@@ -1636,16 +1634,12 @@ def test_recut_tokens_accrue_across_attempts(project_v7, wall):
 @pytest.mark.parametrize(
     ("recut_on", "env_fault", "failing", "verify_candidate", "recut"),
     [
-        pytest.param(
-            ("conflict",), False, "1.2", "if-moved", False, id="conflict-only-escalates"
-        ),
+        pytest.param(("conflict",), False, "1.2", "if-moved", False, id="conflict-only-escalates"),
         pytest.param(("conflict", "verify"), False, "1.2", "if-moved", True, id="verify-recuts"),
         pytest.param(
             ("conflict", "verify"), True, "1.2", "if-moved", False, id="env-fault-escalates"
         ),
-        pytest.param(
-            ("conflict", "verify"), False, "1.1", "always", False, id="unmoved-escalates"
-        ),
+        pytest.param(("conflict", "verify"), False, "1.1", "always", False, id="unmoved-escalates"),
     ],
 )
 def test_recut_on_verify(
