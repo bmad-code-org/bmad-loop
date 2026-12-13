@@ -18536,9 +18536,9 @@ def test_auto_sweep_wait_finds_the_nested_sweeps_once(project, monkeypatch):
     scans: list[str] = []
     real_scan = engine_mod.nested_sweep_runs
 
-    def counting_scan(project_root, owner_dir):
+    def counting_scan(project_root, owner_dir, **kwargs):
         scans.append(owner_dir.name)
-        return real_scan(project_root, owner_dir)
+        return real_scan(project_root, owner_dir, **kwargs)
 
     monkeypatch.setattr(engine_mod, "nested_sweep_runs", counting_scan)
     holder: list = []
@@ -18652,6 +18652,132 @@ def test_auto_sweep_interrupted_wait_leaves_a_sweep_resumed_on_its_own(project, 
     assert load_state(engine.run_dir).stopped
     assert stops == []
     assert not [e for e in engine.journal.entries() if e["kind"] == "worker-stop"]
+
+
+def test_auto_sweep_wait_keeps_its_composed_sweep_when_its_own_pid_file_is_unreadable(
+    project, monkeypatch
+):
+    """The parent judges a nested sweep composed when the sweep's `engine.pid`
+    names the parent's own process, never by re-reading its own pid file: a
+    parent whose `engine.pid` cannot be read still waits on its composed
+    sweep's live worker rather than reading that sweep as resumed on its own.
+
+    Ablation (performed): compare against `read_pid(self.run_dir)` in the wait
+    loop, or drop `owner_pid=os.getpid()` from the wait's discovery -> the
+    composed sweep read as standalone, no wait was journaled, and this
+    FAILED."""
+    alive = {_NESTED_WORKER, _NESTED_SWEEP}  # the sweep's pid is the live parent's
+    _nested_worker_liveness(monkeypatch, alive)
+    holder: list = []
+    base = _nested_sweep_factory(holder, raise_after=True)
+
+    def factory(trigger, *, started):
+        engine = holder[0]
+        try:
+            base(trigger, started=started)
+        finally:
+            sweep_dir = runs.run_dir_for(engine.paths.project, _NESTED_SWEEP)
+            (sweep_dir / runs.PID_FILE).write_text(str(os.getpid()), encoding="utf-8")
+            (engine.run_dir / runs.PID_FILE).write_text("not a pid", encoding="utf-8")
+
+    engine = _auto_sweep_engine(project, factory)
+    holder.append(engine)
+    ticks: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        ticks.append(seconds)
+        assert len(ticks) < 5, "the wait never settled"
+        alive.discard(_NESTED_WORKER)  # the worker run exits
+
+    engine._nested_sweep_sleep = sleep
+
+    engine.run()
+
+    entries = engine.journal.entries()
+    waits = [e["runs"] for e in entries if e["kind"] == "nested-sweep-workers-wait"]
+    assert waits == [[_NESTED_WORKER]]
+    assert ticks == [NESTED_SWEEP_WAIT_TICK_S]
+    assert [e["kind"] for e in entries].count("nested-sweep-workers-settled") == 1
+
+
+def test_auto_sweep_interrupted_wait_stops_every_worker_when_a_journal_row_fails(
+    project, monkeypatch
+):
+    """A journal fault while the interrupted wait stops the nested sweep's
+    workers is printed to stderr and does not cut the fan-out short: the
+    worker after the one whose `worker-stop` row failed is still stopped.
+
+    Ablation (performed): journal `worker-stop` with a bare
+    `self.journal.append` in `_stop_nested_sweep_workers` -> the fault left
+    the fan-out after the first worker, the second was never stopped, and
+    this FAILED."""
+    from bmad_loop import coordinator_io
+
+    second = "20261210-000004-c0c0"
+    _nested_worker_liveness(monkeypatch, {_NESTED_WORKER, second})
+    stops: list[str] = []
+
+    def stop(self, run_dir, handle, *, pid, identity):
+        del self, handle, pid, identity
+        stops.append(run_dir.name)
+        return "stopped"
+
+    monkeypatch.setattr(coordinator_io.ProcessWorkerSpawner, "stop", stop)
+    holder: list = []
+    base = _nested_sweep_factory(holder)
+
+    def factory(trigger, *, started):
+        base(trigger, started=started)
+        project_dir = holder[0].paths.project
+        sweep_dir = runs.run_dir_for(project_dir, _NESTED_SWEEP)
+        state = load_state(sweep_dir)
+        state.workers["dw-fix-b"] = {
+            **state.workers["dw-fix-a"],
+            "run_id": second,
+            "pid": 4202,
+            "slot": 2,
+            "dispatch_seq": 2,
+        }
+        save_state(sweep_dir, state)
+        worker_dir = runs.run_dir_for(project_dir, second)
+        worker_dir.mkdir(parents=True)
+        save_state(
+            worker_dir,
+            RunState(
+                run_id=second,
+                project=str(project_dir),
+                started_at="now",
+                run_type="sweep",
+                worker_of=_NESTED_SWEEP,
+            ),
+        )
+
+    engine = _auto_sweep_engine(project, factory)
+    holder.append(engine)
+    append = engine.journal.append
+    failed: list[str] = []
+
+    def flaky_append(kind, **fields):
+        if kind == "worker-stop" and not failed:
+            failed.append(fields["run_id"])
+            raise OSError("disk full")
+        return append(kind, **fields)
+
+    monkeypatch.setattr(engine.journal, "append", flaky_append)
+
+    def sleep(seconds: float) -> None:
+        del seconds
+        engine._stopping = True
+        raise RunStopped()
+
+    engine._nested_sweep_sleep = sleep
+
+    engine.run()
+
+    assert load_state(engine.run_dir).stopped
+    assert sorted(stops) == sorted([_NESTED_WORKER, second])
+    rows = [e["run_id"] for e in engine.journal.entries() if e["kind"] == "worker-stop"]
+    assert len(failed) == 1 and rows == [r for r in stops if r != failed[0]]
 
 
 def test_auto_sweep_wait_leaves_a_sweep_resumed_on_its_own(project, monkeypatch):

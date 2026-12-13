@@ -1617,10 +1617,20 @@ def engine_liveness(run_dir: Path) -> str:
 def probe_liveness(pid: int, identity: float | None) -> str:
     """Tri-state probe of an already-read ``(pid, identity)`` — the shared body of
     :func:`engine_liveness` and :func:`liveness`, so both read the pid file once.
-    A probe failure degrades to ``'unknown'``, never a false ``'dead'``."""
+    A probe failure degrades to ``'unknown'``, never a false ``'dead'``; an
+    engine's signal-raised ``RunStopped`` is not a probe failure and propagates
+    to the engine's stop handler. Only a process that loaded the engine can
+    raise one, so it is looked up there rather than imported: a frontend that
+    never runs an engine does not load it."""
     host = get_process_host()  # ProcessHostError (misconfig) propagates, not masked as unknown
+    engine_module = sys.modules.get(f"{__package__}.engine")
+    stopped: tuple[type[BaseException], ...] = (
+        () if engine_module is None else (engine_module.RunStopped,)
+    )
     try:
         return host.liveness_of(pid, identity)
+    except stopped:
+        raise
     except Exception:
         return "unknown"
 
@@ -1865,7 +1875,9 @@ def discover_runs(project: Path) -> tuple[list[RunInfo], str | None]:
     return out, fault
 
 
-def nested_sweep_runs(project: Path, owner_dir: Path) -> tuple[list[Path], str | None]:
+def nested_sweep_runs(
+    project: Path, owner_dir: Path, *, owner_pid: int | None = None
+) -> tuple[list[Path], str | None]:
     """``(run_dirs, fault)``: the dirs of the sweep runs of ``project`` whose
     ``RunState.owner_run`` names the run at ``owner_dir`` — the auto-sweeps that
     run's engine composed in its own process — oldest first, and what could not
@@ -1888,12 +1900,16 @@ def nested_sweep_runs(project: Path, owner_dir: Path) -> tuple[list[Path], str |
     on its own (a standalone ``bmad-loop resume`` rewrote its pid file), and
     its own engine stops its own workers: it is excluded. A dead one is kept
     whatever its pid, because its worker runs may be orphans only the owner's
-    stop can name. Loads catch only read and parse faults, so a signal-raised
+    stop can name. ``owner_pid`` is the owner's pid when the caller knows it:
+    the owner's own engine passes ``os.getpid()``, so a pid file it cannot read
+    never makes its composed sweeps look standalone; by default it is read from
+    ``owner_dir``. Loads catch only read and parse faults, so a signal-raised
     ``RunStopped`` is never swallowed in the engine."""
     infos, listing_fault = discover_runs(project)
     faults = [] if listing_fault is None else [listing_fault]
     owner_id = owner_dir.name
-    owner_pid = read_pid(owner_dir)
+    if owner_pid is None:
+        owner_pid = read_pid(owner_dir)
     out: list[Path] = []
     for info in infos:
         if info.run_type not in ("sweep", "?") or info.run_id == owner_id or info.worker_of:

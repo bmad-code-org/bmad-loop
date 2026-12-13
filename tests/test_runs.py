@@ -7202,6 +7202,28 @@ def test_live_pid_with_unreadable_identity_is_unknown_not_interrupted(tmp_path, 
     assert _discover(tmp_path)[0].status == runs.UNKNOWN
 
 
+def test_probe_liveness_lets_an_engine_stop_through(monkeypatch):
+    """A signal-raised `RunStopped` inside the host probe is the engine's stop,
+    not a probe failure: it propagates to the engine's stop handler, while any
+    other probe fault still reads ``unknown``.
+    Ablation (performed): drop the `RunStopped` arm of `probe_liveness` -> the
+    stop read ``unknown`` and this FAILED."""
+    from bmad_loop.engine import RunStopped
+
+    raised: list[BaseException] = []
+
+    class Host:
+        def liveness_of(self, pid, identity):
+            raise raised[0]
+
+    monkeypatch.setattr(runs, "get_process_host", lambda: Host())
+    raised.append(RunStopped())
+    with pytest.raises(RunStopped):
+        runs.probe_liveness(4242, 1.0)
+    raised[0] = RuntimeError("probe broke")
+    assert runs.probe_liveness(4242, 1.0) == "unknown"
+
+
 def test_process_host_misconfig_degrades_to_unknown(tmp_path, monkeypatch):
     # A ProcessHostError from get_process_host (bad BMAD_LOOP_PROCESS_HOST) must not
     # escape the display layer: the dashboard poll worker has no except and would

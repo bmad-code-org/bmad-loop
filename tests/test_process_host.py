@@ -230,6 +230,16 @@ def test_reap_exited_child_reports_a_running_child_uncollected(host):
         proc.wait(timeout=10)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX reap; Windows keeps no zombies")
+def test_reap_exited_child_takes_an_out_of_range_pid_for_a_non_child(host):
+    """A (corrupt) recorded pid beyond ``pid_t`` makes ``os.waitpid`` raise
+    ``OverflowError`` before any syscall: it is no child of ours, reported
+    not collected rather than raised into the caller's wait.
+    Ablation (performed): drop the ``OverflowError`` arm -> it raised and this
+    FAILED."""
+    assert host.reap_exited_child(2**64) is False
+
+
 def test_reap_exited_child_default_is_a_no_op():
     """The base `ProcessHost` keeps no zombies to collect (Windows): its
     `reap_exited_child` does nothing, never raises, and reports nothing

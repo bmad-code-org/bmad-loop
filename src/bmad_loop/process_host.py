@@ -223,6 +223,8 @@ class PosixProcessHost(ProcessHost):
             collected, _status = os.waitpid(pid, os.WNOHANG)  # WNOHANG never blocks
         except OSError:  # ChildProcessError included: not this process's child, or gone
             return False
+        except OverflowError:  # a (corrupt) pid beyond pid_t: never a child of ours
+            return False
         return collected == pid  # 0: a child still running stays uncollected
 
     def hook_interpreter(self) -> str:
