@@ -488,7 +488,8 @@ _JOURNAL_DROP_FIELDS = frozenset(
         # `patch`, not only the operator-selected restore pair the sentence above
         # describes: `stale-restore-unparseable` and `stale-restore-excluded`
         # (`runs.py`), `attempt-restore-failed` and `attempt-restored`
-        # (`recovery_flow.py`), and `unit-closed` (`worktree_flow.py`). The drop is
+        # (`recovery_flow.py`), and `unit-closed` (`worktree_flow.py`, and
+        # `coordinator_flow.py` for a re-cut's pinned-config patch). The drop is
         # the right answer on each of them for the same reason — each carries a path
         # the fallback cannot be relied on to redact — but the reach is a property of
         # the rule, not of that reasoning, so a FURTHER kind would inherit it silently.

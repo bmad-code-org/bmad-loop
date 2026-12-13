@@ -769,6 +769,60 @@ def test_recut_records_pinned_config_edit_before_teardown(project_v7, monkeypatc
     assert state.tasks["1.2"].pinned_config_rewrites == {}
 
 
+def test_recut_pause_removes_its_pinned_config_patch(project_v7, monkeypatch):
+    """A re-cut that writes its pinned-config patch and then pauses (its
+    walk-back refuses) removes the patch again: no re-cut happened, so no
+    `unit-closed` names it, and a resume that lands or escalates the unit
+    instead must not find a stranded ``recut-1.patch``.
+    Ablation (performed): drop the unlink in `_recut_unit`'s `RunPaused` path
+    -> FAILED (the patch stays with no `unit-closed` row)."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    real_recut = engine._recut_unit
+    written: list[bool] = []
+
+    def recut(sig: UnitRecut) -> None:
+        task = engine.state.tasks[sig.key]
+        worktree = Path(task.worktree_path)
+        (worktree / "hooks.json").write_text('{"model": "edited"}\n', encoding="utf-8")
+        task.pinned_config_rewrites = {
+            "hooks.json": {"dialect": "claude", "text": '{"model": "pinned"}\n'}
+        }
+        real_recut(sig)
+
+    def refuse(task: StoryTask) -> None:
+        written.append((engine.run_dir / "failed" / safe_segment("1.2") / "recut-1.patch").exists())
+        engine._pause_rearm(task, "simulated refusal")
+
+    monkeypatch.setattr(engine, "_recut_unit", recut)
+    monkeypatch.setattr(engine, "_recut_walk_back", refuse)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert written == [True]
+    assert not (engine.run_dir / "failed" / safe_segment("1.2") / "recut-1.patch").exists()
+    assert _kinds(engine, "unit-recut") == []
+    assert [e for e in _kinds(engine, "unit-closed") if e["story_key"] == "1.2"] == []
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.2"].phase == Phase.BUILT and "1.2" in state.integration_queue
+    assert state.paused_stage == PAUSE_TICKET_TREE
+
+
 def test_recut_budget_spent_escalates_with_kept_refs(project_v7):
     """`recut_attempts = 1` and the re-cut conflicts again: `1.1` lands, `1.2`
     conflicts and is re-cut; meanwhile `1.3` rewrites the same line on top of

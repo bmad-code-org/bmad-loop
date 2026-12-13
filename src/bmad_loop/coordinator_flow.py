@@ -1163,7 +1163,8 @@ class CoordinatorFlowMixin(_MixinBase):
         family `prune_preserve_refs` bounds), and an edit to a skip-worktree-pinned
         hook config, which that commit cannot hold, is written to a forensic patch
         (`WorktreeFlow.write_recut_forensics`, journaled `unit-closed` with its
-        ``patch`` after `unit-recut`); the work source undoes its
+        ``patch`` after `unit-recut`, removed again when the re-cut pauses below);
+        the work source undoes its
         landing-assumed writes (`_reopen_unlanded_close`, non-degrading: a fault
         pauses at ``story-gate`` with the task still BUILT in the lane and its
         close obligation kept, so the resume retries the re-cut) and walks its
@@ -1194,18 +1195,26 @@ class CoordinatorFlowMixin(_MixinBase):
                 raise
         patch = self._worktree_flow.write_recut_forensics(task, (task.recut_count or 0) + 1)
         try:
-            self._reopen_unlanded_close(task, may_degrade=False)
-        except (deferredwork.LedgerReadError, OSError) as e:
-            # journaled `sweep-bundle-reopen-failed` already; nothing is saved yet
-            reason = (
-                f"re-cutting {key}: its landing-assumed writes could not be undone "
-                f"({type(e).__name__}: {e}); it stays built in the integration lane "
-                f"with its close on record — repair the deferred-work ledger, then "
-                f"`bmad-loop resume {self.state.run_id}`, which retries the re-cut"
-            )
-            gates.notify(self.policy, self.run_dir, f"re-cut refused: {key}", reason)
-            raise RunPaused(reason, PAUSE_STORY_GATE, key) from e
-        self._recut_walk_back(task)
+            try:
+                self._reopen_unlanded_close(task, may_degrade=False)
+            except (deferredwork.LedgerReadError, OSError) as e:
+                # journaled `sweep-bundle-reopen-failed` already; nothing is saved yet
+                reason = (
+                    f"re-cutting {key}: its landing-assumed writes could not be undone "
+                    f"({type(e).__name__}: {e}); it stays built in the integration lane "
+                    f"with its close on record — repair the deferred-work ledger, then "
+                    f"`bmad-loop resume {self.state.run_id}`, which retries the re-cut"
+                )
+                gates.notify(self.policy, self.run_dir, f"re-cut refused: {key}", reason)
+                raise RunPaused(reason, PAUSE_STORY_GATE, key) from e
+            self._recut_walk_back(task)
+        except RunPaused:
+            # no re-cut happened, so no `unit-closed` names the patch: a resume
+            # that re-cuts writes it again, one that lands or escalates the unit
+            # records the worktree its own way
+            if patch is not None:
+                patch.unlink(missing_ok=True)
+            raise
         advance(task, Phase.PENDING)
         new = task.recut_placeholder(ref)
         self.state.tasks[key] = new

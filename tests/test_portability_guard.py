@@ -573,7 +573,8 @@ JOURNAL_PATCH_KINDS = frozenset(
         "stale-restore-unparseable",
         "stale-restore-excluded",
         "restore-patch-evacuated",
-        # worktree_flow.py — the retained forensic patch of a closed unit.
+        # worktree_flow.py — the retained forensic patch of a closed unit; and
+        # coordinator_flow.py — a re-cut unit's pinned-config patch.
         "unit-closed",
     }
 )
