@@ -1164,11 +1164,13 @@ class CoordinatorFlowMixin(_MixinBase):
         family `prune_preserve_refs` bounds), and an edit to a skip-worktree-pinned
         hook config, which that commit cannot hold, is written to a forensic patch
         (`WorktreeFlow.write_recut_forensics`, journaled `unit-closed` with its
-        ``patch`` after `unit-recut`, removed again when the re-cut pauses below);
+        ``patch`` after `unit-recut`, removed again (best-effort, a fault named in
+        the pause reason) when the re-cut pauses below);
         the work source undoes its
         landing-assumed writes (`_reopen_unlanded_close`, non-degrading: a fault
         pauses at ``story-gate`` with the task still BUILT in the lane and its
-        close obligation kept, so the resume retries the re-cut) and walks its
+        close obligation kept, so the resume integrates it again and re-cuts it
+        if it fails again) and walks its
         record back (`_recut_walk_back`); the task moves BUILT → PENDING and is
         replaced by its re-cut placeholder (`StoryTask.recut_placeholder`), leaves
         the lane, its worker record reads ``recut`` and it joins
@@ -1204,17 +1206,27 @@ class CoordinatorFlowMixin(_MixinBase):
                     f"re-cutting {key}: its landing-assumed writes could not be undone "
                     f"({type(e).__name__}: {e}); it stays built in the integration lane "
                     f"with its close on record — repair the deferred-work ledger, then "
-                    f"`bmad-loop resume {self.state.run_id}`, which retries the re-cut"
+                    f"`bmad-loop resume {self.state.run_id}`, which integrates it again and "
+                    f"re-cuts it if it fails again"
                 )
                 gates.notify(self.policy, self.run_dir, f"re-cut refused: {key}", reason)
                 raise RunPaused(reason, PAUSE_STORY_GATE, key) from e
             self._recut_walk_back(task)
-        except RunPaused:
+        except RunPaused as pause:
             # no re-cut happened, so no `unit-closed` names the patch: a resume
             # that re-cuts writes it again, one that lands or escalates the unit
-            # records the worktree its own way
+            # records the worktree its own way. Best-effort: a removal fault must
+            # not replace the pause the lane drains and settles on, so it is
+            # named in the pause's own (persisted) reason instead.
             if patch is not None:
-                patch.unlink(missing_ok=True)
+                try:
+                    patch.unlink(missing_ok=True)
+                except OSError as e:
+                    pause.reason = (
+                        f"{pause.reason}; the re-cut forensic patch {patch} could not "
+                        f"be removed ({type(e).__name__}: {e}) and stays"
+                    )
+                    pause.args = (pause.reason,)
             raise
         advance(task, Phase.PENDING)
         new = task.recut_placeholder(ref)

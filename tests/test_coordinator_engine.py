@@ -1063,6 +1063,66 @@ def test_recut_requested_only_while_the_lane_drains(project_v7):
     assert engine._recut_requested(task, "verify") is True
 
 
+def test_recut_pause_survives_a_patch_removal_fault(project_v7, monkeypatch):
+    """The re-cut's walk-back pauses and the forensic patch then cannot be
+    removed: the pause still reaches the lane (the run pauses at
+    ``ticket-tree``, it does not crash), and its reason names the patch that
+    stays.
+    Ablation (performed): drop the `OSError` guard around the unlink in
+    `_recut_unit` — the `PermissionError` replaces the pause, the run crashes
+    and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    real_recut = engine._recut_unit
+    patch = engine.run_dir / "failed" / safe_segment("1.2") / "recut-1.patch"
+    real_unlink = Path.unlink
+
+    def recut(sig: UnitRecut) -> None:
+        task = engine.state.tasks[sig.key]
+        worktree = Path(task.worktree_path)
+        (worktree / "hooks.json").write_text('{"model": "edited"}\n', encoding="utf-8")
+        task.pinned_config_rewrites = {
+            "hooks.json": {"dialect": "claude", "text": '{"model": "pinned"}\n'}
+        }
+        real_recut(sig)
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == patch:
+            raise PermissionError("simulated: patch is locked")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(engine, "_recut_unit", recut)
+    monkeypatch.setattr(
+        engine, "_recut_walk_back", lambda task: engine._pause_rearm(task, "simulated refusal")
+    )
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    state = load_state(engine.run_dir)
+    assert state.paused_stage == PAUSE_TICKET_TREE
+    assert "simulated refusal" in (state.paused_reason or "")
+    assert str(patch) in (state.paused_reason or "")
+    assert "PermissionError" in (state.paused_reason or "")
+    assert patch.exists()
+    assert state.tasks["1.2"].phase == Phase.BUILT and "1.2" in state.integration_queue
+
+
 def test_resume_recuts_a_queued_built_unit_through_the_lane(project_v7, monkeypatch):
     """The host is lost after `1.1` advanced the target and before its
     `unit-merged`, with `1.2` (writing the same line) adopted BUILT behind it.
