@@ -43001,6 +43001,7 @@ def test_bundle_worker_of_a_recut_bundle_starts_from_its_carried_spend(project_v
         "tokens": TokenUsage(input_tokens=100, output_tokens=50).to_dict(),
         "sessions": [],
         "token_budget_warned": False,
+        "generation": 1,
         "worked_s": 30.0,
     }
 
@@ -43010,6 +43011,7 @@ def test_bundle_worker_of_a_recut_bundle_starts_from_its_carried_spend(project_v
     assert task.phase == Phase.BUILT
     assert (task.tokens.input_tokens, task.tokens.output_tokens) == (110, 55)
     assert task.worked_s is not None and task.worked_s >= 30.0
+    assert task.generation == 1  # its sessions mint past the carried attempt's
 
 
 def test_bundle_worker_binds_its_readback_to_its_plan_slug(project_v7_store_repo):

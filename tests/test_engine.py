@@ -3779,6 +3779,42 @@ def test_resumable_session_ignores_a_pre_rearm_record(project):
     assert task.sessions == [stale]  # the audit trail is kept, just not matched
 
 
+def test_resumable_session_ignores_a_record_carried_from_a_recut_attempt(project):
+    """A re-cut unit's next worker task starts at ``attempt`` 0 with the thrown-away
+    attempt's sessions carried in (`StoryTask.recut_placeholder` → `spend_carry` →
+    `apply_spend_carry`), so its first dispatch re-mints ``attempt == 1``. A crash
+    after that dispatch saved ``DEV_RUNNING`` and before the new session recorded a
+    result must restart the session, not replay the carried record's verdict.
+
+    The collision is asserted, not assumed: the carried record's id is exactly what
+    generation 0 would mint now. Ablation (performed): drop the ``generation`` bump
+    in `recut_placeholder` -> FAILED (the carried verdict replays)."""
+    write_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, _ = make_engine(
+        project, [SessionResult(status="completed", result_json={"status": "discarded"})]
+    )
+    old = StoryTask(story_key="1-1-a", epic=1)
+    engine.state.tasks[old.story_key] = old
+    engine._save()
+    engine._run_session(old, role="dev", prompt="p", seq=1)
+    (carried,) = old.sessions
+    assert carried.task_id == _session_task_id(old.story_key, "dev", 1, 0)
+    assert carried.status == "completed" and carried.result_json is not None
+
+    # the coordinator's re-cut, the seed's JSON carry, the fresh worker task
+    carry = json.loads(json.dumps(old.recut_placeholder("refs/r").spend_carry()))
+    task = StoryTask(story_key="1-1-a", epic=0)
+    task.apply_spend_carry(carry)
+    engine.state.tasks[task.story_key] = task
+    # its first dispatch, then a host kill before `record_session`
+    task.attempt = 1
+    task.phase = Phase.DEV_RUNNING
+
+    assert engine._resumable_session(task) is None
+    assert engine._current_dev_session_index(task) is None
+    assert task.sessions == [carried]  # kept for accounting, just not matched
+
+
 def test_resumable_session_matches_within_the_same_generation(project):
     """The counterpart the row above needs to be worth anything: a re-armed task
     that DOES record a session under its new generation still resumes from it, so

@@ -1513,6 +1513,10 @@ def test_recut_tokens_accrue_across_attempts(project_v7):
     assert task.tokens.total == 2 * usage.total == 2 * first_task.tokens.total
     assert task.token_budget_warned is True
     assert len(task.sessions) == 2
+    # the re-cut worker minted its sessions under a fresh generation, so no id of
+    # the discarded attempt's is one of its own
+    assert (first_task.generation, task.generation) == (0, 1)
+    assert len({record.task_id for record in task.sessions}) == 2
     assert first_task.worked_s is not None and task.worked_s is not None
     assert task.worked_s >= first_task.worked_s
     assert (task.recut_count, len(task.recut_refs)) == (1, 1)

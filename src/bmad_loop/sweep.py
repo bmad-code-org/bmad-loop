@@ -2987,7 +2987,8 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
                 dispatch_base=self.state.worker_base,
             )
             if self.state.worker_carry is not None:
-                # a re-cut bundle: its budget and worked time count every attempt
+                # a re-cut bundle: its budget and worked time count every attempt,
+                # and its session ids mint past the carried attempts'
                 task.apply_spend_carry(self.state.worker_carry)
             self.state.tasks[key] = task
             self._work_clock_open(task, restart=True)

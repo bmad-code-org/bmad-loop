@@ -1065,7 +1065,13 @@ class StoryTask:
         and what accrues across every attempt (``tokens``, ``sessions``,
         ``token_budget_warned``, ``worked_s``, ``restart_worked_s``). It counts
         the re-cut (``recut_count``) and appends ``preserve_ref``, where the
-        thrown-away attempt is kept, to ``recut_refs``. Everything else is a
+        thrown-away attempt is kept, to ``recut_refs``. ``generation`` advances
+        past the thrown-away attempt's: ``attempt`` restarts at 0, so the next
+        worker's first dev session would otherwise mint a session id
+        (`engine._session_task_id`) byte-equal to a carried record, and a crash
+        before it records its own result would replay the discarded attempt's
+        verdict (`Engine._resumable_session`), as a re-drive's
+        ``runs.rearm_escalation`` bump prevents. Everything else is a
         default: no ``dispatch_seq`` (the re-dispatch stamps a fresh, later one),
         no ``dispatch_base``, mount, branch, baseline, commit, integration
         candidate or attempt, and no ledger, harvest or artifact state of the
@@ -1082,6 +1088,7 @@ class StoryTask:
             token_budget_warned=self.token_budget_warned,
             worked_s=self.worked_s,
             restart_worked_s=self.restart_worked_s,
+            generation=self.generation + 1,
             recut_count=(self.recut_count or 0) + 1,
             recut_refs=[*self.recut_refs, preserve_ref],
         )
@@ -1090,11 +1097,14 @@ class StoryTask:
         """What this task has spent so far, as the JSON a re-cut unit's next
         worker run starts from (`RunState.worker_carry`, `apply_spend_carry`):
         ``tokens``, ``sessions`` and ``token_budget_warned``, plus ``worked_s``
-        / ``restart_worked_s`` when tracked. Serialized like `to_dict`."""
+        / ``restart_worked_s`` when tracked, and the session-id ``generation``
+        the next worker's task mints under (on a re-cut placeholder, one past
+        every carried session's). Serialized like `to_dict`."""
         carry: dict[str, Any] = {
             "tokens": self.tokens.to_dict(),
             "sessions": [s.to_dict() for s in self.sessions],
             "token_budget_warned": self.token_budget_warned,
+            "generation": self.generation,
         }
         if self.worked_s is not None:
             carry["worked_s"] = self.worked_s
@@ -1104,8 +1114,16 @@ class StoryTask:
 
     def apply_spend_carry(self, carry: Mapping[str, Any]) -> None:
         """Start this task from an earlier attempt's spend (`spend_carry`), so
-        its token budget and worked time judge every attempt, like a re-drive's.
-        A malformed field reads as nothing spent."""
+        its token budget and worked time judge every attempt, like a re-drive's,
+        and its session ids mint under the carried ``generation``, so no carried
+        record matches a session of this task's own attempts. A malformed spend
+        field reads as nothing spent; a missing or malformed ``generation``
+        raises ``ValueError`` (with no generation to mint under, a carried
+        record could be replayed as this task's own result)."""
+        generation = carry.get("generation")
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+            raise ValueError(f"spend carry has no valid generation ({generation!r})")
+        self.generation = generation
         tokens = carry.get("tokens")
         if isinstance(tokens, dict):
             self.tokens = TokenUsage.from_dict(cast("dict[str, Any]", tokens))
@@ -1995,7 +2013,8 @@ class RunState:
     # (`StoryTask.spend_carry`, from the coordinator's re-cut placeholder via
     # `workerrun.WorkerSeed`), applied to the unit's task when the worker
     # registers it (`StoryTask.apply_spend_carry`), so its token budget and worked
-    # time count every attempt. None for every other run; written present-only so
+    # time count every attempt and its session ids mint under a generation past
+    # every carried session's. None for every other run; written present-only so
     # legacy-shaped state round-trips byte-stable.
     worker_carry: dict[str, Any] | None = None
     # A NESTED auto-sweep's pin: the id of the run whose engine composed this

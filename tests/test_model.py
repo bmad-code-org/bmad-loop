@@ -165,7 +165,10 @@ def test_recut_placeholder_carries_accumulators_and_clears_attempt_state():
     """A re-cut unit is re-dispatched from a fresh PENDING task: it keeps the
     unit's identity and the spend accrued across attempts, counts the re-cut and
     records the kept attempt's ref; every per-attempt field is back to its
-    default, so nothing of the thrown-away attempt rides into the next one."""
+    default, so nothing of the thrown-away attempt rides into the next one. The
+    session-id generation advances past the thrown-away attempt's, so no carried
+    session's id is one the next attempt mints. Ablation (performed): drop the
+    ``generation`` bump in `recut_placeholder` -> FAILED."""
     old = _task_with_session(TokenUsage(input_tokens=100, output_tokens=20))
     old.epic = 2
     old.phase = Phase.PENDING
@@ -217,6 +220,7 @@ def test_recut_placeholder_carries_accumulators_and_clears_attempt_state():
     assert (new.worked_s, new.restart_worked_s) == (120.0, 30.0)
     # counted
     assert new.recut_count == 2
+    assert new.generation == 4
     assert new.recut_refs == [
         "refs/attempt-preserve-dirty/r-aaaa1111-recut",
         "refs/attempt-preserve-dirty/r-bbbb2222-recut",
@@ -224,7 +228,7 @@ def test_recut_placeholder_carries_accumulators_and_clears_attempt_state():
     assert old.recut_refs == ["refs/attempt-preserve-dirty/r-aaaa1111-recut"]
     # cleared, field by field
     assert new.worked_since is None
-    assert (new.attempt, new.review_cycle, new.generation) == (0, 0, 0)
+    assert (new.attempt, new.review_cycle) == (0, 0)
     assert new.dispatch_seq is None and new.dispatch_base is None
     assert new.worktree_path == "" and new.worktree_identity is None and new.branch == ""
     assert new.baseline_commit is None and new.commit_sha is None
@@ -247,21 +251,24 @@ def test_recut_placeholder_carries_accumulators_and_clears_attempt_state():
         token_budget_warned=True,
         worked_s=120.0,
         restart_worked_s=30.0,
+        generation=4,
         recut_count=2,
         recut_refs=new.recut_refs,
     )
     assert new.to_dict() == fresh.to_dict()
     # the first re-cut of a never-re-cut task counts from zero
     first = StoryTask(story_key="1-1-a", epic=1).recut_placeholder("refs/r")
-    assert (first.recut_count, first.recut_refs) == (1, ["refs/r"])
+    assert (first.recut_count, first.recut_refs, first.generation) == (1, ["refs/r"], 1)
 
 
 def test_spend_carry_round_trips_onto_a_fresh_task():
     """A re-cut unit's next worker task starts from the earlier attempts' spend:
     `spend_carry` survives JSON and `apply_spend_carry` puts tokens, sessions,
-    the budget latch and the worked time back; untracked worked time stays
-    absent, and malformed fields read as nothing spent."""
+    the budget latch, the worked time and the session-id generation back;
+    untracked worked time stays absent, and malformed spend fields read as
+    nothing spent."""
     old = _task_with_session(TokenUsage(input_tokens=100, output_tokens=20))
+    old.generation = 2
     old.token_budget_warned = True
     old.worked_s, old.restart_worked_s = 120.0, 30.0
     carry = json.loads(json.dumps(old.spend_carry()))
@@ -270,12 +277,33 @@ def test_spend_carry_round_trips_onto_a_fresh_task():
     assert new.tokens == old.tokens and new.sessions == old.sessions
     assert new.token_budget_warned is True
     assert (new.worked_s, new.restart_worked_s) == (120.0, 30.0)
+    assert new.generation == 2
     untracked = StoryTask(story_key="1-1-a", epic=0).spend_carry()
     assert "worked_s" not in untracked and "restart_worked_s" not in untracked
     bad = StoryTask(story_key="1-1-a", epic=0)
-    bad.apply_spend_carry({"tokens": "x", "sessions": [3], "token_budget_warned": "yes"})
+    bad.apply_spend_carry(
+        {"tokens": "x", "sessions": [3], "token_budget_warned": "yes", "generation": 1}
+    )
     assert bad.tokens == TokenUsage() and bad.sessions == []
     assert bad.token_budget_warned is False and bad.worked_s is None
+
+
+@pytest.mark.parametrize("generation", [None, "1", -1, True, 1.0])
+def test_apply_spend_carry_refuses_a_carry_without_a_valid_generation(generation):
+    """With no generation to mint under, the fresh task's first session id would
+    match a carried record, so a missing or malformed ``generation`` raises
+    before anything is applied, never reads as 0. Ablation (performed): drop
+    the check in `apply_spend_carry` -> FAILED (no raise)."""
+    carry = StoryTask(story_key="1-1-a", epic=0).spend_carry()
+    carry["tokens"] = TokenUsage(input_tokens=7).to_dict()
+    if generation is None:
+        del carry["generation"]
+    else:
+        carry["generation"] = generation
+    task = StoryTask(story_key="1-1-a", epic=0)
+    with pytest.raises(ValueError, match="generation"):
+        task.apply_spend_carry(carry)
+    assert task.tokens == TokenUsage() and task.generation == 0
 
 
 def test_worker_carry_is_present_only():

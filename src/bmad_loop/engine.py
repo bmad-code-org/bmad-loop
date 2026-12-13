@@ -712,7 +712,9 @@ def _session_task_id(story_key: str, part: str, seq: int, generation: int) -> st
 
     ``generation`` is ``StoryTask.generation``, bumped whenever an escalated task
     is reopened while resetting ``attempt`` to 0 (``runs.rearm_escalation`` and the
-    sweep engine's ESCALATED restart arms). The next dispatch bumps the attempt
+    sweep engine's ESCALATED restart arms), and advanced past a re-cut unit's
+    discarded attempt for its next worker (``StoryTask.recut_placeholder``, carried
+    by ``apply_spend_carry``). The next dispatch bumps the attempt
     back to 1, so without this the re-minted id is BYTE-EQUAL to a record the
     abandoned attempt already appended to ``task.sessions``. For dev/review tasks,
     ``_resumable_session`` would then replay that abandoned verdict (#705); sweep
@@ -2231,7 +2233,8 @@ class Engine:
             self._refuse_gated_story(key)
             task = StoryTask(story_key=key, epic=0, dispatch_base=self.state.worker_base)
             if self.state.worker_carry is not None:
-                # a re-cut unit: its budget and worked time count every attempt
+                # a re-cut unit: its budget and worked time count every attempt,
+                # and its session ids mint past the carried attempts'
                 task.apply_spend_carry(self.state.worker_carry)
             self.state.tasks[key] = task
             self._work_clock_open(task, restart=True)
