@@ -464,8 +464,9 @@ class CoordinatorFlowMixin(_MixinBase):
         re-dispatch. A `RunPaused` out of `_recut_unit` itself (a walk-back or
         reopen that refused) is a lane pause like any other, so running workers
         are drained before the run pauses. ``_lane_recut_armed`` is set only for
-        this drain, so a resume's replay pass that reaches the lane escalates as
-        before."""
+        this drain, so a merge the resume's replay pass runs itself escalates;
+        the queued units it leaves to the lane (`_replay_defers_to_lane`) re-cut
+        here."""
         drain = self._drain()
         if drain is not None and drain.lane is not None:
             return False

@@ -158,7 +158,7 @@ What a re-cut does:
 - **Serializes the epic.** Under `[parallel] serialize_after_overlap` (the default) the first re-cut in an epic latches it to serial (`overlap-latched`). From then on a ticket of that epic, the re-cut one included, is held (`admission-held`, `overlap-serialized`) while another ticket of it is building, waiting to land or waiting to be re-dispatched.
 - **Stops at the budget.** Once a ticket has been re-cut `recut_attempts` times, its next conflict escalates and drains as before, and the reason names the kept attempts.
 
-`recut_on = ["conflict", "verify"]` also re-cuts a ticket whose candidate `[verify]` failed on a target that moved since its dispatch; an environment fault, or a failure on a target that did not move, still escalates. Only the parent's integration lane re-cuts: a resume's integration of a ticket left `built` escalates as before.
+`recut_on = ["conflict", "verify"]` also re-cuts a ticket whose candidate `[verify]` failed on a target that moved since its dispatch; an environment fault, or a failure on a target that did not move, still escalates. Only the parent's integration lane re-cuts, and a resume integrates a ticket left `built` through that lane, so it is re-cut the same way.
 
 Overlaps you know of are cheaper to declare than to re-cut: order the tickets with `after`, list shared append-only files in `[parallel] shared_append`, and give each worker its own port or database through `BMAD_LOOP_SLOT` (see Slots).
 

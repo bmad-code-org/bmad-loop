@@ -1042,7 +1042,8 @@ def test_recut_attempts_zero_keeps_todays_drain(project_v7):
 def test_recut_requested_only_while_the_lane_drains(project_v7):
     """`_recut_requested` allows a re-cut only while `_step_lane` drains the
     lane (``_lane_recut_armed``): a candidate failure reached anywhere else, a
-    resume's replay pass included, escalates as before, whatever the policy.
+    merge the resume's replay pass runs itself included, escalates, whatever
+    the policy.
     Ablation (performed): drop the ``_lane_recut_armed`` check and the unarmed
     call returns True — this FAILS."""
     tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
@@ -1060,6 +1061,73 @@ def test_recut_requested_only_while_the_lane_drains(project_v7):
     engine._lane_recut_armed = True
     assert engine._recut_requested(task, "conflict") is True
     assert engine._recut_requested(task, "verify") is True
+
+
+def test_resume_recuts_a_queued_built_unit_through_the_lane(project_v7, monkeypatch):
+    """The host is lost after `1.1` advanced the target and before its
+    `unit-merged`, with `1.2` (writing the same line) adopted BUILT behind it.
+    The resume's replay pass leaves both queued units to the lane, so `1.2`'s
+    conflict on resume is re-cut (`unit-recut`), not escalated, and the run
+    finishes.
+    Ablation (performed): make `TicketsEngine._replay_defers_to_lane` return
+    False — the replay pass integrates `1.2` itself, unarmed, and escalates it;
+    this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+
+    first, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    real_append = first.journal.append
+
+    def host_lost(kind: str, **fields: Any) -> None:
+        if kind == "unit-merged" and fields.get("story_key") == "1.1":
+            raise RuntimeError("host lost after the target advanced")
+        real_append(kind, **fields)
+
+    monkeypatch.setattr(first.journal, "append", host_lost)
+    assert first.run().crashed
+    crashed = load_state(first.run_dir)
+    assert crashed.integration_queue == ["1.1", "1.2"]
+    assert crashed.tasks["1.2"].phase is Phase.BUILT
+    assert _kinds(first, "unit-recut") == []
+    monkeypatch.undo()
+
+    def resumed_tick(n: int) -> None:
+        del n
+        _recompleted(spawner, "1.2", "from 1.2, re-cut")
+
+    resumed = _resumed(first)
+    resumed.clear_pause()  # `bmad-loop resume` clears the crash too
+    second, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(resumed_tick),
+        state=resumed,
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+
+    summary = second.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert _kinds(second, "story-escalated") == []
+    [recut] = _kinds(second, "unit-recut")
+    assert (recut["story_key"], recut["trigger"]) == ("1.2", "conflict")
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.2"]
+    final = load_state(second.run_dir)
+    assert final.finished
+    assert {final.tasks[k].phase for k in ("1.1", "1.2")} == {Phase.DONE}
+    assert _on_target(project_v7, second, spawner.commits["1.2"])
 
 
 @pytest.mark.parametrize("resume_parallel", [2, 1])
