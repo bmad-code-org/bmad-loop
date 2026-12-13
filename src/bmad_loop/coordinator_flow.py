@@ -1273,16 +1273,22 @@ class CoordinatorFlowMixin(_MixinBase):
 
     def _redispatch_recut(self) -> None:
         """Dispatch each re-cut unit (`RunState.recut_pending`, in order) from the
-        current target while a worker slot is free (`_dispatch_worker` with
-        ``recut``). A unit whose scope is latched to serial waits while another
+        current target while a worker slot is free and fewer than ``max_parallel``
+        workers are in flight (`_dispatch_worker` with ``recut``), as admission
+        checks: a run resumed under a lowered ``max_parallel`` can still hold a
+        live worker in a slot above it, which `free_slot` alone does not count. A unit whose scope is latched to serial waits while another
         unit of that scope is in flight, queued, or re-cut pending ahead of it
         (`overlap_hold`; `admission-held` ``overlap-serialized``, naming the
         holders). It runs before admission and outside its gates, so a re-cut
         never counts against ``max_stories``: its key is already dispatched."""
         latched = frozenset(self.state.overlap_latched)
+        max_parallel = self.policy.scm.max_parallel
         ahead: list[str] = []
         for key in list(self.state.recut_pending):
-            if free_slot(self._worker_records(), self.policy.scm.max_parallel) is None:
+            if (
+                len(self.state.in_flight_keys()) >= max_parallel
+                or free_slot(self._worker_records(), max_parallel) is None
+            ):
                 break
             task = self.state.tasks.get(key)
             if task is None:

@@ -1270,6 +1270,80 @@ def test_crash_between_recut_save_and_redispatch_dispatches_once(
     assert _on_target(project_v7, engine, spawner.commits["1.2"])
 
 
+def test_recut_redispatch_waits_for_a_sibling_above_a_lowered_max_parallel(project_v7, monkeypatch):
+    """`1.2` is re-cut while sibling `1.3` still builds in slot 3, and the
+    coordinator crashes right after the re-cut save. The resume lowers
+    max_parallel to 1 (latch off, so nothing else holds `1.2`): slot 1 is free
+    but `1.3` is still in flight, so `1.2`'s replacement waits until `1.3`
+    settles, and never two workers run at once.
+    Ablation (performed): drop the in-flight count in `_redispatch_recut`
+    (`free_slot` alone) — `1.2` is re-dispatched beside `1.3` and this FAILS."""
+    tree = _tree(
+        project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3"))
+    )
+    spawner = FakeWorkerSpawner()
+    parallel = ParallelPolicy(recut_attempts=1, serialize_after_overlap=False)
+
+    def first_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+
+    def crash(*_a: Any, **_k: Any) -> None:
+        raise RuntimeError("simulated crash after the re-cut save")
+
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(coordinator_flow_mod, "discard_candidate_worktree", crash)
+        first, _, _ = make_coordinator(
+            project_v7,
+            tree,
+            spawner=spawner,
+            clock=TickClock(first_tick),
+            max_parallel=3,
+            parallel=parallel,
+        )
+        assert first.run().crashed
+    crashed = load_state(first.run_dir)
+    assert crashed.recut_pending == ["1.2"]
+    assert crashed.workers["1.3"]["state"] == "running"
+    assert crashed.workers["1.3"]["slot"] == 3
+
+    def resumed_tick(n: int) -> None:
+        if n == 3 and "1.3" in spawner.running():
+            spawner.complete("1.3")
+        _recompleted(spawner, "1.2", "from 1.2, re-cut")
+
+    resumed = _resumed(first)
+    resumed.clear_pause()  # `bmad-loop resume` clears the crash too
+    engine, _, _ = make_coordinator(
+        project_v7,
+        _tree(project_v7, others=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3"))),
+        spawner=spawner,
+        clock=TickClock(resumed_tick),
+        max_parallel=1,
+        state=resumed,
+        parallel=parallel,
+    )
+    in_flight_at_spawn: list[list[str]] = []
+    real_spawn = engine._spawn_worker
+
+    def spawn(record: WorkerRecord) -> None:
+        in_flight_at_spawn.append(engine.state.in_flight_keys())
+        real_spawn(record)
+
+    monkeypatch.setattr(engine, "_spawn_worker", spawn)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert in_flight_at_spawn == [["1.2"]]
+    assert _attempts(spawner, "1.2") == 2
+    final = load_state(engine.run_dir)
+    assert final.finished and final.recut_pending == []
+    assert {final.tasks[k].phase for k in ("1.1", "1.2", "1.3")} == {Phase.DONE}
+
+
 def test_drain_report_lists_recut_pending(project_v7):
     """`1.2` is re-cut while its same-epic sibling `1.3` runs, so the latch
     holds it re-cut pending; then `1.3`'s worker pauses on an escalation. The
