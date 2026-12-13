@@ -97,6 +97,7 @@ from .platform_util import (
     filesystem_type,
     is_link_like,
     root_identity_record,
+    safe_segment,
 )
 from .statemachine import advance
 from .workerrun import WorkerIntegrationRefused
@@ -3369,19 +3370,43 @@ class WorktreeFlow:
         ``close_unit_workspace``: `git diff` reads a skip-worktree-pinned hook config
         as clean, so a story's edit to one would miss ``changes.patch`` (DW-479).
         Built while the worktree is still mounted; ``""`` without pins or a mount.
-        Shared by the DEFERRED arm of :meth:`integrate_unit` and
-        :meth:`keep_branch_and_escalate`, so both record the same edits (DW-501).
+        Shared by the DEFERRED arm of :meth:`integrate_unit`,
+        :meth:`keep_branch_and_escalate` and :meth:`write_recut_forensics`, so all
+        record the same edits (DW-501).
         """
+        return WorktreeFlow._pinned_config_forensic_text(task, unit.path)
+
+    @staticmethod
+    def _pinned_config_forensic_text(task: StoryTask, worktree: Path) -> str:
         if not task.pinned_config_rewrites:
             return ""
         try:
-            mounted = unit.path.is_dir()
+            mounted = worktree.is_dir()
         except OSError:
             # an unprovable mount: the per-file reads name the fault
             mounted = True
         if not mounted:
             return ""
-        return _pinned_config_forensics(unit.path, task.pinned_config_rewrites)
+        return _pinned_config_forensics(worktree, task.pinned_config_rewrites)
+
+    def write_recut_forensics(self, task: StoryTask, attempt: int) -> Path | None:
+        """Record a re-cut unit's edits to skip-worktree-pinned hook configs before
+        its worktree is torn down: the ``-recut`` preserve ref keeps only the unit
+        commit, which the pin kept those edits out of. The section the DEFERRED
+        arm appends to ``changes.patch`` (:meth:`_pinned_config_forensic_extra`)
+        is written to ``failed/<key>/recut-<attempt>.patch`` under the run dir and
+        its path returned; None (nothing written) without such an edit or a
+        mounted worktree. A write fault raises, before the re-cut changes
+        anything."""
+        if not task.worktree_path:
+            return None
+        text = self._pinned_config_forensic_text(task, Path(task.worktree_path))
+        if not text:
+            return None
+        patch = self.run_dir / "failed" / safe_segment(task.story_key) / f"recut-{attempt}.patch"
+        patch.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes_confined(patch, text.encode("utf-8"), confine_root=self.run_dir)
+        return patch
 
     def _carried_artifact_rels(self, repo: Path, task: StoryTask) -> tuple[str, ...]:
         """The repo-relative posix paths the RUN commits for itself after the merge —

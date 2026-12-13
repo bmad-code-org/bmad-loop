@@ -93,7 +93,7 @@ from bmad_loop.runs import STOP_REQUEST_FILE
 from bmad_loop.tickets_engine import TicketsEngine
 from bmad_loop.tickettree import TicketsCrashed, TicketsV6KeyUnreadable
 from bmad_loop.workspace import candidate_worktree_path, unit_branch_name, unit_worktrees_dir
-from bmad_loop.worktree_flow import WorktreeFlow
+from bmad_loop.worktree_flow import UnitRecut, WorktreeFlow
 
 # ------------------------------------------------------------------ fakes
 
@@ -709,6 +709,64 @@ def test_conflicting_sibling_is_recut_and_lands_without_pause(project_v7):
     old_dir = runs.run_dir_for(project_v7.project, first_req.run_id)
     assert not (unit_worktrees_dir(old_dir) / safe_segment("1.2")).exists()
     assert not candidate_worktree_path(engine.run_dir, "1.2").exists()
+
+
+def test_recut_records_pinned_config_edit_before_teardown(project_v7, monkeypatch):
+    """A re-cut unit whose worktree holds an edit to a skip-worktree-pinned hook
+    config (``pinned_config_rewrites``) has that edit written to
+    ``failed/<key>/recut-<attempt>.patch`` (`WorktreeFlow.write_recut_forensics`)
+    before its worktree is torn down, journaled `unit-closed` with the patch:
+    the ``-recut`` preserve ref holds only the unit commit the pin kept the edit
+    out of. The re-dispatched unit lands as usual.
+    Ablation (performed): drop the `write_recut_forensics` call in
+    `_recut_unit` -> FAILED (no patch, the edit dies with the worktree)."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        _recompleted(spawner, "1.2", "from 1.2, re-cut")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    real_recut = engine._recut_unit
+    worktrees: list[Path] = []
+
+    def recut(sig: UnitRecut) -> None:
+        # the worker's provisioning pinned `hooks.json`; its build then edited it
+        task = engine.state.tasks[sig.key]
+        worktree = Path(task.worktree_path)
+        worktrees.append(worktree)
+        (worktree / "hooks.json").write_text('{"model": "edited"}\n', encoding="utf-8")
+        task.pinned_config_rewrites = {
+            "hooks.json": {"dialect": "claude", "text": '{"model": "pinned"}\n'}
+        }
+        real_recut(sig)
+
+    monkeypatch.setattr(engine, "_recut_unit", recut)
+
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert len(_kinds(engine, "unit-recut")) == 1
+    patch = engine.run_dir / "failed" / safe_segment("1.2") / "recut-1.patch"
+    text = patch.read_text(encoding="utf-8")
+    assert "hooks.json: changed outside the relay hooks (keys: model)" in text
+    assert '# +{"model": "edited"}' in text
+    [closed] = [e for e in _kinds(engine, "unit-closed") if e["story_key"] == "1.2"]
+    assert (closed["patch"], closed["kept"]) == (str(patch), False)
+    assert worktrees and not worktrees[0].exists()
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.2"].phase == Phase.DONE
+    assert state.tasks["1.2"].pinned_config_rewrites == {}
 
 
 def test_recut_budget_spent_escalates_with_kept_refs(project_v7):

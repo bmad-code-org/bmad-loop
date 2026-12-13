@@ -1160,7 +1160,10 @@ class CoordinatorFlowMixin(_MixinBase):
 
         In order: the unit's commit is kept under a preserve ref
         (`orphan_preserve_ref_name`, ``-recut``: the ``refs/attempt-preserve-dirty``
-        family `prune_preserve_refs` bounds); the work source undoes its
+        family `prune_preserve_refs` bounds), and an edit to a skip-worktree-pinned
+        hook config, which that commit cannot hold, is written to a forensic patch
+        (`WorktreeFlow.write_recut_forensics`, journaled `unit-closed` with its
+        ``patch`` after `unit-recut`); the work source undoes its
         landing-assumed writes (`_reopen_unlanded_close`, non-degrading: a fault
         pauses at ``story-gate`` with the task still BUILT in the lane and its
         close obligation kept, so the resume retries the re-cut) and walks its
@@ -1189,6 +1192,7 @@ class CoordinatorFlowMixin(_MixinBase):
                 raise e from None
             if kept != head:
                 raise
+        patch = self._worktree_flow.write_recut_forensics(task, (task.recut_count or 0) + 1)
         try:
             self._reopen_unlanded_close(task, may_degrade=False)
         except (deferredwork.LedgerReadError, OSError) as e:
@@ -1227,6 +1231,10 @@ class CoordinatorFlowMixin(_MixinBase):
         if latched is not None:
             self.journal.append(
                 "overlap-latched", scope=latched, story_key=key, trigger=sig.trigger
+            )
+        if patch is not None:
+            self.journal.append(
+                "unit-closed", story_key=key, branch=task.branch, kept=False, patch=str(patch)
             )
         discard_candidate_worktree(repo, candidate_worktree_path(self.run_dir, key), self.run_dir)
         if task.worktree_path:

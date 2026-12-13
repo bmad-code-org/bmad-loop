@@ -78,6 +78,7 @@ Each project gets a subtree keyed by the first 16 hex characters of the SHA-256 
 ├── feedback/<story>-<n>.md     verification-failure feedback handed to the next session
 ├── deferred/<story>/           stashed spec of a deferred story
 ├── failed/<unit>/changes.patch diff of a dropped unit
+├── failed/<unit>/recut-<n>.patch  parallel runs: a re-cut unit's edits to skip-worktree-pinned hook configs
 ├── resolve/<story>/            escalation context.json and the resolve agent's resolution.json
 ├── restore/<story>.patch       tickets mode: a plan's intent-gap patch, moved out of the tree at re-arm
 ├── ctl-window                  TUI: the control window that last accepted this run
