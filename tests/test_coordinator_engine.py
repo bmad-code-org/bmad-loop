@@ -1094,13 +1094,15 @@ def test_resume_recuts_a_queued_built_unit_through_the_lane(project_v7, monkeypa
             raise RuntimeError("host lost after the target advanced")
         real_append(kind, **fields)
 
-    monkeypatch.setattr(first.journal, "append", host_lost)
-    assert first.run().crashed
+    # a scoped context, not `monkeypatch.undo()`: undo would also revert the
+    # autouse fixtures' patches (the fake pid probe, the state-root isolation)
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(first.journal, "append", host_lost)
+        assert first.run().crashed
     crashed = load_state(first.run_dir)
     assert crashed.integration_queue == ["1.1", "1.2"]
     assert crashed.tasks["1.2"].phase is Phase.BUILT
     assert _kinds(first, "unit-recut") == []
-    monkeypatch.undo()
 
     def resumed_tick(n: int) -> None:
         del n

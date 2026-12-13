@@ -1966,8 +1966,11 @@ def test_recut_reopen_fault_pauses_with_the_built_bundle_kept(project_v7_store_r
     def fault(task: StoryTask) -> None:
         raise OSError(f"simulated ledger fault for {task.story_key}")
 
-    monkeypatch.setattr(first, "_reopen_ledger_after_defer", fault)
-    summary = first.run()
+    # a scoped context, not `monkeypatch.undo()`: undo would also revert the
+    # autouse fixtures' patches (the state-root isolation the grant write uses)
+    with monkeypatch.context() as fault_patch:
+        fault_patch.setattr(first, "_reopen_ledger_after_defer", fault)
+        summary = first.run()
 
     assert summary.paused and not summary.crashed, summary.crash_error
     assert [r.unit for r in spawner.requests] == [KA, KB]
@@ -1984,7 +1987,6 @@ def test_recut_reopen_fault_pauses_with_the_built_bundle_kept(project_v7_store_r
     assert state.recut_pending == [] and state.overlap_latched == []
     assert state.workers[KB]["state"] == "built"
     assert not ledger_entries(paths)["DW-2"].open
-    monkeypatch.undo()
     # `bmad-loop resume` stamps the grant set afresh, as the CLI does
     runs.write_trusted_grants_digest(paths.project, first.state.run_id, _GRANTS)
 
