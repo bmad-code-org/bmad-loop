@@ -34,7 +34,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
 from . import (
+    deferredwork,
     envvars,
+    gates,
     runs,
     verify,
     workerrun,
@@ -83,6 +85,7 @@ from .escalation import (
 from .journal import load_state
 from .model import (
     PAUSE_ESCALATION,
+    PAUSE_STORY_GATE,
     PAUSE_WORKER_DRAIN,
     Phase,
     RunState,
@@ -458,10 +461,11 @@ class CoordinatorFlowMixin(_MixinBase):
         A `UnitRecut` out of the lane (a candidate conflict ``[parallel]
         recut_attempts`` allows re-cutting, `_recut_requested`) is no pause: the
         lane did not pop the unit, and `_recut_unit` takes it out of the lane for
-        re-dispatch. A `RunPaused` out of `_recut_unit` itself (a walk-back that
-        refused) is a lane pause like any other, so running workers are drained
-        before the run pauses. ``_lane_recut_armed`` is set only for this drain,
-        so a resume's replay pass that reaches the lane escalates as before."""
+        re-dispatch. A `RunPaused` out of `_recut_unit` itself (a walk-back or
+        reopen that refused) is a lane pause like any other, so running workers
+        are drained before the run pauses. ``_lane_recut_armed`` is set only for
+        this drain, so a resume's replay pass that reaches the lane escalates as
+        before."""
         drain = self._drain()
         if drain is not None and drain.lane is not None:
             return False
@@ -1157,12 +1161,14 @@ class CoordinatorFlowMixin(_MixinBase):
         In order: the unit's commit is kept under a preserve ref
         (`orphan_preserve_ref_name`, ``-recut``: the ``refs/attempt-preserve-dirty``
         family `prune_preserve_refs` bounds); the work source undoes its
-        landing-assumed writes (`_reopen_unlanded_close`) and walks its record back
-        (`_recut_walk_back`); the task moves BUILT → PENDING and is replaced by
-        its re-cut placeholder (`StoryTask.recut_placeholder`), leaves the lane,
-        its worker record reads ``recut`` and it joins `RunState.recut_pending`,
-        its scope latched to serial under ``[parallel] serialize_after_overlap``
-        (`_recut_scope`); all saved before `unit-recut` (and a first
+        landing-assumed writes (`_reopen_unlanded_close`, non-degrading: a fault
+        pauses at ``story-gate`` with the task still BUILT in the lane and its
+        close obligation kept, so the resume retries the re-cut) and walks its
+        record back (`_recut_walk_back`); the task moves BUILT → PENDING and is
+        replaced by its re-cut placeholder (`StoryTask.recut_placeholder`), leaves
+        the lane, its worker record reads ``recut`` and it joins
+        `RunState.recut_pending`, its scope latched to serial under ``[parallel]
+        serialize_after_overlap`` (`_recut_scope`); all saved before `unit-recut` (and a first
         `overlap-latched`) is journaled. The candidate and the old unit worktree
         are torn down last, best-effort: a crash before then leaves orphans the
         orphan reconcile and ``clean`` reclaim, never a queued unit with no
@@ -1183,7 +1189,18 @@ class CoordinatorFlowMixin(_MixinBase):
                 raise e from None
             if kept != head:
                 raise
-        self._reopen_unlanded_close(task)
+        try:
+            self._reopen_unlanded_close(task, may_degrade=False)
+        except (deferredwork.LedgerReadError, OSError) as e:
+            # journaled `sweep-bundle-reopen-failed` already; nothing is saved yet
+            reason = (
+                f"re-cutting {key}: its landing-assumed writes could not be undone "
+                f"({type(e).__name__}: {e}); it stays built in the integration lane "
+                f"with its close on record — repair the deferred-work ledger, then "
+                f"`bmad-loop resume {self.state.run_id}`, which retries the re-cut"
+            )
+            gates.notify(self.policy, self.run_dir, f"re-cut refused: {key}", reason)
+            raise RunPaused(reason, PAUSE_STORY_GATE, key) from e
         self._recut_walk_back(task)
         advance(task, Phase.PENDING)
         new = task.recut_placeholder(ref)

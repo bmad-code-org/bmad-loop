@@ -10320,8 +10320,8 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         """Reopen an isolated bundle's shared-store close when the bundle ends
         without landing (DW-569): before the terminal save of every escalation
         (:meth:`_escalate`, ``WorktreeFlow.escalate_unit`` for an in-flight unit,
-        ``WorktreeFlow.keep_branch_and_escalate`` for a failed merge-back) and
-        every plugin veto (:meth:`_vetoed`). The defer has its own arm
+        ``WorktreeFlow.keep_branch_and_escalate`` for a failed merge-back), every
+        plugin veto (:meth:`_vetoed`) and every re-cut. The defer has its own arm
         (:meth:`_defer`).
 
         Acts only on the isolated arm (``self._isolated or task.worktree_path``)
@@ -10347,7 +10347,9 @@ class SweepEngine(CoordinatorFlowMixin, Engine):
         :func:`~bmad_loop.runs.held_sweep_closes`. Without it (a ``defer`` or
         ``skip`` veto, which do not stop the run) the fault then propagates, so
         the task is not yet terminal and the crashed run stays unfinished and
-        guarded.
+        guarded. A coordinator's re-cut (`CoordinatorFlowMixin._recut_unit`)
+        calls it without too, before it replaces the task: the fault becomes a
+        ``story-gate`` pause with the BUILT task and its close kept.
 
         The other ends of such a run (a pause other than an escalation, a stop,
         a crash) reopen nothing, and no reopen path is built for them (DW-571).

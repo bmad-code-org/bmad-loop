@@ -5944,14 +5944,16 @@ class Engine:
         write that fails raises ``RunPaused`` with the latch kept. Base: none."""
         del task
 
-    def _reopen_unlanded_close(self, task: StoryTask) -> None:
+    def _reopen_unlanded_close(self, task: StoryTask, *, may_degrade: bool = True) -> None:
         """Undo the work source's writes that assumed ``task``'s code would land,
         now that it ends without landing: before the terminal save of every
         escalation (:meth:`_escalate`, and ``WorktreeFlow``'s ``escalate_unit`` /
-        ``keep_branch_and_escalate``) and every plugin veto (:meth:`_vetoed`).
-        A sweep reopens an isolated bundle's close in a shared-store ledger
-        (DW-569). Base: none."""
-        del task
+        ``keep_branch_and_escalate``), every plugin veto (:meth:`_vetoed`) and a
+        coordinator's re-cut (`CoordinatorFlowMixin._recut_unit`). A sweep
+        reopens an isolated bundle's close in a shared-store ledger (DW-569);
+        ``may_degrade`` False makes its fault propagate instead of only being
+        journaled. Base: none."""
+        del task, may_degrade
 
     def _recut_requested(self, task: StoryTask, trigger: str) -> bool:
         """Whether ``task``'s integration-candidate failure (``trigger``:

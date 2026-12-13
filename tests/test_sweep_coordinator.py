@@ -1941,6 +1941,70 @@ def test_conflicting_bundle_is_recut_and_lands(project_v7_store_repo):
     assert not entries["DW-1"].open and not entries["DW-2"].open
 
 
+def test_recut_reopen_fault_pauses_with_the_built_bundle_kept(project_v7_store_repo, monkeypatch):
+    """A re-cut whose shared-ledger reopen faults does not degrade: b's reopen
+    (`_reopen_ledger_after_defer`) raises, `sweep-bundle-reopen-failed` is
+    journaled, and the run pauses at ``story-gate`` on b before anything is
+    replaced. b stays BUILT in the integration lane with its close on record
+    (``bundle_closes_intended``), nothing is re-cut pending and DW-2 still
+    reads ``done``. The resume retries the re-cut over the same preserve ref:
+    the reopen now succeeds, b is re-dispatched once and lands.
+    Ablation (performed): the re-cut's reopen called with ``may_degrade`` True
+    -> FAILED (the fault is only journaled and b is re-cut with its close
+    dropped)."""
+    paths, topology = _store_ledger(project_v7_store_repo, ("DW-1", "DW-2"))
+    spawner = SweepBundleSpawner(paths)
+    first = _coordinator(
+        paths,
+        topology,
+        [_bundle(A, "DW-1"), _bundle(B, "DW-2")],
+        spawner=spawner,
+        clock=TickClock(_recut_first_conflict(spawner)),
+        parallel=_RECUT,
+    )
+
+    def fault(task: StoryTask) -> None:
+        raise OSError(f"simulated ledger fault for {task.story_key}")
+
+    monkeypatch.setattr(first, "_reopen_ledger_after_defer", fault)
+    summary = first.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == [KA, KB]
+    [failed] = _records(first, "sweep-bundle-reopen-failed")
+    assert (failed["story_key"], failed["dw_ids"]) == (KB, ["DW-2"])
+    assert _records(first, "unit-recut") == []
+    state = load_state(first.run_dir)
+    assert (state.paused_stage, state.paused_story_key) == ("story-gate", KB)
+    assert "simulated ledger fault" in (state.paused_reason or "")
+    assert state.tasks[KA].phase == Phase.DONE
+    assert state.tasks[KB].phase == Phase.BUILT and KB in state.integration_queue
+    assert state.tasks[KB].bundle_closes_intended == ["DW-2"]
+    assert state.tasks[KB].recut_count in (None, 0)
+    assert state.recut_pending == [] and state.overlap_latched == []
+    assert state.workers[KB]["state"] == "built"
+    assert not ledger_entries(paths)["DW-2"].open
+    monkeypatch.undo()
+    # `bmad-loop resume` stamps the grant set afresh, as the CLI does
+    runs.write_trusted_grants_digest(paths.project, first.state.run_id, _GRANTS)
+
+    def resumed_tick(n: int) -> None:
+        del n
+        _recomplete_bundle(spawner, KB, "from b, re-cut")
+
+    resumed, _ = _resume(paths, first, spawner=spawner, clock=TickClock(resumed_tick))
+    summary = resumed.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == [KA, KB, KB]
+    [recut] = _records(resumed, "unit-recut")
+    assert recut["story_key"] == KB
+    final = load_state(resumed.run_dir)
+    assert final.tasks[KB].phase == Phase.DONE and final.recut_pending == []
+    assert _on_target(paths, resumed, spawner.commits[KB])
+    assert not ledger_entries(paths)["DW-2"].open
+
+
 def test_t1_conflicting_bundle_is_recut_and_lane_carries_once(project_v7):
     """Under T1 a conflicting bundle's close and harvest live only in its worker's
     worktree copy, left out of its unit commit (DW-692), so the re-cut has
