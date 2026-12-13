@@ -1217,6 +1217,63 @@ def test_recut_walk_back_refuses_while_the_worker_may_be_live(project_v7_store_r
     ]
 
 
+def test_recut_walk_back_pause_drains_running_siblings(project_v7, monkeypatch):
+    """A re-cut whose walk-back pauses (`_pause_rearm`, ``ticket-tree``) while a
+    sibling still builds is a lane pause like any other: `1.2` conflicts and is
+    re-cut, its walk-back refuses, and a ``pause`` drain starts and waits for
+    `1.3` (adopted BUILT, not landed) before the run pauses once at
+    ``ticket-tree``. `1.2` stays BUILT in the lane, not re-cut.
+    Ablation (performed): the `UnitRecut` handler back beside, not inside, the
+    `RunPaused` handler in `_step_lane` -> FAILED (no drain, the run pauses at
+    once with `1.3` still running)."""
+    tree = _tree(
+        project_v7,
+        ready_to_start=(ticket_row("1.1"), ticket_row("1.2"), ticket_row("1.3")),
+    )
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
+        if n == 5:
+            spawner.complete("1.2", before_commit=_edit_shared_line("from 1.2"))
+        if n == 8:
+            spawner.complete("1.3")
+
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+
+    def refuse(task: StoryTask) -> None:
+        engine._pause_rearm(task, "simulated refusal")
+
+    monkeypatch.setattr(engine, "_recut_walk_back", refuse)
+
+    summary = engine.run()
+
+    assert summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.3"]
+    assert spawner.events.index(("spawn", "1.3")) < spawner.events.index(("complete", "1.2"))
+    state = load_state(engine.run_dir)
+    assert state.tasks["1.1"].phase == Phase.DONE
+    assert state.tasks["1.2"].phase == Phase.BUILT and "1.2" in state.integration_queue
+    assert state.tasks["1.3"].phase == Phase.BUILT
+    assert state.workers["1.3"]["state"] == "built"
+    assert state.recut_pending == []
+    assert _kinds(engine, "unit-recut") == []
+    [started] = _kinds(engine, "drain-started")
+    assert (started["reason"], started["story_key"]) == ("pause", "1.2")
+    [lane] = _kinds(engine, "drain-lane-paused")
+    assert (lane["stage"], lane["story_key"]) == (PAUSE_TICKET_TREE, "1.2")
+    assert (state.paused_stage, state.paused_story_key) == (PAUSE_TICKET_TREE, "1.2")
+    assert "simulated refusal" in (state.paused_reason or "")
+    assert len(_kinds(engine, "run-paused")) == 1
+
+
 def _run_real_worker(
     spawner: FakeWorkerSpawner,
     layout: V7Layout,

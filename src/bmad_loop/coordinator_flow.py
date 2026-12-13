@@ -458,20 +458,23 @@ class CoordinatorFlowMixin(_MixinBase):
         A `UnitRecut` out of the lane (a candidate conflict ``[parallel]
         recut_attempts`` allows re-cutting, `_recut_requested`) is no pause: the
         lane did not pop the unit, and `_recut_unit` takes it out of the lane for
-        re-dispatch. ``_lane_recut_armed`` is set only for this drain, so a
-        resume's replay pass that reaches the lane escalates as before."""
+        re-dispatch. A `RunPaused` out of `_recut_unit` itself (a walk-back that
+        refused) is a lane pause like any other, so running workers are drained
+        before the run pauses. ``_lane_recut_armed`` is set only for this drain,
+        so a resume's replay pass that reaches the lane escalates as before."""
         drain = self._drain()
         if drain is not None and drain.lane is not None:
             return False
         self._lane_recut_armed = True
         try:
-            return self._drain_lane()
-        except UnitRecut as sig:
-            # Raised inside the integration lock and out of it by now: the
-            # re-cut's writes never run under `integration_guard`.
-            self._lane_recut_armed = False
-            self._recut_unit(sig)
-            return True
+            try:
+                return self._drain_lane()
+            except UnitRecut as sig:
+                # Raised inside the integration lock and out of it by now: the
+                # re-cut's writes never run under `integration_guard`.
+                self._lane_recut_armed = False
+                self._recut_unit(sig)
+                return True
         except RunPaused as p:
             if self._drain() is None and not self.state.in_flight_keys():
                 raise
