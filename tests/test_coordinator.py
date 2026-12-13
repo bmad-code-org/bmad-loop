@@ -108,6 +108,18 @@ def test_pending_integration_keys_includes_recut_pending():
         pytest.param(
             "verify", 0, 2, {"conflict"}, "escalate", "verify failure is not re-cut", id="not-on"
         ),
+        pytest.param(
+            "conflict",
+            0,
+            2,
+            {"verify"},
+            "escalate",
+            "conflict failure is not re-cut",
+            id="conflict-not-on",
+        ),
+        pytest.param(
+            "conflict", 0, 2, set(), "escalate", "conflict failure is not re-cut", id="empty-on"
+        ),
         pytest.param("conflict", 0, 1, {"conflict"}, "recut", "re-cut 1 of 1", id="recut"),
         pytest.param(
             "verify", 1, 2, {"conflict", "verify"}, "recut", "re-cut 2 of 2", id="recut-verify"

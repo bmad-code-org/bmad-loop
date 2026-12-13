@@ -1039,6 +1039,29 @@ def test_recut_attempts_zero_keeps_todays_drain(project_v7):
     assert state.recut_pending == [] == state.overlap_latched
 
 
+def test_recut_requested_only_while_the_lane_drains(project_v7):
+    """`_recut_requested` allows a re-cut only while `_step_lane` drains the
+    lane (``_lane_recut_armed``): a candidate failure reached anywhere else, a
+    resume's replay pass included, escalates as before, whatever the policy.
+    Ablation (performed): drop the ``_lane_recut_armed`` check and the unarmed
+    call returns True — this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    engine, _, _ = make_coordinator(
+        project_v7,
+        tree,
+        spawner=FakeWorkerSpawner(),
+        clock=TickClock(),
+        parallel=ParallelPolicy(recut_attempts=1, recut_on=("conflict", "verify")),
+    )
+    task = StoryTask(story_key="1.1", epic="epic-cart")
+
+    assert engine._recut_requested(task, "conflict") is False
+    assert engine._recut_requested(task, "verify") is False
+    engine._lane_recut_armed = True
+    assert engine._recut_requested(task, "conflict") is True
+    assert engine._recut_requested(task, "verify") is True
+
+
 @pytest.mark.parametrize("resume_parallel", [2, 1])
 def test_crash_between_recut_save_and_redispatch_dispatches_once(
     project_v7, monkeypatch, resume_parallel
