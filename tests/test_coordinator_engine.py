@@ -1546,29 +1546,48 @@ def test_recut_tokens_accrue_across_attempts(project_v7, wall):
 
 
 @pytest.mark.parametrize(
-    ("recut_on", "env_fault", "recut"),
+    ("recut_on", "env_fault", "failing", "verify_candidate", "recut"),
     [
-        pytest.param(("conflict",), False, False, id="conflict-only-escalates"),
-        pytest.param(("conflict", "verify"), False, True, id="verify-recuts"),
-        pytest.param(("conflict", "verify"), True, False, id="env-fault-escalates"),
+        pytest.param(
+            ("conflict",), False, "1.2", "if-moved", False, id="conflict-only-escalates"
+        ),
+        pytest.param(("conflict", "verify"), False, "1.2", "if-moved", True, id="verify-recuts"),
+        pytest.param(
+            ("conflict", "verify"), True, "1.2", "if-moved", False, id="env-fault-escalates"
+        ),
+        pytest.param(
+            ("conflict", "verify"), False, "1.1", "always", False, id="unmoved-escalates"
+        ),
     ],
 )
-def test_recut_on_verify(project_v7, monkeypatch, recut_on, env_fault, recut):
-    """`1.1` lands first, so `1.2`'s candidate composes on a target that moved
-    since its dispatch, and its first `[verify]` fails. With ``verify`` in
-    ``[parallel] recut_on`` the unit is re-cut (`unit-recut`, trigger
-    ``verify``), re-built on the new target and lands; without it, or when the
-    failure is an environment fault, it escalates and the run pauses as before.
+def test_recut_on_verify(
+    project_v7, monkeypatch, recut_on, env_fault, failing, verify_candidate, recut
+):
+    """`1.1` integrates first; once it lands, `1.2`'s candidate composes on a
+    target that moved since its dispatch. ``failing``'s first candidate
+    `[verify]` fails (`1.1`'s runs only under ``[scm] verify_candidate =
+    "always"``). When `1.2` fails, with
+    ``verify`` in ``[parallel] recut_on`` the unit is re-cut (`unit-recut`,
+    trigger ``verify``), re-built on the new target and lands; without it, or
+    when the failure is an environment fault, it escalates and the run pauses as
+    before. When `1.1` fails, its target never moved since its dispatch, so the
+    failure is its own: it escalates without a re-cut even with ``verify`` in
+    ``recut_on``.
     Ablation (performed): drop the ``verify`` re-cut branch in
     `WorktreeFlow._verify_candidate_or_escalate` and the verify-recuts row
     escalates — this FAILS; drop its ``env_fault`` exclusion (re-cut first) and
-    the env-fault row re-cuts — this FAILS."""
-    policy = dataclasses.replace(_policy(), scm=_scm(2), verify=VerifyPolicy(commands=("verify",)))
+    the env-fault row re-cuts — this FAILS; drop its target-moved comparison and
+    the unmoved-escalates row re-cuts — this FAILS."""
+    policy = dataclasses.replace(
+        _policy(),
+        scm=dataclasses.replace(_scm(2), verify_candidate=verify_candidate),
+        verify=VerifyPolicy(commands=("verify",)),
+    )
     monkeypatch.setattr(sys.modules[__name__], "_coord_policy", lambda max_parallel=2: policy)
 
     def fake_verify(self: TicketsEngine, task: StoryTask, cwd: Path) -> VerifyOutcome:
         del self, cwd
-        if task.story_key == "1.2" and not task.recut_count:
+        if task.story_key == failing and not task.recut_count:
             return VerifyOutcome(ok=False, reason="breaks beside 1.1", env_fault=env_fault)
         return VerifyOutcome(ok=True)
 
@@ -1579,9 +1598,10 @@ def test_recut_on_verify(project_v7, monkeypatch, recut_on, env_fault, recut):
     def on_tick(n: int) -> None:
         if n == 3:
             spawner.complete("1.1")
-        if n == 5:
+        if n == 5 and "1.2" in spawner.running():
             spawner.complete("1.2")
         _recompleted(spawner, "1.2")
+        _recompleted(spawner, "1.1")
 
     engine, _, _ = make_coordinator(
         project_v7,
@@ -1594,6 +1614,10 @@ def test_recut_on_verify(project_v7, monkeypatch, recut_on, env_fault, recut):
     summary = engine.run()
 
     state = load_state(engine.run_dir)
+    verified = [r for r in _kinds(engine, "candidate-verify") if r["story_key"] == failing]
+    assert verified[0]["verify_ok"] is False
+    moved = verified[0]["target_before"] != verified[0]["dispatch_base"]
+    assert moved == (failing == "1.2")
     if recut:
         assert not summary.paused and not summary.crashed, summary.crash_error
         [row] = _kinds(engine, "unit-recut")
@@ -1604,7 +1628,7 @@ def test_recut_on_verify(project_v7, monkeypatch, recut_on, env_fault, recut):
     else:
         assert summary.paused and not summary.crashed, summary.crash_error
         assert _kinds(engine, "unit-recut") == []
-        assert state.tasks["1.2"].phase == Phase.ESCALATED
+        assert state.tasks[failing].phase == Phase.ESCALATED
         assert [r.unit for r in spawner.requests] == ["1.1", "1.2"]
 
 
