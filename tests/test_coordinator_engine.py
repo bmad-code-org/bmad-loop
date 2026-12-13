@@ -1255,6 +1255,92 @@ def test_recut_walks_shared_store_plan_back(project_v7_store_repo):
     assert state.tasks["1.2"].phase == Phase.DONE
 
 
+def test_crash_after_recut_walk_back_recuts_again_on_resume(project_v7_store_repo, monkeypatch):
+    """A shared store: the coordinator dies right after `_recut_walk_back` marked
+    `1.2`'s plan ``ready-for-dev``, before `_recut_unit` saved the re-cut, so the
+    saved unit still reads BUILT and queued. The resume's replay pass defers it
+    to the lane (`_replay_defers_to_lane`), whose re-composed candidate conflicts
+    again: the re-cut finishes (the preserve ref already exists, the walk-back
+    finds the plan already walked back and marks nothing more), `1.2` is
+    re-dispatched once and lands with its plan built.
+    Ablation (performed): drop the existing-ref tolerance around `create_ref` in
+    `_recut_unit` and the resume crashes on the re-cut — this FAILS."""
+    layout = project_v7_store_repo
+    tree = _tree(layout, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
+    plans = {key: Path(tree.finds[key].plan) for key in ("1.1", "1.2")}
+    spawner = FakeWorkerSpawner()
+
+    def on_tick(n: int) -> None:
+        if n == 3:
+            spawner.complete(
+                "1.1", before_commit=_builds_plan(tree, "1.1", "from 1.1", plans["1.1"])
+            )
+        if n == 5:
+            spawner.complete(
+                "1.2", before_commit=_builds_plan(tree, "1.2", "from 1.2", plans["1.2"])
+            )
+        if _attempts(spawner, "1.2") == 2 and "1.2" in spawner.running():
+            spawner.complete(
+                "1.2", before_commit=_builds_plan(tree, "1.2", "from 1.2, re-cut", plans["1.2"])
+            )
+
+    real_mark = tree.mark
+
+    def mark(ref, target, **kw):
+        result = real_mark(ref, target, **kw)
+        if result.outcome == "written":
+            _write_plan(plans[ref], target)
+        return result
+
+    tree.mark = mark  # type: ignore[method-assign]
+    real_walk_back = TicketsEngine._recut_walk_back
+
+    def walk_back_then_crash(self: TicketsEngine, task: StoryTask) -> None:
+        real_walk_back(self, task)
+        raise RuntimeError("simulated crash after the walk-back mark")
+
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(TicketsEngine, "_recut_walk_back", walk_back_then_crash)
+        first, _, _ = make_coordinator(
+            layout,
+            tree,
+            spawner=spawner,
+            clock=TickClock(on_tick),
+            state=_shared_store_state(layout),
+            parallel=ParallelPolicy(recut_attempts=1),
+        )
+        summary = first.run()
+    assert summary.crashed, "the simulated crash must surface"
+    crashed = load_state(first.run_dir)
+    assert crashed.tasks["1.2"].phase == Phase.BUILT
+    assert crashed.integration_queue == ["1.2"] and crashed.recut_pending == []
+    assert _plan_status(plans["1.2"]) == "ready-for-dev"
+    resumed = _resumed(first)
+    resumed.clear_pause()  # `bmad-loop resume` clears the crash too
+
+    engine, _, _ = make_coordinator(
+        layout,
+        tree,
+        spawner=spawner,
+        clock=TickClock(on_tick),
+        state=resumed,
+        parallel=ParallelPolicy(recut_attempts=1),
+    )
+    summary = engine.run()
+
+    assert not summary.paused and not summary.crashed, summary.crash_error
+    assert [r.unit for r in spawner.requests] == ["1.1", "1.2", "1.2"]
+    [row] = _kinds(engine, "unit-recut")
+    assert (row["story_key"], row["trigger"], row["attempt"]) == ("1.2", "conflict", 1)
+    rollback = [m for m in tree.marks if m.reason == "rollback"]
+    assert [(m.ref, m.target, m.outcome) for m in rollback] == [
+        ("1.2", "ready-for-dev", "written")
+    ]
+    final = load_state(engine.run_dir)
+    assert final.tasks["1.2"].phase == Phase.DONE and final.tasks["1.2"].recut_count == 1
+    assert _plan_status(plans["1.2"]) in ("built", "done")
+
+
 def test_recut_t1_needs_no_mark(project_v7):
     """In place (T1) under worktree isolation the re-cut unit's built plan lived
     in its unit worktree, which the re-cut discards: nothing is marked or
