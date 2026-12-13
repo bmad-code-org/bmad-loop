@@ -1065,22 +1065,24 @@ def test_crash_between_recut_save_and_redispatch_dispatches_once(
     def crash(*_a: Any, **_k: Any) -> None:
         raise RuntimeError("simulated crash after the re-cut save")
 
-    monkeypatch.setattr(coordinator_flow_mod, "discard_candidate_worktree", crash)
-    first, _, _ = make_coordinator(
-        project_v7,
-        tree,
-        spawner=spawner,
-        clock=TickClock(first_tick),
-        parallel=ParallelPolicy(recut_attempts=1),
-    )
-    summary = first.run()
+    # a scoped context, not `monkeypatch.undo()`: undo would also revert the
+    # autouse fixtures' patches (the fake pid probe, the state-root isolation)
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(coordinator_flow_mod, "discard_candidate_worktree", crash)
+        first, _, _ = make_coordinator(
+            project_v7,
+            tree,
+            spawner=spawner,
+            clock=TickClock(first_tick),
+            parallel=ParallelPolicy(recut_attempts=1),
+        )
+        summary = first.run()
     assert summary.crashed, "the simulated crash must surface"
     crashed = load_state(first.run_dir)
     assert crashed.recut_pending == ["1.2"]
     assert crashed.workers["1.2"]["state"] == "recut"
     assert crashed.workers["1.2"]["pid"] == 0
     assert _attempts(spawner, "1.2") == 1
-    monkeypatch.undo()
 
     def resumed_tick(n: int) -> None:
         del n
