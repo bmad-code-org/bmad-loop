@@ -368,9 +368,11 @@ class RunHeader(Static):
         if stopping:
             # A RUNNING or UNKNOWN run with a pending graceful-stop request: it never
             # enters the PAUSED/CRASHED/INTERRUPTED branches below, so this stands on
-            # its own.
+            # its own. A coordinator finishes its running worker runs, not one
+            # "current item" (same wording as `cmd_status`).
+            after = "in-flight work" if state.is_coordinator() else "the current item"
             text.append(
-                "\n⏹ graceful stop pending — will stop after the current item",
+                f"\n⏹ graceful stop pending — will stop after {after}",
                 style="bold yellow",
             )
 

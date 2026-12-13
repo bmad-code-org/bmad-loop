@@ -2306,6 +2306,7 @@ def test_status_json_for_a_sweep_run_is_unchanged(project, capsys):
         "max_parallel",
         "in_flight",
         "draining",
+        "recut_pending",
         "worker_of",
         "worker_slot",
         "tasks",
@@ -4989,6 +4990,51 @@ def test_cmd_stop_fans_out_to_live_workers_of_a_dead_parent(tmp_path, monkeypatc
     assert f"run {parent} stopped" in out
 
 
+def test_cmd_stop_ignores_a_recut_record(tmp_path, monkeypatch, capsys):
+    """A ``recut`` record (pid 0: its unit waits re-cut pending, its old worker
+    run is over and may already be cleaned) is no worker to stop: a hard stop
+    stops the live worker only and never fences the cleaned run's id.
+
+    Ablation (performed): drop ``recut`` from the never-runs states in
+    `coordinator_io.workers_that_may_run` -> the record reads as an
+    interrupted launch, its run id is fenced and a worker line printed, and
+    this FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, w1, w2 = "20260101-000000-aaaa", "20260101-000001-bbbb", "20260101-000002-cccc"
+    record = {"slot": 1, "pid": 4201, "dispatch_seq": 1, "dispatch_base": "", "detail": ""}
+    _make_run_with_state(
+        tmp_path,
+        parent,
+        source="tickets",
+        workers={
+            "1.1": {**record, "run_id": w1, "state": "running"},
+            "1.2": {**record, "run_id": w2, "slot": 2, "pid": 0, "state": "recut"},
+        },
+        recut_pending=["1.2"],
+    )
+    stopped: list[str] = []
+    monkeypatch.setattr(runs, "stop_run", lambda run_dir: stopped.append(run_dir.name) or True)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = cli.cmd_stop(
+        argparse.Namespace(
+            project=str(tmp_path), run_id=parent, graceful=False, cancel_graceful=False
+        )
+    )
+
+    assert rc == 0
+    assert stopped == [parent, w1]
+    out = capsys.readouterr().out
+    assert [line for line in out.splitlines() if line.startswith("worker run ")] == [
+        f"worker run {w1} (1.1): stopped"
+    ]
+    assert not runs.run_dir_for(tmp_path, w2).exists()
+
+
 def test_cmd_stop_fans_out_to_a_live_worker_of_a_sweep_parent(tmp_path, monkeypatch, capsys):
     """A parallel sweep fans its bundles out to worker runs as a tickets run
     does, so a hard stop of a sweep coordinator that already died reaches its
@@ -5031,6 +5077,235 @@ def test_cmd_stop_fans_out_to_a_live_worker_of_a_sweep_parent(tmp_path, monkeypa
     assert worker_lines == [f"worker run {w1} (dw-fix-a): stopped"]
 
 
+def test_cmd_stop_reaches_a_live_worker_of_a_nested_sweep(tmp_path, monkeypatch, capsys):
+    """DW-694: a hard stop of a run whose process died reaches the worker runs
+    of the auto-sweep it composed in its own process. The parent records no
+    worker; the nested sweep run, linked only by its `owner_run`, holds a
+    running bundle worker that reads alive: it is stopped and gets its line. A
+    sweep owned by another run is left alone, and nothing is written to either
+    sweep's state.
+
+    Ablation (performed): drop the nested-sweep walk from `_stop_live_workers`
+    -> only the parent was stopped and this FAILED; in `runs.nested_sweep_runs`
+    keep every sweep run regardless of `owner_run` -> the foreign sweep's
+    worker was stopped too and this FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, nested, other = (
+        "20260101-000000-aaaa",
+        "20260101-000001-bbbb",
+        "20260101-000002-cccc",
+    )
+    w1, w2 = "20260101-000003-dddd", "20260101-000004-eeee"
+    _make_run_with_state(tmp_path, parent, source="tickets")
+    nested_dir = _make_run_with_state(
+        tmp_path,
+        nested,
+        run_type="sweep",
+        owner_run=parent,
+        workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+    )
+    _make_run_with_state(
+        tmp_path,
+        other,
+        run_type="sweep",
+        owner_run="20260101-000009-ffff",
+        workers={"dw-fix-b": _worker_rec(w2, 1, "running", pid=4202)},
+    )
+    before = (nested_dir / "state.json").read_bytes()
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name in (w1, w2) else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert stopped == [parent, w1]
+    worker_lines = [ln for ln in captured.out.splitlines() if ln.startswith("worker run ")]
+    assert worker_lines == [f"worker run {w1} (dw-fix-a): stopped"]
+    assert f"run {parent} stopped" in captured.out
+    assert (nested_dir / "state.json").read_bytes() == before
+
+
+def test_cmd_stop_leaves_a_nested_sweep_resumed_on_its_own_after_the_scan(
+    tmp_path, monkeypatch, capsys
+):
+    """A nested sweep found dead by the scan (`runs.nested_sweep_runs`) but
+    resumed on its own before its workers are stopped (its engine.pid now names
+    another live engine) is left to that engine: the stop re-reads the
+    exclusion right before it stops the sweep's workers, so the standalone
+    sweep's running worker is not stopped.
+
+    Ablation (performed): drop the `runs.sweep_runs_on_its_own` re-check from
+    `_stop_live_workers` -> the resumed sweep's worker was stopped and this
+    FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, nested = "20260101-000000-aaaa", "20260101-000001-bbbb"
+    w1 = "20260101-000003-dddd"
+    _make_run_with_state(tmp_path, parent, source="tickets")
+    nested_dir = _make_run_with_state(
+        tmp_path,
+        nested,
+        run_type="sweep",
+        owner_run=parent,
+        workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+    )
+    resumed = {"done": False}
+    real_scan = runs.nested_sweep_runs
+
+    def scan_then_resume(project, owner_dir):
+        found = real_scan(project, owner_dir)
+        (nested_dir / "engine.pid").write_text("999 1.0", encoding="utf-8")
+        resumed["done"] = True
+        return found
+
+    def liveness(run_dir):
+        if run_dir.name == w1 or (run_dir.name == nested and resumed["done"]):
+            return "alive"
+        return "dead"
+
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "nested_sweep_runs", scan_then_resume)
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(runs, "engine_liveness", liveness)
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert resumed["done"]
+    assert stopped == [parent]
+    assert not [ln for ln in captured.out.splitlines() if ln.startswith("worker run ")]
+
+
+def test_cmd_stop_exits_1_when_a_run_that_may_be_a_nested_sweep_cannot_be_read(
+    tmp_path, monkeypatch, capsys
+):
+    """A run dir whose `state.json` does not parse may be a nested sweep of the
+    stopped run with live worker runs: `stop` names it on stderr, says its
+    worker runs may still run and exits 1 — never 0 over "no nested sweeps".
+    Every worker it could read is still stopped.
+
+    Ablation (performed): skip the `fault` print of `_stop_live_workers`' nested
+    walk -> rc 0 and this FAILED; in `runs.nested_sweep_runs`, skip a run whose
+    header does not parse (`run_type == "?"`) -> rc 0 and this FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    parent, nested, torn = (
+        "20260101-000000-aaaa",
+        "20260101-000001-bbbb",
+        "20260101-000002-cccc",
+    )
+    w1 = "20260101-000003-dddd"
+    _make_run_with_state(tmp_path, parent, source="tickets")
+    _make_run_with_state(
+        tmp_path,
+        nested,
+        run_type="sweep",
+        owner_run=parent,
+        workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+    )
+    torn_dir = tmp_path / ".bmad-loop" / "runs" / torn
+    torn_dir.mkdir(parents=True)
+    (torn_dir / "state.json").write_text("{", encoding="utf-8")
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = _stop_parent(tmp_path, parent)
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert stopped == [parent, w1]
+    assert f"worker run {w1} (dw-fix-a): stopped" in captured.out
+    [line] = [ln for ln in captured.err.splitlines() if "nested sweeps" in ln]
+    assert f"run {torn}: cannot read its state" in line
+    assert "may still run" in line
+
+
+@pytest.mark.parametrize("stopped_kind", ["sweep", "worker"])
+def test_cmd_stop_of_a_sweep_or_worker_never_scans_for_nested_sweeps(
+    tmp_path, monkeypatch, capsys, stopped_kind
+):
+    """A sweep run and a worker run never auto-sweep, so their stop never scans
+    the project for nested sweeps: an unrelated run whose `state.json` does not
+    parse leaves `stop <sweep>` and `stop <worker>` printing and exiting 0 as
+    they did before nested sweeps coordinated, a sweep's own live worker still
+    stopped with its line.
+
+    Ablation (performed): drop the sweep/worker early return in
+    `_stop_live_workers` -> both cases exited 1 over the torn run and this
+    FAILED; drop only its `or state.worker_of` -> the ``worker`` case FAILED."""
+    from bmad_loop import coordinator_io, runs
+
+    target, w1, torn = (
+        "20260101-000000-aaaa",
+        "20260101-000001-bbbb",
+        "20260101-000002-cccc",
+    )
+    if stopped_kind == "sweep":
+        _make_run_with_state(
+            tmp_path,
+            target,
+            run_type="sweep",
+            workers={"dw-fix-a": _worker_rec(w1, 1, "running", pid=4201)},
+        )
+    else:
+        # a story-type worker (a tickets coordinator's), so only `worker_of` returns early
+        _make_run_with_state(tmp_path, target, worker_of="20260101-000009-ffff", worker_slot=1)
+    torn_dir = tmp_path / ".bmad-loop" / "runs" / torn
+    torn_dir.mkdir(parents=True)
+    (torn_dir / "state.json").write_text("{", encoding="utf-8")
+    stopped: list[str] = []
+
+    def _stop_run(run_dir):
+        stopped.append(run_dir.name)
+        return True
+
+    monkeypatch.setattr(runs, "stop_run", _stop_run)
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name == w1 else "dead"
+    )
+    monkeypatch.setattr(coordinator_io, "_recorded_pid_alive", lambda pid, identity: False)
+
+    rc = _stop_parent(tmp_path, target)
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "nested sweeps" not in captured.err
+    worker_lines = [ln for ln in captured.out.splitlines() if ln.startswith("worker run ")]
+    if stopped_kind == "sweep":
+        assert stopped == [target, w1]
+        assert worker_lines == [f"worker run {w1} (dw-fix-a): stopped"]
+    else:
+        assert stopped == [target]
+        assert worker_lines == []
+
+
 def _worker_rec(run_id, slot, state, *, pid=0):
     return {
         "run_id": run_id,
@@ -5055,8 +5330,8 @@ def test_cmd_stop_reaches_a_worker_that_has_not_published_its_pid(tmp_path, monk
     """A worker of a dead coordinator still composing (its run reads dead: no
     pid file yet) while the pid its record names is alive is still stopped,
     handed that recorded pid; a worker whose recorded pid is gone is skipped.
-    Ablation (performed): revert `_stop_live_workers`' filter to
-    `runs.engine_liveness(...) != "dead"` — no worker is stopped and this FAILS."""
+    Ablation (performed): revert `coordinator_io.workers_that_may_run`'s filter
+    to `runs.engine_liveness(...) != "dead"` — no worker is stopped and this FAILS."""
     from bmad_loop import coordinator_io, runs
 
     parent = "20260101-000000-aaaa"
@@ -5255,8 +5530,9 @@ def test_cmd_stop_fences_a_worker_whose_launch_pid_was_never_recorded(
     interrupted before the pid was saved, so nothing proves it gone. `stop`
     fences its run id (that launch can never compose it) and reports it
     ``already-finished``, rather than skipping it as dead.
-    Ablation (performed): drop the no-pid clause of `_stop_live_workers`'
-    filter — the worker is skipped, no fence is written, and this FAILS."""
+    Ablation (performed): drop the no-pid clause of
+    `coordinator_io.workers_that_may_run`'s filter — the worker is skipped, no fence is written, and this FAILS.
+    """
     from bmad_loop import coordinator_io, runs
 
     parent = "20260101-000000-aaaa"
@@ -5285,7 +5561,7 @@ def test_cmd_stop_waits_out_a_worker_composed_but_not_yet_pid_published(
     (the composer died before its pid) the worker stays skipped and `stop`
     still exits 0.
     Ablation (performed): drop the `composed_worker_engine` re-read in
-    `_stop_live_workers` — the publishing worker is skipped, only the parent
+    `coordinator_io.workers_that_may_run` — the publishing worker is skipped, only the parent
     is stopped, and the ``publishes`` case FAILS."""
     import threading
     import time
@@ -5373,6 +5649,82 @@ def test_stop_graceful_requests_and_names_current_item(tmp_path, monkeypatch, ca
     assert "current item: 1-2-live" in out  # first non-terminal task, not the DONE one
     assert "bmad-loop resume r1" in out
     assert (run_dir / runs.STOP_REQUEST_FILE).is_file()
+
+
+def test_stop_graceful_on_a_coordinator_names_its_in_flight_workers(tmp_path, monkeypatch, capsys):
+    # A parallel coordinator's first non-terminal task can be a unit it never
+    # admitted; the acknowledgment names the running worker runs instead.
+    from bmad_loop import runs
+    from bmad_loop.model import Phase, StoryTask
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "alive")
+    _make_run_with_state(
+        tmp_path,
+        "r1",
+        policy_snapshot={"scm": {"max_parallel": 3}},
+        tasks={
+            "1-0-pending": StoryTask(story_key="1-0-pending", epic=1, phase=Phase.PENDING),
+            "1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.DEV_RUNNING),
+            "1-2-b": StoryTask(story_key="1-2-b", epic=1, phase=Phase.DEV_RUNNING),
+        },
+        workers={
+            "1-2-b": {"state": "running", "dispatch_seq": 1},
+            "1-1-a": {"state": "running", "dispatch_seq": 2},
+        },
+    )
+    assert cli.main(["stop", "--project", str(tmp_path), "r1", "--graceful"]) == 0
+    out = capsys.readouterr().out
+    assert "will stop after its in-flight work finishes (in flight: 1-2-b, 1-1-a)" in out
+    assert "current item" not in out
+    assert "1-0-pending" not in out
+    assert "bmad-loop resume r1" in out
+
+
+def test_stop_graceful_on_a_coordinator_with_no_worker_running_says_none(
+    tmp_path, monkeypatch, capsys
+):
+    from bmad_loop import runs
+    from bmad_loop.model import Phase, StoryTask
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "alive")
+    _make_run_with_state(
+        tmp_path,
+        "r1",
+        policy_snapshot={"scm": {"max_parallel": 2}},
+        tasks={
+            "1-0-pending": StoryTask(story_key="1-0-pending", epic=1, phase=Phase.PENDING),
+            "1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.BUILT),
+        },
+        workers={"1-1-a": {"state": "built", "dispatch_seq": 1}},  # landing, not running
+    )
+    assert cli.main(["stop", "--project", str(tmp_path), "r1", "--graceful"]) == 0
+    out = capsys.readouterr().out
+    assert "(in flight: none)" in out
+    assert "1-0-pending" not in out
+
+
+def test_stop_graceful_on_a_settled_parallel_run_keeps_the_current_item(
+    tmp_path, monkeypatch, capsys
+):
+    # A coordinator resumed at max_parallel 1 whose worker runs all landed builds
+    # one item at a time: the sequential wording, not an empty in-flight list.
+    from bmad_loop import runs
+    from bmad_loop.model import Phase, StoryTask
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "alive")
+    _make_run_with_state(
+        tmp_path,
+        "r1",
+        tasks={
+            "1-1-a": StoryTask(story_key="1-1-a", epic=1, phase=Phase.DONE),
+            "1-2-b": StoryTask(story_key="1-2-b", epic=1, phase=Phase.DEV_RUNNING),
+        },
+        workers={"1-1-a": {"state": "integrated", "dispatch_seq": 1}},
+    )
+    assert cli.main(["stop", "--project", str(tmp_path), "r1", "--graceful"]) == 0
+    out = capsys.readouterr().out
+    assert "will stop after the current item completes (current item: 1-2-b)" in out
+    assert "in flight" not in out
 
 
 def test_stop_graceful_refuses_dead_engine(tmp_path, monkeypatch, capsys):
@@ -5512,7 +5864,29 @@ def test_status_text_flags_graceful_stop_pending(tmp_path, monkeypatch, capsys):
         tasks={"1-1-live": StoryTask(story_key="1-1-live", epic=1, phase=Phase.DEV_RUNNING)},
     )
     assert cli.main(["status", "--project", str(tmp_path), "r1"]) == 0
-    assert "graceful stop pending" in capsys.readouterr().out
+    assert (
+        "status: in progress — graceful stop pending (will stop after the current item)"
+        in capsys.readouterr().out
+    )
+
+
+def test_status_text_graceful_stop_pending_on_a_coordinator_says_in_flight_work(
+    tmp_path, monkeypatch, capsys
+):
+    from bmad_loop import runs
+    from bmad_loop.model import Phase, StoryTask
+
+    monkeypatch.setattr(runs, "engine_liveness", lambda _rd: "alive")
+    _pending_graceful_run(
+        tmp_path,
+        policy_snapshot={"scm": {"max_parallel": 2}},
+        tasks={"1-1-live": StoryTask(story_key="1-1-live", epic=1, phase=Phase.DEV_RUNNING)},
+        workers={"1-1-live": {"state": "running", "dispatch_seq": 1}},
+    )
+    assert cli.main(["status", "--project", str(tmp_path), "r1"]) == 0
+    out = capsys.readouterr().out
+    assert "status: in progress — graceful stop pending (will stop after in-flight work)" in out
+    assert "current item" not in out
 
 
 def test_status_json_graceful_stop_pending_true(tmp_path, monkeypatch, capsys):
@@ -6150,11 +6524,13 @@ def test_resolve_parent_usage_drain_holds_the_parent_resume_on_a_held_worker(
     assert _worker_phase(tmp_path, "w1", "s1") == Phase.PENDING
     assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
     assert resumed == []
-    assert "NOT resuming run parent — worker w1's re-arm warned" in out.out
+    assert "NOT resuming run parent — worker w1's re-arm held the resume" in out.out
     # A worker re-drives from its pinned dispatch base, so the line must not send the
     # operator to land the correction on the target branch.
     assert "re-drives from its pinned dispatch base base, not from the target branch" in (out.out)
     assert "`bmad-loop resume parent` re-drives s1 from that base as it stands" in out.out
+    # ...and the second exit, abandoning the worker, is named beside it
+    assert "or abandon worker w1 by leaving run parent paused." in out.out
 
 
 def test_resolve_parent_usage_drain_rerun_keeps_an_earlier_workers_hold(
@@ -6202,7 +6578,7 @@ def test_resolve_parent_usage_drain_rerun_keeps_an_earlier_workers_hold(
     assert "worker run w1 for s1 is no longer escalated — skipped" in out.out
     assert "worker run w1 for s1: its re-arm held the resume" in out.out
     assert _worker_phase(tmp_path, "w2", "s2") == Phase.PENDING
-    assert "NOT resuming run parent — worker w1's re-arm warned" in out.out
+    assert "NOT resuming run parent — worker w1's re-arm held the resume" in out.out
     assert resumed == []
 
 
@@ -6622,8 +6998,10 @@ def test_resolve_parent_usage_drain_no_resume_names_a_held_workers_dispatch_base
     )
     out = capsys.readouterr()
     assert rc == 0, out.err
-    assert "run parent left paused (--no-resume) — worker w1's re-arm warned" in out.out
+    assert "run parent left paused (--no-resume) — worker w1's re-arm held the resume" in out.out
     assert "re-drives from its pinned dispatch base base, not from the target branch" in out.out
+    assert "`bmad-loop resume parent` re-drives s1 from that base as it stands" in out.out
+    assert "or abandon worker w1 by leaving run parent paused." in out.out
     assert "resume when ready" not in out.out
     assert resumed == []
 
@@ -9330,6 +9708,51 @@ def test_resolve_holds_the_resume_when_the_correction_cannot_reach_the_redrive(
     out, _err = capsys.readouterr()
     assert "NOT resuming in this gesture" in out
     assert resumed == ["r2"]  # a hold is authoritative even when it has no notice
+
+
+def test_resolve_alone_names_a_held_workers_two_exits(tmp_path, monkeypatch, capsys):
+    """`resolve <worker>` run alone: a worker's re-drive mounts from the commit its
+    coordinator pinned at dispatch, which no correction can reach, so the hold line
+    names its two exits — resume from that base as it stands, or abandon the worker —
+    instead of telling the operator to land the correction first. A non-worker run
+    under the same isolation keeps the old line.
+
+    Ablation: drop the worker arm of `cmd_resolve`'s hold print and the worker leg
+    reddens on the "re-drives s1 from that base" assertion (the old line prints).
+    """
+    from bmad_loop import runs
+    from bmad_loop.journal import load_state, save_state
+
+    _write_policy(tmp_path, '[scm]\nisolation = "worktree"\n')
+    resumed: list[str] = []
+    monkeypatch.setattr(cli, "_resume_paused_run", lambda proj, rd: resumed.append(rd.name) or 0)
+    monkeypatch.setattr(
+        runs, "rearm_escalation", lambda rd, key, **kwargs: runs.RearmOutcome(key, (), True)
+    )
+
+    worker_dir = _escalated_run(tmp_path, "w1")
+    state = load_state(worker_dir)
+    state.worker_of = "parent"
+    state.tasks["s1"].dispatch_base = "0123456789ab" + "c" * 28
+    save_state(worker_dir, state)
+    rc = cli.main(["resolve", "--project", str(tmp_path), "w1", "--no-interactive", "--resume"])
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert resumed == []  # the hold still stands for a worker
+    assert "NOT resuming in this gesture" in out
+    assert "pinned at dispatch (0123456789ab)" in out
+    assert "`bmad-loop resume w1` re-drives s1 from that base as it stands" in out
+    assert "abandon the worker by leaving run w1 (and its coordinator run parent) un-resumed" in out
+    # negative: no "land the correction first" for a base no correction reaches
+    assert "the correction has to reach the re-drive" not in out
+
+    _escalated_run(tmp_path, "r2")
+    rc = cli.main(["resolve", "--project", str(tmp_path), "r2", "--no-interactive", "--resume"])
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert "the correction has to reach the re-drive first" in out
+    assert "abandon" not in out
+    assert resumed == []
 
 
 def test_resolve_appends_the_next_step_imperative(tmp_path, monkeypatch, capsys):
@@ -12087,11 +12510,12 @@ def test_parallel_source_conflict_leftover_units_arm():
         assert runsetup.parallel_source_conflict(landed, broken) is None
 
 
-def test_reject_parallel_source_refuses_a_chained_child_run_only(capsys):
-    """A chained initiative child run is a tickets run the coordinator never engages
-    for, so it is refused too; a plain tickets run and a serial policy are not.
-    Ablation (performed): drop the `parent_initiative` arm and the chained row
-    returns None — this FAILS."""
+def test_reject_parallel_source_accepts_a_chained_child_run(capsys):
+    """A chained initiative child run is a tickets run the coordinator fans out, so
+    resume, resolve and the TUI re-arm do not refuse it under `max_parallel > 1`,
+    as a plain tickets run is not refused; its sprint-sourced sibling still is.
+    Ablation (performed): restore a `parent_initiative` arm in
+    `parallel_source_conflict` and the chained run is refused — this FAILS."""
     from bmad_loop.model import RunState
 
     parallel = policy_mod.loads(PARALLEL_TICKETS_TABLES)
@@ -12099,11 +12523,13 @@ def test_reject_parallel_source_refuses_a_chained_child_run_only(capsys):
         run_id="r1", project="p", started_at="now", source="tickets", parent_initiative="shop"
     )
     plain = RunState(run_id="r2", project="p", started_at="now", source="tickets")
+    sprint = RunState(run_id="r3", project="p", started_at="now", source="sprint-status")
 
-    assert cli._reject_parallel_source(parallel, chained) == 1
-    assert "child of initiative chain shop" in capsys.readouterr().err
+    assert cli._reject_parallel_source(parallel, chained) is None
     assert cli._reject_parallel_source(parallel, plain) is None
-    assert cli._reject_parallel_source(policy_mod.loads(""), chained) is None
+    assert capsys.readouterr().err == ""
+    assert cli._reject_parallel_source(parallel, sprint) == 1
+    assert "runs tickets only" in capsys.readouterr().err
 
 
 def test_resume_rechecks_liveness_inside_the_state_lock(tmp_path, monkeypatch, capsys):
@@ -18648,36 +19074,46 @@ def test_dry_run_tickets_parent_refuses_epic_and_story(project, monkeypatch, cap
     assert out == ""
 
 
-def test_run_chained_initiative_refuses_max_parallel_above_one(project, monkeypatch, capsys):
-    """A chained child run never engages the coordinator, so a parent initiative run
-    under `max_parallel > 1` would build every child one ticket at a time: `run`
-    refuses it with exit 1 before any child launches or a run dir exists.
-    Ablation (performed): delete the check and the chain launches its first child
-    — this FAILS."""
+def test_run_chained_initiative_builds_each_child_under_max_parallel(project, monkeypatch, capsys):
+    """A chained child run coordinates its own child's tickets, so `run` on a parent
+    initiative under `max_parallel > 1` is not refused: it launches AUTH as a
+    chained child run, closes it once drained and goes on to BILLING, as at
+    `max_parallel = 1`. Ablation (performed): restore the launch-time refusal and
+    `run` exits 1 with no child built — this FAILS."""
     built = _chain_project(
-        project, monkeypatch, capsys, ["drain"], policy=CHAIN_POLICY + "max_parallel = 2\n"
+        project, monkeypatch, capsys, ["drain", "drain"], policy=CHAIN_POLICY + "max_parallel = 2\n"
     )
 
-    rc = cli.main(["run", "--project", str(project.project)])
+    assert cli.main(["run", "--project", str(project.project)]) == 0
 
-    assert rc == 1
-    assert cli._chain_parallel_refusal(CHAIN_PARENT, 2) + "\n" in capsys.readouterr().err
-    assert built == []
-    runs_dir = project.project / runs.RUNS_DIR
-    assert not runs_dir.exists() or not any(runs_dir.iterdir())
+    out = capsys.readouterr().out
+    assert [(s.initiative, s.parent_initiative) for _, s, _ in built] == [
+        (CHAIN_AUTH, CHAIN_PARENT),
+        (CHAIN_BILLING, CHAIN_PARENT),
+    ]
+    assert [s.max_parallel_snapshot() for _, s, _ in built] == [2, 2]
+    assert f"initiative chain {CHAIN_PARENT}: {CHAIN_AUTH} -> {CHAIN_BILLING}" in out
+    assert f"initiative chain {CHAIN_PARENT}: ends (all-done)" in out
+    assert _initiative_status(project, CHAIN_AUTH) and _initiative_status(project, CHAIN_BILLING)
 
 
-def test_dry_run_chained_initiative_refuses_max_parallel_above_one(project, monkeypatch, capsys):
-    """The chain's dry run refuses as `run` does, printing no preview. Ablation
-    (performed): drop the dry run's check and it previews the chain with exit 0
-    — this FAILS."""
+def test_dry_run_chained_initiative_previews_under_max_parallel(project, monkeypatch, capsys):
+    """The chain's dry run previews under `max_parallel > 1` as `run` launches:
+    the children in build order and the predicted line, exit 0, nothing written.
+    Ablation (performed): restore the dry run's refusal and it exits 1 with no
+    preview — this FAILS."""
     _chain_project(project, monkeypatch, capsys, [], policy=CHAIN_POLICY + "max_parallel = 2\n")
 
-    rc, out, err, _ = _chain_dry_run(project, monkeypatch, capsys)
+    rc, out, err, written = _chain_dry_run(project, monkeypatch, capsys)
 
-    assert rc == 1
-    assert cli._chain_parallel_refusal(CHAIN_PARENT, 2) + "\n" in err
-    assert out == ""
+    assert rc == 0, err
+    assert written == ""
+    assert out.splitlines()[0] == (
+        f"tickets mode: parent initiative {CHAIN_PARENT} — 2 children in build order:"
+    )
+    assert out.splitlines()[-1] == (
+        f"predicted: chain starts with {CHAIN_AUTH}; later children are chosen as each finishes"
+    )
 
 
 def test_dry_run_tickets_parent_with_nothing_to_build_prints_the_end(project, monkeypatch, capsys):
@@ -19471,8 +19907,8 @@ def _record_child_run(
     chained=True,
 ):
     """A recorded run of AUTH: unfinished unless ``finished``, a child run of the
-    parent while ``chained`` (else a direct run of AUTH, as a parallel run is), and a
-    parallel worker run of the coordinator ``worker_of`` when it is given."""
+    parent while ``chained`` (else a direct run of AUTH), and a parallel worker run
+    of the coordinator ``worker_of`` when it is given."""
     from bmad_loop.journal import save_state
     from bmad_loop.model import RunState
 
@@ -19558,11 +19994,11 @@ def test_run_closes_a_drained_child_whose_only_unfinished_run_is_a_dead_sweep(
 def test_a_stopped_worker_run_defers_its_hold_on_a_drained_child_to_its_coordinator(
     project, monkeypatch, capsys, coordinator
 ):
-    """A parallel worker run of AUTH (a direct parallel run: chained runs refuse
-    `max_parallel` > 1) carries its coordinator's initiative. A stopped worker left
-    behind a finished coordinator defers to it and holds nothing, so AUTH is closed
-    and BILLING built; behind a paused coordinator the coordinator itself holds AUTH;
-    an orphan worker, whose coordinator run dir is gone, holds AUTH by its own
+    """A parallel worker run of AUTH (here a direct parallel run's) carries its
+    coordinator's initiative. A stopped worker left behind a finished coordinator
+    defers to it and holds nothing, so AUTH is closed and BILLING built; behind a
+    paused coordinator the coordinator itself holds AUTH; an orphan worker, whose
+    coordinator run dir is gone, holds AUTH by its own
     status. Ablation (performed): drop the `worker_of` deferral in
     `_child_runs_holding` and the stopped worker holds AUTH behind its finished
     coordinator, BILLING never launching — the `finished` case FAILS."""
@@ -19838,6 +20274,170 @@ def test_chain_driver_ignores_a_finished_worker_run(project, monkeypatch):
     finished = types.SimpleNamespace(state=state)
 
     assert cli._drive_initiative_chain(project.project, None, None, finished) == 0
+
+
+_CHAIN_WORKER = "20990101-000000-00a1"
+
+
+def _chain_with_auth_workers(project, monkeypatch, capsys, outcomes, *, stranded=False):
+    """`_chain_project` under `max_parallel = 2` whose AUTH run, once it ran,
+    leaves a worker run of itself recorded (`_CHAIN_WORKER`, unfinished, chained)
+    — or, when ``stranded``, a parallel unit `1.2` its own state never landed
+    (a worker record `built`, still queued). Returns `_chain_project`'s list."""
+    from bmad_loop.journal import save_state
+
+    built = _chain_project(
+        project, monkeypatch, capsys, outcomes, policy=CHAIN_POLICY + "max_parallel = 2\n"
+    )
+    root = project.project
+
+    class Engine(cli.TicketsEngine):
+        def run(self):
+            summary = super().run()
+            if self.state.initiative == CHAIN_AUTH:
+                if stranded:
+                    self.state.workers = {
+                        "1.2": {
+                            "run_id": _CHAIN_WORKER,
+                            "slot": 1,
+                            "dispatch_seq": 1,
+                            "state": "built",
+                        }
+                    }
+                    self.state.integration_queue = ["1.2"]
+                    save_state(self.run_dir, self.state)
+                else:
+                    _record_child_run(root, _CHAIN_WORKER, worker_of=self.state.run_id)
+            return summary
+
+    monkeypatch.setattr(cli, "TicketsEngine", Engine)
+    return built
+
+
+def _chain_wait_seams(monkeypatch) -> list:
+    """The chain driver's sleep and clock on a fake clock each sleep advances.
+    Returns the list each sleep appends its seconds to; a wait past 50 sleeps
+    fails the test."""
+    clock = [0.0]
+    sleeps: list = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+        if len(sleeps) > 50:
+            raise AssertionError("the chain's wait for worker runs never ended")
+
+    monkeypatch.setattr(cli, "_chain_sleep", sleep)
+    monkeypatch.setattr(cli, "_chain_clock", lambda: clock[0])
+    return sleeps
+
+
+def test_chain_driver_waits_for_the_finished_runs_workers_before_closing(
+    project, monkeypatch, capsys
+):
+    """AUTH's run finished while a worker run of it still reads live for two
+    polls: the driver prints one waiting line, sleeps until the worker reads
+    dead, then closes AUTH and builds BILLING. Ablation (performed): drop the
+    driver's `_await_child_workers` call and the close finds the worker live,
+    leaves AUTH open (`run-live`) and the chain ends `waiting` — this FAILS."""
+    built = _chain_with_auth_workers(project, monkeypatch, capsys, ["drain", "drain"])
+    sleeps = _chain_wait_seams(monkeypatch)
+    polls = [0]
+
+    def liveness(run_dir):
+        if run_dir.name != _CHAIN_WORKER:
+            return "dead"
+        polls[0] += 1
+        return "alive" if polls[0] <= 2 else "dead"
+
+    monkeypatch.setattr(runs, "liveness", liveness)
+
+    assert cli.main(["run", "--project", str(project.project)]) == 0
+
+    out = capsys.readouterr().out
+    first = built[0][2].name
+    waiting = (
+        f"initiative chain {CHAIN_PARENT}: waiting for worker run(s) {_CHAIN_WORKER} of "
+        f"run {first} to exit"
+    )
+    assert out.count(waiting) == 1
+    assert sleeps == [cli._CHAIN_WORKER_TICK_S] * 2
+    assert out.index(waiting) < out.index(f"initiative chain {CHAIN_PARENT}: closed {CHAIN_AUTH}")
+    assert "stopped waiting" not in out
+    assert [s.initiative for _, s, _ in built] == [CHAIN_AUTH, CHAIN_BILLING]
+    assert _initiative_status(project, CHAIN_AUTH)
+
+
+def test_chain_driver_stops_waiting_and_leaves_the_child_open(project, monkeypatch, capsys):
+    """A worker run of AUTH's finished run stays live past the wait: the driver
+    prints that it stopped waiting and goes on, and the close skips AUTH as
+    `run-live` (journaled `initiative-close-skipped`), so AUTH is not marked done
+    and the chain ends `waiting`. Ablation (performed): drop the timeout's return
+    and the wait never ends — this FAILS."""
+    from bmad_loop.journal import Journal
+
+    built = _chain_with_auth_workers(project, monkeypatch, capsys, ["drain"])
+    monkeypatch.setattr(cli, "_CHAIN_WORKER_WAIT_S", 3.0)
+    sleeps = _chain_wait_seams(monkeypatch)
+    monkeypatch.setattr(
+        runs, "liveness", lambda run_dir: "alive" if run_dir.name == _CHAIN_WORKER else "dead"
+    )
+
+    assert cli.main(["run", "--project", str(project.project)]) == 0
+
+    out = capsys.readouterr().out
+    first = built[0][2]
+    assert sleeps == [cli._CHAIN_WORKER_TICK_S] * 3
+    assert (
+        f"initiative chain {CHAIN_PARENT}: stopped waiting for worker run(s) {_CHAIN_WORKER} "
+        f"of run {first.name} after 3s; {CHAIN_AUTH} is not closed while one is live"
+    ) in out
+    assert (
+        f"initiative chain {CHAIN_PARENT}: leaves {CHAIN_AUTH} open (run-live: run "
+        f"{_CHAIN_WORKER} is running)"
+    ) in out
+    skipped = [e for e in Journal(first).entries() if e["kind"] == "initiative-close-skipped"]
+    assert [_row(e, "slug", "why", "blocking_run") for e in skipped] == [
+        {
+            "kind": "initiative-close-skipped",
+            "slug": CHAIN_AUTH,
+            "why": "run-live",
+            "blocking_run": _CHAIN_WORKER,
+        }
+    ]
+    assert f"initiative chain {CHAIN_PARENT}: ends (waiting)" in out
+    assert [s.initiative for _, s, _ in built] == [CHAIN_AUTH]
+    assert not _initiative_status(project, CHAIN_AUTH)
+
+
+def test_chain_driver_ends_on_parallel_units_the_finished_run_did_not_land(
+    project, monkeypatch, capsys
+):
+    """AUTH's run finished still holding a parallel unit only a coordinator can
+    land (`1.2`, built and queued): the chain ends `fault` (journaled, exit 1)
+    naming the run and the unit, before anything is closed or waited on.
+    Ablation (performed): drop the unsettled-units check and AUTH is closed and
+    BILLING launched — an unscripted run — so this FAILS."""
+    from bmad_loop.journal import Journal
+
+    built = _chain_with_auth_workers(project, monkeypatch, capsys, ["drain"], stranded=True)
+    sleeps = _chain_wait_seams(monkeypatch)
+
+    assert cli.main(["run", "--project", str(project.project)]) == 1
+
+    first = built[0][2]
+    error = (
+        f"run {first.name} finished with parallel units not landed: 1.2; only a "
+        f"coordinator lands them, so {CHAIN_AUTH} is not closed"
+    )
+    assert f"initiative chain {CHAIN_PARENT}: ends (fault): {error}" in capsys.readouterr().err
+    ends = [e for e in Journal(first).entries() if e["kind"] == "initiative-chain-end"]
+    assert [_row(e, "end", "error") for e in ends] == [
+        {"kind": "initiative-chain-end", "end": "fault", "error": error}
+    ]
+    assert sleeps == []
+    assert [s.initiative for _, s, _ in built] == [CHAIN_AUTH]
+    assert not _initiative_status(project, CHAIN_AUTH)
 
 
 def test_initiative_chain_drained_reads_an_open_child_with_every_ticket_closed():
@@ -27139,6 +27739,34 @@ def test_auto_sweep_proceeds_after_a_plugin_settings_edit(project, monkeypatch):
     assert not _no_run_dirs(project)
 
 
+def test_auto_sweep_pins_the_launching_run_as_its_owner(project, monkeypatch):
+    """The factory runs inside the launching run's engine, which claimed its run
+    dir as the owner: the composed child sweep's `state.json` carries that run's
+    id as `owner_run`, the one link `stop <parent>` and the parent's wait use to
+    find the nested sweep's worker runs.
+
+    ABLATION (performed): drop `owner_run=...` from `factory`'s `_start_sweep`
+    call -> FAILED (the child reads `owner_run` None)."""
+    from bmad_loop.journal import load_state
+
+    real_start_sweep = cli._start_sweep
+    factory, _launched = _pinned_sweep_factory(project, monkeypatch)
+    monkeypatch.setattr(cli, "_start_sweep", real_start_sweep)
+    _real_child_sweep(monkeypatch)
+    owner_dir = runs.run_dir_for(project.project, "20261210-000000-0wner")
+
+    token = runs.set_owner_run_dir(owner_dir)
+    try:
+        factory("run-end", started=lambda: None)
+    finally:
+        runs.reset_owner_run_dir(token)
+
+    infos, fault = runs.discover_runs(project.project)
+    assert fault is None
+    [child] = [info for info in infos if info.run_type == "sweep"]
+    assert load_state(child.run_dir).owner_run == "20261210-000000-0wner"
+
+
 def test_dry_run_banner_names_a_fatal_plugin_refusal(project, monkeypatch, capsys):
     """`--dry-run` returns before the plugin preflight, so the banner mirrors its
     fatal verdicts (only those — an inert plugin aborts nothing).
@@ -31296,6 +31924,35 @@ def test_status_json_projects_parallel_workers_additively(project, capsys):
     assert by_key["1-3-profile"]["worker"] is None
 
 
+def test_status_json_projects_recut_pending(project, capsys):
+    """A coordinator holding a re-cut unit projects it in the top-level
+    ``recut_pending`` (re-cut order), its worker record reads ``recut``, and
+    the re-cut task alone carries ``recut_count``; a serial run reads
+    ``recut_pending == []`` (`test_status_json_serial_run_has_parallel_defaults`).
+    Ablation (performed): drop the ``recut_pending`` key from `status_document`
+    and this FAILS."""
+    from bmad_loop.journal import load_state, save_state
+
+    recut = {**_worker_record(_WORKER_B, slot=2, seq=1), "state": "recut", "pid": 0}
+    run_dir = _make_parallel_run(
+        project,
+        workers={"1-1-login": _worker_record(_WORKER_A, slot=1, seq=2), "1-2-logout": recut},
+        recut_pending=["1-2-logout"],
+    )
+    state = load_state(run_dir)
+    state.tasks["1-2-logout"].recut_count = 1
+    state.tasks["1-2-logout"].recut_refs = ["refs/attempt-preserve-dirty/x-recut"]
+    save_state(run_dir, state)
+
+    doc = _status_json(project, capsys)
+    assert doc["recut_pending"] == ["1-2-logout"]
+    by_key = {t["story_key"]: t for t in doc["tasks"]}
+    assert by_key["1-2-logout"]["recut_count"] == 1
+    assert by_key["1-2-logout"]["worker"]["state"] == "recut"
+    assert "recut_count" not in by_key["1-1-login"]
+    assert doc["in_flight"] == ["1-1-login"]
+
+
 def test_status_json_serial_run_has_parallel_defaults(project, capsys):
     from bmad_loop.model import Phase, StoryTask
 
@@ -31306,9 +31963,11 @@ def test_status_json_serial_run_has_parallel_defaults(project, capsys):
     assert doc["max_parallel"] == 1
     assert doc["in_flight"] == []
     assert doc["draining"] is None
+    assert doc["recut_pending"] == []
     assert doc["worker_of"] is None
     assert doc["worker_slot"] is None
     assert all(t["worker"] is None for t in doc["tasks"])
+    assert all("recut_count" not in t for t in doc["tasks"])
 
 
 def test_status_json_worker_run_names_its_parent(project, capsys):

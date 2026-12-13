@@ -1396,6 +1396,168 @@ def test_stop_run_does_not_loop_on_an_engine_whose_identity_cannot_be_read(tmp_p
     assert load_state(run_dir).stopped is True
 
 
+def test_stop_run_collects_an_engine_that_exited_as_this_processs_zombie(tmp_path, monkeypatch):
+    """An engine this process spawned and no longer polls (a nested sweep's
+    worker, stopped by its owner's engine) that honors the stop is a zombie
+    `is_alive` reads alive until it is collected. The stop collects it before
+    each read, so it reads gone at once: no wait out the grace window, no
+    force-kill of a process that already stopped itself.
+    Ablation (performed): drop the reap from `_stop_run_once`'s liveness reads
+    — the zombie reads alive to the deadline and is force-killed."""
+    run_dir = _make_state_run(tmp_path, "r1")
+    (run_dir / "engine.pid").write_text("4242 100.0", encoding="utf-8")
+    monkeypatch.setattr(runs, "kill_session", lambda _rid: None)
+    monkeypatch.setattr(runs, "_STOP_WAIT_S", 0.3)
+    status = {"exited": False, "reaped": False}
+
+    def honor(_pid):  # the engine records its own stop and exits
+        state = load_state(run_dir)
+        state.stopped = True
+        save_state(run_dir, state)
+        status["exited"] = True
+
+    class ZombieHost(_FakeHost):
+        def reap_exited_child(self, pid):
+            if status["exited"] and not status["reaped"]:
+                status["reaped"] = True
+                return True
+            return False
+
+    host = ZombieHost(alive=lambda: not status["reaped"], identity=100.0, on_terminate=honor)
+    monkeypatch.setattr(runs, "get_process_host", lambda: host)
+
+    assert runs.stop_run(run_dir) is True
+    assert host.terminated == [4242]
+    assert host.force_killed == []
+    journal = run_dir / "journal.jsonl"
+    assert not journal.exists() or '"fallback": true' not in journal.read_text()
+
+
+@pytest.mark.parametrize("pid_file", ["legacy", "with-identity"])
+def test_stop_run_never_signals_an_engine_its_first_reap_collected(tmp_path, monkeypatch, pid_file):
+    """An engine that had already exited as this process's zombie before the stop
+    began is collected by the stop's first reap — and from that instant its pid
+    is free for the kernel to hand to an unrelated process. The stop takes the
+    already-gone path instead of signalling it: nothing is terminated or
+    force-killed, even though the (reused) pid still reads alive, and the run is
+    marked stopped with the lodged request discarded, since the reap proved the
+    engine dead. The legacy pid-only row is the one with no identity check to
+    catch the reuse.
+    Ablation (performed): ignore `reap_exited_child`'s answer in
+    `_stop_run_once` — the legacy row sends `terminate` to the reused pid and
+    this FAILS."""
+    run_dir = _make_state_run(tmp_path, "r1")
+    (run_dir / "engine.pid").write_text("4242" if pid_file == "legacy" else "4242 100.0")
+    monkeypatch.setattr(runs, "kill_session", lambda _rid: None)
+    monkeypatch.setattr(runs, "_STOP_WAIT_S", 0.05)
+    monkeypatch.setattr(runs, "_STOP_POLL_S", 0.01)
+    reaps: list[int] = []
+
+    class CollectedHost(_FakeHost):
+        def reap_exited_child(self, pid):
+            reaps.append(pid)
+            return len(reaps) == 1  # the first look collects the exited engine
+
+    # The pid already belongs to a stranger: alive, with a different identity.
+    host = CollectedHost(alive=True, identity=555.0)
+    monkeypatch.setattr(runs, "get_process_host", lambda: host)
+
+    assert runs.stop_run(run_dir) is True
+
+    assert reaps[0] == 4242
+    assert host.terminated == []
+    assert host.force_killed == []
+    assert load_state(run_dir).stopped is True
+    assert not (run_dir / runs.STOP_REQUEST_FILE).exists()
+
+
+@pytest.mark.parametrize("pid_file", ["legacy", "with-identity"])
+def test_stop_run_never_probes_an_engine_a_grace_window_reap_collected(
+    tmp_path, monkeypatch, pid_file
+):
+    """The engine is alive and ours when the stop begins, honors the terminate,
+    and the first grace-window poll's reap collects it. Every later reap of that
+    pid finds no child and answers False, and the kernel has already handed the
+    pid to a stranger (alive, another identity). The collection must hold for
+    the rest of the stop: nothing is force-killed, no StopRunError is raised, and
+    the run is marked stopped with the lodged request discarded, since the reap
+    proved the engine dead.
+    Ablation (performed): drop the sticky ``collected`` latch in `_gone` — the
+    legacy row force-kills the stranger (its stop-time identity sample matches
+    itself) and the with-identity row raises StopRunError, so both FAIL."""
+    run_dir = _make_state_run(tmp_path, "r1")
+    (run_dir / "engine.pid").write_text("4242" if pid_file == "legacy" else "4242 100.0")
+    monkeypatch.setattr(runs, "kill_session", lambda _rid: None)
+    monkeypatch.setattr(runs, "_STOP_WAIT_S", 0.05)
+    monkeypatch.setattr(runs, "_STOP_POLL_S", 0.01)
+    monkeypatch.setattr(runs, "_KILL_CONFIRM_S", 0.05)
+    status = {"terminated": False, "collected": False}
+
+    def honor(_pid):
+        status["terminated"] = True
+
+    class ReusedAfterReapHost(_FakeHost):
+        def reap_exited_child(self, pid):
+            if status["terminated"] and not status["collected"]:
+                status["collected"] = True
+                return True
+            return False  # before the exit: still running; after: ECHILD
+
+    # Ours (100.0) until collected; then a stranger holds the pid (555.0), alive.
+    host = ReusedAfterReapHost(
+        alive=True,
+        identity=lambda: 555.0 if status["collected"] else 100.0,
+        on_terminate=honor,
+    )
+    monkeypatch.setattr(runs, "get_process_host", lambda: host)
+
+    assert runs.stop_run(run_dir) is True
+
+    assert host.terminated == [4242]
+    assert status["collected"]
+    assert host.force_killed == []
+    assert load_state(run_dir).stopped is True
+    assert not (run_dir / runs.STOP_REQUEST_FILE).exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX zombies; Windows keeps none")
+def test_stop_run_collects_a_real_child_engine_that_exited_on_the_signal(tmp_path, monkeypatch):
+    """The same with a real child process whose `Popen` nobody polls: once the
+    SIGTERM lands it is a zombie whose ``/proc`` identity still matches, and
+    only collecting it makes it read gone before the grace window ends.
+    Ablation (performed): drop the reap from `_stop_run_once` — the child is
+    force-killed past the (shortened) window."""
+    from bmad_loop.process_host import get_process_host
+
+    run_dir = _make_state_run(tmp_path, "r1")
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        host = get_process_host()
+        identity = host.identity(child.pid)
+        if identity is None and not sys.platform.startswith("linux"):
+            # macOS without the optional psutil extra has no identity probe, so
+            # there is no identity-recorded engine to stop; the fake-host test
+            # above covers the reap on every platform.
+            pytest.skip("no process identity probe here (psutil is not installed)")
+        assert identity is not None
+        (run_dir / "engine.pid").write_text(f"{child.pid} {identity}", encoding="utf-8")
+        monkeypatch.setattr(runs, "kill_session", lambda _rid: None)
+        monkeypatch.setattr(runs, "_STOP_WAIT_S", 2.0)
+        force_killed: list[int] = []
+        monkeypatch.setattr(host, "force_kill", force_killed.append)
+        monkeypatch.setattr(runs, "get_process_host", lambda: host)
+
+        assert runs.stop_run(run_dir) is True
+
+        assert force_killed == []
+        assert not host.is_alive(child.pid)
+        assert load_state(run_dir).stopped is True
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
 def test_stop_run_engine_confirmed_leaves_nothing_pending(tmp_path, monkeypatch):
     """When the engine confirms the stop itself the request is consumed too. The
     engine normally clears it on the way out; this is the belt-and-braces half, and
@@ -6901,6 +7063,108 @@ def test_clear_sentinel_readable_row_is_unchanged(tmp_path):
 # split tests stay in test_tui_data.py.
 
 
+_OWNER = "20261210-000000-0a0a"
+
+
+def test_nested_sweep_runs_finds_the_sweeps_its_owner_composed(tmp_path):
+    """Only sweep runs whose `owner_run` names the owner match, oldest first: a
+    top-level sweep (no `owner_run`), a sweep owned by another run, a story run
+    and a worker run carrying the owner's id elsewhere never do.
+
+    Ablation (performed): drop the `state.owner_run != owner_id` test ->
+    the foreign and top-level sweeps matched and this FAILED; drop both
+    `run_type` checks (the candidates' and the loaded state's) -> the story run
+    naming the owner matched and this FAILED."""
+    _make_state_run(tmp_path, _OWNER, source="tickets")
+    first = _make_state_run(tmp_path, "20261210-000001-0b0b", run_type="sweep", owner_run=_OWNER)
+    _make_state_run(tmp_path, "20261210-000002-0c0c", run_type="sweep")
+    _make_state_run(
+        tmp_path, "20261210-000003-0d0d", run_type="sweep", owner_run="20261210-000009-0f0f"
+    )
+    _make_state_run(tmp_path, "20261210-000004-0e0e", owner_run=_OWNER)  # a story run
+    _make_state_run(tmp_path, "20261210-000005-1a1a", run_type="sweep", worker_of=_OWNER)
+    second = _make_state_run(tmp_path, "20261210-000006-1b1b", run_type="sweep", owner_run=_OWNER)
+
+    owner_dir = runs.run_dir_for(tmp_path, _OWNER)
+    assert runs.nested_sweep_runs(tmp_path, owner_dir) == ([first, second], None)
+    other_owner = runs.run_dir_for(tmp_path, "20261210-000009-1c1c")
+    assert runs.nested_sweep_runs(tmp_path, other_owner) == ([], None)
+    nowhere = tmp_path / "nowhere"
+    assert runs.nested_sweep_runs(nowhere, runs.run_dir_for(nowhere, _OWNER)) == ([], None)
+
+
+def test_nested_sweep_runs_reports_a_run_it_cannot_read(tmp_path):
+    """A run whose `state.json` does not parse, or parses with a sweep header
+    but cannot be loaded, may be a nested sweep of the owner: it is named in the
+    fault, never folded into "no nested sweeps", and every readable match is
+    still returned.
+
+    Ablation (performed): skip a run whose header does not parse (`run_type ==
+    "?"`) -> the torn run went unreported and this FAILED."""
+    match = _make_state_run(tmp_path, "20261210-000001-0b0b", run_type="sweep", owner_run=_OWNER)
+    torn = tmp_path / ".bmad-loop" / "runs" / "20261210-000002-0c0c"
+    torn.mkdir(parents=True)
+    (torn / "state.json").write_text("{", encoding="utf-8")
+    schema = tmp_path / ".bmad-loop" / "runs" / "20261210-000003-0d0d"
+    schema.mkdir(parents=True)
+    (schema / "state.json").write_text('{"run_type": "sweep"}', encoding="utf-8")
+
+    found, fault = runs.nested_sweep_runs(tmp_path, runs.run_dir_for(tmp_path, _OWNER))
+
+    assert found == [match]
+    assert fault is not None
+    assert "run 20261210-000002-0c0c: cannot read its state" in fault
+    assert "run 20261210-000003-0d0d: cannot read its state" in fault
+
+
+def test_nested_sweep_runs_never_loads_a_worker_run(tmp_path):
+    """A worker run is never a nested sweep (it never auto-sweeps): it is
+    skipped off its header, so even a worker run whose state cannot be loaded
+    adds no fault.
+
+    Ablation (performed): drop the `info.worker_of` skip -> the worker's load
+    fault joined `fault` and this FAILED."""
+    match = _make_state_run(tmp_path, "20261210-000001-0b0b", run_type="sweep", owner_run=_OWNER)
+    worker = tmp_path / ".bmad-loop" / "runs" / "20261210-000002-0c0c"
+    worker.mkdir(parents=True)
+    (worker / "state.json").write_text(
+        json.dumps({"run_type": "sweep", "worker_of": match.name, "owner_run": _OWNER}),
+        encoding="utf-8",
+    )
+
+    assert runs.nested_sweep_runs(tmp_path, runs.run_dir_for(tmp_path, _OWNER)) == ([match], None)
+
+
+def test_nested_sweep_runs_leaves_out_a_sweep_that_runs_on_its_own(tmp_path, monkeypatch):
+    """A nested sweep composed in its owner's process records the owner's pid.
+    One resumed standalone records another pid: while its engine is not dead it
+    runs on its own and stops its own workers, so it is left out. A dead one is
+    kept whatever its pid (its worker runs may be orphans), and so is one still
+    under the owner's pid.
+
+    Ablation (performed): drop the runs-on-its-own `continue` -> the live
+    standalone sweep matched and this FAILED; drop its `engine_liveness` test
+    -> the dead other-pid sweep was left out and this FAILED."""
+    owner = _make_state_run(tmp_path, _OWNER, source="tickets")
+    (owner / runs.PID_FILE).write_text("4100 1.0", encoding="utf-8")
+    under_owner = _make_state_run(
+        tmp_path, "20261210-000001-0b0b", run_type="sweep", owner_run=_OWNER
+    )
+    (under_owner / runs.PID_FILE).write_text("4100 1.0", encoding="utf-8")
+    standalone = _make_state_run(
+        tmp_path, "20261210-000002-0c0c", run_type="sweep", owner_run=_OWNER
+    )
+    (standalone / runs.PID_FILE).write_text("4200 2.0", encoding="utf-8")
+    dead = _make_state_run(tmp_path, "20261210-000003-0d0d", run_type="sweep", owner_run=_OWNER)
+    (dead / runs.PID_FILE).write_text("4300 3.0", encoding="utf-8")
+    alive = {under_owner.name, standalone.name}
+    monkeypatch.setattr(
+        runs, "engine_liveness", lambda run_dir: "alive" if run_dir.name in alive else "dead"
+    )
+
+    assert runs.nested_sweep_runs(tmp_path, owner) == ([under_owner, dead], None)
+
+
 def test_discover_runs_classification(tmp_path):
     _make_state_run(tmp_path, "20260611-100000-aaaa", finished=True)
     _make_state_run(tmp_path, "20260611-110000-bbbb", paused_reason="escalation")
@@ -6936,6 +7200,28 @@ def test_live_pid_with_unreadable_identity_is_unknown_not_interrupted(tmp_path, 
     monkeypatch.setattr(runs, "get_process_host", lambda: Host())
     assert runs.liveness(run_dir) == "unknown"
     assert _discover(tmp_path)[0].status == runs.UNKNOWN
+
+
+def test_probe_liveness_lets_an_engine_stop_through(monkeypatch):
+    """A signal-raised `RunStopped` inside the host probe is the engine's stop,
+    not a probe failure: it propagates to the engine's stop handler, while any
+    other probe fault still reads ``unknown``.
+    Ablation (performed): drop the `RunStopped` arm of `probe_liveness` -> the
+    stop read ``unknown`` and this FAILED."""
+    from bmad_loop.engine import RunStopped
+
+    raised: list[BaseException] = []
+
+    class Host:
+        def liveness_of(self, pid, identity):
+            raise raised[0]
+
+    monkeypatch.setattr(runs, "get_process_host", lambda: Host())
+    raised.append(RunStopped())
+    with pytest.raises(RunStopped):
+        runs.probe_liveness(4242, 1.0)
+    raised[0] = RuntimeError("probe broke")
+    assert runs.probe_liveness(4242, 1.0) == "unknown"
 
 
 def test_process_host_misconfig_degrades_to_unknown(tmp_path, monkeypatch):

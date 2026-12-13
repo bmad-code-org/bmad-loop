@@ -262,3 +262,71 @@ def test_skill_forbids_tickets_mark(skill_md):
     assert "never run `tickets.py mark`" in must_not
     for field in ("`status`", "`blocked_at`", "`blocked_reason`"):
         assert field in must_not
+
+
+def test_skill_names_a_workers_exits_instead_of_a_commit(skill_md):
+    """A parallel WORKER's `redrive_base_ref` is the commit its coordinator pinned at
+    dispatch, and no commit on any branch moves it. Read with the branch remedy, the
+    skill would send the human to commit the correction on the target branch, where
+    the worker's re-drive never reads it. So the skill keys on `worker_of` and names
+    the two exits instead — at the same three sites that carry the other remedies:
+    the remedy paragraphs, step 4 and the commit prohibition.
+
+    Ablation: delete the "When `worker_of` is set" paragraph and the long
+    "do not tell them to commit anywhere — the target branch included." assertion
+    reddens (the two short exit substrings still match step 4); drop the step-4 or
+    MUST NOT sentence and its own verbatim row reddens.
+    """
+    normalized = " ".join(skill_md.split())
+
+    assert '"worker_of": null,' in skill_md  # schema block
+    assert (
+        "When `worker_of` is set and `redrive_base_ref` is not `HEAD`, do not tell them to "
+        "commit anywhere — the target branch included."
+    ) in normalized
+    assert "resume the re-drive from that base as it stands" in normalized
+    assert "abandon the worker" in normalized
+    assert "it re-drives without the correction and may escalate again" in normalized
+    # step 4
+    assert (
+        "When `spec_reaches_the_redrive` is `false`, `worker_of` is set and "
+        "`redrive_base_ref` is not `HEAD`, there is no remedy to name:"
+    ) in normalized
+    # the prohibition
+    assert (
+        "For a worker (`worker_of` set, `redrive_base_ref` not `HEAD`) whose "
+        "`spec_reaches_the_redrive` is `false`, do not tell them to commit at all"
+    ) in normalized
+
+
+def test_skill_keeps_a_shared_spec_workers_ordinary_resolution(skill_md):
+    """The worker exits are the `spec_reaches_the_redrive: false` advice only. A worker
+    whose spec sits outside both checkouts (an external shared ticket store or artifact
+    dir) re-drives from the very file the session edits, so the pinned dispatch base
+    does not matter and `rearm_escalation` raises no hold: telling that human the
+    correction cannot reach the worker, and offering abandonment, throws away a
+    resolution that already landed. Each worker site has to carry the reachability
+    condition.
+
+    Ablation: drop the "When `spec_reaches_the_redrive` is `true`" sentences from the
+    `worker_of` paragraph, step 4 or the prohibition and its own row reddens.
+    """
+    normalized = " ".join(skill_md.split())
+
+    # the remedy paragraph
+    assert (
+        "When `spec_reaches_the_redrive` is `true` — the spec sits in a ticket store or "
+        "artifact dir shared across checkouts — that pin does not matter"
+    ) in normalized
+    assert "When it is `false`, the correction cannot reach this worker's re-drive." in normalized
+    # step 4
+    assert (
+        "A worker whose `spec_reaches_the_redrive` is `true` needs neither: the edit "
+        "reaches its re-drive."
+    ) in normalized
+    # the prohibition
+    assert (
+        "whose `spec_reaches_the_redrive` is `false`, do not tell them to commit at all: "
+        "no commit reaches its re-drive, so name its two exits instead. A shared spec's "
+        "edit already reaches it, so none of this applies there."
+    ) in normalized

@@ -126,6 +126,26 @@ class ProcessHost(ABC):
             return {}
         return _psutil_descendants(pid)
 
+    def reap_exited_child(self, pid: int) -> bool:
+        """Collect ``pid`` if it is an exited child of this process, so the
+        liveness probe stops reading it ``'alive'``. A worker run a coordinator
+        spawned (`coordinator_io.ProcessWorkerSpawner`, ``Popen``) is this
+        process's child; once nothing ``poll()``s its dropped ``Popen`` — a
+        nested coordinator's engine has returned — its exit leaves a zombie
+        whose Linux ``/proc`` start time still matches its recorded identity.
+
+        Returns True only when THIS call collected it. The kernel may hand the
+        pid to a new process the moment it is collected, so a caller that gets
+        True must treat the process as gone and never signal ``pid`` again — a
+        later signal could reach an unrelated process. False means nothing was
+        collected (still running, not this process's child, already gone, or a
+        platform that keeps no zombies) and says nothing about liveness.
+        NEVER raises: each of those cases is False. Not abstract: the default is
+        a no-op answering False, since Windows keeps no zombies; the POSIX host
+        overrides it."""
+        del pid
+        return False
+
     def shell_quote(self, arg: str) -> str:
         """Quote ``arg`` for the shell that runs this host's hook commands, so the
         argument-quoting axis sits behind the same seam as ``hook_interpreter``. Not
@@ -192,6 +212,20 @@ class PosixProcessHost(ProcessHost):
         if sys.platform.startswith("linux"):
             return _linux_descendants(pid)  # psutil-free: keeps the Linux core dep-free
         return super().descendants(pid)  # macOS: psutil, guarded by the seam's never-raise
+
+    def reap_exited_child(self, pid: int) -> bool:
+        if sys.platform == "win32":  # narrows for the Windows typecheck: no WNOHANG there
+            return False
+        if pid <= 0:
+            # 0/negative wait on a process group, never one specific child.
+            return False
+        try:
+            collected, _status = os.waitpid(pid, os.WNOHANG)  # WNOHANG never blocks
+        except OSError:  # ChildProcessError included: not this process's child, or gone
+            return False
+        except OverflowError:  # a (corrupt) pid beyond pid_t: never a child of ours
+            return False
+        return collected == pid  # 0: a child still running stays uncollected
 
     def hook_interpreter(self) -> str:
         return self.shell_quote(str(Path(sys.executable).absolute()))

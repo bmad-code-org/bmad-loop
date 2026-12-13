@@ -915,7 +915,8 @@ def build_run_state(
     pins (``initiative``, ``initiative_folder``, ``parent_initiative``,
     ``store_topology``) and ``target_branch`` come verbatim from the seed — the
     coordinator's — instead of the arguments, the unit rides ``story_filter`` with
-    ``max_stories = 1``, and the ``worker_*`` pins are stamped."""
+    ``max_stories = 1``, and the ``worker_*`` pins are stamped (``worker_carry``:
+    a re-cut unit's earlier spend)."""
     tickets = source == worksource.SOURCE_TICKETS
     if worker is not None:
         initiative = worker.initiative
@@ -949,6 +950,7 @@ def build_run_state(
         state.worker_slot = worker.slot
         state.worker_slots = worker.slots
         state.worker_base = worker.base
+        state.worker_carry = dict(worker.carry) if worker.carry is not None else None
     return state
 
 
@@ -1035,10 +1037,10 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
     ``TuiApp._ticket_replan_worker``).
 
     Under ``max_parallel > 1`` a story run whose recorded work source is not
-    tickets (a sprint or stories run, including one ``run --spec`` started), or
-    a chained initiative child run (``parent_initiative`` set), which the
-    coordinator never engages for, would otherwise build one unit at a time
-    under a policy that asks for more, in silence. A run still holding parallel
+    tickets (a sprint or stories run, including one ``run --spec`` started)
+    would otherwise build one unit at a time under a policy that asks for more,
+    in silence; a chained initiative child run (``parent_initiative`` set) is a
+    tickets run, which the coordinator fans out. A run still holding parallel
     units not landed (`coordinator.unsettled_parallel_units`) needs its
     coordinator whatever max_parallel now says, so a config that cannot run one
     (`coordinator.coordination_config_ok`) is refused too.
@@ -1046,9 +1048,9 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
     A sweep takes only that last arm. It persists no source (its ``source``
     reads as the ``"sprint-status"`` default), and a sweep that cannot fan its
     bundles out runs them one at a time, journaling why
-    (``coordinator-unavailable``), so neither its source nor a chained parent's
-    ``parent_initiative`` refuses it; its stranded parallel units do, as a
-    story run's do. Any other run type is never refused."""
+    (``coordinator-unavailable``), so its source does not refuse it; its
+    stranded parallel units do, as a story run's do. Any other run type is
+    never refused."""
     if state.run_type not in ("story", "sweep"):
         return None
     n = scm.max_parallel
@@ -1057,12 +1059,6 @@ def parallel_source_conflict(state: RunState, scm: policy_mod.ScmPolicy) -> str 
         return (
             f"run {state.run_id}: [scm] max_parallel = {n} runs tickets only, and this "
             f"run's work source is {state.source!r}; set max_parallel = 1 to resume it"
-        )
-    if not sweep and n > 1 and state.parent_initiative:
-        return (
-            f"run {state.run_id}: [scm] max_parallel = {n} builds a single initiative's "
-            f"tickets in parallel, and this run is a child of initiative chain "
-            f"{state.parent_initiative}; set max_parallel = 1 to resume it"
         )
     units = unsettled_parallel_units(state.workers, state.integration_queue)
     if units and not coordination_config_ok(
@@ -1702,6 +1698,7 @@ def compose_sweep(
     plugin_grants: GrantSet = GrantSet.empty(),
     parent_initiative: str | None = None,
     worker: WorkerSeed | None = None,
+    owner_run: str | None = None,
 ) -> ComposedRun:
     """Stand up a sweep run: allocate the run dir, persist state + pid, record the
     sweep options, build the adapters, and wire the ``SweepEngine`` — everything
@@ -1785,7 +1782,12 @@ def compose_sweep(
     ``story_filter`` with ``max_stories = 1``, and the ``worker_*`` pins are
     stamped (as :func:`build_run_state` does for a tickets worker). The options are
     forced to one unprompted, non-repeating cycle of one bundle under the trigger
-    ``worker``, and that is what ``sweep.json`` freezes for a resume."""
+    ``worker``, and that is what ``sweep.json`` freezes for a resume.
+
+    ``owner_run`` is set only for an auto-sweep composed inside a running engine
+    (``cli._sweep_factory``, from ``runs.owner_run_dir()``): the id of that run,
+    pinned as ``RunState.owner_run`` so ``stop`` of the owner and the owner's
+    engine find this sweep's worker runs (`runs.nested_sweep_runs`)."""
     # Validate the typed seam as well as argparse callers: frontends and auto
     # sweeps call this composer directly, and an invalid or unresumably large
     # selector must fail before a run directory is published.
@@ -1857,6 +1859,9 @@ def compose_sweep(
             # a chained child's sweep: the parent its pin names (above: the child)
             parent_initiative=parent_initiative if v7 else None,
             store_topology=store_topology,
+            # a nested auto-sweep: the run whose engine composed it (`stop` and
+            # the owner's wait find this sweep's worker runs through it)
+            owner_run=owner_run,
         )
         if worker is not None:
             state.initiative = worker.initiative
@@ -1868,6 +1873,7 @@ def compose_sweep(
             state.worker_slot = worker.slot
             state.worker_slots = worker.slots
             state.worker_base = worker.base
+            state.worker_carry = dict(worker.carry) if worker.carry is not None else None
         journal = Journal(run_dir, pin=state)
         # Persist the sweep options atomically (tmp + os.replace), the way save_state
         # writes state.json: a resume reads this back to rebuild the SweepEngine, so a

@@ -302,6 +302,10 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
     # story key, in the `story` namespace its `waiting` list uses. Named `head_key`
     # because the by-name `head` route is the `commit` namespace.
     "integration-held": {"head_key": "story"},
+    # The scope a coordinator's re-cut latched to serial (`_recut_unit`,
+    # `overlap-latched`): a tickets epic slug, aliased in the `epic` namespace
+    # `epic_ref` uses, or the literal `sweep`.
+    "overlap-latched": {"scope": "epic"},
     # Candidate integration (`WorktreeFlow._prepare_candidate` / `merge_local`): the
     # target branch, the head the candidate was composed on, the candidate commit,
     # the unit's dispatch base, and a moved target's expected head (`head` is
@@ -318,8 +322,14 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
         "candidate": "commit",
     },
     # A receipt-bound merge whose tree differs from its pre-check candidate
-    # (`head`, the merged revision, is routed by name).
-    "candidate-precheck-mismatch": {"target": "branch", "candidate": "commit"},
+    # (`head`, the merged revision, is routed by name). `candidate_tree` is the
+    # candidate's tree oid the receipt recorded; `candidate` is absent when a
+    # resume finds the merge already landed.
+    "candidate-precheck-mismatch": {
+        "target": "branch",
+        "candidate": "commit",
+        "candidate_tree": "commit",
+    },
     "target-moved": {"target": "branch", "expected": "commit"},
     "candidate-verify": {
         "target_before": "commit",
@@ -337,6 +347,10 @@ _JOURNAL_KIND_ALIAS_FIELDS: dict[str, dict[str, str]] = {
     # base it pinned for a worker, and the unit commit a finished worker reported.
     "worker-dispatched": {"dispatch_base": "commit"},
     "worker-finished": {"commit_sha": "commit"},
+    # A held WORKER re-arm (`runs.rearm_escalation`, `redrive="worker"`): the dispatch
+    # base its re-drive mounts from, which the notice names in place of a branch.
+    "rearm-spec-write-unreachable": {"dispatch_base": "commit"},
+    "rearm-upstream-write-unreachable": {"dispatch_base": "commit"},
     "sentinel-cleared": {"sentinel": "spec"},
     # A BMAD v7 ticket key (`story-acme-vault-rotation`, `1.3`): the plan's title
     # slug, identifier-shaped, so `scrub_json` would ship it verbatim. Kind-scoped
@@ -474,7 +488,8 @@ _JOURNAL_DROP_FIELDS = frozenset(
         # `patch`, not only the operator-selected restore pair the sentence above
         # describes: `stale-restore-unparseable` and `stale-restore-excluded`
         # (`runs.py`), `attempt-restore-failed` and `attempt-restored`
-        # (`recovery_flow.py`), and `unit-closed` (`worktree_flow.py`). The drop is
+        # (`recovery_flow.py`), and `unit-closed` (`worktree_flow.py`, and
+        # `coordinator_flow.py` for a re-cut's pinned-config patch). The drop is
         # the right answer on each of them for the same reason — each carries a path
         # the fallback cannot be relied on to redact — but the reach is a property of
         # the rule, not of that reasoning, so a FURTHER kind would inherit it silently.
