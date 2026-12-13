@@ -2120,18 +2120,20 @@ def test_recut_bundle_is_not_graded_or_driven_in_process(project_v7_store_repo, 
     def crash(*_a, **_k) -> None:
         raise RuntimeError("simulated crash after the re-cut save")
 
-    monkeypatch.setattr(coordinator_flow_mod, "discard_candidate_worktree", crash)
-    first = _coordinator(
-        paths,
-        topology,
-        [_bundle(A, "DW-1"), _bundle(B, "DW-2")],
-        spawner=spawner,
-        clock=TickClock(first_tick),
-        parallel=_RECUT,
-    )
-    summary = first.run()
+    # a scoped context, not `monkeypatch.undo()`: undo would also revert the
+    # autouse fixtures' patches (the fake pid probe, the state-root isolation)
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(coordinator_flow_mod, "discard_candidate_worktree", crash)
+        first = _coordinator(
+            paths,
+            topology,
+            [_bundle(A, "DW-1"), _bundle(B, "DW-2")],
+            spawner=spawner,
+            clock=TickClock(first_tick),
+            parallel=_RECUT,
+        )
+        summary = first.run()
     assert summary.crashed, "the simulated crash must surface"
-    monkeypatch.undo()
     # `bmad-loop resume` stamps the grant set afresh (the crash's end cleared it)
     runs.write_trusted_grants_digest(paths.project, first.state.run_id, _GRANTS)
     crashed = load_state(first.run_dir)
