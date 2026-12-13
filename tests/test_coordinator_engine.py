@@ -1394,13 +1394,15 @@ def _run_real_worker(
     text: str,
     policy: Policy,
     usage: TokenUsage,
+    on_build: Callable[[], None] = lambda: None,
 ) -> TicketsEngine:
     """Play ``key``'s latest worker run out with a REAL in-process worker engine
     (`Engine._worker_loop`) instead of the fake: seeded as the CLI seeds one
     (`workerrun.WorkerSeed.from_parent` over the coordinator's saved state, its
     ``carry`` stamped as ``worker_carry`` like `runsetup.build_run_state`), one
     mock build session spending ``usage`` that writes ``text`` to the shared line
-    and leaves the plan ``built`` in the unit worktree. Marks the run dead and
+    and leaves the plan ``built`` in the unit worktree (``on_build`` runs inside
+    that session, e.g. to advance the worked-time clock). Marks the run dead and
     records its commit, as ``complete`` does."""
     req = spawner.request(key)
     main = layout.project
@@ -1414,6 +1416,7 @@ def _run_real_worker(
     tree.finds[key] = dataclasses.replace(tree.finds[key], row=ticket_row(key))
 
     def build(spec: SessionSpec) -> SessionResult:
+        on_build()
         cwd = Path(spec.cwd)
         _edit_shared_line(text)(cwd)
         here = cwd / plan.relative_to(main)
@@ -1461,16 +1464,20 @@ def _run_real_worker(
     return worker
 
 
-def test_recut_tokens_accrue_across_attempts(project_v7):
+def test_recut_tokens_accrue_across_attempts(project_v7, wall):
     """Each worker session spends 80k weighted tokens against a
     ``max_tokens_per_story`` of 100k, between one attempt and two. `1.2`'s
     first attempt stays under it; its re-cut worker starts from that spend
     (the seed's carry), so its session crosses the cap: the advisory warning
     fires exactly once, in the second attempt. The adopted task's tokens are
-    the sum over both attempts, and its worked time keeps the first attempt's.
+    the sum over both attempts, and so is its worked time: the wall clock
+    advances only inside each build session (100s, then 250s), so the total
+    is exactly 350s.
     Ablation (performed): drop the `apply_spend_carry` call in
     `Engine._worker_loop` and the second attempt sees only its own 80k — no
-    warning, half the tokens — this FAILS."""
+    warning, half the tokens — this FAILS. Ablation (performed): drop the
+    ``worked_s`` / ``restart_worked_s`` carry in `StoryTask.apply_spend_carry`
+    and the total reads only the second attempt's 250s — this FAILS."""
     tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"), ticket_row("1.2")))
     usage = TokenUsage(input_tokens=15_000, output_tokens=5_000, cache_read_tokens=600_000)
     policy = dataclasses.replace(
@@ -1486,12 +1493,28 @@ def test_recut_tokens_accrue_across_attempts(project_v7):
             spawner.complete("1.1", before_commit=_edit_shared_line("from 1.1"))
         if n == 5:
             workers.append(
-                _run_real_worker(spawner, project_v7, tree, "1.2", "from 1.2", policy, usage)
+                _run_real_worker(
+                    spawner,
+                    project_v7,
+                    tree,
+                    "1.2",
+                    "from 1.2",
+                    policy,
+                    usage,
+                    on_build=lambda: wall.tick(100.0),
+                )
             )
         if _attempts(spawner, "1.2") == 2 and "1.2" in spawner.running():
             workers.append(
                 _run_real_worker(
-                    spawner, project_v7, tree, "1.2", "from 1.2, re-cut", policy, usage
+                    spawner,
+                    project_v7,
+                    tree,
+                    "1.2",
+                    "from 1.2, re-cut",
+                    policy,
+                    usage,
+                    on_build=lambda: wall.tick(250.0),
                 )
             )
 
@@ -1517,8 +1540,8 @@ def test_recut_tokens_accrue_across_attempts(project_v7):
     # the discarded attempt's is one of its own
     assert (first_task.generation, task.generation) == (0, 1)
     assert len({record.task_id for record in task.sessions}) == 2
-    assert first_task.worked_s is not None and task.worked_s is not None
-    assert task.worked_s >= first_task.worked_s
+    assert first_task.worked_s == 100.0
+    assert task.worked_s == 100.0 + 250.0
     assert (task.recut_count, len(task.recut_refs)) == (1, 1)
 
 
