@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .adapters.profile import CLIProfile, ProfileError
@@ -67,6 +67,10 @@ QUERY_FAILED_REASON = "hook trust could not be queried from Codex"
 class TrustResult:
     status: str  # trusted | untrusted | unverifiable
     reason: str
+    # The fault reading the git layout (worktree hook mapping) during this query,
+    # whatever the verdict: a caller explaining the verdict reuses it instead of
+    # probing git again, which after a hang would re-pay the whole timeout.
+    layout_fault: str | None = None
 
 
 def parse_codex_version(text: str) -> tuple[int, int, int] | None:
@@ -312,8 +316,10 @@ def _hook_source_paths(
             return frozenset(paths), None, None
         root, top = mapping
         mapped = root / config_path.relative_to(top)
-    except (GitError, ValueError) as e:
-        return frozenset(paths), None, str(e)
+    except (GitError, OSError, RuntimeError, ValueError) as e:
+        # OSError/RuntimeError: resolving the common dir git reported (a symlink
+        # loop raises RuntimeError on 3.11/3.12) — a layout fault, not a crash
+        return frozenset(paths), None, str(e) or type(e).__name__
     paths.add(_path_key(str(mapped)))
     return frozenset(paths), mapped, None
 
@@ -390,6 +396,24 @@ def project_hook_trust(
         return TrustResult("unverifiable", "hook trust discovery reported errors or warnings")
     hooks = entry["hooks"]
     source_paths, mapped, git_fault = _hook_source_paths(project, config_path)
+    verdict = _hook_verdict(
+        hooks, commands, profile, project, marker, config_path, source_paths, mapped, git_fault
+    )
+    return verdict if git_fault is None else replace(verdict, layout_fault=git_fault)
+
+
+def _hook_verdict(
+    hooks: list,
+    commands: dict[str, list[str]],
+    profile: CLIProfile,
+    project: Path,
+    marker: str,
+    config_path: Path,
+    source_paths: frozenset[str],
+    mapped: Path | None,
+    git_fault: str | None,
+) -> TrustResult:
+    """The verdict on Codex's listed `hooks` for the required relay `commands`."""
     config_key = _path_key(str(config_path))
     for hook in hooks:
         if (

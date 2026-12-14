@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from conftest import git, install_bmad_config, windows_relay_builder, write_script_launcher
 
-from bmad_loop import cli, codex_trust, envvars, probe, runs, sanitize
+from bmad_loop import cli, codex_trust, envvars, probe, runs, sanitize, verify
 from bmad_loop.adapters.profile import ProfileError, get_profile
 from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.install import _hook_command, merge_hooks
@@ -279,6 +279,47 @@ def test_trust_is_unverifiable_when_git_layout_is_unreadable(project, monkeypatc
     result = codex_trust.project_hook_trust(main, get_profile("codex"))
     assert result.status == "unverifiable" and "git" in result.reason
     assert "boom" in result.reason
+    assert result.layout_fault == "boom"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [OSError(40, "Too many levels of symbolic links"), RuntimeError("Symlink loop from '/x'")],
+)
+def test_trust_reports_an_unresolvable_common_dir_as_a_layout_fault(project, monkeypatch, fault):
+    """`git_common_dir` resolves the path git printed; a filesystem fault there is
+    a layout fault (unverifiable, carried on the result), not an escaping crash
+    that would mark the run crashed instead of pausing the unit.
+
+    Ablation: narrow `_hook_source_paths`' except to (GitError, ValueError) and the
+    fault escapes `project_hook_trust`, so this fails."""
+    main, data = _committed_hooks(project)
+
+    def fail(*_):
+        raise fault
+
+    _stub_codex(monkeypatch, _rpc(main / "elsewhere", data), main)
+    monkeypatch.setattr(codex_trust, "git_common_dir", fail)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "unverifiable"
+    assert "could not read the git layout" in result.reason
+    assert result.layout_fault is not None and str(fault) in result.layout_fault
+
+
+def test_trust_carries_a_layout_fault_on_any_verdict(project, monkeypatch):
+    """A git fault met while reading the layout rides on the result even when the
+    verdict does not name it (here: the worktree's own hooks are stale), so the
+    escalation text can reuse it instead of probing git again."""
+    main, data = _committed_hooks(project)
+
+    def fail(*_):
+        raise verify.GitTimeoutError("git timed out")
+
+    _stub_codex(monkeypatch, _rpc(main, data, status="untrusted"), main)
+    monkeypatch.setattr(codex_trust, "git_common_dir", fail)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "untrusted" and "stale" in result.reason
+    assert result.layout_fault == "git timed out"
 
 
 def test_trust_degrades_when_installed_relay_disappears(tmp_path, monkeypatch):

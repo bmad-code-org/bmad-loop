@@ -2302,10 +2302,21 @@ class WorktreeFlow:
             if trust.status == "trusted":
                 continue
             self.escalate_unit(  # always raises RunPaused
-                task, self._codex_trust_reason(role, mount, trust.status, trust.reason)
+                task,
+                self._codex_trust_reason(
+                    role, mount, trust.status, trust.reason, layout_fault=trust.layout_fault
+                ),
             )
 
-    def _codex_trust_reason(self, role: str, worktree: Path, status: str, reason: str) -> str:
+    def _codex_trust_reason(
+        self,
+        role: str,
+        worktree: Path,
+        status: str,
+        reason: str,
+        *,
+        layout_fault: str | None = None,
+    ) -> str:
         """The operator-facing escalation text for a failed worktree trust query.
 
         Status-specific: accepting a trust prompt clears ``untrusted``, but an
@@ -2319,9 +2330,15 @@ class WorktreeFlow:
         (:func:`codex_trust.worktree_hook_root`), the remediation names the main
         checkout, since a prompt accepted in the worktree cannot clear the pause.
         A fault reading the layout keeps the per-worktree text and says so,
-        naming the fault, since the main checkout may be the one to trust.
+        naming the fault, since the main checkout may be the one to trust. A
+        `layout_fault` the trust query already met is reused rather than probed
+        again: after a git hang a second probe would re-pay the whole timeout
+        before the pause is published.
         """
-        main_checkout, layout_fault = _codex_main_checkout(worktree)
+        if layout_fault is not None:
+            main_checkout = None
+        else:
+            main_checkout, layout_fault = _codex_main_checkout(worktree)
         head = (
             f"Codex hook trust is {status} for the {role} session's worktree {worktree} "
             f"({reason}) — Codex would skip its hooks and the session's Stop would never "

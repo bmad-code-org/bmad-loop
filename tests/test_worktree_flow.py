@@ -1859,6 +1859,38 @@ def test_codex_trust_gate_text_falls_back_to_the_worktree_on_a_git_fault(
     assert "could not read the git layout" in reason and str(fault) in reason
 
 
+def test_codex_trust_gate_reuses_the_queries_layout_fault(tmp_path, monkeypatch):
+    """A layout fault the trust query already met (e.g. a git timeout) is reused
+    by the escalation text, never probed again: a second probe after a hang would
+    re-pay git's whole timeout before the pause is published.
+
+    Ablation: drop the `layout_fault` reuse in ``_codex_trust_reason`` and the
+    layout is probed again, so this fails."""
+    probes: list[Path] = []
+
+    def trust(path, profile, *, binary=None, marker=None):
+        return codex_trust.TrustResult(
+            "untrusted", "hook trust is stale for stop", layout_fault="git timed out"
+        )
+
+    def hook_root(path):
+        probes.append(path)
+        return None
+
+    monkeypatch.setattr(codex_trust, "project_hook_trust", trust)
+    monkeypatch.setattr(codex_trust, "worktree_hook_root", hook_root)
+    flow = _make_flow(tmp_path, adapters_get=lambda: {"dev": _codex_adapter(), "review": None})
+    wt = tmp_path / "worktrees" / "1-1"
+
+    with pytest.raises(_Pause) as excinfo:
+        flow.gate_codex_hook_trust(StoryTask(story_key="1-1", epic=1), wt, roles=("dev",))
+
+    reason = excinfo.value.reason
+    assert probes == []
+    assert "could not read the git layout" in reason and "git timed out" in reason
+    assert reason.endswith("Open Codex in that worktree, accept its hook trust prompt")
+
+
 def test_codex_main_checkout_keeps_a_nested_mount_offset(project, tmp_path):
     """A nested ``repo_root`` mounts the project below the worktree's toplevel;
     Codex maps the hook config at the same offset, so the main-checkout
