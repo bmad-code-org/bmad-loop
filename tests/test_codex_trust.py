@@ -459,7 +459,9 @@ def test_missing_profile_stop_and_unsupported_launch_args_fail_closed(tmp_path, 
     )
 
 
-def test_validate_names_untrusted_hook_and_refuses_worktree_inference(project, monkeypatch, capsys):
+def test_validate_names_untrusted_hook_with_and_without_worktree_isolation(
+    project, monkeypatch, capsys
+):
     from bmad_loop.install import install_into
 
     install_bmad_config(project)
@@ -486,7 +488,100 @@ def test_validate_names_untrusted_hook_and_refuses_worktree_inference(project, m
     cli.main(["validate", "--project", str(project.project), "--json"])
     doc = json.loads(capsys.readouterr().out)
     findings = [f for f in doc["findings"] if f["check"] == "hooks.trust"]
-    assert len(findings) == 1 and "worktree" in findings[0]["message"]
+    assert len(findings) == 1 and findings[0]["severity"] == "problem"
+    # a normal repository's unit worktrees use the main checkout's hooks and
+    # trust, so isolation queries Codex here instead of failing outright
+    assert "hook trust stale" in findings[0]["message"]
+
+
+_WORKTREE_POLICY = '[adapter]\nname = "codex"\n[scm]\nisolation = "worktree"\n'
+
+
+def _trust_finding(capsys) -> dict:
+    doc = json.loads(capsys.readouterr().out)
+    findings = [f for f in doc["findings"] if f["check"] == "hooks.trust"]
+    assert len(findings) == 1, doc["findings"]
+    return findings[0]
+
+
+def test_validate_worktree_isolation_queries_main_checkout_trust(project, monkeypatch, capsys):
+    """Under worktree isolation a normal repository's units inherit the main
+    checkout's Codex hooks and trust, so validate reports the real verdict there.
+
+    Ablation: restore the unconditional isolation failure and the finding is a
+    problem with no query, so this fails."""
+    _codex_validate_project(project, _WORKTREE_POLICY)
+    capsys.readouterr()
+    queried = []
+
+    def trust(path, _profile):
+        queried.append(path)
+        return codex_trust.TrustResult("trusted", "hook trust current")
+
+    monkeypatch.setattr(codex_trust, "project_hook_trust", trust)
+    cli.main(["validate", "--project", str(project.project), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "ok", finding
+    assert queried == [project.project]
+
+
+@pytest.mark.parametrize(
+    ("root", "expected"),
+    [
+        (None, "own Codex trust grant"),
+        (codex_trust.GitError("fatal: broken gitfile"), "could not read the git layout"),
+    ],
+    ids=["no-shared-root", "git-fault"],
+)
+def test_validate_worktree_isolation_without_shared_root_stays_unverifiable(
+    project, monkeypatch, capsys, root, expected
+):
+    """Bare `*.git`, `--separate-git-dir` and submodule layouts keep per-worktree
+    trust (and a git fault leaves the layout unknown): no query at the project
+    vouches for a unit worktree, so validate fails without querying."""
+    _codex_validate_project(project, _WORKTREE_POLICY)
+    capsys.readouterr()
+
+    def hook_root(_project):
+        if isinstance(root, Exception):
+            raise root
+        return root
+
+    queried = []
+    monkeypatch.setattr(codex_trust, "worktree_hook_root", hook_root)
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *args, **_kwargs: (
+            queried.append(args) or codex_trust.TrustResult("trusted", "hook trust current")
+        ),
+    )
+    cli.main(["validate", "--project", str(project.project), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "problem", finding
+    assert expected in finding["message"]
+    assert queried == []
+
+
+def test_validate_trusts_main_checkout_hooks_from_a_linked_worktree_project(
+    project, tmp_path, monkeypatch, capsys
+):
+    """Validate run in a linked worktree accepts the main checkout's hook config,
+    as Codex reports it, through the real trust check (only Codex is stubbed)."""
+    _codex_validate_project(project, _WORKTREE_POLICY)
+    main = project.project
+    git(main, "add", "-A")
+    # the worktree checks out its own copy of both (a global gitignore may carry .codex/)
+    git(main, "add", "-f", ".codex/hooks.json", ".bmad-loop/policy.toml")
+    git(main, "commit", "-q", "-m", "codex install")
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    data = json.loads((main / ".codex/hooks.json").read_text(encoding="utf-8"))
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    capsys.readouterr()
+    cli.main(["validate", "--project", str(worktree), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "ok", finding
 
 
 def test_validate_trust_query_uses_selected_project(project, tmp_path, monkeypatch, capsys):
