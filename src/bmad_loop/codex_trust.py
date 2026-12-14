@@ -359,7 +359,7 @@ def _mapped_config_fault(mapped: Path) -> TrustResult | None:
 
 
 def _alternate_config_fault(
-    path: str, profile: CLIProfile, project: Path, marker: str, expected: dict[str, list[str]]
+    path: Path, profile: CLIProfile, project: Path, marker: str, expected: dict[str, list[str]]
 ) -> TrustResult | None:
     """None when the hook file Codex loaded instead of the worktree's passes the
     same checks; otherwise the verdict. Content that differs, or a file confirmed
@@ -367,7 +367,7 @@ def _alternate_config_fault(
     ``unverifiable`` and names the error, so a read fault is not reported as a
     content mismatch."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
     except UnicodeError:
         text = None
     except (FileNotFoundError, NotADirectoryError):
@@ -493,10 +493,12 @@ def _hook_verdict(
                 return TrustResult(
                     "unverifiable", "hook trust response has unfamiliar handler fields"
                 )
-            if _path_key(hook["sourcePath"]) != config_key:
-                fault = _alternate_config_fault(
-                    hook["sourcePath"], profile, project, marker, commands
-                )
+            # Past the source-path gate, a path other than the worktree's own is
+            # the mapped file. Read and name it by our spelling, not Codex's
+            # equivalent one (Windows: other separators or drive case), so the
+            # reason carries a path the probe's redaction recognizes.
+            if mapped is not None and _path_key(hook["sourcePath"]) != config_key:
+                fault = _alternate_config_fault(mapped, profile, project, marker, commands)
                 if fault is not None:
                     return fault
             matches.append(hook)

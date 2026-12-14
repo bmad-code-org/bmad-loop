@@ -301,6 +301,32 @@ def test_trust_matches_source_path_with_windows_separators(project, tmp_path, mo
     assert result.status == "trusted", result.reason
 
 
+def test_trust_names_the_mapped_hook_file_by_our_spelling(project, tmp_path, monkeypatch):
+    """Codex may spell the mapped hook file differently from us (Windows: other
+    separators or drive case; here a `.` segment). The "differs" verdict names our
+    spelling, which the probe's redaction labels, not Codex's.
+
+    Ablation: pass `hook["sourcePath"]` to `_alternate_config_fault` again and
+    Codex's spelling reaches the reason unlabeled."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    (main / ".codex/hooks.json").write_text("{}", encoding="utf-8")
+    reply = _rpc(main, data)
+    source = str(main.resolve() / ".codex") + "/./hooks.json"
+    for hook in reply["data"][0]["hooks"]:
+        hook["sourcePath"] = source
+    _stub_codex(monkeypatch, reply, worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "untrusted", result.reason
+    assert "differs" in result.reason and source not in result.reason
+    assert str(main.resolve() / ".codex" / "hooks.json") in result.reason
+    redacted = probe._redacted_trust_reason(
+        result.reason, worktree, result.main_checkout, "project checkout"
+    )
+    assert f"<main checkout>{os.sep}.codex{os.sep}hooks.json" in redacted
+
+
 def test_worktree_hook_root_follows_codex_layouts(project, tmp_path):
     main = project.project
     assert codex_trust.worktree_hook_root(main) == main.resolve()
