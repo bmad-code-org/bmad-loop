@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import NUL_PATH_RESOLVE_FAULTS, git, refuse_to_resolve
 
-from bmad_loop import artifact_publication, platform_util, runs, verify
+from bmad_loop import artifact_publication, codex_trust, platform_util, runs, verify
 from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.gates import ATTENTION_FILE
 from bmad_loop.install import provision_worktree as install_provision_worktree
@@ -34,6 +34,7 @@ from bmad_loop.workspace import (
 from bmad_loop.worktree_flow import (
     WorktreeFlow,
     _artifact_seed_dropped,
+    _codex_main_checkout,
     _pinned_config_edits,
     _pinned_config_forensics,
     _setup_mcp_agent_id,
@@ -1733,8 +1734,9 @@ def test_codex_trust_gate_skips_fakes_and_non_codex_dialects(tmp_path, monkeypat
 
 
 def test_codex_trust_gate_untrusted_text_names_the_prompt(tmp_path, monkeypatch):
-    """``untrusted`` is cleared by Codex's own prompt: the text says to accept it in
-    that worktree — and none of the ``unverifiable`` fixes, which would send the
+    """``untrusted`` is cleared by Codex's own prompt: where Codex keeps per-worktree
+    trust (here: no repository maps the path to a main checkout) the text says to
+    accept it in that worktree — and none of the ``unverifiable`` fixes, which would send the
     operator the wrong way. The recovery command is NOT in the reason:
     ``escalate_unit`` appends its own resolve/resume suffix to the notification, so
     repeating it here would print it twice."""
@@ -1781,6 +1783,85 @@ def test_codex_trust_gate_unverifiable_text_names_the_likely_fixes(tmp_path, mon
     assert fixes < prompt
     assert reason.endswith("Open Codex in that worktree, accept its hook trust prompt")
     assert "bmad-loop resume" not in reason and "resolve" not in reason
+
+
+@pytest.mark.parametrize("status", ["untrusted", "unverifiable"])
+def test_codex_trust_gate_text_names_the_main_checkout_for_a_linked_worktree(
+    tmp_path, monkeypatch, status
+):
+    """Codex reads a linked worktree's hooks and hook trust from the main checkout
+    (common dir named ``.git``), so a prompt accepted in the worktree cannot clear
+    the pause: the remediation names the main checkout, and the unverifiable hint
+    names the main checkout's hook config. Still no recovery command.
+
+    Ablation: drop the root branch in ``_codex_trust_reason`` and the text keeps
+    "Open Codex in that worktree", so this fails."""
+    _record_trust(monkeypatch, {"codex": status})
+    main = tmp_path / "main"
+    seen = []
+
+    def hook_root(path):
+        seen.append(path)
+        return main
+
+    monkeypatch.setattr(codex_trust, "worktree_hook_root", hook_root)
+    flow = _make_flow(tmp_path, adapters_get=lambda: {"dev": _codex_adapter(), "review": None})
+    wt = tmp_path / "worktrees" / "1-1"
+
+    with pytest.raises(_Pause) as excinfo:
+        flow.gate_codex_hook_trust(StoryTask(story_key="1-1", epic=1), wt, roles=("dev",))
+
+    reason = excinfo.value.reason
+    assert seen == [wt]
+    assert f"Codex hook trust is {status} for the dev session's worktree {wt}" in reason
+    assert reason.endswith(
+        f"Open Codex in the main checkout {main}, accept its hook trust prompt (Codex "
+        "applies the main checkout's hooks and hook trust to every linked worktree)"
+    )
+    assert "Open Codex in that worktree" not in reason
+    assert "bmad-loop resume" not in reason and "resolve" not in reason
+    if status == "unverifiable":
+        assert f"main checkout's hook config {main / '.codex' / 'hooks.json'}" in reason
+        assert "worktree's hook config" not in reason
+
+
+def test_codex_trust_gate_text_falls_back_to_the_worktree_on_a_git_fault(tmp_path, monkeypatch):
+    """A git fault reading the layout leaves the main checkout unknown: the text
+    keeps the per-worktree remediation rather than naming a guess."""
+    _record_trust(monkeypatch, {"codex": "untrusted"})
+
+    def hook_root(_path):
+        raise verify.GitError("fatal: broken gitfile")
+
+    monkeypatch.setattr(codex_trust, "worktree_hook_root", hook_root)
+    flow = _make_flow(tmp_path, adapters_get=lambda: {"dev": _codex_adapter(), "review": None})
+    wt = tmp_path / "worktrees" / "1-1"
+
+    with pytest.raises(_Pause) as excinfo:
+        flow.gate_codex_hook_trust(StoryTask(story_key="1-1", epic=1), wt, roles=("dev",))
+
+    assert excinfo.value.reason.endswith(
+        "Open Codex in that worktree, accept its hook trust prompt"
+    )
+
+
+def test_codex_main_checkout_keeps_a_nested_mount_offset(project, tmp_path):
+    """A nested ``repo_root`` mounts the project below the worktree's toplevel;
+    Codex maps the hook config at the same offset, so the main-checkout
+    counterpart keeps it. A plain directory outside any repository maps to None."""
+    main = project.project
+    (main / "app").mkdir()
+    (main / "app" / "keep").write_text("x\n", encoding="utf-8")
+    git(main, "add", "-A")
+    git(main, "commit", "-q", "-m", "nested")
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+
+    assert _codex_main_checkout(worktree) == main.resolve()
+    assert _codex_main_checkout(worktree / "app") == main.resolve() / "app"
+    outside = tmp_path / "plain"
+    outside.mkdir()
+    assert _codex_main_checkout(outside) is None
 
 
 def test_codex_trust_gate_roles_limits_the_checked_adapters(tmp_path, monkeypatch):

@@ -2017,10 +2017,12 @@ def test_hook_config_is_seeded_for_every_non_hookless_profile(project, monkeypat
 def test_codex_worktree_without_hook_trust_escalates_before_any_session(
     project, monkeypatch, status
 ):
-    """DW-341: Codex silently skips hooks it has not trusted for the exact worktree
-    path, so the session's Stop would never reach the orchestrator. The unit escalates
-    pre-dispatch — no coding session starts — and the worktree stays mounted at its
-    deterministic path so the operator can grant trust there and resume.
+    """DW-341: Codex silently skips hooks it has not trusted, so the session's Stop
+    would never reach the orchestrator. The unit escalates pre-dispatch — no coding
+    session starts — and the worktree stays mounted at its deterministic path so the
+    operator can grant trust and resume. A unit worktree is a linked worktree of the
+    project repo, so the remediation names the main checkout, whose hooks and hook
+    trust Codex applies to it.
 
     Ablation: delete BOTH gate calls (``gate_codex_hook_trust`` in ``run_isolated`` and
     in ``Engine._run_session``) and the mock adapter runs both sessions to DONE instead
@@ -2050,7 +2052,10 @@ def test_codex_worktree_without_hook_trust_escalates_before_any_session(
     assert "Codex hook trust" in reason and status in reason
     assert task.worktree_path and task.worktree_path in reason
     assert "hook trust is stale for Stop" in reason
-    assert "Open Codex in that worktree, accept its hook trust prompt" in reason
+    assert (
+        f"Open Codex in the main checkout {project.project.resolve()}, accept its hook trust prompt"
+        in reason
+    )
     # The recovery command comes only from escalate_unit's own suffix: once.
     assert "bmad-loop resume" not in reason and "resolve" not in reason
     attention = (engine.run_dir / "ATTENTION").read_text(encoding="utf-8")
@@ -2241,6 +2246,81 @@ def test_codex_gate_reads_the_provisioned_worktree_hook_config(project, monkeypa
     assert summary.done == 1 and not summary.paused, engine.state.paused_reason
     wt = Path(engine.state.tasks["1-1-a"].worktree_path or "")
     assert listed and all(cwd == wt for cwd in listed)
+
+
+def test_codex_gate_trusts_the_main_checkout_hooks_codex_reports_for_a_linked_worktree(
+    project, monkeypatch
+):
+    """The real gate in a real provisioned unit worktree, answered as Codex (>= 0.131)
+    answers for a linked worktree: ``hooks/list`` reports the MAIN checkout's
+    ``.codex/hooks.json`` (trusted, enabled, the installed relay commands) and never
+    the worktree's own copy. One grant in the main checkout covers the unit, so
+    there is no trust escalation and the sessions launch. Only ``_hooks_list`` and
+    the binary lookup are stubbed; zero tokens, no real ``codex``.
+
+    Ablation: map nothing in ``codex_trust._hook_source_paths`` (the pre-fix
+    behavior: only the worktree's own path is accepted) and the unit escalates
+    with "omitted the SessionStart relay"."""
+    import json
+
+    from bmad_loop.adapters.profile import get_profile
+    from bmad_loop.install import _hook_command, merge_hooks
+
+    codex = get_profile("codex")
+    trust_mod = worktree_flow.codex_trust
+    main_config = project.project / codex.hooks.config_path
+    commands = {event: _hook_command(project.project, codex, event) for event in trust_mod._EVENTS}
+    data, _ = merge_hooks({}, commands, codex.hooks.dialect)
+    ignore_before_commit(project, codex.hooks.config_path)
+    main_config.parent.mkdir(parents=True, exist_ok=True)
+    main_config.write_text(json.dumps(data), encoding="utf-8")
+    listed: list[Path] = []
+
+    def hooks_list(_binary, cwd, _env):
+        # Codex reads the main checkout's live file, never the worktree's copy.
+        config = json.loads(main_config.read_text(encoding="utf-8"))
+        hooks = [
+            {
+                "sourcePath": str(main_config.resolve()),
+                "eventName": trust_mod._EVENTS[canonical],
+                "handlerType": "command",
+                "command": hook["command"],
+                "trustStatus": "trusted",
+                "enabled": True,
+            }
+            for canonical, groups in config["hooks"].items()
+            if canonical in trust_mod._EVENTS
+            for group in groups
+            for hook in group["hooks"]
+        ]
+        # MEASURED at query time (merge-back removes the worktree): a provisioned
+        # linked worktree of the project repo, which Codex maps to the main checkout.
+        listed.append(cwd)
+        layouts.append(
+            ((cwd / ".git").is_file(), (cwd / ".codex").is_dir(), trust_mod.worktree_hook_root(cwd))
+        )
+        return {"data": [{"cwd": str(cwd.resolve()), "hooks": hooks, "errors": [], "warnings": []}]}
+
+    layouts: list[tuple[bool, bool, Path | None]] = []
+    monkeypatch.setattr(trust_mod, "_hooks_list", hooks_list)
+    monkeypatch.setattr(trust_mod, "resolved_codex_binary", lambda *_a, **_k: "/fake/codex")
+    commit_sprint(project, {"1-1-a": "ready-for-dev"})
+    engine, adapter = make_engine(
+        project,
+        [wt_dev_effect(project, "1-1-a"), wt_review_effect(project, "1-1-a", clean=True)],
+    )
+    monkeypatch.setattr(adapter, "profile", codex, raising=False)
+
+    summary = engine.run()
+
+    assert summary.done == 1 and not summary.paused, engine.state.paused_reason
+    assert len(adapter.sessions) == 2
+    wt = Path(engine.state.tasks["1-1-a"].worktree_path or "")
+    assert listed and all(cwd == wt for cwd in listed)
+    assert layouts and all(
+        layout == (True, True, project.project.resolve()) for layout in layouts
+    ), layouts
+    assert "story-escalated" not in journal_kinds(engine)
 
 
 def test_main_checkout_codex_session_in_an_isolated_run_never_queries_trust(project, monkeypatch):
