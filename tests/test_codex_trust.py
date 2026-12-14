@@ -137,6 +137,9 @@ def test_trust_rejects_unrelated_hook_path_in_linked_worktree(project, tmp_path,
     main, data = _committed_hooks(project)
     worktree = tmp_path / "wt"
     git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    # a usable hook file at the unrelated path, so only the source-path gate
+    # (not `_alternate_config_usable`) can reject it
+    _config(tmp_path / "elsewhere")
     _stub_codex(monkeypatch, _rpc(tmp_path / "elsewhere", data), worktree)
     assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
 
@@ -495,6 +498,39 @@ def test_validate_names_untrusted_hook_with_and_without_worktree_isolation(
 
 
 _WORKTREE_POLICY = '[adapter]\nname = "codex"\n[scm]\nisolation = "worktree"\n'
+
+
+def test_validate_worktree_isolation_skips_the_layout_probe_after_git_timed_out(
+    project, monkeypatch, capsys
+):
+    """A git that did not return for the clean-tree probe would cost another full
+    timeout per probe: under worktree isolation validate reports trust unverifiable
+    without reading the layout or querying Codex.
+
+    Ablation: drop the `git_answers` guard and the stubbed layout probe fails it."""
+    from bmad_loop import verify
+
+    _codex_validate_project(project, _WORKTREE_POLICY)
+    capsys.readouterr()
+
+    def hung(*_args, **_kwargs):
+        raise verify.GitTimeoutError("git status timed out after 120s")
+
+    monkeypatch.setattr(verify, "worktree_clean", hung)
+    monkeypatch.setattr(
+        codex_trust,
+        "worktree_hook_root",
+        lambda _p: pytest.fail("validate must not probe git again after a timeout"),
+    )
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: pytest.fail("validate must not query Codex trust here"),
+    )
+    cli.main(["validate", "--project", str(project.project), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "problem", finding
+    assert "git did not answer" in finding["message"]
 
 
 def _trust_finding(capsys) -> dict:

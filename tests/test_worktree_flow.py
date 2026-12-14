@@ -1837,7 +1837,10 @@ def test_codex_trust_gate_text_falls_back_to_the_worktree_on_a_git_fault(
 ):
     """A fault reading the layout (git, or a common dir that will not resolve)
     leaves the main checkout unknown: the text keeps the per-worktree remediation
-    rather than naming a guess, and the unit still escalates."""
+    rather than naming a guess, names the fault, and the unit still escalates.
+
+    Ablation: drop the ``layout_fault`` sentence in ``_codex_trust_reason`` and
+    the fault disappears from the text, so this fails."""
     _record_trust(monkeypatch, {"codex": "untrusted"})
 
     def hook_root(_path):
@@ -1850,9 +1853,10 @@ def test_codex_trust_gate_text_falls_back_to_the_worktree_on_a_git_fault(
     with pytest.raises(_Pause) as excinfo:
         flow.gate_codex_hook_trust(StoryTask(story_key="1-1", epic=1), wt, roles=("dev",))
 
-    assert excinfo.value.reason.endswith(
-        "Open Codex in that worktree, accept its hook trust prompt"
-    )
+    reason = excinfo.value.reason
+    assert reason.endswith("Open Codex in that worktree, accept its hook trust prompt")
+    # the fault stays visible: never a silent per-worktree verdict
+    assert "could not read the git layout" in reason and str(fault) in reason
 
 
 def test_codex_main_checkout_keeps_a_nested_mount_offset(project, tmp_path):
@@ -1867,11 +1871,11 @@ def test_codex_main_checkout_keeps_a_nested_mount_offset(project, tmp_path):
     worktree = tmp_path / "wt"
     git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
 
-    assert _codex_main_checkout(worktree) == main.resolve()
-    assert _codex_main_checkout(worktree / "app") == main.resolve() / "app"
+    assert _codex_main_checkout(worktree) == (main.resolve(), None)
+    assert _codex_main_checkout(worktree / "app") == (main.resolve() / "app", None)
     outside = tmp_path / "plain"
     outside.mkdir()
-    assert _codex_main_checkout(outside) is None
+    assert _codex_main_checkout(outside) == (None, None)
 
 
 def test_codex_main_checkout_is_unknown_when_the_offset_lookup_fails(
@@ -1885,14 +1889,14 @@ def test_codex_main_checkout_is_unknown_when_the_offset_lookup_fails(
     main = project.project
     worktree = tmp_path / "wt"
     git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
-    assert _codex_main_checkout(worktree) == main.resolve()
+    assert _codex_main_checkout(worktree) == (main.resolve(), None)
 
     def toplevel(_path):
         raise verify.GitError("fatal: unsafe repository")
 
     monkeypatch.setattr(verify, "git_toplevel", toplevel)
     monkeypatch.setattr(codex_trust, "worktree_hook_root", lambda _path: main.resolve())
-    assert _codex_main_checkout(worktree) is None
+    assert _codex_main_checkout(worktree) == (None, "fatal: unsafe repository")
 
 
 def test_codex_trust_gate_roles_limits_the_checked_adapters(tmp_path, monkeypatch):

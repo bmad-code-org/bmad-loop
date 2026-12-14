@@ -1855,27 +1855,28 @@ def provision_worktree(
     return skipped
 
 
-def _codex_main_checkout(mount: Path) -> Path | None:
-    """The main-checkout counterpart of ``mount`` whose Codex hooks and hook trust
-    Codex applies to it, or None when Codex reads the worktree's own (bare,
-    ``--separate-git-dir`` or submodule git dir) or git cannot say.
+def _codex_main_checkout(mount: Path) -> tuple[Path | None, str | None]:
+    """``(main-checkout counterpart of mount, layout fault)`` for Codex hook trust.
 
-    :func:`codex_trust.worktree_hook_root` gives the main checkout; a mount below
-    the worktree's toplevel (nested ``repo_root``) keeps its offset there, as
-    Codex maps the hook config at the same offset. Any fault (git, or a path that
-    will not resolve) answers None rather than a checkout that may lack the
-    offset: the caller then keeps the per-worktree remediation."""
+    The checkout is the one whose Codex hooks and hook trust Codex applies to
+    ``mount``: :func:`codex_trust.worktree_hook_root`, keeping a nested mount's
+    offset below the worktree's toplevel (nested ``repo_root``), as Codex maps the
+    hook config at the same offset. It is None when Codex reads the worktree's own
+    (bare, ``--separate-git-dir`` or submodule git dir) — fault None — or when the
+    layout could not be read, which the fault string reports so the caller can say
+    so rather than pass the per-worktree remediation off as a verdict. A fault
+    never yields a checkout that may lack the offset."""
     try:
         root = codex_trust.worktree_hook_root(mount)
         if root is None:
-            return None
+            return None, None
         top = verify.git_toplevel(mount)
         if top is None:
-            return None
-        return root / mount.resolve().relative_to(top)
-    except (verify.GitError, OSError, RuntimeError, ValueError):
+            return None, f"no git toplevel for {mount}"
+        return root / mount.resolve().relative_to(top), None
+    except (verify.GitError, OSError, RuntimeError, ValueError) as e:
         # RuntimeError: Path.resolve() on a symlink loop (3.11/3.12)
-        return None
+        return None, str(e) or type(e).__name__
 
 
 @dataclass(frozen=True)
@@ -2317,14 +2318,22 @@ class WorktreeFlow:
         Where Codex reads the worktree's hooks and trust from the main checkout
         (:func:`codex_trust.worktree_hook_root`), the remediation names the main
         checkout, since a prompt accepted in the worktree cannot clear the pause.
-        A git fault reading the layout falls back to the per-worktree text.
+        A fault reading the layout keeps the per-worktree text and says so,
+        naming the fault, since the main checkout may be the one to trust.
         """
-        main_checkout = _codex_main_checkout(worktree)
+        main_checkout, layout_fault = _codex_main_checkout(worktree)
         head = (
             f"Codex hook trust is {status} for the {role} session's worktree {worktree} "
             f"({reason}) — Codex would skip its hooks and the session's Stop would never "
             "reach the orchestrator. "
         )
+        if layout_fault is not None:
+            head += (
+                "bmad-loop could not read the git layout to tell whether Codex applies "
+                f"the main checkout's hooks and trust here ({layout_fault}); if this is "
+                "a linked worktree of a normal checkout, accept the prompt in the main "
+                "checkout instead. "
+            )
         if status == "unverifiable":
             head += (
                 "bmad-loop could not verify Codex's hook trust for that worktree. Likely "
