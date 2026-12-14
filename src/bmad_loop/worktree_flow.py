@@ -97,17 +97,21 @@ from .platform_util import (
     filesystem_type,
     is_link_like,
     root_identity_record,
+    safe_segment,
 )
 from .statemachine import advance
 from .workerrun import WorkerIntegrationRefused
 from .workspace import (
     UnitWorkspace,
     Workspace,
+    candidate_pool_dir,
     candidate_worktree_path,
     close_unit_workspace,
+    discard_candidate_pool,
     discard_candidate_worktree,
     discard_worktree,
     open_candidate_worktree,
+    release_candidate_worktree,
     unit_worktrees_dir,
 )
 
@@ -288,12 +292,18 @@ def _shield_rel(worktree: Path, dst_root: Path, rel: str) -> str:
     return posixpath.normpath(f"{offset}/{rel}")
 
 
-def _normalized_ledger_lines(text: str) -> list[str]:
-    """Rstripped non-blank lines, engine ``seen-again:`` stamps dropped."""
+# The field lines a ledger close writes (`deferredwork._apply_done`): the status
+# rewrite, the resolution note and the reopenable close's undo marker.
+_CLOSE_FIELDS = ("status:", "resolution:", "resolution-undo:")
+
+
+def _normalized_ledger_lines(text: str, *, drop_seen_again: bool = True) -> list[str]:
+    """Rstripped non-blank lines, engine ``seen-again:`` stamps dropped unless
+    ``drop_seen_again`` is False."""
     return [
         line
         for line in (raw.rstrip() for raw in text.splitlines())
-        if line and not line.startswith("seen-again:")
+        if line and not (drop_seen_again and line.startswith("seen-again:"))
     ]
 
 
@@ -303,19 +313,24 @@ def _uncarried_ledger_changes(
     *,
     harvested: Collection[tuple[str, str]],
     closed: Collection[str],
+    excuse_seen_again: bool = True,
 ) -> tuple[list[str], int]:
     """What differs between a seeded ledger and its worktree copy beyond engine writes.
 
     Pure (DW-375). ``harvested`` is the task's recorded ``(origin, source_spec)``
     pairs and ``closed`` its intended story/bundle close ids — the writes the
-    post-merge carry re-applies. Explained ids are the closed ids plus every id
-    NEW in ``current`` that carries a harvested pair (harvest ids minted in the
-    worktree are not recorded, so the pair is the key, as it is the carry's).
+    post-merge carry re-applies. Explained ids are every id NEW in ``current``
+    that carries a harvested pair (harvest ids minted in the worktree are not
+    recorded, so the pair is the key, as it is the carry's). A closed id is not
+    explained whole: the carry re-applies only the close, so its entry compares
+    with the close's own lines (``status:``, ``resolution:``,
+    ``resolution-undo:``) dropped on both sides — a bare close reads unchanged,
+    while any other edit to that entry, or its removal, is still reported.
     Entries compare by id over a normalized body (rstripped non-blank lines,
-    ``seen-again:`` dropped). Returns the unexplained ids — seed order, then
-    current order — and ``count``, the symmetric multiset difference of
-    normalized non-blank lines outside every canonical span (flat blocks and
-    other non-entry text).
+    ``seen-again:`` dropped while ``excuse_seen_again`` holds). Returns the
+    unexplained ids — seed order, then current order — and ``count``, the
+    symmetric multiset difference of normalized non-blank lines outside every
+    canonical span (flat blocks and other non-entry text).
     """
     seed_entries = deferredwork.parse_ledger(seed)
     current_entries = deferredwork.parse_ledger(current)
@@ -323,12 +338,20 @@ def _uncarried_ledger_changes(
     def bodies(entries: list[deferredwork.DWEntry]) -> dict[str, list[list[str]]]:
         by_id: dict[str, list[list[str]]] = {}
         for entry in entries:
-            by_id.setdefault(entry.id, []).append(_normalized_ledger_lines(entry.body))
+            by_id.setdefault(entry.id, []).append(
+                _normalized_ledger_lines(entry.body, drop_seen_again=excuse_seen_again)
+            )
         return by_id
+
+    def without_close_fields(by_id: list[list[str]] | None) -> list[list[str]] | None:
+        if by_id is None:
+            return None
+        return [[line for line in lines if not line.startswith(_CLOSE_FIELDS)] for lines in by_id]
 
     seed_bodies = bodies(seed_entries)
     current_bodies = bodies(current_entries)
-    explained = set(closed)
+    closed_ids = set(closed)
+    explained: set[str] = set()
     for entry in current_entries:
         if entry.id not in seed_bodies and any(
             deferredwork.field_line_present(entry, "origin", origin)
@@ -341,7 +364,11 @@ def _uncarried_ledger_changes(
         dw_id = entry.id
         if dw_id in explained or dw_id in unexplained:
             continue
-        if seed_bodies.get(dw_id) != current_bodies.get(dw_id):
+        seed_body, current_body = seed_bodies.get(dw_id), current_bodies.get(dw_id)
+        if dw_id in closed_ids:
+            seed_body = without_close_fields(seed_body)
+            current_body = without_close_fields(current_body)
+        if seed_body != current_body:
             unexplained.append(dw_id)
 
     def outside(text: str, entries: list[deferredwork.DWEntry]) -> Counter[str]:
@@ -351,7 +378,11 @@ def _uncarried_ledger_changes(
             kept.append(text[cursor:start])
             cursor = max(cursor, end)
         kept.append(text[cursor:])
-        return Counter(line for chunk in kept for line in _normalized_ledger_lines(chunk))
+        return Counter(
+            line
+            for chunk in kept
+            for line in _normalized_ledger_lines(chunk, drop_seen_again=excuse_seen_again)
+        )
 
     before = outside(seed, seed_entries)
     after = outside(current, current_entries)
@@ -1877,6 +1908,30 @@ class _Candidate:
     config: tuple[str, ...] = ()
 
 
+class UnitRecut(Exception):  # noqa: N818 - a control-flow signal, like RunPaused
+    """Signal: the coordinator re-cuts this unit instead of escalating it.
+
+    Raised by `WorktreeFlow._escalate_candidate_failure` when the unit's
+    integration candidate hit a content conflict (or, from
+    `WorktreeFlow._verify_candidate_or_escalate`, failed ``[verify]`` on a target
+    that moved since its dispatch) and the injected
+    ``recut_requested`` callback (`Engine._recut_requested`; the coordinator's
+    `CoordinatorFlowMixin._recut_requested`) allows a re-cut. It is raised inside
+    `WorktreeFlow.integration_guard` and leaves it as an exception, so every
+    re-cut write (`CoordinatorFlowMixin._recut_unit`) runs after the lock released.
+    Deliberately not a ``RunPaused``: a lane's ``except RunPaused`` must never
+    read it as a pause. ``key`` is the unit, ``trigger`` what failed
+    (``"conflict"`` or ``"verify"``), ``reason`` the escalation reason the unit would have
+    carried, ``candidate_path`` the composed candidate worktree (None when unread)."""
+
+    def __init__(self, key: str, trigger: str, reason: str, candidate_path: Path | None) -> None:
+        super().__init__(reason)
+        self.key = key
+        self.trigger = trigger
+        self.reason = reason
+        self.candidate_path = candidate_path
+
+
 class WorktreeFlow:
     """Provision, drive, integrate and reclaim per-unit git worktrees.
 
@@ -1889,7 +1944,8 @@ class WorktreeFlow:
     ledger bookkeeping after a successful merge, ``land_post_landing_writes`` makes
     the writes the engine latched for after landing, ``reopen_unlanded_close`` undoes
     the writes that assumed a landing before an escalation's terminal save,
-    ``workspace_get``/``workspace_set``
+    ``recut_requested`` asks whether a candidate failure re-cuts the unit
+    (`UnitRecut`) instead of escalating it, ``workspace_get``/``workspace_set``
     read and swap the engine's active workspace, ``escalation_pause`` raises the
     engine's ``RunPaused`` and ``hard_stop`` its hard-stop ``RunStopped`` (injected so
     this module need not import ``engine`` — that would reintroduce a runtime<->engine
@@ -1913,9 +1969,11 @@ class WorktreeFlow:
         escalation_pause: Callable[..., NoReturn],
         land_post_landing_writes: Callable[[StoryTask], None] = lambda task: None,
         reopen_unlanded_close: Callable[[StoryTask], None] = lambda task: None,
+        recut_requested: Callable[[StoryTask, str], bool] = lambda task, trigger: False,
         workspace_get: Callable[[], Workspace],
         workspace_set: Callable[[Workspace], None],
         unit_branch_epic: Callable[[StoryTask], str | None] = lambda task: None,
+        ledger_left_out_of_unit_commit: Callable[[], bool] = lambda: False,
         sprint_board: Callable[[], bool] | None = None,
         hard_stop: Callable[[], NoReturn] | None = None,
         verify_candidate: Callable[[StoryTask, Path], VerifyOutcome] | None = None,
@@ -1938,6 +1996,7 @@ class WorktreeFlow:
         self._carry_isolated_ledger_writes = carry_isolated_ledger_writes
         self._land_post_landing_writes = land_post_landing_writes
         self._reopen_unlanded_close = reopen_unlanded_close
+        self._recut_requested = recut_requested
         self._pause = escalation_pause
         # Raises the engine's hard-stop `RunStopped` when a stop request arrives
         # during an integration-lock wait (injected for the reason
@@ -1948,6 +2007,10 @@ class WorktreeFlow:
         # The unit branch's epic segment (`workspace.unit_branch_name`); None —
         # every mode but tickets — keeps the two-segment name.
         self._unit_branch_epic = unit_branch_epic
+        # Whether the unit commit leaves the ledger out for a post-merge carry
+        # (`Engine._ledger_left_out_of_unit_commit`: a T1 sweep worker), so
+        # provisioning snapshots the unit's ledger as it does a seeded one.
+        self._ledger_left_out_of_unit_commit = ledger_left_out_of_unit_commit
         # Runs `[verify] commands` on a composed integration candidate
         # (`Engine._verify_integration_candidate`); None skips the candidate verify.
         self._verify_candidate = verify_candidate
@@ -2940,13 +3003,26 @@ class WorktreeFlow:
         # The seeded ledger's text as it landed, for the success-path teardown
         # check (DW-375): the carry brings back only the writes the engine
         # recorded, so anything else a session appends to this copy vanishes with
-        # the worktree. A fresh open, so always overwritten — None when no ledger
-        # was nominated, the seed was undelivered, or the read degraded.
-        task.ledger_seed_text = (
-            deferredwork.observe_ledger(unit.workspace.paths.deferred_work)[0]
-            if ledger_seed
-            else None
-        )
+        # the worktree. The same holds for a ledger the unit commit leaves out (a
+        # T1 sweep worker, whose coordinator carries the bundle's writes after the
+        # merge), so its checked-out copy is snapshotted too. A fresh open, so
+        # always overwritten — None when no ledger was nominated or left out, the
+        # seed was undelivered, or the read degraded. A degraded read leaves the
+        # teardown check nothing to compare against, so it is journaled here
+        # (warn-only, as the teardown's own read fault is); an absent ledger is
+        # not a fault.
+        task.ledger_seed_text = None
+        if ledger_seed or self._ledger_left_out_of_unit_commit():
+            snapshot, fault = deferredwork.observe_ledger(unit.workspace.paths.deferred_work)
+            task.ledger_seed_text = snapshot
+            if fault is not None:
+                self.journal.append(
+                    "isolated-ledger-writes-uncarried",
+                    story_key=task.story_key,
+                    ledger=str(self.paths.deferred_work),
+                    stage="snapshot",
+                    error=fault,
+                )
         # Each tracked hook config provisioning rewrote and pinned, with the exact
         # text written, for the success-path teardown check (DW-368): the pin hides
         # a story's own edit to that file from the unit commit. A fresh open, so
@@ -3237,10 +3313,14 @@ class WorktreeFlow:
                 if task.phase is Phase.BUILT:
                     advance(task, task.landing_phase)
                 # Engine-authored ledger writes normally ride the unit commit, but a
-                # gitignored ledger is omitted by finalize_commit's `git add -A` and
-                # would otherwise disappear with successful teardown. Carry only after
-                # merge: a tracked ledger reaches the target through the merge first,
-                # where Engine's all-status provenance scan can deduplicate it.
+                # gitignored ledger is omitted by finalize_commit's `git add -A`, and
+                # a T1 sweep worker's unit commit leaves the tracked ledger out on
+                # purpose (`SweepEngine._unit_commit_excluded_paths`); either would
+                # otherwise disappear with successful teardown, so this carries them
+                # onto the target in lane order. Carry only after merge: a tracked
+                # ledger that rode the unit commit reaches the target through the
+                # merge first, where Engine's all-status provenance scan can
+                # deduplicate it.
                 self._carry_isolated_ledger_writes(task)
                 # The phase was persisted BUILT before integration and became the
                 # landing phase just above, so make it and the carry completion
@@ -3290,19 +3370,43 @@ class WorktreeFlow:
         ``close_unit_workspace``: `git diff` reads a skip-worktree-pinned hook config
         as clean, so a story's edit to one would miss ``changes.patch`` (DW-479).
         Built while the worktree is still mounted; ``""`` without pins or a mount.
-        Shared by the DEFERRED arm of :meth:`integrate_unit` and
-        :meth:`keep_branch_and_escalate`, so both record the same edits (DW-501).
+        Shared by the DEFERRED arm of :meth:`integrate_unit`,
+        :meth:`keep_branch_and_escalate` and :meth:`write_recut_forensics`, so all
+        record the same edits (DW-501).
         """
+        return WorktreeFlow._pinned_config_forensic_text(task, unit.path)
+
+    @staticmethod
+    def _pinned_config_forensic_text(task: StoryTask, worktree: Path) -> str:
         if not task.pinned_config_rewrites:
             return ""
         try:
-            mounted = unit.path.is_dir()
+            mounted = worktree.is_dir()
         except OSError:
             # an unprovable mount: the per-file reads name the fault
             mounted = True
         if not mounted:
             return ""
-        return _pinned_config_forensics(unit.path, task.pinned_config_rewrites)
+        return _pinned_config_forensics(worktree, task.pinned_config_rewrites)
+
+    def write_recut_forensics(self, task: StoryTask, attempt: int) -> Path | None:
+        """Record a re-cut unit's edits to skip-worktree-pinned hook configs before
+        its worktree is torn down: the ``-recut`` preserve ref keeps only the unit
+        commit, which the pin kept those edits out of. The section the DEFERRED
+        arm appends to ``changes.patch`` (:meth:`_pinned_config_forensic_extra`)
+        is written to ``failed/<key>/recut-<attempt>.patch`` under the run dir and
+        its path returned; None (nothing written) without such an edit or a
+        mounted worktree. A write fault raises, before the re-cut changes
+        anything."""
+        if not task.worktree_path:
+            return None
+        text = self._pinned_config_forensic_text(task, Path(task.worktree_path))
+        if not text:
+            return None
+        patch = self.run_dir / "failed" / safe_segment(task.story_key) / f"recut-{attempt}.patch"
+        patch.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes_confined(patch, text.encode("utf-8"), confine_root=self.run_dir)
+        return patch
 
     def _carried_artifact_rels(self, repo: Path, task: StoryTask) -> tuple[str, ...]:
         """The repo-relative posix paths the RUN commits for itself after the merge —
@@ -3335,7 +3439,11 @@ class WorktreeFlow:
           ``_carry_harvested_deferrals`` returns early on an empty list), so it would
           protect the ledger with nothing to carry. NOT refiles either: they are
           written to the worktree ledger before the unit's commit and ride the branch
-          into the incoming set, never a post-merge carry.
+          into the incoming set, never a post-merge carry — except for a T1 sweep
+          worker, whose unit commit leaves the ledger out
+          (``SweepEngine._unit_commit_excluded_paths``), so a refile reaches neither
+          the branch nor a carry and is instead reported as uncarried
+          (``_warn_isolated_ledger_uncarried``).
         * The board is carried when ``task.board_advance_intended`` is set — the only
           guard ``_carry_board_advance`` checks ("the record IS the carry's guard").
           ``SweepEngine`` and ``StoriesEngine`` never record one, nor does a generic
@@ -3512,18 +3620,31 @@ class WorktreeFlow:
                 "persisted target integration receipt is missing or malformed"
             )
         # `index_flags`, `ignored`: optional — a receipt armed before either
-        # was recorded reads without that reading
+        # was recorded reads without that reading. `precheck_tree`: optional —
+        # present only when the merge was pre-checked on a candidate
+        # (`_receipt_precheck`); a legacy receipt asserts no candidate tree.
         allowed = set(required) | {
             "old_revision",
             "new_revision",
             "outcome",
             "index_flags",
             "ignored",
+            "precheck_tree",
         }
         if set(raw) - allowed or (outcome is not None and old is None):
             raise verify.IntegrationEvidenceError(
                 "persisted target integration receipt is missing or malformed"
             )
+        if "precheck_tree" in raw:
+            tree = raw["precheck_tree"]
+            if (
+                not isinstance(tree, str)
+                or len(tree) not in (40, 64)
+                or any(char not in "0123456789abcdef" for char in tree)
+            ):
+                raise verify.IntegrationEvidenceError(
+                    "persisted target integration receipt is missing or malformed"
+                )
         if "index_flags" in raw:
             verify.validate_index_flags_evidence(raw["index_flags"])
         if "ignored" in raw:
@@ -3864,11 +3985,14 @@ class WorktreeFlow:
         replay: bool,
         record: bool = True,
     ) -> _Candidate:
-        """Compose ``source`` onto the target's current head in a fresh detached
+        """Compose ``source`` onto the target's current head in a detached
         candidate worktree with the configured ``strategy``, and record the result
-        on the task (write-ahead: saved before the target moves). With ``record``
-        False (a receipt pre-check, `_receipt_precheck`) nothing is recorded or
-        saved: ``task.integration_candidate`` is never read or written.
+        on the task (write-ahead: saved before the target moves). The worktree is
+        the run's parked candidate re-pointed at that head when one is parked, else
+        a fresh one (`open_candidate_worktree`; a failed reuse falls back and
+        journals ``candidate-reuse-degraded``). With ``record`` False (a receipt
+        pre-check, `_receipt_precheck`) nothing is recorded or saved:
+        ``task.integration_candidate`` is never read or written.
 
         Refused in a worker run (`WorkerIntegrationRefused`).
 
@@ -3891,7 +4015,13 @@ class WorktreeFlow:
                     head=target_before,
                     at="compose",
                 )
-            path = open_candidate_worktree(repo, self.run_dir, task.story_key, target_before)
+            path = open_candidate_worktree(
+                repo,
+                self.run_dir,
+                task.story_key,
+                target_before,
+                on_degraded=self._candidate_reuse_degraded(task),
+            )
             # `ff` never content-merges, so `shared_append` has no effect there:
             # nothing is read, written, checked or journaled for it.
             config = () if strategy == "ff" else self._shared_append_config(task, path)
@@ -3940,6 +4070,15 @@ class WorktreeFlow:
             return _Candidate(path=path, sha=sha, target_before=target_before, config=config)
         except (verify.GitError, OSError) as e:
             self._escalate_candidate_failure(task, unit, e, path, target_before, strategy=strategy)
+
+    def _candidate_reuse_degraded(self, task: StoryTask) -> Callable[[str], None]:
+        """The ``on_degraded`` hook of the candidate pool calls: journals a reuse
+        that fell back to a fresh worktree (``candidate-reuse-degraded``)."""
+
+        def degraded(msg: str) -> None:
+            self.journal.append("candidate-reuse-degraded", story_key=task.story_key, error=msg)
+
+        return degraded
 
     def _shared_append_config(self, task: StoryTask, candidate: Path) -> tuple[str, ...]:
         """The ``-c`` settings that compose ``[parallel] shared_append`` paths with
@@ -4113,6 +4252,17 @@ class WorktreeFlow:
             reason = (
                 "an environment fault stopped [verify] on the integration candidate — " + reason
             )
+        elif target_before != task.dispatch_base and self._recut_requested(task, "verify"):
+            # Siblings landed since the dispatch (the target moved): the failure
+            # may be theirs to share, so a coordinator allowing ``verify`` in
+            # ``[parallel] recut_on`` re-cuts the unit on the new target. Raised
+            # inside `integration_guard`, like the conflict re-cut.
+            raise UnitRecut(task.story_key, "verify", reason, path)
+        if task.recut_refs:
+            reason += (
+                f"; re-cut {len(task.recut_refs)} time(s) before, kept attempts at "
+                + ", ".join(task.recut_refs)
+            )
         self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
 
     def _escalate_candidate_failure(
@@ -4196,6 +4346,15 @@ class WorktreeFlow:
             + " — the target checkout was not touched and the candidate is preserved "
             f"for inspection: {middle}; then {self.escalated_merge_remedy(task)}. {e}"
         )
+        if isinstance(e, verify.MergeConflictError) and self._recut_requested(task, "conflict"):
+            # Raised inside `integration_guard`; the coordinator re-cuts the unit
+            # after the lock released (`CoordinatorFlowMixin._recut_unit`).
+            raise UnitRecut(task.story_key, "conflict", reason, path)
+        if task.recut_refs:
+            reason += (
+                f"; re-cut {len(task.recut_refs)} time(s) before, kept attempts at "
+                + ", ".join(task.recut_refs)
+            )
         self.keep_branch_and_escalate(task, unit, reason)  # always raises RunPaused
         raise AssertionError("keep_branch_and_escalate returned")  # pragma: no cover
 
@@ -4215,11 +4374,12 @@ class WorktreeFlow:
 
         A compare-and-swap pre-check: after each compose the target head is re-read,
         and a head other than the compose base recomposes once on the new head
-        (`target-moved`, at=advance). A second move keeps the unit branch, preserves
-        the last candidate and escalates — the run never races an operator committing
-        to the target. A move after this check makes the `--ff-only` advance refuse
-        (the `MergePreflightError` arm of `merge_local`). Refused in a worker run
-        (`WorkerIntegrationRefused`)."""
+        (`target-moved`, at=advance), the first candidate parked for that recompose
+        to re-point (`release_candidate_worktree`). A second move keeps the unit
+        branch, preserves the last candidate and escalates — the run never races an
+        operator committing to the target. A move after this check makes the
+        `--ff-only` advance refuse (the `MergePreflightError` arm of `merge_local`).
+        Refused in a worker run (`WorkerIntegrationRefused`)."""
         self._refuse_worker_integration(task)
         repo = self.paths.repo_root
         target = self.state.target_branch
@@ -4246,6 +4406,14 @@ class WorktreeFlow:
                 head=head,
                 at="advance",
             )
+            if _round == 0:
+                # composed fine, only stale: park it for the recompose to re-point
+                release_candidate_worktree(
+                    repo,
+                    cand.path,
+                    self.run_dir,
+                    on_degraded=self._candidate_reuse_degraded(task),
+                )
         assert cand is not None
         self.keep_branch_and_escalate(
             task,
@@ -4278,10 +4446,13 @@ class WorktreeFlow:
         journals ``skipped``/``never``, so the ``shared_append`` union and the
         post-merge tree assertion still apply. The pre-check persists nothing
         (``record=False``): no ``integration_candidate``, and never a receipt — it
-        runs before the first `_arm_integration_attempt`. A compose or verify
-        failure escalates with the target untouched. ``allow_empty_squash`` is the
-        direct merge's own value, passed as the compose's ``replay`` (which feeds
-        nothing else here)."""
+        runs before the first `_arm_integration_attempt`. `merge_local` then
+        records the returned candidate's tree oid on the receipt as
+        ``precheck_tree`` at its last write before git runs, so the post-merge
+        tree assertion also holds on a replay that runs no pre-check. A compose or
+        verify failure escalates with the target untouched. ``allow_empty_squash``
+        is the direct merge's own value, passed as the compose's ``replay`` (which
+        feeds nothing else here)."""
         head = verify.ref_revision(self.paths.repo_root, f"refs/heads/{self.state.target_branch}")
         owed = (
             self.policy.scm.verify_candidate == "always"
@@ -4326,15 +4497,19 @@ class WorktreeFlow:
         (`_integration_candidate`), then the main checkout fast-forwards to it
         (`--ff-only`). The target therefore never advances to anything but a
         composed candidate, and a compose failure never touches the main checkout.
+        A candidate that landed is parked for the run's next compose to reuse
+        (`release_candidate_worktree`); a failed one stays preserved at its path.
         A ``dw_ids`` (sweep bundle) unit merges its commit directly with the
         configured strategy, as its integration receipt binds that strategy and
         source to the target's reflog transition. When its target moved since
         dispatch (or always, under ``verify_candidate = "always"``) that merge is
         first pre-checked on a composed, verified candidate (`_receipt_precheck`)
         before any receipt is armed; the direct merge then takes the candidate's
-        ``shared_append`` config, and a landed tree other than the candidate's is
-        restored through the receipt and pauses the run. Runs inside the caller's
-        `integration_guard`. A worker run never reaches it
+        ``shared_append`` config, and the candidate's tree oid is recorded on the
+        receipt (``precheck_tree``) before git runs: a landed tree other than it
+        is restored through the receipt and pauses the run, on the live merge
+        and on a replay that finds the merge already landed. Runs inside the
+        caller's `integration_guard`. A worker run never reaches it
         (`WorkerIntegrationRefused`)."""
         self._refuse_worker_integration(task)
         self.require_target_checked_out(task)
@@ -4878,7 +5053,24 @@ class WorktreeFlow:
                     raise verify.IntegrationEvidenceError(
                         "target changed after collision planning and before cleanup"
                     )
+                # The pre-check candidate's tree, for the post-merge assertion on
+                # every leg: this is the last durable receipt write before git
+                # runs, so a replay that finds the merge landed (and runs no
+                # pre-check) still asserts the tree this session verified. Only
+                # the tree oid — the receipt stays bound to strategy, source and
+                # the reflog transition. Popped when no pre-check is owed, so a
+                # reused receipt never carries an earlier session's tree. Read
+                # before the receipt is touched: `attempt` IS the persisted
+                # receipt, and a failed read must leave it armed with no plan —
+                # the only armed shape a resume accepts.
+                precheck_tree = (
+                    verify.revision_tree_oid(repo, precheck.sha) if precheck is not None else None
+                )
                 attempt["cleanup_plan"] = plan_payload
+                if precheck_tree is not None:
+                    attempt["precheck_tree"] = precheck_tree
+                else:
+                    attempt.pop("precheck_tree", None)
                 attempt["phase"] = "cleanup-pending"
                 task.integration_attempt = attempt
                 self._save()
@@ -5339,18 +5531,36 @@ class WorktreeFlow:
                 # A pre-checked merge must land exactly the tree the pre-check
                 # composed (and verified): any other tree is restored through the
                 # receipt and the run pauses (never escalates — a resolve re-arm
-                # would clear the receipt that is the restore authority).
-                if precheck is not None and verify.revision_tree_oid(
-                    repo, expected_revision
-                ) != verify.revision_tree_oid(repo, precheck.sha):
-                    self.journal.append(
-                        "candidate-precheck-mismatch",
-                        story_key=task.story_key,
-                        branch=unit.branch,
-                        target=target,
-                        candidate=precheck.sha,
-                        head=expected_revision,
-                    )
+                # would clear the receipt that is the restore authority). The
+                # tree is read from the receipt, so a replay that found the merge
+                # already landed (no pre-check this session) asserts it too; a
+                # receipt without one (legacy, or no pre-check owed) asserts none.
+                precheck_tree = attempt.get("precheck_tree")
+                if (
+                    precheck_tree is not None
+                    and verify.revision_tree_oid(repo, expected_revision) != precheck_tree
+                ):
+                    # `candidate` (the composed commit) only when this session
+                    # pre-checked; a replay knows the tree alone.
+                    if precheck is not None:
+                        self.journal.append(
+                            "candidate-precheck-mismatch",
+                            story_key=task.story_key,
+                            branch=unit.branch,
+                            target=target,
+                            candidate=precheck.sha,
+                            candidate_tree=precheck_tree,
+                            head=expected_revision,
+                        )
+                    else:
+                        self.journal.append(
+                            "candidate-precheck-mismatch",
+                            story_key=task.story_key,
+                            branch=unit.branch,
+                            target=target,
+                            candidate_tree=precheck_tree,
+                            head=expected_revision,
+                        )
                     raise verify.IntegrationEvidenceError(
                         "target tree differs from the verified integration pre-check candidate"
                     )
@@ -5550,7 +5760,12 @@ class WorktreeFlow:
             self._save()
             verify.discard_integration_state(self.run_dir, completed_attempt)
             if precheck is not None:
-                discard_candidate_worktree(repo, precheck.path, self.run_dir)
+                release_candidate_worktree(
+                    repo,
+                    precheck.path,
+                    self.run_dir,
+                    on_degraded=self._candidate_reuse_degraded(task),
+                )
         else:
             if candidate is not None:
                 self.journal.append(
@@ -5561,7 +5776,12 @@ class WorktreeFlow:
                     target_before=candidate.target_before,
                     candidate=candidate.sha,
                 )
-                discard_candidate_worktree(self.paths.repo_root, candidate.path, self.run_dir)
+                release_candidate_worktree(
+                    self.paths.repo_root,
+                    candidate.path,
+                    self.run_dir,
+                    on_degraded=self._candidate_reuse_degraded(task),
+                )
             self.journal.append(
                 "unit-merged",
                 story_key=task.story_key,
@@ -5834,18 +6054,25 @@ class WorktreeFlow:
         on the task — harvested deferrals and story/bundle closes. Anything else
         the session wrote to that copy (a canonical entry of its own, an edit to a
         seeded entry, a flat block) is lost when teardown removes the worktree
-        (DW-375). The decision is warn-only: nothing is carried back.
+        (DW-375). A T1 sweep worker's unit commit leaves its tracked ledger out
+        for the same carry, so its checked-out copy is snapshotted and checked the
+        same way. The decision is warn-only: nothing is carried back.
 
         Runs here, before ``close_unit_workspace``, because ``merge_local`` has
         already consumed the merge but the worktree is still mounted; the carry
         runs later, against the main ledger. OBSERVATION: never raises, never
         pauses, never writes a ledger — a read fault is journaled under the same
-        kind with an ``error`` field. The snapshot is cleared and SAVED right after
+        kind with an ``error`` field (a provisioning snapshot that degraded was
+        journaled there, with ``stage: "snapshot"``, and leaves no snapshot to
+        check here). The snapshot is cleared and SAVED right after
         the record, so a replay after that save cannot record the same loss twice;
         a crash in the narrow window between the journal append and the save can
         still replay it once more. Engine
-        ``seen-again:`` stamps are excused (their loss is accepted); a
-        review-timeout salvage refile is not, since it is never carried.
+        ``seen-again:`` stamps are excused on a seeded, untracked ledger (their
+        loss is accepted, DW-375); a review-timeout salvage refile is not, since
+        it is never carried. On a TRACKED main ledger the snapshot means a T1
+        worker left the ledger out of its unit commit, so its stamps are lost too
+        and are reported (:meth:`_seen_again_stamps_excused`).
         """
         seed = task.ledger_seed_text
         if seed is None:
@@ -5875,7 +6102,11 @@ class WorktreeFlow:
             ]
             closed = [*task.story_closes_intended, *task.bundle_closes_intended]
             dw_ids, count = _uncarried_ledger_changes(
-                seed, current or "", harvested=harvested, closed=closed
+                seed,
+                current or "",
+                harvested=harvested,
+                closed=closed,
+                excuse_seen_again=self._seen_again_stamps_excused(),
             )
             if dw_ids or count:
                 self.journal.append(
@@ -5887,6 +6118,26 @@ class WorktreeFlow:
                 )
         task.ledger_seed_text = None
         self._save()
+
+    def _seen_again_stamps_excused(self) -> bool:
+        """Whether the uncarried-writes check may excuse ``seen-again:`` stamps:
+        only for a main ledger git does not track. A snapshot on an untracked
+        ledger is a seeded gitignored copy, whose stamps' loss is accepted
+        (DW-375); on a tracked one it is a T1 sweep worker's copy its unit commit
+        left out, so the stamps would vanish unreported. A ledger outside the
+        repository is not tracked. A path or ``git`` fault answers False, so the
+        stamps are reported rather than excused and the degrade stays visible."""
+        repo = self.paths.repo_root
+        try:
+            rel = self.paths.deferred_work.resolve().relative_to(repo.resolve()).as_posix()
+        except ValueError:
+            return True  # outside the repository: never tracked
+        except (OSError, RuntimeError):
+            return False
+        try:
+            return not verify.path_tracked(repo, rel)
+        except verify.GitError:
+            return False
 
     def _refuse_pinned_config_edits(self, task: StoryTask, worktree: Path) -> None:
         """Pause rather than tear down a worktree holding an edit to a pinned config.
@@ -6255,10 +6506,14 @@ class WorktreeFlow:
         teardown, plus it prunes stale git admin entries and removes the now-empty
         run worktree dir.
         Worktrees deliberately kept for inspection (a kept-failed/escalated unit)
-        are left in place and journaled so the operator can find them."""
-        if not self.isolated:
-            return
+        are left in place and journaled so the operator can find them. The run's
+        parked candidate (`release_candidate_worktree`) only ever held a successful
+        compose, so it is removed — even when the policy is no longer isolated (a
+        unit resumed in place still integrates through a candidate)."""
         repo = self.paths.repo_root
+        if not self.isolated:
+            self.drop_candidate_pool()
+            return
         for task in self.state.tasks.values():
             if task.phase in (Phase.DONE, Phase.AWAITING_OPERATOR) and task.worktree_path:
                 wt = Path(task.worktree_path)
@@ -6277,6 +6532,9 @@ class WorktreeFlow:
                         task.branch,
                         run_dir=self.run_dir,
                         root=self.mount_confinement_root(task),
+                        on_teardown_degraded=lambda msg, key=task.story_key: self.journal.append(
+                            "worktree-teardown-degraded", story_key=key, error=msg
+                        ),
                     )
                 # also once the operator removed a refused worktree by hand
                 self._drop_pinned_config_record(task)
@@ -6299,10 +6557,19 @@ class WorktreeFlow:
                 discard_candidate_worktree(repo, cand_path, self.run_dir)
             elif task.terminal:
                 self.journal.append("worktree-kept", story_key=task.story_key, path=str(cand_path))
+        discard_candidate_pool(repo, self.run_dir)
         verify.worktree_prune(repo)
         worktrees_parent = unit_worktrees_dir(self.run_dir)
         if worktrees_parent.is_dir() and not any(worktrees_parent.iterdir()):
             worktrees_parent.rmdir()
+
+    def drop_candidate_pool(self) -> None:
+        """Remove the run's parked candidate (`release_candidate_worktree`), if any;
+        never raises. Called as the engine leaves its run loop for any reason
+        (finish, pause, stop, crash): reuse spans one engine process, and a paused
+        run must not hold a full checkout of the target until it resumes."""
+        if candidate_pool_dir(self.run_dir).exists():
+            discard_candidate_pool(self.paths.repo_root, self.run_dir)
 
     def reopen_unit(self, task: StoryTask) -> UnitWorkspace:
         """Reconstruct the UnitWorkspace for an in-flight unit on resume, from

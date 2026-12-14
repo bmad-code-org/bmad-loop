@@ -180,6 +180,74 @@ def test_descendants_enumerates_transitively(host, tmp_path):
 
 
 @pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(os, "waitid"),
+    reason="POSIX zombies (Windows keeps none); os.waitid is absent on macOS before 3.13",
+)
+def test_reap_exited_child_collects_a_zombie_the_liveness_probe_read_alive(host):
+    """DW-694: a worker run this process spawned, exited, whose ``Popen`` nobody
+    polls (a nested coordinator's engine returned) is a zombie: on Linux its
+    ``/proc`` start time still matches the identity recorded at spawn, so
+    `liveness_of` reads it ``alive``. `reap_exited_child` collects it and it
+    reads ``dead``. The ``Popen`` is held but never polled, which is what a
+    dropped one is until the next ``Popen`` in the process sweeps it up (a
+    dropped one polls once in ``__del__``, which would race the exit here).
+    A second reap, a non-child pid and a non-positive pid are no-ops.
+
+    Ablation (performed): make `PosixProcessHost.reap_exited_child` the base
+    no-op -> the zombie still read alive after the reap and this FAILED on
+    Linux."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        identity = host.identity(proc.pid)
+        # Block until it has exited, leaving it waitable: WNOWAIT never reaps.
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        if sys.platform.startswith("linux"):
+            assert identity is not None
+            assert host.liveness_of(proc.pid, identity) == "alive"  # the zombie
+        assert host.reap_exited_child(proc.pid) is True  # this call collected it
+        assert host.liveness_of(proc.pid, identity) == "dead"
+        # already reaped: ChildProcessError, swallowed — and not reported collected
+        assert host.reap_exited_child(proc.pid) is False
+    finally:
+        proc.wait(timeout=10)  # ECHILD after the reap: returncode 0, never raises
+    assert host.reap_exited_child(os.getppid()) is False  # not our child
+    assert host.reap_exited_child(0) is False
+    assert host.reap_exited_child(-1) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX reap; Windows keeps no zombies")
+def test_reap_exited_child_reports_a_running_child_uncollected(host):
+    """A child still running is left alone and reported not collected, so a
+    caller goes on to signal it rather than taking it for gone.
+    Ablation (performed): return True whenever ``waitpid`` does not raise —
+    the running child reads collected and this FAILS."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert host.reap_exited_child(proc.pid) is False
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX reap; Windows keeps no zombies")
+def test_reap_exited_child_takes_an_out_of_range_pid_for_a_non_child(host):
+    """A (corrupt) recorded pid beyond ``pid_t`` makes ``os.waitpid`` raise
+    ``OverflowError`` before any syscall: it is no child of ours, reported
+    not collected rather than raised into the caller's wait.
+    Ablation (performed): drop the ``OverflowError`` arm -> it raised and this
+    FAILED."""
+    assert host.reap_exited_child(2**64) is False
+
+
+def test_reap_exited_child_default_is_a_no_op():
+    """The base `ProcessHost` keeps no zombies to collect (Windows): its
+    `reap_exited_child` does nothing, never raises, and reports nothing
+    collected."""
+    assert WindowsProcessHost().reap_exited_child(os.getpid()) is False
+
+
+@pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="descendants /proc walk is exercised on Linux"
 )
 def test_descendants_dead_or_unknown_pid_is_empty(host):

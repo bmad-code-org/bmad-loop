@@ -27,6 +27,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterator,
     Literal,
     Mapping,
     NamedTuple,
@@ -90,7 +91,7 @@ from .install import (
     required_review_skill_names,
     user_root_skill_ids,
 )
-from .journal import SELF_MINTED_FIELDS, Journal, save_state
+from .journal import SELF_MINTED_FIELDS, Journal, load_state, save_state
 from .model import (
     ENV_FAULT_SITE_DISPATCH_PREFIX,
     PAUSE_ENVIRONMENT,
@@ -142,14 +143,19 @@ from .runs import (
     drain_refused_kills,
     events_dir_for,
     graceful_stop_requested,
+    is_run,
     kill_session,
     latest_completed_dev_record,
     mount_root_identity,
+    nested_sweep_runs,
     owner_run_dir,
     pinned_state_env,
+    read_pid,
     read_stop_request_mode,
     reset_owner_run_dir,
+    run_dir_for,
     set_owner_run_dir,
+    sweep_runs_on_its_own,
     task_spec_path,
 )
 from .sprint_source import SprintWorkSource
@@ -170,7 +176,12 @@ from .worktree_flow import WorktreeFlow
 if TYPE_CHECKING:
     # Type-only: the worktree-provisioning helpers speak in CLI profiles.
     from .adapters.profile import CLIProfile
+    from .coordinator import WorkerRecord
 
+
+NESTED_SWEEP_WAIT_TICK_S = 1.0
+"""Seconds between two looks of `Engine._await_nested_sweep_workers` at a
+nested auto-sweep's worker runs that may still run."""
 
 # `origin:` marker prefix for ledger entries harvested out of a spec's
 # frontmatter `deferred:` list (BMAD-METHOD #2640). The full marker is
@@ -701,7 +712,9 @@ def _session_task_id(story_key: str, part: str, seq: int, generation: int) -> st
 
     ``generation`` is ``StoryTask.generation``, bumped whenever an escalated task
     is reopened while resetting ``attempt`` to 0 (``runs.rearm_escalation`` and the
-    sweep engine's ESCALATED restart arms). The next dispatch bumps the attempt
+    sweep engine's ESCALATED restart arms), and advanced past a re-cut unit's
+    discarded attempt for its next worker (``StoryTask.recut_placeholder``, carried
+    by ``apply_spend_carry``). The next dispatch bumps the attempt
     back to 1, so without this the re-minted id is BYTE-EQUAL to a record the
     abandoned attempt already appended to ``task.sessions``. For dev/review tasks,
     ``_resumable_session`` would then replay that abandoned verdict (#705); sweep
@@ -1138,6 +1151,9 @@ class Engine:
         # auto-sweep). Independent of _owns_signals — a top-level run off the main
         # thread owns no signals yet is still non-nested. Defaults False pre-run.
         self._is_nested = False
+        # The sleep between two looks at a nested sweep's live worker runs
+        # (`_await_nested_sweep_workers`); a test seam.
+        self._nested_sweep_sleep: Callable[[float], None] = time.sleep
         self._stopping = False
         self._prev_handlers: dict[int, object] = {}
         # Set by run()'s graceful-stop arm so the trailing notify (which fires for
@@ -1212,11 +1228,13 @@ class Engine:
             carry_isolated_ledger_writes=lambda task: self._carry_isolated_ledger_writes(task),
             land_post_landing_writes=lambda task: self._land_post_landing_writes(task),
             reopen_unlanded_close=lambda task: self._reopen_unlanded_close(task),
+            recut_requested=lambda task, trigger: self._recut_requested(task, trigger),
             escalation_pause=self._escalation_pause,
             hard_stop=self._hard_stop_requested,
             workspace_get=lambda: self.workspace,
             workspace_set=lambda ws: setattr(self, "workspace", ws),
             unit_branch_epic=lambda task: self._unit_branch_epic(task),
+            ledger_left_out_of_unit_commit=lambda: self._ledger_left_out_of_unit_commit(),
             sprint_board=lambda: self._has_sprint_board(),
             verify_candidate=lambda task, cwd: self._verify_integration_candidate(task, cwd),
         )
@@ -1451,9 +1469,10 @@ class Engine:
                 # A worker run (`workerrun`) skips the target checkout, the
                 # preserve-ref prune and the post-landing replay: repo-wide ref
                 # retention and every landing belong to its coordinator, and
-                # concurrent prunes from sibling workers would race. The carry
-                # replay still runs (a DEFERRED unit's harvest), minus its BUILT
-                # integration arm.
+                # concurrent prunes from sibling workers would race. It replays
+                # no ledger carry either (`_replay_unlatched_ledger_carries`
+                # returns at once): a DEFERRED unit's harvest is its
+                # coordinator's to carry, in its integration lane.
                 if not self.state.worker_of:
                     self._ensure_target_branch()
                     self._prune_preserve_refs()
@@ -1668,6 +1687,10 @@ class Engine:
                 if clear_graceful_stop(self.run_dir):
                     with contextlib.suppress(Exception):
                         self.journal.append("stop-request-discarded")
+                # The parked integration candidate (DW-660) serves this process's
+                # next compose only; a paused or stopped run keeps no extra checkout.
+                with contextlib.suppress(Exception):
+                    self._worktree_flow.drop_candidate_pool()
                 self._save()
                 if self.state.worker_of:
                     self._write_worker_outcome()
@@ -1918,8 +1941,16 @@ class Engine:
     def _settle_deferred_head(self, task: StoryTask) -> None:
         """Settle a DEFERRED lane head before the lane retires it. It runs while
         the head is still queued, so a crash before the retirement is saved runs
-        it again on the next step: an override must be idempotent. Base: nothing
-        to settle."""
+        it again on the next step: an override must be idempotent. Base: a unit
+        a worker ran gets its harvest carry here (`_carry_harvest_before_defer`),
+        after every earlier-dispatched head has landed or retired — its worker
+        never carries — so the carry's ledger commit is one more dispatch-ordered
+        target advance. The carry dedupes and replays its own commit latch, so a
+        re-run is safe. A unit no worker ran carried in its own `_defer` and is
+        left alone."""
+        if task.story_key not in self.state.workers:
+            return
+        self._carry_harvest_before_defer(task)
 
     def _journal_lane_hold(self, head: str, task: StoryTask, queue: list[str]) -> None:
         """Journal `integration-held` when built units wait behind an unfinished
@@ -2094,10 +2125,32 @@ class Engine:
         # this engine just honored.
         mode = consume_stop_request(self.run_dir)
         if mode is None:
+            # A nested auto-sweep also honours its OWNER's hard request here, so a
+            # nested coordinator, which ticks with no session for the stop probe to
+            # abort, stops (and fans out to its worker runs) without a signal. Read
+            # only, never consumed: the file is the owner's, and the owner's own
+            # hard arm consumes and attributes it once this stop reaches it. The
+            # owner's graceful request is deliberately not honoured here: a nested
+            # sweep runs to its end and the owner stops after it.
+            if self._is_nested:
+                owner = owner_run_dir()
+                if owner is not None and read_stop_request_mode(owner) == "hard":
+                    raise RunStopped(via="stop-request")
             return
         if mode == "hard":
             raise RunStopped(via="stop-request")
         raise RunStopped(graceful=True)
+
+    def _graceful_stop_pending(self) -> bool:
+        """Whether a graceful stop is pending: the stop-request file is still on
+        disk, not yet consumed by :meth:`_check_stop_request`. Mode-blind, like
+        :func:`runs.graceful_stop_requested`. The base answer for every engine.
+        :class:`~bmad_loop.checkpoints.CheckpointFlowMixin` overrides it with the
+        same check and no ``super()`` call;
+        :class:`~bmad_loop.coordinator_flow.CoordinatorFlowMixin` extends it, and
+        its ``super()`` fall-through reaches this one on an engine with no
+        checkpoint mixin (`SweepEngine`)."""
+        return graceful_stop_requested(self.run_dir)
 
     def _loop(self) -> None:
         if self.state.worker_of:
@@ -2179,6 +2232,10 @@ class Engine:
             self._bind_worker_unit(key)
             self._refuse_gated_story(key)
             task = StoryTask(story_key=key, epic=0, dispatch_base=self.state.worker_base)
+            if self.state.worker_carry is not None:
+                # a re-cut unit: its budget and worked time count every attempt,
+                # and its session ids mint past the carried attempts'
+                task.apply_spend_carry(self.state.worker_carry)
             self.state.tasks[key] = task
             self._work_clock_open(task, restart=True)
             self.journal.append("story-start", story_key=key)
@@ -2583,6 +2640,9 @@ class Engine:
             "",
             run_dir=self.run_dir,
             root=self._worktree_flow.mount_confinement_root(task),
+            on_teardown_degraded=lambda msg: self.journal.append(
+                "worktree-teardown-degraded", story_key=task.story_key, error=msg
+            ),
         )
         # A probe pass vouched for the discarded tree, not the replacement a later
         # mount may open at the same path (DW-523).
@@ -2672,7 +2732,13 @@ class Engine:
         is the only one both engines share — and a replayed bundle close has to
         leave the open set before ``_loop`` reads ``deferredwork.open_ids``, or the
         resumed sweep re-triages and re-drives work that already landed.
+
+        A worker run replays nothing: it never integrates, and a DEFERRED unit's
+        harvest carry is its coordinator's (`_settle_deferred_head`, in dispatch
+        order), as is every landing.
         """
+        if self.state.worker_of:
+            return
         entries = self.journal.entries()
         merged_units = {
             (
@@ -2710,9 +2776,6 @@ class Engine:
                     # The carry commits onto whatever the main checkout has out.
                     self._worktree_flow.require_integration_target(task)
                     self._carry_harvested_deferrals(task)
-                continue
-            if self.state.worker_of and task.phase is Phase.BUILT:
-                # A worker never integrates: its BUILT unit is the coordinator's.
                 continue
             if task.phase is Phase.BUILT and self._replay_defers_to_lane(
                 task,
@@ -5797,6 +5860,7 @@ class Engine:
                     message,
                     staged_validator=staged_validator,
                     committed_validator=committed_validator,
+                    exclude_paths=self._unit_commit_excluded_paths(task),
                 )
             task.commit_sha = sha or task.baseline_commit
             # the corrected spec is now durable in HEAD; later attempts need no
@@ -5883,14 +5947,24 @@ class Engine:
         write that fails raises ``RunPaused`` with the latch kept. Base: none."""
         del task
 
-    def _reopen_unlanded_close(self, task: StoryTask) -> None:
+    def _reopen_unlanded_close(self, task: StoryTask, *, may_degrade: bool = True) -> None:
         """Undo the work source's writes that assumed ``task``'s code would land,
         now that it ends without landing: before the terminal save of every
         escalation (:meth:`_escalate`, and ``WorktreeFlow``'s ``escalate_unit`` /
-        ``keep_branch_and_escalate``) and every plugin veto (:meth:`_vetoed`).
-        A sweep reopens an isolated bundle's close in a shared-store ledger
-        (DW-569). Base: none."""
-        del task
+        ``keep_branch_and_escalate``), every plugin veto (:meth:`_vetoed`) and a
+        coordinator's re-cut (`CoordinatorFlowMixin._recut_unit`). A sweep
+        reopens an isolated bundle's close in a shared-store ledger (DW-569);
+        ``may_degrade`` False makes its fault propagate instead of only being
+        journaled. Base: none."""
+        del task, may_degrade
+
+    def _recut_requested(self, task: StoryTask, trigger: str) -> bool:
+        """Whether ``task``'s integration-candidate failure (``trigger``:
+        ``"conflict"``) re-cuts the unit (``worktree_flow.UnitRecut``) instead of
+        escalating it. Only a coordinator's integration lane re-cuts
+        (`CoordinatorFlowMixin._recut_requested`). Base: never."""
+        del task, trigger
+        return False
 
     def _landed_code_commit(self, task: StoryTask) -> str | None:
         """The code commit a store commit's trailers name for ``task`` (a tickets
@@ -8946,6 +9020,21 @@ class Engine:
             )
             return False
 
+    def _unit_commit_excluded_paths(self, task: StoryTask) -> tuple[str, ...]:
+        """Paths (relative to ``self.workspace.root``) ``finalize_commit`` leaves
+        at their baseline content in ``task``'s unit commit, keeping their edits
+        on disk. Base: none — every write the unit made rides its commit.
+        ``SweepEngine`` names the ledger for a T1 worker unit, whose coordinator
+        carries the bundle's ledger writes after the merge instead."""
+        del task
+        return ()
+
+    def _ledger_left_out_of_unit_commit(self) -> bool:
+        """Whether this run's unit commits leave the ledger out
+        (:meth:`_unit_commit_excluded_paths`), so worktree provisioning snapshots
+        the unit's ledger for the uncarried-writes check. Base: False."""
+        return False
+
     def _ledger_rel(self) -> tuple[str | None, Exception | None]:
         """Name the active ledger relative to the workspace root, for a git probe.
 
@@ -11597,8 +11686,11 @@ class Engine:
         carry commits into the main checkout, so it holds the cross-run integration
         lock and checks the checkout is on the target with no foreign merge — only
         when there is a harvest to carry (the carry is a no-op without one, and
-        must not wait on another run). `SweepEngine` leaves it to the coordinator
-        in a worker run."""
+        must not wait on another run). A worker run never carries: its
+        coordinator does, in its integration lane (`_settle_deferred_head`), so
+        the ledger commit lands in dispatch order."""
+        if self.state.worker_of:
+            return
         if task.harvested_deferrals:
             with self._worktree_flow.integration_guard(task):
                 self._worktree_flow.require_integration_target(task)
@@ -13210,6 +13302,9 @@ class Engine:
                 self._record_sweep_refusal(trigger, SWEEP_REFUSED_FAILED)
                 self.journal.append("sweep-auto-failed", trigger=trigger, error=str(e))
                 gates.notify(self.policy, self.run_dir, "auto sweep failed", f"{trigger}: {e}")
+                # A child that crashed left its worker runs as they were (only a
+                # stop fans out to them): this run must not go on over them.
+                self._await_nested_sweep_workers(trigger)
             else:
                 # The raise beat composition, so there is no child run dir and
                 # nothing to resume — recording the trigger would be a claim about
@@ -13229,6 +13324,309 @@ class Engine:
             # failure there is this run's, not a child failure to swallow.
             latch()
             self.journal.append("sweep-auto-finished", trigger=trigger)
+            self._await_nested_sweep_workers(trigger)
+
+    def _await_nested_sweep_workers(self, trigger: str) -> None:
+        """Wait until no worker run of a nested sweep this run composed may still
+        run, after its auto-sweep ``trigger``'s child returned or failed.
+
+        A hard stop or a ``KeyboardInterrupt`` already fans out to the child's
+        worker runs before it re-raises, but a crash or a stray return does not,
+        and this run would otherwise go on — and finish — over them. The nested
+        sweeps are found once, before the wait, through their ``owner_run`` pin
+        (`runs.nested_sweep_runs`): none can be composed while this run waits.
+        Each tick reloads only their states, and which of their workers may
+        still run is `coordinator_io.workers_that_may_run`'s judgement, the one
+        ``bmad-loop stop`` uses. A sweep found earlier that now runs on its own
+        (`runs.sweep_runs_on_its_own`: resumed standalone) is left to its own
+        engine. Only a sweep an earlier process of this run composed can be
+        resumed during the wait: one this process composed still names it in
+        its ``engine.pid``, so a standalone resume refuses it as live. Two
+        steps make that judgement settle from inside this process, which
+        spawned those workers: each unfinished record's pid is reaped
+        first (`ProcessHost.reap_exited_child`), since a worker that exited with
+        nobody left to ``poll()`` it is a zombie the liveness probe reads alive
+        — a record whose pid was never saved but whose run is composed is
+        reaped by the pid its run published in ``engine.pid``; and a record with
+        no pid whose run is not composed is fenced
+        (`coordinator_io.fence_worker_launch`), as ``stop`` fences it, since its
+        owning coordinator is gone and nothing else resolves that launch (a
+        launch that already claimed the dir keeps it live a tick more).
+
+        While a worker may run, ``nested-sweep-workers-wait`` (the worker run
+        ids) is journaled once and the run sleeps tick by tick
+        (`NESTED_SWEEP_WAIT_TICK_S`); ``nested-sweep-workers-settled`` closes a
+        wait. A fault reading the runs, a nested sweep's state, a worker's
+        liveness or fencing a launch is journaled ``nested-sweep-workers-unread``
+        (each distinct fault once): it never reads as "nothing to wait for", and
+        it never ends the wait for a worker that was read and may still run —
+        a fault fencing one launch leaves its siblings judged, and a worker an
+        earlier look read as one that may run is still waited on while its
+        sweep or its own check cannot be read, until a look reads it gone or
+        its sweep runs on its own. What was never read as one that may run is
+        not waited on. There is no timeout: a worker that may run forever holds
+        this run until a hard stop.
+
+        A hard stop request lodged here raises `RunStopped` for this run's own
+        hard arm to consume and record; a signal raises out of the sleep. Either
+        stop (or a ``KeyboardInterrupt``) first stops each worker run that may
+        still run (`_stop_nested_sweep_workers`), a worker the wait holds while
+        it cannot be read among them, since the nested sweep that
+        would have stopped them has already unwound and this run's own fan-out
+        never reaches them. A resume of this run never re-waits: a latched
+        trigger never reaches here again."""
+        sweep_dirs: list[Path] | None = None
+        held: dict[Path, dict[str, WorkerRecord]] = {}
+        try:
+            sweep_dirs, fault = nested_sweep_runs(
+                self.paths.project, self.run_dir, owner_pid=os.getpid()
+            )
+            self._wait_for_nested_sweep_workers(trigger, sweep_dirs, fault, held)
+        except (RunStopped, KeyboardInterrupt):
+            # Swallow a second signal while the fan-out runs, as the
+            # KeyboardInterrupt arm of `_run_inner` does for its teardown.
+            self._stopping = True
+            self._stop_nested_sweep_workers(trigger, sweep_dirs, held)
+            raise
+
+    def _wait_for_nested_sweep_workers(
+        self,
+        trigger: str,
+        sweep_dirs: list[Path],
+        fault: str | None,
+        last_live: dict[Path, dict[str, WorkerRecord]],
+    ) -> None:
+        """The wait loop of :meth:`_await_nested_sweep_workers` over the nested
+        sweeps ``sweep_dirs`` it found, ``fault`` what that discovery could not
+        read. ``last_live`` is filled, per sweep, with the records (by worker
+        run id) its last read found that may still run: a later look that
+        cannot read the sweep, or one of those workers, keeps waiting on them
+        rather than reading their silence as an exit, and a stop of the wait
+        reaches them through it."""
+        from . import process_host
+        from .coordinator import WorkerRecord
+        from .coordinator_io import fence_worker_launch, workers_that_may_run
+
+        project = self.paths.project
+        # This process is the owner: its own pid is what a composed sweep's
+        # `engine.pid` names, read without the owner's pid file, which may fail.
+        owner_pid = os.getpid()
+        reported: set[str] = set()
+
+        def report(faults: list[str]) -> None:
+            fresh = [f for f in dict.fromkeys(faults) if f not in reported]
+            if fresh:
+                reported.update(fresh)
+                self.journal.append(
+                    "nested-sweep-workers-unread", trigger=trigger, error="; ".join(fresh)
+                )
+
+        if fault is not None:
+            report([fault])
+        waited = False
+        while True:
+            live: list[str] = []
+            faults: list[str] = []
+            for sweep_dir in sweep_dirs:
+                held = last_live.get(sweep_dir, {})
+                sweep_live: dict[str, WorkerRecord] = {}
+                try:
+                    if sweep_runs_on_its_own(sweep_dir, owner_pid):
+                        last_live.pop(sweep_dir, None)
+                        continue  # resumed standalone: its own engine settles its workers
+                    sweep_state = load_state(sweep_dir)
+                    records = [
+                        WorkerRecord.from_dict(key, raw) for key, raw in sweep_state.workers.items()
+                    ]
+                    host = process_host.get_process_host()
+                    for record in records:
+                        if record.state in ("built", "deferred", "integrated"):
+                            continue
+                        pid = record.pid
+                        if not pid:
+                            # Its coordinator spawned it but could not save the pid:
+                            # the pid its composed run published is that child.
+                            worker_dir = run_dir_for(project, record.run_id)
+                            pid = read_pid(worker_dir) if is_run(worker_dir) else None
+                        if pid:
+                            host.reap_exited_child(pid)
+                    keys, check_faults = workers_that_may_run(project, sweep_state)
+                    by_key = {record.story_key: record for record in records}
+                    for key in keys:
+                        record = by_key[key]
+                        worker_dir = run_dir_for(project, record.run_id)
+                        if not record.pid and not is_run(worker_dir):
+                            try:
+                                if fence_worker_launch(worker_dir):
+                                    continue  # that launch can never compose it now
+                            except OSError as e:
+                                # This worker's fault alone: its siblings are
+                                # still judged and waited on.
+                                faults.append(
+                                    f"worker run {record.run_id} ({key}): its launch could "
+                                    f"not be fenced ({type(e).__name__}: {e})"
+                                )
+                                if record.run_id in held:
+                                    sweep_live[record.run_id] = record
+                                continue
+                        sweep_live[record.run_id] = record
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                    faults.append(
+                        f"run {sweep_dir.name}: cannot read its worker runs "
+                        f"({type(e).__name__}: {e})"
+                    )
+                    live.extend({**held, **sweep_live})
+                    continue
+                faults.extend(
+                    f"worker run {run_id} ({key}): could not be checked: {error}"
+                    for key, run_id, error in check_faults
+                )
+                for _, run_id, _ in check_faults:
+                    if run_id in held:
+                        sweep_live[run_id] = held[run_id]
+                last_live[sweep_dir] = sweep_live
+                live.extend(sweep_live)
+            report(faults)
+            if not live:
+                if waited:
+                    self.journal.append("nested-sweep-workers-settled", trigger=trigger)
+                return
+            if not waited:
+                self.journal.append("nested-sweep-workers-wait", trigger=trigger, runs=sorted(live))
+                waited = True
+            if read_stop_request_mode(self.run_dir) == "hard":
+                raise RunStopped(via="stop-request")
+            self._nested_sweep_sleep(NESTED_SWEEP_WAIT_TICK_S)
+
+    def _stop_nested_sweep_workers(
+        self,
+        trigger: str,
+        sweep_dirs: list[Path] | None,
+        held: dict[Path, dict[str, WorkerRecord]],
+    ) -> None:
+        """On a stop of :meth:`_await_nested_sweep_workers`, stop each worker run
+        that may still run of the nested sweeps ``sweep_dirs`` (re-discovered
+        when the stop landed before discovery), as ``bmad-loop stop`` does
+        (`coordinator_io.workers_that_may_run`, then `stop_worker_runs` through
+        a `ProcessWorkerSpawner`, which fences a launch whose pid was never
+        saved). The records the wait last read as ones that may run (``held``,
+        per sweep) are stopped too when they cannot be read now: every one of
+        them when the sweep's state cannot be read, and each one whose own
+        check faults. Those workers are this process's children with no ``Popen``
+        left to poll them; the stop collects each one that exits on it
+        (`runs.stop_run`, `ProcessHost.reap_exited_child`), so a worker that
+        honors the stop reads gone at once rather than as a zombie through the
+        grace window. A sweep that now runs on its own is left out. Each worker
+        journals ``worker-stop`` (and ``worker-stop-error`` on a failure); a run
+        or worker that cannot be read journals ``nested-sweep-workers-unread``.
+        No nested sweep's ``state.json`` is written: its engine stays its single
+        writer, and its resume reads a stopped worker dead. A nested sweep
+        counts as composed here when its ``engine.pid`` names this process
+        (``os.getpid()``), never re-read from this run's own pid file. Never
+        raises: a failure is journaled (or printed to stderr when the journal
+        fails too) so it never masks the stop it runs inside, and a journal
+        fault on one row is printed to stderr while the fan-out goes on
+        stopping the rest."""
+        from .coordinator_io import ProcessWorkerSpawner, stop_worker_runs, workers_that_may_run
+        from .process_host import ProcessHostError
+        from .runs import StopRunError
+
+        project = self.paths.project
+        spawner = ProcessWorkerSpawner()
+        owner_pid = os.getpid()  # this process owns every sweep it composed
+
+        @contextlib.contextmanager
+        def best_effort(what: str) -> Iterator[None]:
+            # A journal fault must not cut the fan-out short: report it on
+            # stderr and go on stopping the rest.
+            try:
+                yield
+            except Exception as journal_exc:  # noqa: BLE001 — visible on stderr instead
+                print(
+                    f"bmad-loop: stopping the nested sweep's worker runs: the journal could "
+                    f"not record {what} ({journal_exc})",
+                    file=sys.stderr,
+                )
+
+        def journal_stop(key: str, run_id: str, outcome: str, error: str | None) -> None:
+            with best_effort(f"worker-stop of worker run {run_id} ({key}): {outcome}"):
+                self.journal.append("worker-stop", story_key=key, run_id=run_id, outcome=outcome)
+            if error is not None:
+                with best_effort(f"worker-stop-error of worker run {run_id} ({key}): {error}"):
+                    self.journal.append("worker-stop-error", story_key=key, error=error)
+
+        try:
+            if sweep_dirs is None:
+                sweep_dirs, fault = nested_sweep_runs(project, self.run_dir, owner_pid=owner_pid)
+                if fault is not None:
+                    with best_effort(f"nested-sweep-workers-unread: {fault}"):
+                        self.journal.append(
+                            "nested-sweep-workers-unread", trigger=trigger, error=fault
+                        )
+            for sweep_dir in sweep_dirs:
+                sweep_held = held.get(sweep_dir, {})
+                try:
+                    if sweep_runs_on_its_own(sweep_dir, owner_pid):
+                        continue  # its own engine stops its own workers
+                    sweep_state = load_state(sweep_dir)
+                    keys, check_faults = workers_that_may_run(project, sweep_state)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                    unread = (
+                        f"run {sweep_dir.name}: cannot read its worker runs "
+                        f"({type(e).__name__}: {e})"
+                    )
+                    with best_effort(f"nested-sweep-workers-unread: {unread}"):
+                        self.journal.append(
+                            "nested-sweep-workers-unread", trigger=trigger, error=unread
+                        )
+                    # The wait still counts these as ones that may run: stop
+                    # each through the record it last read.
+                    for run_id, held_record in sorted(sweep_held.items()):
+                        try:
+                            outcome = spawner.stop(
+                                run_dir_for(project, run_id),
+                                None,
+                                pid=held_record.pid,
+                                identity=held_record.pid_identity,
+                            )
+                        except (
+                            StopRunError,
+                            ProcessHostError,
+                            OSError,
+                            KeyError,
+                            TypeError,
+                            ValueError,
+                            AttributeError,
+                        ) as stop_exc:
+                            journal_stop(
+                                held_record.story_key,
+                                run_id,
+                                "error",
+                                f"{type(stop_exc).__name__}: {stop_exc}",
+                            )
+                            continue
+                        journal_stop(held_record.story_key, run_id, outcome, None)
+                    continue
+                for key, run_id, error in check_faults:
+                    unchecked = f"worker run {run_id}: could not be checked: {error}"
+                    with best_effort(f"worker-stop-error ({key}): {unchecked}"):
+                        self.journal.append("worker-stop-error", story_key=key, error=unchecked)
+                # A worker the wait read as one that may run and whose check now
+                # faults is stopped too, as the wait still waits on it.
+                keys = [*keys, *(key for key, run_id, _ in check_faults if run_id in sweep_held)]
+                for key, run_id, outcome, error in stop_worker_runs(
+                    project, sweep_state, spawner=spawner, keys=keys
+                ):
+                    journal_stop(key, run_id, outcome, error)
+        except Exception as exc:  # noqa: BLE001 — the stop must still record
+            try:
+                self.journal.append("worker-stop-error", error=str(exc))
+            except Exception as journal_exc:  # noqa: BLE001 — visible on stderr instead
+                print(
+                    f"bmad-loop: stopping the nested sweep's worker runs failed ({exc}); "
+                    f"the journal could not record it ({journal_exc})",
+                    file=sys.stderr,
+                )
 
     def _skip_auto_retro(
         self, epic: int, reason: str, error: str | None = None, *, epic_ref: str | None = None

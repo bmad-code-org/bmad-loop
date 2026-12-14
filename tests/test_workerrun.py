@@ -198,7 +198,7 @@ def test_build_outcome_with_a_pause():
         ({"worker_of": "20990101-000009-aaaa"}, "itself a worker"),
         ({"replay_of": "20990101-000009-aaaa"}, "kept-unit replay run"),
         ({"target_branch": ""}, "no pinned target branch"),
-        ({"parent_initiative": "initiative-parent"}, "chained child run"),
+        ({"parent_initiative": "initiative-parent"}, None),
         ({}, None),
     ],
     ids=[
@@ -216,7 +216,7 @@ def test_build_outcome_with_a_pause():
         "worker",
         "replay",
         "no-target",
-        "chained-child",
+        "chained-child-accepted",
         "accepted",
     ],
 )
@@ -227,14 +227,13 @@ def test_parent_refusal_cases(change, fragment):
 
     Ablation (performed): drop the v6-sweep refusal -> the three v6 rows returned
     None and FAILED; drop the `if parent.finished:` refusal -> `v7-sweep-finished`
-    returned None and FAILED; drop the `if parent.parent_initiative:` refusal ->
-    `v7-sweep-chained` returned None and FAILED.
+    returned None and FAILED; drop the chained-sweep refusal -> `v7-sweep-chained`
+    returned None and FAILED; widen it to every run type (drop its
+    `run_type == "sweep"` clause) -> `chained-child-accepted` refused and FAILED.
 
     Ablation (performed): drop the `if parent.worker_of:` refusal -> the
     `worker` row returned None and FAILED; drop the `if not parent.target_branch:`
-    refusal -> the `no-target` row returned None and FAILED; drop the
-    `if parent.parent_initiative:` refusal -> the `chained-child` row returned
-    None and FAILED."""
+    refusal -> the `no-target` row returned None and FAILED."""
     refusal = workerrun.parent_refusal(dataclasses.replace(_coord_state(), **change))
 
     if fragment is None:

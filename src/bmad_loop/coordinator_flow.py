@@ -31,10 +31,12 @@ import contextlib
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, NoReturn
+from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
 from . import (
+    deferredwork,
     envvars,
+    gates,
     runs,
     verify,
     workerrun,
@@ -42,15 +44,19 @@ from . import (
 from .coordinator import (
     APPROVAL_STAGES,
     HOLD_DRAINING,
+    HOLD_OVERLAP_SERIALIZED,
     HOLD_POLICY_DRIFT,
     Drain,
     LanePause,
+    RecutTrigger,
     WorkerRecord,
     coordination_config_ok,
+    decide_recut,
     drain_pause,
     drain_usage_facts,
     free_slot,
     merge_drain,
+    overlap_hold,
     settle_after_lane,
     stranded_parallel_reason,
     unsettled_parallel_units,
@@ -79,11 +85,20 @@ from .escalation import (
 from .journal import load_state
 from .model import (
     PAUSE_ESCALATION,
+    PAUSE_STORY_GATE,
     PAUSE_WORKER_DRAIN,
     Phase,
     RunState,
     StoryTask,
 )
+from .statemachine import advance
+from .workspace import (
+    candidate_worktree_path,
+    discard_candidate_worktree,
+    discard_worktree,
+    orphan_preserve_ref_name,
+)
+from .worktree_flow import UnitRecut
 
 if TYPE_CHECKING:
     from .engine import Engine
@@ -170,8 +185,11 @@ class CoordinatorFlowMixin(_MixinBase):
         )
         # story key -> handle of a worker this process started (in memory only).
         self._worker_handles: dict[str, WorkerHandle] = {}
-        # (ticket, hold reason) already journaled as `admission-held`.
-        self._admission_noted: set[tuple[str, str]] = set()
+        # (ticket, hold reason[, holders]) already journaled as `admission-held`.
+        self._admission_noted: set[tuple[str, ...]] = set()
+        # Set only while `_step_lane` drains the lane: the one place a candidate
+        # conflict may re-cut its unit (`_recut_requested`).
+        self._lane_recut_armed = False
         # Latched once the config digest drifted: nothing more is admitted.
         self._policy_drifted = False
         # What drifted, once `_policy_drifted` latched: the drain's pause reason.
@@ -196,6 +214,18 @@ class CoordinatorFlowMixin(_MixinBase):
         worker run, before its dispatch base and order are stamped."""
         raise NotImplementedError
 
+    def _recut_scope(self, task: StoryTask) -> str:
+        """The scope a re-cut of ``task`` latches to serial
+        (`RunState.overlap_latched`): once latched, a unit of that scope waits
+        while another unit of it is pending (`overlap_hold`). Base: the unit
+        itself."""
+        return task.story_key
+
+    def _recut_walk_back(self, task: StoryTask) -> None:
+        """Walk the work source's record of ``task`` back for its re-dispatch,
+        once its worker run has exited (`_recut_unit`). Base: none."""
+        del task
+
     # ----------------------------------------------------------- coordinator
 
     @property
@@ -203,9 +233,10 @@ class CoordinatorFlowMixin(_MixinBase):
         """Whether this run coordinates worker runs: ``max_parallel > 1``, or
         parallel units a resume found not landed yet (`_settling`), under
         worktree isolation, one branch per story and a non-ff merge
-        (`coordination_config_ok`), in an ordinary run (not a worker, a replay or
-        a chained child), when the engine allows it (`_coordination_eligible`).
-        Otherwise `_loop` is the sequential base loop."""
+        (`coordination_config_ok`), in a run that is not a worker or a replay (a
+        chained initiative child run coordinates its own child's tickets), when
+        the engine allows it (`_coordination_eligible`). Otherwise `_loop` is the
+        sequential base loop."""
         scm = self.policy.scm
         return (
             (scm.max_parallel > 1 or self._settling)
@@ -216,7 +247,6 @@ class CoordinatorFlowMixin(_MixinBase):
             )
             and self.state.worker_of is None
             and not self.state.replay_of
-            and not self.state.parent_initiative
             and self._coordination_eligible()
         )
 
@@ -262,7 +292,7 @@ class CoordinatorFlowMixin(_MixinBase):
     def _inflight_owned_elsewhere(self, task: StoryTask) -> bool:
         """A coordinator's placeholder for a unit a worker run still holds
         (running, paused, dead, stopped or faulted) is that worker's to finish,
-        never `_finish_inflight`'s."""
+        never `_finish_inflight`'s; a ``recut`` one is `_redispatch_recut`'s."""
         record = self.state.workers.get(task.story_key)
         return record is not None and record.get("state") not in (
             "built",
@@ -327,11 +357,15 @@ class CoordinatorFlowMixin(_MixinBase):
                 self._note_hold(drain.trigger_unit, HOLD_DRAINING)
                 if not running and not progressed:
                     self._settle_drain(drain)
-            elif self.policy.scm.max_parallel <= 1:
-                if not self._pending_work():
-                    return True
-            elif self._admit():
-                return False
+            else:
+                # A re-cut unit goes first, ahead of any new admission, and never
+                # through its max_stories gates (`_redispatch_recut`).
+                self._redispatch_recut()
+                if self.policy.scm.max_parallel <= 1:
+                    if not self._pending_work():
+                        return True
+                elif self._admit():
+                    return False
             self._coordinator_sleep(COORDINATOR_TICK_S)
 
     # -------------------------------------------------------- drain / resume
@@ -387,11 +421,14 @@ class CoordinatorFlowMixin(_MixinBase):
         drain = self._drain() if self._coordination_resumed else None
         if drain is not None:
             return drain.reason == "stop"
-        # the checkpoint mixin's, next in the MRO; only its `_after_story` asks
-        return super()._graceful_stop_pending()  # pyright: ignore[reportAttributeAccessIssue]
+        # the checkpoint mixin's when it is next in the MRO (`TicketsEngine`),
+        # else the base engine's request-file check (`SweepEngine`)
+        return super()._graceful_stop_pending()
 
     def _pending_work(self) -> bool:
-        return bool(self.state.in_flight_keys() or self.state.integration_queue)
+        return bool(
+            self.state.in_flight_keys() or self.state.integration_queue or self.state.recut_pending
+        )
 
     def _check_stop_while_coordinating(self) -> None:
         """`_check_stop_request`, with a graceful stop that finds work pending
@@ -419,12 +456,30 @@ class CoordinatorFlowMixin(_MixinBase):
         as its lane pause (:class:`~bmad_loop.coordinator.LanePause`, starting a
         ``pause`` drain when none stands), and the drain re-raises it once the
         workers settle; only with no drain standing and no worker running does
-        it propagate at once, as a sequential run's would."""
+        it propagate at once, as a sequential run's would.
+
+        A `UnitRecut` out of the lane (a candidate conflict ``[parallel]
+        recut_attempts`` allows re-cutting, `_recut_requested`) is no pause: the
+        lane did not pop the unit, and `_recut_unit` takes it out of the lane for
+        re-dispatch. A `RunPaused` out of `_recut_unit` itself (a walk-back or
+        reopen that refused) is a lane pause like any other, so running workers
+        are drained before the run pauses. ``_lane_recut_armed`` is set only for
+        this drain, so a merge the resume's replay pass runs itself escalates;
+        the queued units it leaves to the lane (`_replay_defers_to_lane`) re-cut
+        here."""
         drain = self._drain()
         if drain is not None and drain.lane is not None:
             return False
+        self._lane_recut_armed = True
         try:
-            return self._drain_lane()
+            try:
+                return self._drain_lane()
+            except UnitRecut as sig:
+                # Raised inside the integration lock and out of it by now: the
+                # re-cut's writes never run under `integration_guard`.
+                self._lane_recut_armed = False
+                self._recut_unit(sig)
+                return True
         except RunPaused as p:
             if self._drain() is None and not self.state.in_flight_keys():
                 raise
@@ -444,6 +499,8 @@ class CoordinatorFlowMixin(_MixinBase):
                 )
             )
             return False
+        finally:
+            self._lane_recut_armed = False
 
     def _settle_drain(self, drain: Drain) -> NoReturn:
         """End a drain that has nothing left to wait for: a ``stop`` with no lane
@@ -455,7 +512,10 @@ class CoordinatorFlowMixin(_MixinBase):
         if drain.reason == "stop" and drain.lane is None:
             raise RunStopped(graceful=True)
         reason, stage, key = drain_pause(
-            drain, self._worker_records(), parent_run_id=self.state.run_id
+            drain,
+            self._worker_records(),
+            parent_run_id=self.state.run_id,
+            recut_pending=self.state.recut_pending,
         )
         pause = RunPaused(reason, stage, key or None)
         facts = drain_usage_facts(drain)
@@ -477,7 +537,9 @@ class CoordinatorFlowMixin(_MixinBase):
 
     def _readopt_workers(self) -> None:
         """Re-adopt each unfinished worker run of a resumed coordinator, in
-        dispatch order, from its liveness, its run dir and its own state:
+        dispatch order, from its liveness, its run dir and its own state (a
+        ``recut`` record has no worker process and is skipped: `_redispatch_recut`
+        dispatches its unit afresh):
 
         * alive, or ``unknown`` (incl. a pid file not yet naming the recorded
           pid while that pid is alive, `_worker_liveness`) → ``running``
@@ -526,6 +588,8 @@ class CoordinatorFlowMixin(_MixinBase):
         ``running`` and the first poll adopts it again."""
         for key in self._unsettled_worker_keys():
             record = WorkerRecord.from_dict(key, self.state.workers[key])
+            if record.state == "recut":
+                continue  # no process: `_redispatch_recut` dispatches it afresh
             run_dir = runs.run_dir_for(self.paths.project, record.run_id)
             liveness = self._worker_liveness(record, run_dir)
             if liveness == "dead" and not record.pid and runs.is_run(run_dir):
@@ -855,11 +919,16 @@ class CoordinatorFlowMixin(_MixinBase):
     ) -> None:
         """Journal `admission-held` once per (ticket, reason) per process: ``cause``
         (a pick halt's), ``stage`` and ``detail`` (a pick-time pause's stage and
-        reason) only when given. Each optional field is a literal key of ``extra``
-        so the journal guard reads it."""
-        if (key, reason) in self._admission_noted:
+        reason) only when given. An ``overlap-serialized`` hold is journaled once
+        per holder set too (its ``detail``), so a change of holder shows. Each
+        optional field is a literal key of ``extra`` so the journal guard reads
+        it."""
+        noted: tuple[str, ...] = (key, reason)
+        if reason == HOLD_OVERLAP_SERIALIZED:
+            noted = (key, reason, detail or "")
+        if noted in self._admission_noted:
             return
-        self._admission_noted.add((key, reason))
+        self._admission_noted.add(noted)
         extra: dict[str, str] = {}
         if cause is not None:
             extra["cause"] = cause
@@ -939,6 +1008,11 @@ class CoordinatorFlowMixin(_MixinBase):
                 except WorkerAdoptionError as e:
                     self._fault_worker(record, f"its unit cannot be adopted ({e})")
                     continue
+                placeholder = self.state.tasks.get(key)
+                if placeholder is not None:
+                    # the re-cut history is the coordinator's, never the worker's
+                    task.recut_count = placeholder.recut_count
+                    task.recut_refs = list(placeholder.recut_refs)
                 self.state.tasks[key] = task
             elif state == "paused":
                 assert isinstance(pause, dict)
@@ -1013,21 +1087,27 @@ class CoordinatorFlowMixin(_MixinBase):
             self.state.workers = settled
             self._save()
 
-    def _dispatch_worker(self, key: str) -> None:
+    def _dispatch_worker(self, key: str, *, recut: bool = False) -> None:
         """Register ``key``'s placeholder task (PENDING, its binding and the
         target tip as its dispatch base), stamp its dispatch order and enqueue it
         (`_record_dispatch`), record a running worker in a free slot, save, then
         start the worker run and record its pid. No work clock opens here: the
-        worker run owns the unit's."""
+        worker run owns the unit's.
+
+        ``recut``: re-dispatch a re-cut unit (`_redispatch_recut`) from the
+        placeholder `_recut_unit` persisted, never a fresh pick; the save that
+        records its new worker also takes it off `RunState.recut_pending`."""
         max_parallel = self.policy.scm.max_parallel
         slot = free_slot(self._worker_records(), max_parallel)
         if slot is None:
             raise RuntimeError(f"no free worker slot for {key} (max_parallel {max_parallel})")
         base = verify.rev_parse_revision(self.paths.repo_root, self.state.target_branch or "HEAD")
-        task = self._dispatch_placeholder(key)
+        task = self.state.tasks[key] if recut else self._dispatch_placeholder(key)
         task.dispatch_base = base
         self.state.tasks[key] = task
         self._record_dispatch(task)
+        if recut:
+            self.state.recut_pending.remove(key)
         record = WorkerRecord(
             story_key=key,
             run_id=self._new_worker_run_id(),
@@ -1040,6 +1120,9 @@ class CoordinatorFlowMixin(_MixinBase):
         self._put_worker(record)
         self._save()
         self._spawn_worker(record)
+        extra: dict[str, int] = {}
+        if recut:
+            extra["recut"] = task.recut_count or 0
         self.journal.append(
             "worker-dispatched",
             story_key=key,
@@ -1047,7 +1130,186 @@ class CoordinatorFlowMixin(_MixinBase):
             slot=slot,
             dispatch_seq=task.dispatch_seq,
             dispatch_base=base,
+            **extra,
         )
+
+    # ---------------------------------------------------------------- re-cut
+
+    def _recut_requested(self, task: StoryTask, trigger: str) -> bool:
+        """Whether ``task``'s candidate failure on ``trigger`` re-cuts it
+        (`worktree_flow.UnitRecut`) instead of escalating it: only while
+        `_step_lane` drains the lane (never a resume's replay pass), only in a
+        coordinator, and only as `decide_recut` allows under ``[parallel]
+        recut_attempts`` / ``recut_on``."""
+        if not self._lane_recut_armed or self.state.worker_of is not None:
+            return False
+        if trigger not in ("conflict", "verify"):
+            return False
+        parallel = self.policy.parallel
+        decision = decide_recut(
+            cast(RecutTrigger, trigger),
+            attempts=task.recut_count or 0,
+            limit=parallel.recut_attempts,
+            recut_on=frozenset(parallel.recut_on),
+        )
+        return decision.action == "recut"
+
+    def _recut_unit(self, sig: UnitRecut) -> None:
+        """Re-cut the unit `UnitRecut` names, after the integration lock released:
+        its candidate failed, and it is re-dispatched from the current target
+        instead of escalated.
+
+        In order: the unit's commit is kept under a preserve ref
+        (`orphan_preserve_ref_name`, ``-recut``: the ``refs/attempt-preserve-dirty``
+        family `prune_preserve_refs` bounds), and an edit to a skip-worktree-pinned
+        hook config, which that commit cannot hold, is written to a forensic patch
+        (`WorktreeFlow.write_recut_forensics`, journaled `unit-closed` with its
+        ``patch`` after `unit-recut`, removed again (best-effort, a fault named in
+        the pause reason) when the re-cut pauses below);
+        the work source undoes its
+        landing-assumed writes (`_reopen_unlanded_close`, non-degrading: a fault
+        pauses at ``story-gate`` with the task still BUILT in the lane and its
+        close obligation kept, so the resume integrates it again and re-cuts it
+        if it fails again) and walks its
+        record back (`_recut_walk_back`); the task moves BUILT → PENDING and is
+        replaced by its re-cut placeholder (`StoryTask.recut_placeholder`), leaves
+        the lane, its worker record reads ``recut`` and it joins
+        `RunState.recut_pending`, its scope latched to serial under ``[parallel]
+        serialize_after_overlap`` (`_recut_scope`); all saved before `unit-recut` (and a first
+        `overlap-latched`) is journaled. The candidate and the old unit worktree
+        are torn down last, best-effort: a crash before then leaves orphans the
+        orphan reconcile and ``clean`` reclaim, never a queued unit with no
+        worktree. The old worker run's branch is kept."""
+        key = sig.key
+        task = self.state.tasks[key]
+        record = WorkerRecord.from_dict(key, self.state.workers[key])
+        repo = self.paths.repo_root
+        head = task.commit_sha or verify.rev_parse_revision(repo, f"refs/heads/{task.branch}")
+        ref = orphan_preserve_ref_name(self.state.run_id, head, kind="recut")
+        try:
+            verify.create_ref(repo, ref, head)
+        except verify.GitError as e:
+            # an earlier re-cut of the same commit (a crash before the save) made it
+            try:
+                kept = verify.ref_revision(repo, ref)
+            except verify.GitError:
+                raise e from None
+            if kept != head:
+                raise
+        patch = self._worktree_flow.write_recut_forensics(task, (task.recut_count or 0) + 1)
+        try:
+            try:
+                self._reopen_unlanded_close(task, may_degrade=False)
+            except (deferredwork.LedgerReadError, OSError) as e:
+                # journaled `sweep-bundle-reopen-failed` already; nothing is saved yet
+                reason = (
+                    f"re-cutting {key}: its landing-assumed writes could not be undone "
+                    f"({type(e).__name__}: {e}); it stays built in the integration lane "
+                    f"with its close on record — repair the deferred-work ledger, then "
+                    f"`bmad-loop resume {self.state.run_id}`, which integrates it again and "
+                    f"re-cuts it if it fails again"
+                )
+                gates.notify(self.policy, self.run_dir, f"re-cut refused: {key}", reason)
+                raise RunPaused(reason, PAUSE_STORY_GATE, key) from e
+            self._recut_walk_back(task)
+        except RunPaused as pause:
+            # no re-cut happened, so no `unit-closed` names the patch: a resume
+            # that re-cuts writes it again, one that lands or escalates the unit
+            # records the worktree its own way. Best-effort: a removal fault must
+            # not replace the pause the lane drains and settles on, so it is
+            # named in the pause's own (persisted) reason instead.
+            if patch is not None:
+                try:
+                    patch.unlink(missing_ok=True)
+                except OSError as e:
+                    pause.reason = (
+                        f"{pause.reason}; the re-cut forensic patch {patch} could not "
+                        f"be removed ({type(e).__name__}: {e}) and stays"
+                    )
+                    pause.args = (pause.reason,)
+            raise
+        advance(task, Phase.PENDING)
+        new = task.recut_placeholder(ref)
+        self.state.tasks[key] = new
+        self.state.integration_queue.remove(key)
+        self._put_worker(replace(record, state="recut", pid=0, pid_identity=None))
+        self.state.recut_pending.append(key)
+        latched: str | None = None
+        if self.policy.parallel.serialize_after_overlap:
+            scope = self._recut_scope(new)
+            if scope not in self.state.overlap_latched:
+                self.state.overlap_latched = sorted({*self.state.overlap_latched, scope})
+                latched = scope
+        self._save()
+        self.journal.append(
+            "unit-recut",
+            story_key=key,
+            trigger=sig.trigger,
+            attempt=new.recut_count,
+            preserve_ref=ref,
+            worker_run=record.run_id,
+            reason=sig.reason,
+        )
+        if latched is not None:
+            self.journal.append(
+                "overlap-latched", scope=latched, story_key=key, trigger=sig.trigger
+            )
+        if patch is not None:
+            self.journal.append(
+                "unit-closed", story_key=key, branch=task.branch, kept=False, patch=str(patch)
+            )
+        discard_candidate_worktree(repo, candidate_worktree_path(self.run_dir, key), self.run_dir)
+        if task.worktree_path:
+            discard_worktree(
+                repo,
+                task.worktree_path,
+                "",
+                run_dir=self.run_dir,
+                root=self._worktree_flow.mount_confinement_root(task),
+                on_teardown_degraded=lambda msg: self.journal.append(
+                    "worktree-teardown-degraded", story_key=key, error=msg
+                ),
+            )
+
+    def _redispatch_recut(self) -> None:
+        """Dispatch each re-cut unit (`RunState.recut_pending`, in order) from the
+        current target while a worker slot is free and fewer than ``max_parallel``
+        workers are in flight (`_dispatch_worker` with ``recut``), as admission
+        checks: a run resumed under a lowered ``max_parallel`` can still hold a
+        live worker in a slot above it, which `free_slot` alone does not count. A unit whose scope is latched to serial waits while another
+        unit of that scope is in flight, queued, or re-cut pending ahead of it
+        (`overlap_hold`; `admission-held` ``overlap-serialized``, naming the
+        holders). It runs before admission and outside its gates, so a re-cut
+        never counts against ``max_stories``: its key is already dispatched."""
+        latched = frozenset(self.state.overlap_latched)
+        max_parallel = self.policy.scm.max_parallel
+        ahead: list[str] = []
+        for key in list(self.state.recut_pending):
+            if (
+                len(self.state.in_flight_keys()) >= max_parallel
+                or free_slot(self._worker_records(), max_parallel) is None
+            ):
+                break
+            task = self.state.tasks.get(key)
+            if task is None:
+                continue
+            scope = self._recut_scope(task)
+            others = dict.fromkeys(
+                [*self.state.in_flight_keys(), *self.state.integration_queue, *ahead]
+            )
+            holders = sorted(
+                k
+                for k in others
+                if k != key
+                and k in self.state.tasks
+                and self._recut_scope(self.state.tasks[k]) == scope
+            )
+            ahead.append(key)
+            hold = overlap_hold(scope, latched=latched, busy=frozenset([scope] if holders else []))
+            if hold is not None:
+                self._note_hold(key, hold, detail=", ".join(holders))
+                continue
+            self._dispatch_worker(key, recut=True)
 
     def _spawn_worker(self, record: WorkerRecord) -> None:
         """Start ``record``'s worker run (already saved ``running``) and record its pid."""

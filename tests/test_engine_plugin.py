@@ -695,6 +695,23 @@ def test_validate_rejects_per_worktree_without_worktree(tmp_path):
         inst.validate(Policy(scm=ScmPolicy(isolation="none")))
 
 
+def test_validate_rejects_per_worktree_with_parallel_workers(tmp_path):
+    """per_worktree Editors are not slot-aware, so max_parallel > 1 is refused at
+    startup, naming both settings."""
+    inst = _make_unity({"editor_mode": "per_worktree"}, tmp_path)
+    with pytest.raises(
+        PluginError,
+        match=r"editor_mode = 'per_worktree' requires scm\.max_parallel = 1.*got scm\.max_parallel = 2",
+    ):
+        inst.validate(Policy(scm=ScmPolicy(isolation="worktree", max_parallel=2)))
+
+
+def test_validate_accepts_per_worktree_with_one_worker(tmp_path):
+    _make_unity({"editor_mode": "per_worktree"}, tmp_path).validate(
+        Policy(scm=ScmPolicy(isolation="worktree", max_parallel=1))
+    )
+
+
 def test_validate_rejects_unknown_editor_mode(tmp_path):
     inst = _make_unity({"editor_mode": "live"}, tmp_path)
     with pytest.raises(PluginError, match="editor_mode must be one of"):

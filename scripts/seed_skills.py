@@ -19,6 +19,13 @@ runs it automatically right after stamping.
 Both fork trees are gitignored dev-only workspaces, so nothing here is committed
 — a tree that is absent (as in CI) is simply skipped, never created.
 
+The BMAD installer may link a fork instead of copying it
+(``.claude/skills/<skill> -> ../../.agents/skills/<skill>``). Such a link is never
+deleted or rewritten: when it resolves to the same skill's real fork in another
+present tree, that tree's pass reseeds the directory and the link is left alone;
+any other symlinked fork is refused rather than followed. ``--check`` compares
+through links like any other fork.
+
 Usage::
 
     uv run python scripts/seed_skills.py            # reseed every present fork
@@ -64,11 +71,31 @@ def drift(canonical: Path, fork: Path) -> list[str]:
 
 
 def reseed(canonical: Path, fork: Path) -> None:
-    """Replace ``fork`` with an exact copy of ``canonical``."""
+    """Replace ``fork`` with an exact copy of ``canonical``. A symlinked fork is
+    refused: ``rmtree`` cannot remove a link, and following one would replace
+    whatever directory it points at."""
+    if fork.is_symlink():
+        raise ValueError(f"refusing to reseed through a symlinked fork: {fork}")
     if fork.exists():
         shutil.rmtree(fork)
     fork.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(canonical, fork)
+
+
+def served_by_sibling(tree: str, skill: str, present: list[str]) -> bool:
+    """True when the symlinked fork ``tree/skill`` resolves to the same skill's
+    real (non-symlink) fork path in another present tree — a directory that
+    tree's own pass reseeds, so the link needs no work of its own."""
+    try:
+        target = (ROOT / tree / skill).resolve()
+        for other in present:
+            sibling = ROOT / other / skill
+            # The fork itself is a link, so its own tree never matches here.
+            if not sibling.is_symlink() and sibling.resolve() == target:
+                return True
+    except (OSError, RuntimeError):  # a link loop resolves to nothing usable
+        return False
+    return False
 
 
 def run(check: bool) -> int:
@@ -79,6 +106,7 @@ def run(check: bool) -> int:
 
     drifted: list[tuple[str, list[str]]] = []
     reseeded: list[str] = []
+    linked: list[str] = []
     for tree in present:
         for skill in MODULE_SKILLS:
             canonical = SKILLS_SRC / skill
@@ -90,6 +118,15 @@ def run(check: bool) -> int:
                 continue
             if check:
                 drifted.append((f"{tree}/{skill}", problems))
+            elif fork.is_symlink():
+                if not served_by_sibling(tree, skill, present):
+                    sys.exit(
+                        f"error: {tree}/{skill} is a symlink that does not resolve to the "
+                        f"same skill's fork in another present tree ({', '.join(present)}); "
+                        "refusing to reseed through it — replace it with a directory or "
+                        "point it at a sibling fork"
+                    )
+                linked.append(f"{tree}/{skill}")
             else:
                 reseed(canonical, fork)
                 reseeded.append(f"{tree}/{skill}")
@@ -108,6 +145,11 @@ def run(check: bool) -> int:
         print("reseeded skill forks from canonical:\n  " + "\n  ".join(reseeded))
     else:
         print("skill forks already match canonical — nothing to reseed")
+    if linked:
+        print(
+            "left symlinked forks in place (reseeded via their sibling tree):\n  "
+            + "\n  ".join(linked)
+        )
     return 0
 
 

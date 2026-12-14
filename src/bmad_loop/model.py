@@ -702,6 +702,11 @@ class StoryTask:
     # JSON-native containers only; callers persist these through state.json.
     harvested_deferrals: list[dict[str, Any]] = field(default_factory=list)
     bundle_closes_intended: list[str] = field(default_factory=list)
+    # The date (YYYY-MM-DD) the post-merge bundle close carry stamps on the main
+    # ledger, persisted before its first write so a replay on a later day proves
+    # and commits the close that carry wrote rather than one dated today. "" until
+    # the first carry pass.
+    bundle_close_carry_date: str = ""
     # Deferred-work ids a story DECLARED it closes (`closes_deferred:`), recorded at
     # the commit boundary. Same ledger, same isolation problem: a gitignored path
     # never merges out of the unit worktree, so the flip has to be re-applied.
@@ -771,7 +776,10 @@ class StoryTask:
     # of truth for crash replay.  This JSON-native receipt is saved atomically
     # before Git may move the target ref.  Its operation identity is coupled to
     # Git's reflog action; ``old_revision``/``new_revision`` are filled from that
-    # ref update after it is observed.  None is legacy/no active integration.
+    # ref update after it is observed.  An optional ``precheck_tree`` holds the
+    # tree oid of the verified pre-check candidate (sweep bundles on a moved
+    # target), asserted against the landed tree on live and replayed merges.
+    # None is legacy/no active integration.
     integration_attempt: dict[str, Any] | None = None
     # The target SHA the unit's worktree was cut from. Stamped once, only while
     # None, by `WorktreeFlow.run_isolated` and never re-stamped per attempt
@@ -1038,10 +1046,97 @@ class StoryTask:
     # = never dispatched, or a task recorded before this field existed; written
     # present-only so legacy-shaped state round-trips byte-stable. APPENDED.
     dispatch_seq: int | None = None
+    # Parallel re-cut (`[parallel] recut_attempts`): how many times the coordinator
+    # re-cut this unit after its integration candidate conflicted, and the
+    # preserve ref of each thrown-away attempt, oldest first. Set only by
+    # `recut_placeholder`; None / [] = never re-cut. Both written present-only,
+    # like `dispatch_seq`. APPENDED.
+    recut_count: int | None = None
+    recut_refs: list[str] = field(default_factory=list)
 
     @property
     def terminal(self) -> bool:
         return self.phase in TERMINAL_PHASES
+
+    def recut_placeholder(self, preserve_ref: str) -> StoryTask:
+        """The fresh PENDING task a re-cut unit is re-dispatched from.
+
+        It keeps what names the unit (``ticket``, ``dw_ids``, ``bundle_file``)
+        and what accrues across every attempt (``tokens``, ``sessions``,
+        ``token_budget_warned``, ``worked_s``, ``restart_worked_s``). It counts
+        the re-cut (``recut_count``) and appends ``preserve_ref``, where the
+        thrown-away attempt is kept, to ``recut_refs``. ``generation`` advances
+        past the thrown-away attempt's: ``attempt`` restarts at 0, so the next
+        worker's first dev session would otherwise mint a session id
+        (`engine._session_task_id`) byte-equal to a carried record, and a crash
+        before it records its own result would replay the discarded attempt's
+        verdict (`Engine._resumable_session`), as a re-drive's
+        ``runs.rearm_escalation`` bump prevents. Everything else is a
+        default: no ``dispatch_seq`` (the re-dispatch stamps a fresh, later one),
+        no ``dispatch_base``, mount, branch, baseline, commit, integration
+        candidate or attempt, and no ledger, harvest or artifact state of the
+        thrown-away attempt. The worked-time clock is closed (no
+        ``worked_since``)."""
+        return StoryTask(
+            story_key=self.story_key,
+            epic=self.epic,
+            ticket=self.ticket,
+            dw_ids=list(self.dw_ids),
+            bundle_file=self.bundle_file,
+            tokens=deepcopy(self.tokens),
+            sessions=deepcopy(self.sessions),
+            token_budget_warned=self.token_budget_warned,
+            worked_s=self.worked_s,
+            restart_worked_s=self.restart_worked_s,
+            generation=self.generation + 1,
+            recut_count=(self.recut_count or 0) + 1,
+            recut_refs=[*self.recut_refs, preserve_ref],
+        )
+
+    def spend_carry(self) -> dict[str, Any]:
+        """What this task has spent so far, as the JSON a re-cut unit's next
+        worker run starts from (`RunState.worker_carry`, `apply_spend_carry`):
+        ``tokens``, ``sessions`` and ``token_budget_warned``, plus ``worked_s``
+        / ``restart_worked_s`` when tracked, and the session-id ``generation``
+        the next worker's task mints under (on a re-cut placeholder, one past
+        every carried session's). Serialized like `to_dict`."""
+        carry: dict[str, Any] = {
+            "tokens": self.tokens.to_dict(),
+            "sessions": [s.to_dict() for s in self.sessions],
+            "token_budget_warned": self.token_budget_warned,
+            "generation": self.generation,
+        }
+        if self.worked_s is not None:
+            carry["worked_s"] = self.worked_s
+        if self.restart_worked_s is not None:
+            carry["restart_worked_s"] = self.restart_worked_s
+        return carry
+
+    def apply_spend_carry(self, carry: Mapping[str, Any]) -> None:
+        """Start this task from an earlier attempt's spend (`spend_carry`), so
+        its token budget and worked time judge every attempt, like a re-drive's,
+        and its session ids mint under the carried ``generation``, so no carried
+        record matches a session of this task's own attempts. A malformed spend
+        field reads as nothing spent; a missing or malformed ``generation``
+        raises ``ValueError`` (with no generation to mint under, a carried
+        record could be replayed as this task's own result)."""
+        generation = carry.get("generation")
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+            raise ValueError(f"spend carry has no valid generation ({generation!r})")
+        self.generation = generation
+        tokens = carry.get("tokens")
+        if isinstance(tokens, dict):
+            self.tokens = TokenUsage.from_dict(cast("dict[str, Any]", tokens))
+        sessions = carry.get("sessions")
+        if isinstance(sessions, list):
+            self.sessions = [
+                SessionRecord.from_dict(cast("dict[str, Any]", s))
+                for s in cast("list[object]", sessions)
+                if isinstance(s, dict)
+            ]
+        self.token_budget_warned = carry.get("token_budget_warned") is True
+        self.worked_s = _optional_seconds(carry.get("worked_s"))
+        self.restart_worked_s = _optional_seconds(carry.get("restart_worked_s"))
 
     @property
     def landing_phase(self) -> Phase:
@@ -1218,6 +1313,7 @@ class StoryTask:
             "bookkeeping_ledger": deepcopy(self.bookkeeping_ledger),
             "harvested_deferrals": self.harvested_deferrals,
             "bundle_closes_intended": self.bundle_closes_intended,
+            "bundle_close_carry_date": self.bundle_close_carry_date,
             "story_closes_intended": self.story_closes_intended,
             "ledger_seed_text": self.ledger_seed_text,
             "pinned_config_rewrites": deepcopy(self.pinned_config_rewrites),
@@ -1286,6 +1382,10 @@ class StoryTask:
         # present-only, like the worked-time fields above
         if self.dispatch_seq is not None:
             d["dispatch_seq"] = self.dispatch_seq
+        if self.recut_count is not None:
+            d["recut_count"] = self.recut_count
+        if self.recut_refs:
+            d["recut_refs"] = list(self.recut_refs)
         return d
 
     def _serialized_worktree_path(
@@ -1522,6 +1622,7 @@ class StoryTask:
             bookkeeping_ledger=_bookkeeping_ledger_from(d.get("bookkeeping_ledger")),
             harvested_deferrals=[deepcopy(dict(item)) for item in d.get("harvested_deferrals", [])],
             bundle_closes_intended=[str(i) for i in d.get("bundle_closes_intended", [])],
+            bundle_close_carry_date=str(d.get("bundle_close_carry_date", "") or ""),
             story_closes_intended=[str(i) for i in d.get("story_closes_intended", [])],
             ledger_seed_text=(
                 str(d.get("ledger_seed_text")) if d.get("ledger_seed_text") is not None else None
@@ -1595,13 +1696,31 @@ class StoryTask:
             restart_worked_s=_optional_seconds(d.get("restart_worked_s")),
             worked_since=_optional_seconds(d.get("worked_since")),
             dispatch_seq=_optional_dispatch_seq(d.get("dispatch_seq")),
+            recut_count=_optional_dispatch_seq(d.get("recut_count")),
+            recut_refs=_str_list_from(d.get("recut_refs")),
         )
 
 
+def _optional_dict(raw: object) -> dict[str, Any] | None:
+    """Rehydrate a present-only JSON object: a dict reads back as a copy,
+    anything else (absent, malformed) as None."""
+    if not isinstance(raw, dict):
+        return None
+    return dict(cast("dict[str, Any]", raw))
+
+
+def _str_list_from(raw: object) -> list[str]:
+    """Rehydrate a present-only list of strings: a list reads back with its
+    string items, anything else (absent, malformed) as empty."""
+    if not isinstance(raw, list):
+        return []
+    return [item for item in cast("list[object]", raw) if isinstance(item, str)]
+
+
 def _optional_dispatch_seq(raw: object) -> int | None:
-    """Rehydrate a present-only `StoryTask.dispatch_seq`: only a positive int
-    (never a bool) is a sequence number; anything else reads as never
-    dispatched."""
+    """Rehydrate a present-only `StoryTask.dispatch_seq` (or `recut_count`): only
+    a positive int (never a bool) is a sequence number (or a count); anything
+    else reads as never dispatched (never re-cut)."""
     if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
         return raw
     return None
@@ -1890,6 +2009,24 @@ class RunState:
     worker_slot: int | None = None
     worker_slots: int | None = None
     worker_base: str | None = None
+    # A worker run of a RE-CUT unit only: the spend of the unit's earlier attempts
+    # (`StoryTask.spend_carry`, from the coordinator's re-cut placeholder via
+    # `workerrun.WorkerSeed`), applied to the unit's task when the worker
+    # registers it (`StoryTask.apply_spend_carry`), so its token budget and worked
+    # time count every attempt and its session ids mint under a generation past
+    # every carried session's. None for every other run; written present-only so
+    # legacy-shaped state round-trips byte-stable.
+    worker_carry: dict[str, Any] | None = None
+    # A NESTED auto-sweep's pin: the id of the run whose engine composed this
+    # sweep in its own process (`runsetup.compose_sweep`, from
+    # `runs.owner_run_dir()`), or None for a top-level `bmad-loop sweep`, a worker
+    # run and every story run. Pinned at compose like `worker_of` — resume never
+    # re-derives it. `runs.nested_sweep_runs` scans sweep runs for it, so `stop`
+    # of the owner reaches this sweep's worker runs and the owner's engine waits
+    # for them; the owner's own `state.json` never records the link (its engine
+    # stays that file's single writer). Deliberately absent from `documents.py`'s
+    # `--json` projection (schema 1).
+    owner_run: str | None = None
     # Version of the separately persisted sweep.json options format. Zero means
     # a pre-marker run, where a missing options file is the legacy unrestricted
     # shape. Selector-capable sweeps stamp the current nonzero version at launch,
@@ -2050,6 +2187,14 @@ class RunState:
     # story_key, reset_at, limit_class, or None), None when not draining. Persisted so a crashed
     # coordinator does not forget it; cleared by the next resume.
     draining: dict[str, Any] | None = None
+    # Parallel re-cut only: `recut_pending` holds the story keys the coordinator
+    # re-cut (`StoryTask.recut_placeholder`) and has not re-dispatched yet, in
+    # re-cut order. `overlap_latched` holds the scopes (a ticket epic, or the
+    # whole sweep) latched to serial after a re-cut in them, sorted and unique
+    # (`[parallel] serialize_after_overlap`). Both always written; legacy state
+    # reads back empty.
+    recut_pending: list[str] = field(default_factory=list)
+    overlap_latched: list[str] = field(default_factory=list)
     tasks: dict[str, StoryTask] = field(default_factory=dict)
 
     @property
@@ -2193,8 +2338,22 @@ class RunState:
                 return value
         return 1
 
+    def is_coordinator(self) -> bool:
+        """True for a run coordinating worker runs: one of its worker runs is
+        still running (:meth:`in_flight_keys`), or its snapshot allows
+        ``max_parallel`` above 1 and it holds a worker record. Its in-flight
+        work is then its running worker runs, not a "current item"; operator
+        surfaces pick their graceful-stop wording by it. Judged from the
+        records, not from the snapshot alone: a run that only *could* fan out
+        (a replay, a sweep that may not coordinate, a coordinator settled back
+        to ``max_parallel`` 1) builds one item at a time, and a worker run
+        holds no worker records."""
+        return bool(self.in_flight_keys()) or (
+            self.max_parallel_snapshot() > 1 and bool(self.workers)
+        )
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "run_id": self.run_id,
             "project": self.project,
             "repo_root": self.repo_root,
@@ -2224,6 +2383,7 @@ class RunState:
             "worker_slot": self.worker_slot,
             "worker_slots": self.worker_slots,
             "worker_base": self.worker_base,
+            "owner_run": self.owner_run,
             "sweep_options_version": self.sweep_options_version,
             "sweep_options_digest": self.sweep_options_digest,
             "source": self.source,
@@ -2252,8 +2412,13 @@ class RunState:
             "integration_cursor": int(self.integration_cursor),
             "workers": {k: dict(v) for k, v in self.workers.items()},
             "draining": dict(self.draining) if self.draining is not None else None,
+            "recut_pending": list(self.recut_pending),
+            "overlap_latched": list(self.overlap_latched),
             "tasks": {k: t.to_dict(self.mount_project(t)) for k, t in self.tasks.items()},
         }
+        if self.worker_carry is not None:
+            d["worker_carry"] = dict(self.worker_carry)  # present-only
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "RunState":
@@ -2287,6 +2452,8 @@ class RunState:
             worker_slot=_optional_int(d.get("worker_slot")),
             worker_slots=_optional_int(d.get("worker_slots")),
             worker_base=_optional_str(d.get("worker_base")),
+            worker_carry=_optional_dict(d.get("worker_carry")),
+            owner_run=_optional_str(d.get("owner_run")),
             sweep_options_version=int(d.get("sweep_options_version", 0)),
             sweep_options_digest=str(d.get("sweep_options_digest", "")),
             source=str(d.get("source", "sprint-status")),
@@ -2317,6 +2484,8 @@ class RunState:
             integration_cursor=_integration_cursor_from(d.get("integration_cursor", 0)),
             workers=_workers_from(d.get("workers")),
             draining=_draining_from(d.get("draining")),
+            recut_pending=_str_list_from(d.get("recut_pending")),
+            overlap_latched=_str_list_from(d.get("overlap_latched")),
             tasks={k: StoryTask.from_dict(t) for k, t in d.get("tasks", {}).items()},
         )
 

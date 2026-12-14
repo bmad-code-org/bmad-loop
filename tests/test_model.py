@@ -107,6 +107,219 @@ def test_integration_queue_and_cursor_round_trip_and_default_for_legacy():
         assert RunState.from_dict(d).integration_cursor == 0, bad
 
 
+def test_recut_pending_and_overlap_latched_round_trip_and_default_for_legacy():
+    """The coordinator's re-cut bookkeeping survives the state round trip in
+    order; a state.json from before the fields existed, or a malformed value,
+    reads back empty."""
+    state = _state()
+    assert state.recut_pending == [] and state.overlap_latched == []
+    d = state.to_dict()
+    assert d["recut_pending"] == [] and d["overlap_latched"] == []  # always written
+    state.recut_pending = ["1-2-b", "1-1-a"]
+    state.overlap_latched = ["epic-a", "epic-b"]
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert back.recut_pending == ["1-2-b", "1-1-a"]
+    assert back.overlap_latched == ["epic-a", "epic-b"]
+    legacy = state.to_dict()
+    del legacy["recut_pending"]
+    del legacy["overlap_latched"]
+    assert RunState.from_dict(legacy).recut_pending == []
+    assert RunState.from_dict(legacy).overlap_latched == []
+    for bad in ("x", None, 3, {"a": 1}):
+        d = state.to_dict()
+        d["recut_pending"] = bad
+        d["overlap_latched"] = bad
+        back = RunState.from_dict(d)
+        assert back.recut_pending == [] and back.overlap_latched == [], bad
+    d = state.to_dict()
+    d["recut_pending"] = ["1-1-a", 3, None]
+    assert RunState.from_dict(d).recut_pending == ["1-1-a"]
+
+
+def test_recut_fields_round_trip_and_are_omitted_when_unset():
+    """`recut_count` and `recut_refs` are present-only, so legacy-shaped state
+    round-trips byte-stable; only a positive non-bool int reads back as a
+    count."""
+    task = StoryTask(story_key="1-1-a", epic=1)
+    d = task.to_dict()
+    assert "recut_count" not in d and "recut_refs" not in d
+    back = StoryTask.from_dict(d)
+    assert back.recut_count is None and back.recut_refs == []
+    task.recut_count = 2
+    task.recut_refs = ["refs/attempt-preserve-dirty/r-aaaa-recut", "refs/x-recut"]
+    d = task.to_dict()
+    assert d["recut_count"] == 2
+    assert d["recut_refs"] == ["refs/attempt-preserve-dirty/r-aaaa-recut", "refs/x-recut"]
+    back = StoryTask.from_dict(json.loads(json.dumps(d)))
+    assert back.recut_count == 2 and back.recut_refs == task.recut_refs
+    for bad in (True, -1, 0, "2", 2.0):
+        d = task.to_dict()
+        d["recut_count"] = bad
+        assert StoryTask.from_dict(d).recut_count is None, bad
+    d = task.to_dict()
+    d["recut_refs"] = "refs/x"
+    assert StoryTask.from_dict(d).recut_refs == []
+
+
+def test_recut_placeholder_carries_accumulators_and_clears_attempt_state():
+    """A re-cut unit is re-dispatched from a fresh PENDING task: it keeps the
+    unit's identity and the spend accrued across attempts, counts the re-cut and
+    records the kept attempt's ref; every per-attempt field is back to its
+    default, so nothing of the thrown-away attempt rides into the next one. The
+    session-id generation advances past the thrown-away attempt's, so no carried
+    session's id is one the next attempt mints. Ablation (performed): drop the
+    ``generation`` bump in `recut_placeholder` -> FAILED."""
+    old = _task_with_session(TokenUsage(input_tokens=100, output_tokens=20))
+    old.epic = 2
+    old.phase = Phase.PENDING
+    old.ticket = _binding()
+    old.dw_ids = ["DW-1", "DW-2"]
+    old.bundle_file = "/run/bundles/b/intent.md"
+    old.token_budget_warned = True
+    old.worked_s = 120.0
+    old.restart_worked_s = 30.0
+    old.worked_since = 1000.0
+    old.recut_count = 1
+    old.recut_refs = ["refs/attempt-preserve-dirty/r-aaaa1111-recut"]
+    # per-attempt state the re-cut must drop
+    old.attempt = 2
+    old.review_cycle = 1
+    old.generation = 3
+    old.dispatch_seq = 4
+    old.dispatch_base = "base0"
+    old.worktree_path = "/run/w/worktrees/1-1-a"
+    old.worktree_identity = (1, 2)
+    old.branch = "bmad-loop/w/1-1-a"
+    old.baseline_commit = "base0"
+    old.commit_sha = "c0ffee"
+    old.spec_file = "/run/w/spec.md"
+    old.defer_reason = "verify failed"
+    old.preserve_ref = "refs/attempt-preserve-dirty/old"
+    old.integration_candidate = {"path": "/c"}
+    old.integration_attempt = {"n": 1}
+    old.bundle_closes_intended = ["DW-1"]
+    old.harvested_deferrals = [{"title": "x"}]
+    old.isolated_ledger_carried = True
+    old.ledger_seed_text = "seed"
+    old.artifact_baseline = {"a": "b"}
+    old.artifact_acceptance_identity = "w:1-1-a"
+    old.artifact_payload = {"p": 1}
+    old.artifact_publication_complete = True
+    old.ticket_done_pending = True
+
+    new = old.recut_placeholder("refs/attempt-preserve-dirty/r-bbbb2222-recut")
+
+    # carried
+    assert (new.story_key, new.epic, new.phase) == ("1-1-a", 2, Phase.PENDING)
+    assert new.ticket == old.ticket
+    assert new.dw_ids == ["DW-1", "DW-2"] and new.dw_ids is not old.dw_ids
+    assert new.bundle_file == "/run/bundles/b/intent.md"
+    assert new.tokens == old.tokens and new.tokens is not old.tokens
+    assert new.sessions == old.sessions and new.sessions is not old.sessions
+    assert new.token_budget_warned is True
+    assert (new.worked_s, new.restart_worked_s) == (120.0, 30.0)
+    # counted
+    assert new.recut_count == 2
+    assert new.generation == 4
+    assert new.recut_refs == [
+        "refs/attempt-preserve-dirty/r-aaaa1111-recut",
+        "refs/attempt-preserve-dirty/r-bbbb2222-recut",
+    ]
+    assert old.recut_refs == ["refs/attempt-preserve-dirty/r-aaaa1111-recut"]
+    # cleared, field by field
+    assert new.worked_since is None
+    assert (new.attempt, new.review_cycle) == (0, 0)
+    assert new.dispatch_seq is None and new.dispatch_base is None
+    assert new.worktree_path == "" and new.worktree_identity is None and new.branch == ""
+    assert new.baseline_commit is None and new.commit_sha is None
+    assert new.spec_file is None and new.defer_reason is None and new.preserve_ref is None
+    assert new.integration_candidate is None and new.integration_attempt is None
+    assert new.bundle_closes_intended == [] and new.harvested_deferrals == []
+    assert new.isolated_ledger_carried is False and new.ledger_seed_text is None
+    assert new.artifact_baseline is None and new.artifact_acceptance_identity is None
+    assert new.artifact_payload is None and new.artifact_publication_complete is False
+    assert new.ticket_done_pending is False
+    # and nothing else leaks: exactly a fresh task plus the carried fields
+    fresh = StoryTask(
+        story_key="1-1-a",
+        epic=2,
+        ticket=old.ticket,
+        dw_ids=["DW-1", "DW-2"],
+        bundle_file="/run/bundles/b/intent.md",
+        tokens=old.tokens,
+        sessions=old.sessions,
+        token_budget_warned=True,
+        worked_s=120.0,
+        restart_worked_s=30.0,
+        generation=4,
+        recut_count=2,
+        recut_refs=new.recut_refs,
+    )
+    assert new.to_dict() == fresh.to_dict()
+    # the first re-cut of a never-re-cut task counts from zero
+    first = StoryTask(story_key="1-1-a", epic=1).recut_placeholder("refs/r")
+    assert (first.recut_count, first.recut_refs, first.generation) == (1, ["refs/r"], 1)
+
+
+def test_spend_carry_round_trips_onto_a_fresh_task():
+    """A re-cut unit's next worker task starts from the earlier attempts' spend:
+    `spend_carry` survives JSON and `apply_spend_carry` puts tokens, sessions,
+    the budget latch, the worked time and the session-id generation back;
+    untracked worked time stays absent, and malformed spend fields read as
+    nothing spent."""
+    old = _task_with_session(TokenUsage(input_tokens=100, output_tokens=20))
+    old.generation = 2
+    old.token_budget_warned = True
+    old.worked_s, old.restart_worked_s = 120.0, 30.0
+    carry = json.loads(json.dumps(old.spend_carry()))
+    new = StoryTask(story_key="1-1-a", epic=0)
+    new.apply_spend_carry(carry)
+    assert new.tokens == old.tokens and new.sessions == old.sessions
+    assert new.token_budget_warned is True
+    assert (new.worked_s, new.restart_worked_s) == (120.0, 30.0)
+    assert new.generation == 2
+    untracked = StoryTask(story_key="1-1-a", epic=0).spend_carry()
+    assert "worked_s" not in untracked and "restart_worked_s" not in untracked
+    bad = StoryTask(story_key="1-1-a", epic=0)
+    bad.apply_spend_carry(
+        {"tokens": "x", "sessions": [3], "token_budget_warned": "yes", "generation": 1}
+    )
+    assert bad.tokens == TokenUsage() and bad.sessions == []
+    assert bad.token_budget_warned is False and bad.worked_s is None
+
+
+@pytest.mark.parametrize("generation", [None, "1", -1, True, 1.0])
+def test_apply_spend_carry_refuses_a_carry_without_a_valid_generation(generation):
+    """With no generation to mint under, the fresh task's first session id would
+    match a carried record, so a missing or malformed ``generation`` raises
+    before anything is applied, never reads as 0. Ablation (performed): drop
+    the check in `apply_spend_carry` -> FAILED (no raise)."""
+    carry = StoryTask(story_key="1-1-a", epic=0).spend_carry()
+    carry["tokens"] = TokenUsage(input_tokens=7).to_dict()
+    if generation is None:
+        del carry["generation"]
+    else:
+        carry["generation"] = generation
+    task = StoryTask(story_key="1-1-a", epic=0)
+    with pytest.raises(ValueError, match="generation"):
+        task.apply_spend_carry(carry)
+    assert task.tokens == TokenUsage() and task.generation == 0
+
+
+def test_worker_carry_is_present_only():
+    """`RunState.worker_carry` is written only when set, so every other run's
+    state round-trips byte-stable; a malformed value reads back as None."""
+    state = _state()
+    assert "worker_carry" not in state.to_dict()
+    assert RunState.from_dict(state.to_dict()).worker_carry is None
+    state.worker_carry = {"tokens": {"input_tokens": 5}, "token_budget_warned": False}
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert back.worker_carry == state.worker_carry
+    d = state.to_dict()
+    d["worker_carry"] = ["x"]
+    assert RunState.from_dict(d).worker_carry is None
+
+
 def test_landing_phase_follows_operator_actions():
     task = StoryTask(story_key="1-1-a", epic=1)
     assert task.landing_phase is Phase.DONE
@@ -191,6 +404,20 @@ def test_in_flight_keys_lists_running_workers_in_dispatch_order():
     assert _state().in_flight_keys() == []
 
 
+def test_is_coordinator_reads_worker_records_not_the_snapshot_alone():
+    """A run coordinates when a worker run of its own is running, or when its
+    snapshot allows ``max_parallel`` > 1 and it holds a worker record. A parallel
+    snapshot alone (a replay, a sweep that may not fan out) and settled records at
+    ``max_parallel`` 1 build one item at a time: not a coordinator."""
+    parallel = {"scm": {"max_parallel": 3}}
+    assert not _state().is_coordinator()
+    assert not _state(policy_snapshot=parallel).is_coordinator()
+    assert not _state(policy_snapshot=parallel, replay_of="20260101-000000-beef").is_coordinator()
+    assert not _state(workers={"1.1": {"state": "integrated"}}).is_coordinator()
+    assert _state(workers={"1.1": {"state": "running"}}).is_coordinator()
+    assert _state(policy_snapshot=parallel, workers={"1.1": {"state": "built"}}).is_coordinator()
+
+
 def test_run_state_replay_of_round_trips_and_defaults_empty():
     """DW-525: the finished run a replay run replays survives the state round trip,
     and a state.json from before the field existed reads back "" — an ordinary run."""
@@ -201,6 +428,24 @@ def test_run_state_replay_of_round_trips_and_defaults_empty():
     d = state.to_dict()
     del d["replay_of"]
     assert RunState.from_dict(d).replay_of == ""
+
+
+def test_run_state_owner_run_round_trips_and_defaults_none():
+    """A nested auto-sweep's `owner_run` pin survives the state round trip; an
+    ordinary run, and a state.json from before the field existed, read back None.
+
+    Ablation (performed): drop `"owner_run": self.owner_run` from `to_dict` ->
+    the key was missing from the persisted dict and this FAILED."""
+    state = _state(repo_root="/code")
+    assert state.owner_run is None
+    assert state.to_dict()["owner_run"] is None
+    state.owner_run = "20261210-000000-0wner"
+
+    back = RunState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert back.owner_run == "20261210-000000-0wner"
+    d = _state(repo_root="/code").to_dict()
+    del d["owner_run"]
+    assert RunState.from_dict(d).owner_run is None
 
 
 def test_run_state_worker_fields_round_trip_and_default_none():

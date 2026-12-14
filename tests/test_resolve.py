@@ -3457,6 +3457,7 @@ def test_build_context_keeps_the_withheld_count_out_of_the_payload(tmp_path):
         "restore_supported",
         "spec_reaches_the_redrive",
         "redrive_base_ref",
+        "worker_of",
     }  # ...and reaches no field of the agent contract
 
 
@@ -4289,6 +4290,52 @@ def test_build_context_names_where_an_unreachable_correction_has_to_land(tmp_pat
     assert plain["redrive_base_ref"] == "HEAD"
 
 
+def test_build_context_names_a_workers_dispatch_base_and_coordinator(tmp_path):
+    """C1/C2: a parallel WORKER's mounting re-drive is cut from the commit its
+    coordinator pinned at dispatch, so the session context names THAT commit as
+    `redrive_base_ref` (not the target branch, which no correction reaching the worker
+    could land on) and names the coordinator in `worker_of` — the pair the skill reads
+    to tell the human the two exits instead of a commit. A non-worker run keeps its
+    pinned branch and carries `worker_of: null`.
+
+    Ablation: drop `task=task` from the `redrive_base_ref` call and the worker row
+    reddens with `feat/the-pinned-one`; drop the `worker_of` key and both rows redden
+    on the KeyError.
+    """
+    wt = tmp_path / ".bmad-loop" / "runs" / "20260613-111429-6a14" / "worktrees" / "1"
+    run_dir, state, _ = _escalated_run(
+        tmp_path,
+        spec_file="specs/6-4.md",
+        worktree_path=str(wt),
+        target_branch="feat/the-pinned-one",
+    )
+    state.worker_of = "parent"
+    state.tasks["6-4-cli-list-command"].dispatch_base = "a" * 40
+    ctx = json.loads(
+        _context(state, run_dir, "6-4-cli-list-command", isolation="worktree").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert ctx["redrive_base_ref"] == "a" * 40
+    assert ctx["worker_of"] == "parent"
+
+    plain_dir, plain_state, _ = _escalated_run(
+        tmp_path,
+        "20260613-111429-6a15",
+        spec_file="specs/6-4.md",
+        worktree_path=str(wt),
+        target_branch="feat/the-pinned-one",
+    )
+    plain_state.tasks["6-4-cli-list-command"].dispatch_base = "a" * 40  # no worker_of
+    plain = json.loads(
+        _context(plain_state, plain_dir, "6-4-cli-list-command", isolation="worktree").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert plain["redrive_base_ref"] == "feat/the-pinned-one"
+    assert plain["worker_of"] is None
+
+
 @pytest.mark.parametrize(
     ("committed_status", "warns"),
     [("ready-for-dev", False), ("blocked", True)],
@@ -4426,6 +4473,60 @@ def test_rearm_reads_the_committed_spec_from_the_redrive_base_not_the_current_he
         # ships an identifier-shaped branch verbatim
         assert unreachable[0]["target_branch"] == "main"
         assert "`main`" in runs.rearm_event_notice(unreachable[0])[2]
+
+
+def test_rearm_of_a_worker_names_its_dispatch_base_not_the_target_branch(project, monkeypatch):
+    """W1 on a real repo: a parallel WORKER's re-drive mounts from the commit its
+    coordinator pinned at dispatch, so the record carries that base and the coordinator
+    and drops the target branch, and its notice names the two exits.
+
+    The spec is committed at `blocked` (the dispatch base), then corrected to
+    `ready-for-dev` on `main`, the target branch. That correction is exactly the one
+    the old advice asked for, and it does not reach the worker's re-drive, so the
+    record still fires — and must not send the operator back to `main`.
+
+    Ablation: drop the worker arm at the producer and the record reddens on
+    `redrive == "isolated"` / `target_branch == "main"`.
+    """
+    rel = "_bmad-output/specs/6-4-cli-list-command.md"
+    root = project.project
+    spec = root / rel
+    spec.parent.mkdir(parents=True, exist_ok=True)
+
+    def _commit(status, message):
+        spec.write_text(f"---\nstatus: {status}\n---\n\n## Intent\n\nx\n", encoding="utf-8")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", message)
+        return git(root, "rev-parse", "HEAD").strip()
+
+    dispatch_base = _commit("blocked", "escalated spec, pinned at dispatch")
+    _commit("ready-for-dev", "corrected on the target branch")
+    wt_spec = root / "wt" / rel
+    wt_spec.parent.mkdir(parents=True, exist_ok=True)
+    wt_spec.write_text("---\nstatus: blocked\n---\n\n## Intent\n\nx\n", encoding="utf-8")
+
+    run_dir, state, _task = _escalated_run(
+        root, spec_file=rel, worktree_path=str(root / "wt"), target_branch="main"
+    )
+    state.worker_of = "parent"
+    state.tasks["6-4-cli-list-command"].dispatch_base = dispatch_base
+    save_state(run_dir, state)
+    monkeypatch.chdir(root)
+
+    outcome = runs.rearm_escalation(run_dir, isolated_redrive=True, resolution_recorded=True)
+
+    [record] = [e for e in _kinds(run_dir) if e["kind"] == "rearm-spec-write-unreachable"]
+    assert record["redrive"] == "worker"
+    assert record["dispatch_base"] == dispatch_base
+    assert record["worker_of"] == "parent"
+    assert record["target_branch"] == ""
+    assert outcome.hold_resume is True  # the hold stands; only the advice changes
+    _severity, message, next_step = runs.rearm_event_notice(record)
+    assert f"dispatch base {dispatch_base[:12]} as it stands" in next_step
+    assert "abandon the worker" in message and "abandon the worker" in next_step
+    # negative: no commit and no branch — ablation in the docstring
+    assert "Commit" not in message + next_step
+    assert "`main`" not in message + next_step
 
 
 SPEC_FOLDER = "_bmad-output/epic-6"
@@ -5646,6 +5747,150 @@ def test_holding_remedy_names_no_status_for_a_record_that_carries_none(entry, ex
 
     assert next_step == expected
     assert "status" not in next_step.lower()
+
+
+_WORKER_BASE = "0123456789ab" + "c" * 28
+
+
+@pytest.mark.parametrize(
+    ("entry", "base_clause", "coordinator_clause"),
+    [
+        (
+            {
+                "kind": "rearm-spec-write-unreachable",
+                "spec_file": "wt/specs/s1.md",
+                "status": "ready-for-dev",
+                "target_branch": "",
+                "redrive": "worker",
+                "dispatch_base": _WORKER_BASE,
+                "worker_of": "parent",
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "kind": "rearm-upstream-write-unreachable",
+                "stories_root": "/proj/docs/stories",
+                "target_branch": "",
+                "redrive": "worker",
+                "dispatch_base": _WORKER_BASE,
+                "worker_of": "parent",
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "kind": "rearm-spec-write-unreachable",
+                "spec_file": "wt/specs/s1.md",
+                "status": "in-review",
+                "target_branch": "",
+                "redrive": "worker",
+                "dispatch_base": "",
+                "worker_of": "parent",
+            },
+            False,
+            True,
+        ),
+        (
+            {
+                "kind": "rearm-upstream-write-unreachable",
+                "stories_root": "/proj/docs/stories",
+                "redrive": "worker",
+                "dispatch_base": None,
+                "worker_of": "",
+            },
+            False,
+            False,
+        ),
+    ],
+    ids=["W1-spec", "W2-upstream", "W3-spec-no-base", "W3-upstream-no-base-no-coordinator"],
+)
+def test_worker_holding_notice_names_both_exits_and_asks_for_no_commit(
+    entry, base_clause, coordinator_clause
+):
+    """A WORKER's re-drive mounts from the commit its coordinator pinned at dispatch,
+    which no commit on any branch moves. Its holding records therefore name the two
+    real exits — resume the re-drive from that base as it stands, or abandon the
+    worker — and never a commit, which would send the operator to land a correction
+    the re-drive never reads.
+
+    Both exits are graded in the MESSAGE as well as the next_step: the TUI renders the
+    message alone. The hold itself still stands; only the advice changes.
+
+    Ablation: drop the `redrive == "worker"` arm in `rearm_event_notice`'s spec branch
+    (or the `redrive` check in the upstream branch) and that kind's rows redden on the
+    "Commit the corrected ..." remedy; drop the `[:12]` and the base rows redden on the
+    full sha; stop dropping the empty clauses and the W3 rows redden on `()` / the
+    empty coordinator name.
+    """
+    assert runs.rearm_holds_the_resume(entry) is True  # the hold is right
+    severity, message, next_step = runs.rearm_event_notice(entry)
+    assert severity == "warning"
+    for text in (message, next_step):
+        # negative: no commit remedy and no branch — ablation in the docstring
+        assert "Commit" not in text
+        assert "commit the corrected" not in text.lower()
+        assert "target branch" not in text.lower()
+        assert "`main`" not in text
+        assert "status:" not in text  # no correction is asked for, so no status either
+    assert "no correction can reach" in message
+    # both exits, in the message the TUI shows alone...
+    assert "resume it from that base as it stands" in message
+    assert "abandon the worker" in message
+    # ...with what resuming as it stands costs
+    assert "re-drives without your correction and may escalate again" in message
+    if "spec_file" in entry:
+        # the re-drive reads the COMMITTED spec; the path is only where the writes went
+        assert (
+            "reads the committed spec there as it stands, not the re-arm's writes "
+            "(wt/specs/s1.md)"
+        ) in message
+    # ...and in the next_step `resolve` prints after it
+    assert next_step.startswith("Resume the re-drive from ")
+    assert next_step.endswith(" as it stands, or abandon the worker")
+    if base_clause:
+        assert "(0123456789ab)" in message
+        assert "dispatch base 0123456789ab as it stands" in next_step
+        assert _WORKER_BASE not in message + next_step  # the 12-char short form only
+    else:
+        assert "()" not in message  # the sha clause drops out
+        assert "from its dispatch base as it stands" in next_step
+    if coordinator_clause:
+        assert "leave it and coordinator run parent un-resumed" in message
+    else:
+        assert "leave it un-resumed" in message
+        assert "coordinator run" not in message
+
+
+def test_worker_discriminator_leaves_non_worker_holding_notices_alone():
+    """The worker arm keys on `redrive == "worker"` alone: an isolated record that
+    happens to carry neither field, and a legacy record with no `redrive`, keep the
+    commit remedy byte-for-byte.
+
+    Ablation: key the worker arm on `dispatch_base` presence instead and the isolated
+    row (which carries one below) reddens on the worker wording."""
+    isolated = {
+        "kind": "rearm-spec-write-unreachable",
+        "spec_file": "wt/specs/s1.md",
+        "status": "ready-for-dev",
+        "target_branch": "main",
+        "redrive": "isolated",
+        "dispatch_base": _WORKER_BASE,
+    }
+    assert runs.rearm_event_notice(isolated)[2] == (
+        "Commit the corrected spec on `main` with `status: ready-for-dev` before resuming"
+    )
+    upstream = {
+        "kind": "rearm-upstream-write-unreachable",
+        "stories_root": "/proj/docs/stories",
+        "target_branch": "main",
+        "dispatch_base": _WORKER_BASE,
+    }
+    assert runs.rearm_event_notice(upstream)[2] == (
+        "Commit the corrected SPEC.md / stories.yaml on `main` before resuming"
+    )
 
 
 def test_flip_skipped_holding_message_reports_a_missing_spec_not_a_stale_status():

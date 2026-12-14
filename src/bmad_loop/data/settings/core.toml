@@ -457,7 +457,7 @@ kind = "int"
 minimum = 1
 default_ref = "ScmPolicy.max_parallel"
 label = "parallel tickets"
-description = "tickets mode: tickets (or a v7 sweep's bundles) built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash · a sweep whose ledger the code repository tracks builds one bundle at a time"
+description = "tickets mode: tickets (or a v7 sweep's bundles) built at once, each in its own worker run and worktree, landed on the target one at a time in dispatch order · above 1 needs isolation=worktree, branch_per=story, merge_strategy merge or squash"
 [[section.field]]
 key = "verify_candidate"
 kind = "select"
@@ -470,7 +470,7 @@ kind = "int"
 minimum = 1
 default_ref = "ScmPolicy.integration_lock_timeout_min"
 label = "integration lock wait (min)"
-description = "worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries)"
+description = "worktree mode: minutes a run waits while another run integrates into the same repository before pausing (resume retries) · the integrating run holds the lock through each landing's merge hooks and candidate [verify] pass (unless its verify_candidate is never) and may retake it for several landings in a row, so set this well above that run's [verify] duration · each [verify] command can run up to [verify] command_timeout_min (also 30 by default)"
 [[section.field]]
 key = "delete_branch"
 kind = "switch"
@@ -533,6 +533,25 @@ key = "shared_append"
 kind = "lines"
 label = "shared append-only files"
 description = "worktree mode: project-relative files units only append to (a changelog, an index), one per line · each is composed with git's union merge in the integration candidate (both sides' lines kept, in git's union order: no guaranteed target-then-unit order); every other path still escalates a content conflict · merge and squash only: no effect under merge_strategy ff · literal paths only, no globs · a sweep bundle is covered when the target moved since its dispatch, as its pre-check candidate and direct merge both use it"
+[[section.field]]
+key = "recut_attempts"
+kind = "int"
+minimum = 0
+default_ref = "ParallelPolicy.recut_attempts"
+label = "re-cut attempts per unit"
+description = "parallel runs: how many times one unit may be re-cut in a run when its integration candidate fails (see re-cut triggers) · the attempt is kept under a preserve ref and the unit is re-dispatched from the current target instead of escalating and pausing the whole run · 0 = off: escalate and drain"
+[[section.field]]
+key = "recut_on"
+kind = "lines"
+default_ref = "ParallelPolicy.recut_on"
+label = "re-cut triggers"
+description = "which candidate failures re-cut a unit, one per line: conflict (a content conflict against the target) · verify (a failing [verify] run on a target that moved since dispatch, never an environment fault; a flaky suite looks the same) · unset = conflict; an empty list re-cuts nothing"
+[[section.field]]
+key = "serialize_after_overlap"
+kind = "switch"
+default_ref = "ParallelPolicy.serialize_after_overlap"
+label = "serialize after a re-cut"
+description = "after a unit's first re-cut, run the rest of its scope one unit at a time: its ticket epic, or the whole sweep"
 
 [[section]]
 name = "cleanup"
@@ -556,7 +575,7 @@ key = "trim_artifacts"
 kind = "switch"
 default_ref = "CleanupPolicy.trim_artifacts"
 label = "trim heavy artifacts"
-description = "drop the heavy worktrees/, candidates/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs"
+description = "drop the heavy worktrees/, candidates/, candidate-pool/ and verify/ entries from concluded runs · the run still lists in the dashboard with full status/journal/logs"
 [[section.field]]
 key = "archive_old"
 kind = "switch"

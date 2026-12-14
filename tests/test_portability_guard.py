@@ -366,10 +366,9 @@ REFUSAL_HELPER_DEFS = {
     # test_run_refuses_an_enabled_ungranted_project_plugin and
     # test_resume_refuses_a_mismatched_plugin_before_any_side_effect
     ("cli.py", "_reject_plugin_trust"),
-    # #229: resume/resolve of a non-tickets or chained run under max_parallel > 1;
-    # test_cli.py test_resume_refuses_a_non_tickets_run_under_max_parallel,
-    # test_resolve_config_refusal_refuses_a_non_tickets_run_under_max_parallel and
-    # test_reject_parallel_source_refuses_a_chained_child_run_only
+    # #229: resume/resolve of a non-tickets run under max_parallel > 1;
+    # test_cli.py test_resume_refuses_a_non_tickets_run_under_max_parallel and
+    # test_resolve_config_refusal_refuses_a_non_tickets_run_under_max_parallel
     ("cli.py", "_reject_parallel_source"),
     ("cli.py", "_reject_under_floor_git"),
     # a resumed coordinator's parallel units under an [scm] config that cannot
@@ -574,7 +573,8 @@ JOURNAL_PATCH_KINDS = frozenset(
         "stale-restore-unparseable",
         "stale-restore-excluded",
         "restore-patch-evacuated",
-        # worktree_flow.py — the retained forensic patch of a closed unit.
+        # worktree_flow.py — the retained forensic patch of a closed unit; and
+        # coordinator_flow.py — a re-cut unit's pinned-config patch.
         "unit-closed",
     }
 )
@@ -716,6 +716,12 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # `stage` rides the by-name benign row, `reason` and `detail` are dropped by
     # name.
     "admission-held": frozenset({"cause"}),
+    # coordinator_flow.py `_recut_unit` / `_dispatch_worker`: the re-cut unit's old
+    # worker run id (the `run_id` shape) and a re-dispatch's re-cut ordinal (an int).
+    # `trigger`, `attempt` and `preserve_ref` are benign by name, `reason` is dropped
+    # by name.
+    "unit-recut": frozenset({"worker_run"}),
+    "worker-dispatched": frozenset({"recut"}),
     # tickets_engine.py `_spec_status_write`: the plan status a refused engine write
     # targeted and the closed refusal token (`no-plan-reason` / `unbound` /
     # `not-bound-plan`); `site` is the closed `SpecWriteReason` (by-name benign).
@@ -733,6 +739,10 @@ JOURNAL_KIND_BENIGN_FIELDS = {
     # rides the by-name benign row.
     "integration-lock-wait": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
     "integration-lock-timeout": frozenset({"timeout_s", "holder_pid", "holder_run_id"}),
+    # engine.py `_await_nested_sweep_workers` (DW-694): the worker run ids a
+    # nested sweep's owner waits on — each the `run_id` shape, benign by name.
+    # Kind-scoped because `runs` is generic.
+    "nested-sweep-workers-wait": frozenset({"runs"}),
     # worktree_flow.py candidate integration: where the move was seen (`compose`
     # or `advance`), a fixed enum. Kind-scoped because `at` is generic.
     "target-moved": frozenset({"at"}),
@@ -1909,6 +1919,11 @@ JOURNAL_KINDS = frozenset(
         # `run_id` benign, `reason` dropped by name).
         "worker-handoff-dedupe-unread",
         "admission-held",
+        # coordinator_flow.py `_recut_unit`: a unit whose candidate conflicted was
+        # re-cut for re-dispatch (`story_key` routed, `worker_run` kind-benign) and
+        # its scope latched to serial (`scope` kind-aliased as an epic).
+        "unit-recut",
+        "overlap-latched",
         # coordinator_io.py `_journal_handoff`: a worker's unit handed to its
         # coordinator — `from_worktree`/`worktree` routed by name, `parent_run` benign.
         "worker-handoff",
@@ -1942,6 +1957,13 @@ JOURNAL_KINDS = frozenset(
         # sweep.py `_note_coordinator_unavailable`: a sweep whose policy asks for
         # parallel bundles it cannot coordinate (the closed `reason` token).
         "coordinator-unavailable",
+        # engine.py `_await_nested_sweep_workers` (DW-694): the owner run waiting
+        # for a nested auto-sweep's worker runs that may still run (`runs`, the
+        # worker run ids), the wait settled, or the nested runs unreadable
+        # (`error` routed by name); `trigger` names the auto-sweep trigger.
+        "nested-sweep-workers-wait",
+        "nested-sweep-workers-settled",
+        "nested-sweep-workers-unread",
         "resume-ledger-carry",
         "resume-review",
         "resume-unit-merge",
@@ -2647,6 +2669,9 @@ JOURNAL_KINDS = frozenset(
         "candidate-advanced",
         "candidate-composed",
         "candidate-precheck-mismatch",
+        # the run's parked candidate could not be reused or parked: the compose
+        # fell back to a fresh worktree / the candidate was discarded.
+        "candidate-reuse-degraded",
         "candidate-verify",
         "target-moved",
         # `[parallel] shared_append`: a listed path a repository attributes source

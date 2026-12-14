@@ -94,7 +94,8 @@ class UnityPlugin(Plugin):
         """editor_mode and scm.isolation are coupled: a live Editor MCP must act
         on the same folder the agent edits. shared = the agent's warm Editor on
         the checkout in place (no worktree); per_worktree = one Editor per
-        isolated worktree."""
+        isolated worktree, one at a time — so it also refuses scm.max_parallel > 1
+        (its managed Editors are not slot-aware)."""
         self._clean_tmp = bool(getattr(getattr(policy, "cleanup", None), "clean_tmp", True))
         mode = self._editor_mode()
         if mode not in EDITOR_MODES:
@@ -112,6 +113,15 @@ class UnityPlugin(Plugin):
             raise PluginError(
                 "plugin 'unity': editor_mode = 'per_worktree' requires scm.isolation = 'worktree'; "
                 f"got scm.isolation = {isolation!r}"
+            )
+        # Parallel workers' managed Editors would share ports and the MCP endpoint,
+        # and the parent moves a worker's worktree while its Editor is still open.
+        max_parallel = getattr(getattr(policy, "scm", None), "max_parallel", 1)
+        if mode == "per_worktree" and max_parallel > 1:
+            raise PluginError(
+                "plugin 'unity': editor_mode = 'per_worktree' requires scm.max_parallel = 1 "
+                "(parallel workers' managed Editors would share ports and the MCP endpoint); "
+                f"got scm.max_parallel = {max_parallel!r}"
             )
 
     # --------------------------------------------------------------- hooks
