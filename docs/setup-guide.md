@@ -549,7 +549,7 @@ What differs on 2.x:
 
 #### Codex hook trust under worktrees
 
-Codex trusts hooks per directory, and an untrusted hook never fires, so a session would never report back. Check trust before the first run:
+Codex trusts hooks per checkout, and an untrusted hook never fires, so a session would never report back. Check trust before the first run:
 
 1. In the project root, run `codex` and accept both prompts (workspace trust, then "Hooks need review → Trust all and continue").
 2. `bmad-loop validate`: the `hooks.trust` check must be ok. `bmad-loop probe-adapter codex` reports Codex's verdict for the project checkout as `hook_trust` and exits 1 unless it is `trusted`. It does not account for stage `extra_args` or worktree isolation, so always re-check with `validate`.
@@ -558,13 +558,20 @@ Codex trusts hooks per directory, and an untrusted hook never fires, so a sessio
    - `untrusted`, the relay is not usable or Codex omitted it: re-register it with `bmad-loop init --cli codex`.
    - `unverifiable`: fix the cause it names, for example stage `extra_args` other than `--dangerously-bypass-approvals-and-sandbox` or the sandboxed permission args (`--sandbox workspace-write`, `--ask-for-approval never`, and `-c` overrides of `default_permissions` or `permissions.*`), profile `launch_args`, Codex missing from `PATH`, or an unreadable `.codex/hooks.json`. Then check again.
 
-Under `[scm] isolation = "worktree"`, every unit runs in a new worktree that Codex has not trusted yet. `validate` therefore always fails `hooks.trust` under worktree isolation; that failure is expected, and `probe-adapter codex` still reports the project checkout. The run checks trust itself before each Codex session in a worktree. When a check fails, the unit escalates and the run pauses. For each such pause:
+Under `[scm] isolation = "worktree"`, every unit runs in a linked worktree of the project repository. In a normal checkout (git dir `.git`), Codex reads a linked worktree's hooks and hook trust from the main checkout, so one grant in the main checkout covers every unit worktree, and `validate` checks that grant under worktree isolation too. The main checkout's `.codex/hooks.json` must carry the relay: run `bmad-loop init --cli codex` there. If that file is missing, Codex lists no hooks for any unit worktree.
 
-1. Read the escalation. It names the role, the worktree path, the status and the reason. For `unverifiable`, fix the cause first.
+The run still checks trust itself before each Codex session in a worktree. When a check fails, the unit escalates and the run pauses. The escalation names the role, the worktree path, the status and the reason, and the checkout to open Codex in. For `unverifiable`, fix the cause first. Then, in a normal checkout:
+
+1. In the main checkout, run `codex` and accept the hook trust prompt.
+2. `bmad-loop resolve <run-id> --no-interactive` and answer yes: it re-arms the story and resumes the run. (With `--no-resume`, run `bmad-loop resume <run-id>` afterwards.)
+
+A bare repository (`repo.git`), a main checkout created with `--separate-git-dir`, and a submodule's worktrees keep per-worktree hooks and trust: each unit worktree needs its own grant. In these layouts `validate` fails `hooks.trust` under worktree isolation, and the run pauses once per unit. For each such pause:
+
+1. Read the escalation. For `unverifiable`, fix the cause first.
 2. `cd` into the named worktree (it stays mounted under `.bmad-loop/runs/<run-id>/worktrees/`), run `codex`, and accept the hook trust prompt.
-3. `bmad-loop resolve <run-id> --no-interactive` and answer yes: it re-arms the story and resumes the run. (With `--no-resume`, run `bmad-loop resume <run-id>` afterwards.)
+3. `bmad-loop resolve <run-id> --no-interactive` and answer yes.
 
-Expect one pause per unit: each worktree path needs its own grant. The re-armed story restarts from its baseline. bmad-loop never writes Codex's trust state itself.
+`probe-adapter codex` always reports the project checkout. The re-armed story restarts from its baseline. bmad-loop never writes Codex's trust state itself.
 
 #### Codex shared app-server daemon
 

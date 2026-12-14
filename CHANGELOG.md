@@ -320,9 +320,10 @@ breaking changes may land in a minor release.
   unit worktrees held, naming the clone and gitlink commit, also for any checkout already
   gone that the repository-wide prune takes, and reporting a clone the prune kept (a
   locked worktree) as surviving; the delete is never refused.
-- Accept the main checkout's `.codex/hooks.json` as the Codex hook source in a linked
-  worktree, where Codex reports that path, so `validate` and the unit trust gate no longer
-  pause on "Codex omitted the SessionStart relay" (#1064).
+- Accept the main checkout's Codex hooks for a linked worktree, as Codex loads them, so
+  the unit trust gate no longer pauses every unit, its escalation names the main checkout
+  to trust, and `validate` checks real hook trust under worktree isolation instead of
+  always failing (#1064).
 - Replay a finished run's kept unit (`resolve <run> --reverify --story`) in place when its
   build initialized a submodule, instead of failing on `git worktree move`; the run that
   holds the kept worktree is held from cleanup until the replay finishes.
