@@ -1411,7 +1411,8 @@ def cmd_validate(args: argparse.Namespace) -> int:
             if profile.packaged and pol is not None and pol.scm.isolation == "worktree":
                 try:
                     shared_root = worktree_hook_root(project)
-                except verify.GitError as e:
+                except (verify.GitError, OSError, RuntimeError) as e:
+                    # RuntimeError: Path.resolve() on a symlink loop (3.11/3.12)
                     isolation_message = (
                         f"hook trust unverifiable: could not read the git layout: {e}"
                     )

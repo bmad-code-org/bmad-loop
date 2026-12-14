@@ -1805,6 +1805,8 @@ def test_codex_trust_gate_text_names_the_main_checkout_for_a_linked_worktree(
         return main
 
     monkeypatch.setattr(codex_trust, "worktree_hook_root", hook_root)
+    # the mount is its worktree's toplevel: no nested offset
+    monkeypatch.setattr(verify, "git_toplevel", lambda path: path.resolve())
     flow = _make_flow(tmp_path, adapters_get=lambda: {"dev": _codex_adapter(), "review": None})
     wt = tmp_path / "worktrees" / "1-1"
 
@@ -1825,13 +1827,21 @@ def test_codex_trust_gate_text_names_the_main_checkout_for_a_linked_worktree(
         assert "worktree's hook config" not in reason
 
 
-def test_codex_trust_gate_text_falls_back_to_the_worktree_on_a_git_fault(tmp_path, monkeypatch):
-    """A git fault reading the layout leaves the main checkout unknown: the text
-    keeps the per-worktree remediation rather than naming a guess."""
+@pytest.mark.parametrize(
+    "fault",
+    [verify.GitError("fatal: broken gitfile"), RuntimeError("Symlink loop"), OSError("EIO")],
+    ids=["git", "resolve-loop", "os"],
+)
+def test_codex_trust_gate_text_falls_back_to_the_worktree_on_a_git_fault(
+    tmp_path, monkeypatch, fault
+):
+    """A fault reading the layout (git, or a common dir that will not resolve)
+    leaves the main checkout unknown: the text keeps the per-worktree remediation
+    rather than naming a guess, and the unit still escalates."""
     _record_trust(monkeypatch, {"codex": "untrusted"})
 
     def hook_root(_path):
-        raise verify.GitError("fatal: broken gitfile")
+        raise fault
 
     monkeypatch.setattr(codex_trust, "worktree_hook_root", hook_root)
     flow = _make_flow(tmp_path, adapters_get=lambda: {"dev": _codex_adapter(), "review": None})
@@ -1862,6 +1872,27 @@ def test_codex_main_checkout_keeps_a_nested_mount_offset(project, tmp_path):
     outside = tmp_path / "plain"
     outside.mkdir()
     assert _codex_main_checkout(outside) is None
+
+
+def test_codex_main_checkout_is_unknown_when_the_offset_lookup_fails(
+    project, tmp_path, monkeypatch
+):
+    """The main checkout found but the mount's toplevel unreadable: the offset is
+    unknown, so no checkout is named (a bare root could be the wrong directory
+    for a nested mount).
+
+    Ablation: return the root from the toplevel-fault branch and this fails."""
+    main = project.project
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    assert _codex_main_checkout(worktree) == main.resolve()
+
+    def toplevel(_path):
+        raise verify.GitError("fatal: unsafe repository")
+
+    monkeypatch.setattr(verify, "git_toplevel", toplevel)
+    monkeypatch.setattr(codex_trust, "worktree_hook_root", lambda _path: main.resolve())
+    assert _codex_main_checkout(worktree) is None
 
 
 def test_codex_trust_gate_roles_limits_the_checked_adapters(tmp_path, monkeypatch):

@@ -530,8 +530,9 @@ def test_validate_worktree_isolation_queries_main_checkout_trust(project, monkey
     [
         (None, "own Codex trust grant"),
         (codex_trust.GitError("fatal: broken gitfile"), "could not read the git layout"),
+        (RuntimeError("Symlink loop from '/x/.git'"), "could not read the git layout"),
     ],
-    ids=["no-shared-root", "git-fault"],
+    ids=["no-shared-root", "git-fault", "resolve-fault"],
 )
 def test_validate_worktree_isolation_without_shared_root_stays_unverifiable(
     project, monkeypatch, capsys, root, expected

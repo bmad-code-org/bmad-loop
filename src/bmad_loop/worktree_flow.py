@@ -1862,18 +1862,20 @@ def _codex_main_checkout(mount: Path) -> Path | None:
 
     :func:`codex_trust.worktree_hook_root` gives the main checkout; a mount below
     the worktree's toplevel (nested ``repo_root``) keeps its offset there, as
-    Codex maps the hook config at the same offset."""
+    Codex maps the hook config at the same offset. Any fault (git, or a path that
+    will not resolve) answers None rather than a checkout that may lack the
+    offset: the caller then keeps the per-worktree remediation."""
     try:
         root = codex_trust.worktree_hook_root(mount)
-    except verify.GitError:
-        return None
-    if root is None:
-        return None
-    try:
+        if root is None:
+            return None
         top = verify.git_toplevel(mount)
-        return root / mount.resolve().relative_to(top) if top is not None else root
-    except (verify.GitError, ValueError):
-        return root
+        if top is None:
+            return None
+        return root / mount.resolve().relative_to(top)
+    except (verify.GitError, OSError, RuntimeError, ValueError):
+        # RuntimeError: Path.resolve() on a symlink loop (3.11/3.12)
+        return None
 
 
 @dataclass(frozen=True)
