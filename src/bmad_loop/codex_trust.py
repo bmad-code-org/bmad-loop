@@ -2,7 +2,9 @@
 
 The private trust hash belongs to Codex.  This module asks its read-only
 ``hooks/list`` app-server method and joins that answer to the exact commands in
-the hook config at the directory an operation will use.
+the hook config at the directory an operation will use, or, in a linked git
+worktree, at the main checkout Codex maps that directory to
+(:func:`worktree_hook_root`).
 """
 
 from __future__ import annotations
@@ -246,30 +248,74 @@ def _hooks_list(binary: str, cwd: Path, env: dict[str, str]) -> object:
         child.wait(timeout=2)
 
 
-def _hook_source_paths(project: Path, config_path: Path) -> tuple[frozenset[str], str | None]:
-    """`(sourcePath values Codex may report for the hook config, git fault or None)`.
+def _path_key(p: str) -> str:
+    """A path as Codex's ``sourcePath`` and ours compare: separators and, on Windows, case folded."""
+    return os.path.normcase(os.path.normpath(p))
 
-    In a linked worktree Codex resolves the project to the main checkout and
-    reports (and loads) the hook file at the equivalent path there, so that path is
-    accepted alongside the worktree's own. Only a plain `.git` common dir names a
-    main checkout; bare-repository and submodule worktrees keep the worktree path
-    alone. A git fault also leaves only the worktree path (fail-closed) and is
-    returned so the caller can say git could not be read."""
-    paths = {str(config_path)}
+
+def _worktree_hook_mapping(project: Path) -> tuple[Path, Path] | None:
+    """`(root Codex reads project hooks from, git toplevel of project)`, or None.
+
+    The one implementation of Codex's rule, documented on :func:`worktree_hook_root`.
+    A git fault raises :class:`GitError`."""
+    top = git_toplevel(project)  # None outside a repository: not a fault
+    if top is None:
+        return None
+    common = git_common_dir(project)
+    if common.name != ".git":
+        return None
+    return common.parent, top
+
+
+def worktree_hook_root(project: Path) -> Path | None:
+    """The checkout whose ``.codex/`` hooks (and hook trust) Codex applies to `project`.
+
+    Codex (>= 0.131, openai/codex#21969) resolves a linked worktree to the main
+    checkout for project hooks: when ``git rev-parse --git-common-dir`` is a
+    directory named exactly ``.git`` (resolved path), it reads hooks from that
+    directory's parent at the same offset below the toplevel, and ignores the
+    worktree's own copy. If the mapped file is missing, Codex lists no hooks and
+    reports no warning or error. Probed against Codex 0.175 ``hooks/list``:
+
+    ============================================  ===============================
+    layout (common dir)                           Codex reads hooks from
+    ============================================  ===============================
+    main checkout (``P/.git``)                    ``P`` (itself)
+    linked worktree of ``P`` (``P/.git``)         ``P``
+    worktree of a bare repo named ``P/.git``      ``P``
+    worktree of a bare ``repo.git``               the worktree itself
+    worktree of a ``--separate-git-dir`` repo     the worktree itself
+    submodule worktree (``SP/.git/modules/S``)    the worktree itself
+    ============================================  ===============================
+
+    Returns that root, or None when Codex reads the worktree's own file (the last
+    three rows) or `project` lies in no repository. A plain main checkout maps to
+    itself. A git fault raises :class:`GitError`."""
+    mapping = _worktree_hook_mapping(project)
+    return None if mapping is None else mapping[0]
+
+
+def _hook_source_paths(
+    project: Path, config_path: Path
+) -> tuple[frozenset[str], Path | None, str | None]:
+    """`(path keys Codex may report for the hook config, the mapped config path or
+    None, git fault or None)`.
+
+    The worktree's own config path is always accepted; the path Codex maps it to
+    (:func:`worktree_hook_root`, same offset below the toplevel) is added. A git
+    fault leaves only the worktree path (fail-closed) and is returned so the caller
+    can say git could not be read."""
+    paths = {_path_key(str(config_path))}
     try:
-        top = git_toplevel(project)  # None outside a repository: not a fault
-        common = git_common_dir(project) if top is not None else None
-        # A bare repository can itself be named `.git`: only a real work tree is a main checkout.
-        if (
-            top is not None
-            and common is not None
-            and common.name == ".git"
-            and git_toplevel(common.parent) == common.parent
-        ):
-            paths.add(str(common.parent / config_path.relative_to(top)))
+        mapping = _worktree_hook_mapping(project)
+        if mapping is None:
+            return frozenset(paths), None, None
+        root, top = mapping
+        mapped = root / config_path.relative_to(top)
     except (GitError, ValueError) as e:
-        return frozenset(paths), str(e)
-    return frozenset(paths), None
+        return frozenset(paths), None, str(e)
+    paths.add(_path_key(str(mapped)))
+    return frozenset(paths), mapped, None
 
 
 def _alternate_config_usable(
@@ -343,7 +389,8 @@ def project_hook_trust(
     if entry["errors"] or entry["warnings"]:
         return TrustResult("unverifiable", "hook trust discovery reported errors or warnings")
     hooks = entry["hooks"]
-    source_paths, git_fault = _hook_source_paths(project, config_path)
+    source_paths, mapped, git_fault = _hook_source_paths(project, config_path)
+    config_key = _path_key(str(config_path))
     for hook in hooks:
         if (
             not isinstance(hook, dict)
@@ -357,7 +404,7 @@ def project_hook_trust(
         matches: list[dict] = []
         for hook in hooks:
             if (
-                hook.get("sourcePath") not in source_paths
+                _path_key(hook["sourcePath"]) not in source_paths
                 or hook.get("eventName") != _EVENTS[canonical]
             ):
                 continue
@@ -365,16 +412,32 @@ def project_hook_trust(
                 return TrustResult(
                     "unverifiable", "hook trust response has unfamiliar handler fields"
                 )
-            if hook["sourcePath"] != str(config_path) and not _alternate_config_usable(
+            if _path_key(hook["sourcePath"]) != config_key and not _alternate_config_usable(
                 hook["sourcePath"], profile, project, marker, commands
             ):
-                return TrustResult("untrusted", "hook trust: the main-checkout hook file differs")
+                return TrustResult(
+                    "untrusted",
+                    f"hook trust: the main-checkout hook file {hook['sourcePath']} differs",
+                )
             matches.append(hook)
         for command in expected:
             candidates = [h for h in matches if h["command"] == command]
             if len(candidates) != 1:
                 if git_fault is not None:
-                    return TrustResult("unverifiable", "hook trust could not read the git layout")
+                    return TrustResult(
+                        "unverifiable", f"hook trust could not read the git layout: {git_fault}"
+                    )
+                if (
+                    mapped is not None
+                    and _path_key(str(mapped)) != config_key
+                    and not mapped.is_file()
+                ):
+                    return TrustResult(
+                        "untrusted",
+                        f"hook trust: Codex reads this linked worktree's hooks from {mapped},"
+                        " which does not exist; run `bmad-loop init --cli codex` in the main"
+                        " checkout",
+                    )
                 return TrustResult("untrusted", f"hook trust: Codex omitted the {canonical} relay")
             hook = candidates[0]
             status = hook.get("trustStatus")
