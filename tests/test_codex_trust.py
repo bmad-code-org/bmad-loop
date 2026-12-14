@@ -138,7 +138,7 @@ def test_trust_rejects_unrelated_hook_path_in_linked_worktree(project, tmp_path,
     worktree = tmp_path / "wt"
     git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
     # a usable hook file at the unrelated path, so only the source-path gate
-    # (not `_alternate_config_usable`) can reject it
+    # (not `_alternate_config_fault`) can reject it
     _config(tmp_path / "elsewhere")
     _stub_codex(monkeypatch, _rpc(tmp_path / "elsewhere", data), worktree)
     assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
@@ -220,6 +220,70 @@ def test_trust_names_missing_main_checkout_hooks_in_linked_worktree(project, tmp
     assert result.status == "untrusted"
     assert str(main.resolve() / ".codex" / "hooks.json") in result.reason
     assert "init --cli codex" in result.reason
+
+
+def test_trust_names_the_main_checkout_only_for_a_linked_worktree(project, tmp_path, monkeypatch):
+    """A caller naming where to accept trust reads the main checkout off the
+    verdict; the main checkout itself maps to itself and names none."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(main, data, status="untrusted"), worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "untrusted"
+    assert result.main_checkout == main.resolve()
+
+    _stub_codex(monkeypatch, _rpc(main, data, status="untrusted"), main)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "untrusted"
+    assert result.main_checkout is None
+
+
+def _fail_for(monkeypatch, method: str, target: Path) -> None:
+    """Make ``Path.<method>`` raise PermissionError for ``target`` only."""
+    real = getattr(Path, method)
+
+    def guarded(self, *args, **kwargs):
+        if os.path.normcase(str(self)) == os.path.normcase(str(target)):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, guarded)
+
+
+def test_trust_is_unverifiable_when_the_mapped_hook_file_cannot_be_stat(
+    project, tmp_path, monkeypatch
+):
+    """A stat fault on the mapped main-checkout file is no confirmed absence: the
+    oracle reports it unverifiable instead of raising out of the trust query.
+
+    Ablation: put back `not mapped.is_file()` and PermissionError escapes."""
+    main = project.project
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    data = _config(worktree)
+    reply = _rpc(main, data)
+    reply["data"][0]["hooks"] = []
+    _stub_codex(monkeypatch, reply, worktree)
+    _fail_for(monkeypatch, "stat", main.resolve() / ".codex" / "hooks.json")
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "unverifiable", result.reason
+    assert "PermissionError" in result.reason and "does not exist" not in result.reason
+
+
+def test_trust_is_unverifiable_when_the_main_checkout_hook_file_cannot_be_read(
+    project, tmp_path, monkeypatch
+):
+    """A read fault on the hook file Codex loaded is not reported as a content
+    mismatch ("differs"): the verdict is unverifiable and names the error."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    _fail_for(monkeypatch, "read_text", main.resolve() / ".codex" / "hooks.json")
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "unverifiable", result.reason
+    assert "PermissionError" in result.reason and "differs" not in result.reason
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows path separators and case")
@@ -592,6 +656,60 @@ def test_scan_scrubs_the_home_path_from_a_trust_reason(tmp_path, monkeypatch):
     probe.render_json(scanned)
 
 
+def test_scan_redacts_a_main_checkout_outside_the_current_home(tmp_path, monkeypatch):
+    """A main checkout under another account's home is not the current home, so
+    scrub_text alone leaves it and the renderers' leak re-scan would refuse the
+    whole report: the scan replaces the checkout paths it knows with labels.
+
+    Ablation: render the reason with `sanitize.scrub_text(trust.reason)` alone and
+    both renderers raise."""
+    main = Path("/home/zz-other-account/main")
+    reason = (
+        f"hook trust: Codex reads this linked worktree's hooks from "
+        f"{main / '.codex' / 'hooks.json'}, which does not exist; run "
+        "`bmad-loop init --cli codex` in the main checkout"
+    )
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: codex_trust.TrustResult("untrusted", reason, main_checkout=main),
+    )
+    monkeypatch.setattr(probe, "run_version_help", lambda binary: probe.FlagFinding(binary, True))
+    scanned = probe.scan(
+        cli="codex", profile=get_profile("codex"), project=tmp_path, hints=probe.Hints()
+    )
+    warning = next(w for w in scanned.warnings if "Codex hook trust" in w)
+    assert "zz-other-account" not in warning
+    assert f"<main checkout>{os.sep}.codex{os.sep}hooks.json" in warning
+    probe.render_markdown(scanned)
+    probe.render_json(scanned)
+
+
+@pytest.mark.parametrize(
+    ("main_checkout", "where"),
+    [(None, "the project checkout"), (Path("/srv/main"), "the main checkout")],
+)
+def test_scan_points_stale_trust_at_the_checkout_codex_applies(
+    tmp_path, monkeypatch, main_checkout, where
+):
+    """A linked worktree takes the main checkout's hook trust, so the next step
+    sends the operator there; other layouts keep the project checkout."""
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: codex_trust.TrustResult(
+            "untrusted",
+            "hook trust is stale for Stop; accept hooks in Codex",
+            main_checkout=main_checkout,
+        ),
+    )
+    monkeypatch.setattr(probe, "run_version_help", lambda binary: probe.FlagFinding(binary, True))
+    scanned = probe.scan(
+        cli="codex", profile=get_profile("codex"), project=tmp_path, hints=probe.Hints()
+    )
+    assert f"Open Codex in {where} and accept its hook trust prompt" in scanned.next_steps
+
+
 def test_validate_worktree_isolation_skips_the_layout_probe_after_git_timed_out(
     project, monkeypatch, capsys
 ):
@@ -848,8 +966,7 @@ def test_validate_refuses_codex_stage_extra_args_that_change_hook_root(
     capsys.readouterr()
     policy = project.project / ".bmad-loop/policy.toml"
     policy.write_text(
-        f'[adapter]\nname = "codex"\n[adapter.{role}]\n'
-        'extra_args = ["-C", "/another/project"]\n',
+        f'[adapter]\nname = "codex"\n[adapter.{role}]\nextra_args = ["-C", "/another/project"]\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -1068,8 +1185,7 @@ def test_unverifiable_live_probe_gets_the_diagnostic_step_not_the_trust_step(tmp
 
     assert finding.hook_trust == "unverifiable" and harness.starts == []
     assert finding.next_steps[-1] == (
-        "Resolve the Codex hook trust diagnostic and re-run "
-        "`bmad-loop probe-adapter codex --probe`"
+        "Resolve the Codex hook trust diagnostic and re-run `bmad-loop probe-adapter codex --probe`"
     )
     assert not any("Open Codex once" in step for step in finding.next_steps)
 

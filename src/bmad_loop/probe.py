@@ -581,13 +581,13 @@ def _check_hook_trust(
     finding.hook_trust = trust.status
     if trust.status != "trusted":
         scope = "stable probe workspace" if live else "project checkout"
-        # A reason can name a checkout path or carry raw git output (a linked
-        # worktree's main-checkout hook file, a layout fault): scrub it at
-        # collection, as every other collected field is, so the renderers' leak
-        # re-scan does not refuse the whole report over it.
+        # Where Codex applies the main checkout's hooks and trust (a linked
+        # worktree), that checkout is where a prompt must be accepted and the
+        # relay registered.
+        target = "the main checkout" if trust.main_checkout is not None else f"the {scope}"
         finding.warnings.append(
             f"Codex hook trust for {scope} using {finding.binary}: "
-            f"{sanitize.scrub_text(trust.reason)}"
+            f"{_redacted_trust_reason(trust.reason, project, trust.main_checkout, scope)}"
         )
         if live and trust.status == "untrusted":
             finding.next_steps.append(
@@ -604,15 +604,39 @@ def _check_hook_trust(
                 f"`bmad-loop probe-adapter {finding.cli} --probe`"
             )
         elif "stale" in trust.reason:
-            finding.next_steps.append(
-                "Open Codex in the project checkout and accept its hook trust prompt"
-            )
+            finding.next_steps.append(f"Open Codex in {target} and accept its hook trust prompt")
         elif "not registered" in trust.reason or "omitted" in trust.reason:
             finding.next_steps.append(
                 f"Re-register the Codex relay with `bmad-loop init --cli {profile.name}`"
+                + (" in the main checkout" if trust.main_checkout is not None else "")
             )
         else:
             finding.next_steps.append("Resolve the Codex hook trust diagnostic and re-run the scan")
+
+
+def _redacted_trust_reason(
+    reason: str, project: Path, main_checkout: Path | None, scope: str
+) -> str:
+    """A trust reason fit for the report: the checkout paths it can name (a linked
+    worktree's main-checkout hook file, raw git output about the project) replaced
+    by labels, then :func:`sanitize.scrub_text`. Path-aware, because scrub_text
+    redacts only the current home and the renderers' leak re-scan refuses the
+    whole report over any other home-rooted path (another account's checkout)."""
+    labels: dict[str, str] = {}
+    for path, label in ((project, f"<{scope}>"), (main_checkout, "<main checkout>")):
+        if path is None:
+            continue
+        try:
+            spellings = {str(path), str(path.resolve())}
+        except (OSError, RuntimeError):
+            spellings = {str(path)}
+        for spelling in spellings:
+            if len(spelling) > 1:
+                labels[spelling] = label
+    # longest first: a linked worktree can sit below its main checkout
+    for spelling in sorted(labels, key=len, reverse=True):
+        reason, _ = sanitize.replace_standalone(reason, spelling, labels[spelling])
+    return sanitize.scrub_text(reason)
 
 
 def check_workspace_trust(finding: ProfileFinding, profile: CLIProfile, workspace: Path) -> None:
