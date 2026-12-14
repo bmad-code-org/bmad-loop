@@ -142,25 +142,114 @@ def test_trust_rejects_unrelated_hook_path_in_linked_worktree(project, tmp_path,
 
 
 def test_trust_rejects_parent_hook_path_in_bare_repository_worktree(project, tmp_path, monkeypatch):
-    """A bare repository's common dir is not a `.git`: its parent is no main checkout."""
-    main, data = _committed_hooks(project)
+    """A bare `repo.git` common dir is not named `.git`: Codex reads the worktree's own
+    hooks, so a valid hook file in the bare repository's parent is not accepted."""
+    main, _ = _committed_hooks(project)
     bare = tmp_path / "x" / "repo.git"
     git(main, "clone", "-q", "--bare", str(main), str(bare))
     worktree = tmp_path / "x" / "wt"
     git(bare, "worktree", "add", "-q", str(worktree), "main")
-    _stub_codex(monkeypatch, _rpc(tmp_path / "x", data), worktree)
+    parent_data = _config(tmp_path / "x")
+    _stub_codex(monkeypatch, _rpc(tmp_path / "x", parent_data), worktree)
     assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
 
 
-def test_trust_rejects_parent_of_bare_repository_named_dot_git(project, tmp_path, monkeypatch):
-    main, data = _committed_hooks(project)
+def test_trust_accepts_parent_of_bare_repository_named_dot_git_as_codex_does(
+    project, tmp_path, monkeypatch
+):
+    """A Codex 0.175 `hooks/list` probe maps a worktree of a bare repository named
+    `P/.git` to `P/.codex/hooks.json`, so that path is the file Codex loads."""
+    main, _ = _committed_hooks(project)
     parent = tmp_path / "x"
     parent.mkdir()
     git(main, "clone", "-q", "--bare", str(main), str(parent / ".git"))
     worktree = tmp_path / "wt"
     git(parent / ".git", "worktree", "add", "-q", str(worktree), "main")
+    data = _config(parent)
     _stub_codex(monkeypatch, _rpc(parent, data), worktree)
-    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status != "trusted"
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "trusted", result.reason
+
+    # No git fault in this layout: a missing parent file reads untrusted, not unverifiable.
+    (parent / ".codex/hooks.json").unlink()
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "untrusted", result.reason
+
+
+def test_trust_rejects_main_hook_path_for_separate_git_dir_worktree(tmp_path, monkeypatch):
+    """A `--separate-git-dir` common dir is not named `.git`: Codex reads the worktree's own file."""
+    main = tmp_path / "M"
+    (tmp_path / "G").mkdir()  # git creates the git dir but not its parent
+    git(tmp_path, "init", "-q", "--separate-git-dir", str(tmp_path / "G" / "repo.git"), str(main))
+    git(main, "config", "user.email", "test@test")
+    git(main, "config", "user.name", "test")
+    data = _config(main)
+    git(main, "add", "-A")
+    git(main, "commit", "-q", "-m", "hooks")
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
+
+
+def test_trust_maps_nested_project_offset_in_linked_worktree(project, tmp_path, monkeypatch):
+    """Codex strips the toplevel, not the project, before joining the main checkout."""
+    root = project.project
+    data = _config(root / "app")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "nested hooks")
+    worktree = tmp_path / "wt"
+    git(root, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(root / "app", data), worktree / "app")
+    result = codex_trust.project_hook_trust(worktree / "app", get_profile("codex"))
+    assert result.status == "trusted", result.reason
+
+
+def test_trust_names_missing_main_checkout_hooks_in_linked_worktree(project, tmp_path, monkeypatch):
+    """Codex lists no hooks when the mapped main-checkout file is missing; say where it looked."""
+    main = project.project
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    data = _config(worktree)
+    assert not (main / ".codex/hooks.json").exists()
+    reply = _rpc(main, data)
+    reply["data"][0]["hooks"] = []
+    _stub_codex(monkeypatch, reply, worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "untrusted"
+    assert str(main.resolve() / ".codex" / "hooks.json") in result.reason
+    assert "init --cli codex" in result.reason
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows path separators and case")
+def test_trust_matches_source_path_with_windows_separators(project, tmp_path, monkeypatch):
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    reply = _rpc(main, data)
+    source = str((main / ".codex/hooks.json").resolve()).replace("\\", "/")
+    source = source[0].swapcase() + source[1:]
+    for hook in reply["data"][0]["hooks"]:
+        hook["sourcePath"] = source
+    _stub_codex(monkeypatch, reply, worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "trusted", result.reason
+
+
+def test_worktree_hook_root_follows_codex_layouts(project, tmp_path):
+    main = project.project
+    assert codex_trust.worktree_hook_root(main) == main.resolve()
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    assert codex_trust.worktree_hook_root(worktree) == main.resolve()
+    bare = tmp_path / "x" / "repo.git"
+    git(main, "clone", "-q", "--bare", str(main), str(bare))
+    bare_worktree = tmp_path / "x" / "wt"
+    git(bare, "worktree", "add", "-q", str(bare_worktree), "main")
+    assert codex_trust.worktree_hook_root(bare_worktree) is None
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert codex_trust.worktree_hook_root(plain) is None
 
 
 def test_trust_rejects_startup_excluding_matcher_in_main_checkout_hooks(
@@ -188,6 +277,7 @@ def test_trust_is_unverifiable_when_git_layout_is_unreadable(project, monkeypatc
     monkeypatch.setattr(codex_trust, "git_common_dir", fail)
     result = codex_trust.project_hook_trust(main, get_profile("codex"))
     assert result.status == "unverifiable" and "git" in result.reason
+    assert "boom" in result.reason
 
 
 def test_trust_degrades_when_installed_relay_disappears(tmp_path, monkeypatch):
