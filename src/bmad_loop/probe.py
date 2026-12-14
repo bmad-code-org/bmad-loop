@@ -581,8 +581,13 @@ def _check_hook_trust(
     finding.hook_trust = trust.status
     if trust.status != "trusted":
         scope = "stable probe workspace" if live else "project checkout"
+        # A reason can name a checkout path or carry raw git output (a linked
+        # worktree's main-checkout hook file, a layout fault): scrub it at
+        # collection, as every other collected field is, so the renderers' leak
+        # re-scan does not refuse the whole report over it.
         finding.warnings.append(
-            f"Codex hook trust for {scope} using {finding.binary}: {trust.reason}"
+            f"Codex hook trust for {scope} using {finding.binary}: "
+            f"{sanitize.scrub_text(trust.reason)}"
         )
         if live and trust.status == "untrusted":
             finding.next_steps.append(

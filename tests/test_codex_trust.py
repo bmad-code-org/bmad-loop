@@ -179,16 +179,14 @@ def test_trust_accepts_parent_of_bare_repository_named_dot_git_as_codex_does(
     assert result.status == "untrusted", result.reason
 
 
-def test_trust_rejects_main_hook_path_for_separate_git_dir_worktree(tmp_path, monkeypatch):
+def test_trust_rejects_main_hook_path_for_separate_git_dir_worktree(project, tmp_path, monkeypatch):
     """A `--separate-git-dir` common dir is not named `.git`: Codex reads the worktree's own file."""
-    main = tmp_path / "M"
+    main, data = _committed_hooks(project)
     (tmp_path / "G").mkdir()  # git creates the git dir but not its parent
-    git(tmp_path, "init", "-q", "--separate-git-dir", str(tmp_path / "G" / "repo.git"), str(main))
-    git(main, "config", "user.email", "test@test")
-    git(main, "config", "user.name", "test")
-    data = _config(main)
-    git(main, "add", "-A")
-    git(main, "commit", "-q", "-m", "hooks")
+    # re-initializing the sandbox copy moves its git dir out and leaves a gitfile
+    git(main, "init", "-q", "--separate-git-dir", str(tmp_path / "G" / "repo.git"))
+    assert (main / ".git").is_file()
+    assert codex_trust.worktree_hook_root(main) is None
     worktree = tmp_path / "wt"
     git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
     _stub_codex(monkeypatch, _rpc(main, data), worktree)
@@ -498,6 +496,59 @@ def test_validate_names_untrusted_hook_with_and_without_worktree_isolation(
 
 
 _WORKTREE_POLICY = '[adapter]\nname = "codex"\n[scm]\nisolation = "worktree"\n'
+
+
+def test_validate_in_place_skips_the_trust_query_after_git_timed_out(project, monkeypatch, capsys):
+    """Without isolation the trust query still reads the git layout (the linked
+    worktree mapping), so after a git timeout validate reports trust unverifiable
+    instead of paying another full timeout.
+
+    Ablation: limit the `git_answers` guard to worktree isolation and the stubbed
+    query fails it."""
+    from bmad_loop import verify
+
+    _codex_validate_project(project, '[adapter]\nname = "codex"\n')
+    capsys.readouterr()
+
+    def hung(*_args, **_kwargs):
+        raise verify.GitTimeoutError("git status timed out after 120s")
+
+    monkeypatch.setattr(verify, "worktree_clean", hung)
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: pytest.fail("validate must not query Codex trust after a git timeout"),
+    )
+    cli.main(["validate", "--project", str(project.project), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "problem", finding
+    assert "git did not answer" in finding["message"]
+
+
+def test_scan_scrubs_the_home_path_from_a_trust_reason(tmp_path, monkeypatch):
+    """A trust reason can name a main checkout under the home directory; the scan
+    scrubs it at collection, so both renderers still emit the report instead of
+    refusing it as a leak."""
+    home = os.path.expanduser("~")
+    if not home or home in ("~", "/"):
+        pytest.skip("no home directory to leak")
+    reason = (
+        f"hook trust: Codex reads this linked worktree's hooks from {home}/main/.codex/"
+        "hooks.json, which does not exist; run `bmad-loop init --cli codex` in the main checkout"
+    )
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: codex_trust.TrustResult("untrusted", reason),
+    )
+    monkeypatch.setattr(probe, "run_version_help", lambda binary: probe.FlagFinding(binary, True))
+    scanned = probe.scan(
+        cli="codex", profile=get_profile("codex"), project=tmp_path, hints=probe.Hints()
+    )
+    warning = next(w for w in scanned.warnings if "Codex hook trust" in w)
+    assert home not in warning and "~/main/.codex/hooks.json" in warning
+    probe.render_markdown(scanned)
+    probe.render_json(scanned)
 
 
 def test_validate_worktree_isolation_skips_the_layout_probe_after_git_timed_out(

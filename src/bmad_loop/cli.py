@@ -1427,16 +1427,16 @@ def cmd_validate(args: argparse.Namespace) -> int:
                         unsafe_roles.append(role)
 
             isolation_message = None
-            if profile.packaged and pol is not None and pol.scm.isolation == "worktree":
-                if not git_answers:
-                    # git did not start or did not return above: another probe
-                    # would re-pay the whole timeout to learn the same thing
-                    isolation_message = (
-                        "hook trust unverifiable: git did not answer (see git.probe), "
-                        "so the git layout was not read"
-                    )
-                else:
-                    isolation_message = _codex_isolation_trust_message(project, worktree_hook_root)
+            if profile.packaged and not git_answers:
+                # git did not start or did not return above, and the trust query
+                # reads the git layout (worktree mapping) itself: another probe
+                # would re-pay the whole timeout to learn the same thing
+                isolation_message = (
+                    "hook trust unverifiable: git did not answer (see git.probe), "
+                    "so the git layout was not read"
+                )
+            elif profile.packaged and pol is not None and pol.scm.isolation == "worktree":
+                isolation_message = _codex_isolation_trust_message(project, worktree_hook_root)
 
             if not profile.packaged:
                 trust_message = (
