@@ -11,10 +11,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from conftest import install_bmad_config, windows_relay_builder, write_script_launcher
+from conftest import git, install_bmad_config, windows_relay_builder, write_script_launcher
 
-from bmad_loop import cli, codex_trust, envvars, probe, runs, sanitize
+from bmad_loop import cli, codex_trust, envvars, probe, runs, sanitize, verify
 from bmad_loop.adapters.profile import ProfileError, get_profile
+from bmad_loop.bmadconfig import ProjectPaths
 from bmad_loop.install import _hook_command, merge_hooks
 
 
@@ -105,6 +106,332 @@ def test_trust_reads_backslash_windows_relay_as_stale_and_forward_slash_as_curre
     monkeypatch.setattr(codex_trust, "resolved_codex_binary", lambda *_: "codex-stub")
     monkeypatch.setattr(codex_trust, "_hooks_list", lambda *_: _rpc(tmp_path, current))
     assert codex_trust.project_hook_trust(tmp_path, get_profile("codex")).status == "trusted"
+
+
+def _committed_hooks(project: ProjectPaths) -> tuple[Path, dict]:
+    root = project.project
+    data = _config(root)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "hooks")
+    return root, data
+
+
+def _stub_codex(monkeypatch, reply: dict, cwd: Path) -> None:
+    reply["data"][0]["cwd"] = str(cwd.resolve())
+    monkeypatch.setattr(codex_trust, "resolved_codex_binary", lambda *_: "codex-stub")
+    monkeypatch.setattr(codex_trust, "_hooks_list", lambda *_: reply)
+
+
+def test_trust_accepts_main_checkout_hook_path_in_linked_worktree(project, tmp_path, monkeypatch):
+    """Codex resolves a linked worktree to the main checkout and reports its hooks.json."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    assert (worktree / ".git").is_file()
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "trusted", result.reason
+
+
+def test_trust_rejects_unrelated_hook_path_in_linked_worktree(project, tmp_path, monkeypatch):
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    # a usable hook file at the unrelated path, so only the source-path gate
+    # (not `_alternate_config_fault`) can reject it
+    _config(tmp_path / "elsewhere")
+    _stub_codex(monkeypatch, _rpc(tmp_path / "elsewhere", data), worktree)
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
+
+
+def test_trust_rejects_parent_hook_path_in_bare_repository_worktree(project, tmp_path, monkeypatch):
+    """A bare `repo.git` common dir is not named `.git`: Codex reads the worktree's own
+    hooks, so a valid hook file in the bare repository's parent is not accepted."""
+    main, _ = _committed_hooks(project)
+    bare = tmp_path / "x" / "repo.git"
+    git(main, "clone", "-q", "--bare", str(main), str(bare))
+    worktree = tmp_path / "x" / "wt"
+    git(bare, "worktree", "add", "-q", str(worktree), "main")
+    parent_data = _config(tmp_path / "x")
+    _stub_codex(monkeypatch, _rpc(tmp_path / "x", parent_data), worktree)
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
+
+
+def test_trust_accepts_parent_of_bare_repository_named_dot_git_as_codex_does(
+    project, tmp_path, monkeypatch
+):
+    """A Codex 0.175 `hooks/list` probe maps a worktree of a bare repository named
+    `P/.git` to `P/.codex/hooks.json`, so that path is the file Codex loads."""
+    main, _ = _committed_hooks(project)
+    parent = tmp_path / "x"
+    parent.mkdir()
+    git(main, "clone", "-q", "--bare", str(main), str(parent / ".git"))
+    worktree = tmp_path / "wt"
+    git(parent / ".git", "worktree", "add", "-q", str(worktree), "main")
+    data = _config(parent)
+    _stub_codex(monkeypatch, _rpc(parent, data), worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "trusted", result.reason
+
+    # No git fault in this layout: a missing parent file reads untrusted, not unverifiable.
+    (parent / ".codex/hooks.json").unlink()
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "untrusted", result.reason
+
+
+def test_trust_rejects_main_hook_path_for_separate_git_dir_worktree(project, tmp_path, monkeypatch):
+    """A `--separate-git-dir` common dir is not named `.git`: Codex reads the worktree's own file."""
+    main, data = _committed_hooks(project)
+    (tmp_path / "G").mkdir()  # git creates the git dir but not its parent
+    # re-initializing the sandbox copy moves its git dir out and leaves a gitfile
+    git(main, "init", "-q", "--separate-git-dir", str(tmp_path / "G" / "repo.git"))
+    assert (main / ".git").is_file()
+    assert codex_trust.worktree_hook_root(main) is None
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
+
+
+def test_trust_maps_nested_project_offset_in_linked_worktree(project, tmp_path, monkeypatch):
+    """Codex strips the toplevel, not the project, before joining the main checkout."""
+    root = project.project
+    data = _config(root / "app")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "nested hooks")
+    worktree = tmp_path / "wt"
+    git(root, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(root / "app", data), worktree / "app")
+    result = codex_trust.project_hook_trust(worktree / "app", get_profile("codex"))
+    assert result.status == "trusted", result.reason
+
+
+def test_trust_names_missing_main_checkout_hooks_in_linked_worktree(project, tmp_path, monkeypatch):
+    """Codex lists no hooks when the mapped main-checkout file is missing; say where it looked."""
+    main = project.project
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    data = _config(worktree)
+    assert not (main / ".codex/hooks.json").exists()
+    reply = _rpc(main, data)
+    reply["data"][0]["hooks"] = []
+    _stub_codex(monkeypatch, reply, worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "untrusted"
+    assert str(main.resolve() / ".codex" / "hooks.json") in result.reason
+    assert "init --cli codex" in result.reason
+
+
+def test_trust_names_the_main_checkout_only_for_a_linked_worktree(project, tmp_path, monkeypatch):
+    """A caller naming where to accept trust reads the main checkout off the
+    verdict; the main checkout itself maps to itself and names none."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(main, data, status="untrusted"), worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "untrusted"
+    assert result.main_checkout == main.resolve()
+
+    _stub_codex(monkeypatch, _rpc(main, data, status="untrusted"), main)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "untrusted"
+    assert result.main_checkout is None
+
+
+def _fail_for(monkeypatch, method: str, target: Path) -> None:
+    """Make ``Path.<method>`` raise PermissionError for ``target`` only."""
+    real = getattr(Path, method)
+
+    def guarded(self, *args, **kwargs):
+        if os.path.normcase(str(self)) == os.path.normcase(str(target)):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, guarded)
+
+
+def test_trust_is_unverifiable_when_the_mapped_hook_file_cannot_be_stat(
+    project, tmp_path, monkeypatch
+):
+    """A stat fault on the mapped main-checkout file is no confirmed absence: the
+    oracle reports it unverifiable instead of raising out of the trust query.
+
+    Ablation: put back `not mapped.is_file()` and PermissionError escapes."""
+    main = project.project
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    data = _config(worktree)
+    reply = _rpc(main, data)
+    reply["data"][0]["hooks"] = []
+    _stub_codex(monkeypatch, reply, worktree)
+    _fail_for(monkeypatch, "stat", main.resolve() / ".codex" / "hooks.json")
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "unverifiable", result.reason
+    assert "PermissionError" in result.reason and "does not exist" not in result.reason
+
+
+def test_trust_is_unverifiable_when_the_main_checkout_hook_file_cannot_be_read(
+    project, tmp_path, monkeypatch
+):
+    """A read fault on the hook file Codex loaded is not reported as a content
+    mismatch ("differs"): the verdict is unverifiable and names the error."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    _fail_for(monkeypatch, "read_text", main.resolve() / ".codex" / "hooks.json")
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "unverifiable", result.reason
+    assert "PermissionError" in result.reason and "differs" not in result.reason
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows path separators and case")
+def test_trust_matches_source_path_with_windows_separators(project, tmp_path, monkeypatch):
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    reply = _rpc(main, data)
+    source = str((main / ".codex/hooks.json").resolve()).replace("\\", "/")
+    source = source[0].swapcase() + source[1:]
+    for hook in reply["data"][0]["hooks"]:
+        hook["sourcePath"] = source
+    _stub_codex(monkeypatch, reply, worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "trusted", result.reason
+
+
+def test_trust_names_the_mapped_hook_file_by_our_spelling(project, tmp_path, monkeypatch):
+    """Codex may spell the mapped hook file differently from us (Windows: other
+    separators or drive case; here a `.` segment). The "differs" verdict names our
+    spelling, which the probe's redaction labels, not Codex's.
+
+    Ablation: pass `hook["sourcePath"]` to `_alternate_config_fault` again and
+    Codex's spelling reaches the reason unlabeled."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    (main / ".codex/hooks.json").write_text("{}", encoding="utf-8")
+    reply = _rpc(main, data)
+    source = str(main.resolve() / ".codex") + "/./hooks.json"
+    for hook in reply["data"][0]["hooks"]:
+        hook["sourcePath"] = source
+    _stub_codex(monkeypatch, reply, worktree)
+    result = codex_trust.project_hook_trust(worktree, get_profile("codex"))
+    assert result.status == "untrusted", result.reason
+    assert "differs" in result.reason and source not in result.reason
+    assert str(main.resolve() / ".codex" / "hooks.json") in result.reason
+    redacted = probe._redacted_trust_reason(
+        result.reason, worktree, result.main_checkout, "project checkout"
+    )
+    assert f"<main checkout>{os.sep}.codex{os.sep}hooks.json" in redacted
+
+
+def test_worktree_hook_root_follows_codex_layouts(project, tmp_path):
+    main = project.project
+    assert codex_trust.worktree_hook_root(main) == main.resolve()
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    assert codex_trust.worktree_hook_root(worktree) == main.resolve()
+    bare = tmp_path / "x" / "repo.git"
+    git(main, "clone", "-q", "--bare", str(main), str(bare))
+    bare_worktree = tmp_path / "x" / "wt"
+    git(bare, "worktree", "add", "-q", str(bare_worktree), "main")
+    assert codex_trust.worktree_hook_root(bare_worktree) is None
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert codex_trust.worktree_hook_root(plain) is None
+
+
+def test_trust_rejects_startup_excluding_matcher_in_main_checkout_hooks(
+    project, tmp_path, monkeypatch
+):
+    """The main checkout's file is the one Codex loads, so its matcher is checked too."""
+    main, data = _committed_hooks(project)
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "trusted"
+
+    data["hooks"]["SessionStart"][0]["matcher"] = "^resume$"
+    (main / ".codex/hooks.json").write_text(json.dumps(data), encoding="utf-8")
+    assert codex_trust.project_hook_trust(worktree, get_profile("codex")).status == "untrusted"
+
+
+def test_trust_is_unverifiable_when_git_layout_is_unreadable(project, monkeypatch):
+    main, data = _committed_hooks(project)
+
+    def fail(*_):
+        raise codex_trust.GitError("boom")
+
+    _stub_codex(monkeypatch, _rpc(main / "elsewhere", data), main)
+    monkeypatch.setattr(codex_trust, "git_common_dir", fail)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "unverifiable" and "git" in result.reason
+    assert "boom" in result.reason
+    assert result.layout_fault == "boom"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [OSError(40, "Too many levels of symbolic links"), RuntimeError("Symlink loop from '/x'")],
+)
+def test_trust_reports_an_unresolvable_common_dir_as_a_layout_fault(project, monkeypatch, fault):
+    """`git_common_dir` resolves the path git printed; a filesystem fault there is
+    a layout fault (unverifiable, carried on the result), not an escaping crash
+    that would mark the run crashed instead of pausing the unit.
+
+    Ablation: narrow `_hook_source_paths`' except to (GitError, ValueError) and the
+    fault escapes `project_hook_trust`, so this fails."""
+    main, data = _committed_hooks(project)
+
+    def fail(*_):
+        raise fault
+
+    _stub_codex(monkeypatch, _rpc(main / "elsewhere", data), main)
+    monkeypatch.setattr(codex_trust, "git_common_dir", fail)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "unverifiable"
+    assert "could not read the git layout" in result.reason
+    assert result.layout_fault is not None and str(fault) in result.layout_fault
+
+
+def test_trust_carries_a_layout_fault_on_any_verdict(project, monkeypatch):
+    """A git fault met while reading the layout rides on the result even when the
+    verdict does not name it (here: the worktree's own hooks are stale), so the
+    escalation text can reuse it instead of probing git again."""
+    main, data = _committed_hooks(project)
+
+    def fail(*_):
+        raise verify.GitTimeoutError("git timed out")
+
+    _stub_codex(monkeypatch, _rpc(main, data, status="untrusted"), main)
+    monkeypatch.setattr(codex_trust, "git_common_dir", fail)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "untrusted" and "stale" in result.reason
+    assert result.layout_fault == "git timed out"
+
+
+def test_trust_reads_no_git_layout_when_the_own_hook_file_is_trusted(project, monkeypatch):
+    """Codex trusting the relays in the queried directory's own hook file settles
+    the verdict, so the git layout is not read: a layout fault there would cost its
+    timeout and then be dropped by every caller of a trusted verdict.
+
+    Ablation: delete the own-path short-circuit in `project_hook_trust` and the
+    layout is read (one call), so this fails."""
+    main, data = _committed_hooks(project)
+    calls: list[Path] = []
+
+    def fail(cwd):
+        calls.append(cwd)
+        raise verify.GitTimeoutError("git timed out")
+
+    _stub_codex(monkeypatch, _rpc(main, data), main)
+    monkeypatch.setattr(codex_trust, "git_common_dir", fail)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "trusted"
+    assert calls == []
+    assert result.layout_fault is None and result.main_checkout is None
 
 
 def test_trust_degrades_when_installed_relay_disappears(tmp_path, monkeypatch):
@@ -286,7 +613,9 @@ def test_missing_profile_stop_and_unsupported_launch_args_fail_closed(tmp_path, 
     )
 
 
-def test_validate_names_untrusted_hook_and_refuses_worktree_inference(project, monkeypatch, capsys):
+def test_validate_names_untrusted_hook_with_and_without_worktree_isolation(
+    project, monkeypatch, capsys
+):
     from bmad_loop.install import install_into
 
     install_bmad_config(project)
@@ -313,7 +642,241 @@ def test_validate_names_untrusted_hook_and_refuses_worktree_inference(project, m
     cli.main(["validate", "--project", str(project.project), "--json"])
     doc = json.loads(capsys.readouterr().out)
     findings = [f for f in doc["findings"] if f["check"] == "hooks.trust"]
-    assert len(findings) == 1 and "worktree" in findings[0]["message"]
+    assert len(findings) == 1 and findings[0]["severity"] == "problem"
+    # a normal repository's unit worktrees use the main checkout's hooks and
+    # trust, so isolation queries Codex here instead of failing outright
+    assert "hook trust stale" in findings[0]["message"]
+
+
+_WORKTREE_POLICY = '[adapter]\nname = "codex"\n[scm]\nisolation = "worktree"\n'
+
+
+def test_validate_in_place_skips_the_trust_query_after_git_timed_out(project, monkeypatch, capsys):
+    """Without isolation the trust query still reads the git layout (the linked
+    worktree mapping), so after a git timeout validate reports trust unverifiable
+    instead of paying another full timeout.
+
+    Ablation: limit the `git_answers` guard to worktree isolation and the stubbed
+    query fails it."""
+    from bmad_loop import verify
+
+    _codex_validate_project(project, '[adapter]\nname = "codex"\n')
+    capsys.readouterr()
+
+    def hung(*_args, **_kwargs):
+        raise verify.GitTimeoutError("git status timed out after 120s")
+
+    monkeypatch.setattr(verify, "worktree_clean", hung)
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: pytest.fail("validate must not query Codex trust after a git timeout"),
+    )
+    cli.main(["validate", "--project", str(project.project), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "problem", finding
+    assert "git did not answer" in finding["message"]
+
+
+def test_scan_scrubs_the_home_path_from_a_trust_reason(tmp_path, monkeypatch):
+    """A trust reason can name a main checkout under the home directory; the scan
+    scrubs it at collection, so both renderers still emit the report instead of
+    refusing it as a leak."""
+    home = os.path.expanduser("~")
+    if not home or home in ("~", "/"):
+        pytest.skip("no home directory to leak")
+    reason = (
+        f"hook trust: Codex reads this linked worktree's hooks from {home}/main/.codex/"
+        "hooks.json, which does not exist; run `bmad-loop init --cli codex` in the main checkout"
+    )
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: codex_trust.TrustResult("untrusted", reason),
+    )
+    monkeypatch.setattr(probe, "run_version_help", lambda binary: probe.FlagFinding(binary, True))
+    scanned = probe.scan(
+        cli="codex", profile=get_profile("codex"), project=tmp_path, hints=probe.Hints()
+    )
+    warning = next(w for w in scanned.warnings if "Codex hook trust" in w)
+    assert home not in warning and "~/main/.codex/hooks.json" in warning
+    probe.render_markdown(scanned)
+    probe.render_json(scanned)
+
+
+def test_scan_redacts_a_main_checkout_outside_the_current_home(tmp_path, monkeypatch):
+    """A main checkout under another account's home is not the current home, so
+    scrub_text alone leaves it and the renderers' leak re-scan would refuse the
+    whole report: the scan replaces the checkout paths it knows with labels.
+
+    Ablation: render the reason with `sanitize.scrub_text(trust.reason)` alone and
+    both renderers raise."""
+    main = Path("/home/zz-other-account/main")
+    reason = (
+        f"hook trust: Codex reads this linked worktree's hooks from "
+        f"{main / '.codex' / 'hooks.json'}, which does not exist; run "
+        "`bmad-loop init --cli codex` in the main checkout"
+    )
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: codex_trust.TrustResult("untrusted", reason, main_checkout=main),
+    )
+    monkeypatch.setattr(probe, "run_version_help", lambda binary: probe.FlagFinding(binary, True))
+    scanned = probe.scan(
+        cli="codex", profile=get_profile("codex"), project=tmp_path, hints=probe.Hints()
+    )
+    warning = next(w for w in scanned.warnings if "Codex hook trust" in w)
+    assert "zz-other-account" not in warning
+    assert f"<main checkout>{os.sep}.codex{os.sep}hooks.json" in warning
+    probe.render_markdown(scanned)
+    probe.render_json(scanned)
+
+
+@pytest.mark.parametrize(
+    ("main_checkout", "where"),
+    [(None, "the project checkout"), (Path("/srv/main"), "the main checkout")],
+)
+def test_scan_points_stale_trust_at_the_checkout_codex_applies(
+    tmp_path, monkeypatch, main_checkout, where
+):
+    """A linked worktree takes the main checkout's hook trust, so the next step
+    sends the operator there; other layouts keep the project checkout."""
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: codex_trust.TrustResult(
+            "untrusted",
+            "hook trust is stale for Stop; accept hooks in Codex",
+            main_checkout=main_checkout,
+        ),
+    )
+    monkeypatch.setattr(probe, "run_version_help", lambda binary: probe.FlagFinding(binary, True))
+    scanned = probe.scan(
+        cli="codex", profile=get_profile("codex"), project=tmp_path, hints=probe.Hints()
+    )
+    assert f"Open Codex in {where} and accept its hook trust prompt" in scanned.next_steps
+
+
+def test_validate_worktree_isolation_skips_the_layout_probe_after_git_timed_out(
+    project, monkeypatch, capsys
+):
+    """A git that did not return for the clean-tree probe would cost another full
+    timeout per probe: under worktree isolation validate reports trust unverifiable
+    without reading the layout or querying Codex.
+
+    Ablation: drop the `git_answers` guard and the stubbed layout probe fails it."""
+    from bmad_loop import verify
+
+    _codex_validate_project(project, _WORKTREE_POLICY)
+    capsys.readouterr()
+
+    def hung(*_args, **_kwargs):
+        raise verify.GitTimeoutError("git status timed out after 120s")
+
+    monkeypatch.setattr(verify, "worktree_clean", hung)
+    monkeypatch.setattr(
+        codex_trust,
+        "worktree_hook_root",
+        lambda _p: pytest.fail("validate must not probe git again after a timeout"),
+    )
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *_a, **_k: pytest.fail("validate must not query Codex trust here"),
+    )
+    cli.main(["validate", "--project", str(project.project), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "problem", finding
+    assert "git did not answer" in finding["message"]
+
+
+def _trust_finding(capsys) -> dict:
+    doc = json.loads(capsys.readouterr().out)
+    findings = [f for f in doc["findings"] if f["check"] == "hooks.trust"]
+    assert len(findings) == 1, doc["findings"]
+    return findings[0]
+
+
+def test_validate_worktree_isolation_queries_main_checkout_trust(project, monkeypatch, capsys):
+    """Under worktree isolation a normal repository's units inherit the main
+    checkout's Codex hooks and trust, so validate reports the real verdict there.
+
+    Ablation: restore the unconditional isolation failure and the finding is a
+    problem with no query, so this fails."""
+    _codex_validate_project(project, _WORKTREE_POLICY)
+    capsys.readouterr()
+    queried = []
+
+    def trust(path, _profile):
+        queried.append(path)
+        return codex_trust.TrustResult("trusted", "hook trust current")
+
+    monkeypatch.setattr(codex_trust, "project_hook_trust", trust)
+    cli.main(["validate", "--project", str(project.project), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "ok", finding
+    assert queried == [project.project]
+
+
+@pytest.mark.parametrize(
+    ("root", "expected"),
+    [
+        (None, "own Codex trust grant"),
+        (codex_trust.GitError("fatal: broken gitfile"), "could not read the git layout"),
+        (RuntimeError("Symlink loop from '/x/.git'"), "could not read the git layout"),
+    ],
+    ids=["no-shared-root", "git-fault", "resolve-fault"],
+)
+def test_validate_worktree_isolation_without_shared_root_stays_unverifiable(
+    project, monkeypatch, capsys, root, expected
+):
+    """Bare `*.git`, `--separate-git-dir` and submodule layouts keep per-worktree
+    trust (and a git fault leaves the layout unknown): no query at the project
+    vouches for a unit worktree, so validate fails without querying."""
+    _codex_validate_project(project, _WORKTREE_POLICY)
+    capsys.readouterr()
+
+    def hook_root(_project):
+        if isinstance(root, Exception):
+            raise root
+        return root
+
+    queried = []
+    monkeypatch.setattr(codex_trust, "worktree_hook_root", hook_root)
+    monkeypatch.setattr(
+        codex_trust,
+        "project_hook_trust",
+        lambda *args, **_kwargs: (
+            queried.append(args) or codex_trust.TrustResult("trusted", "hook trust current")
+        ),
+    )
+    cli.main(["validate", "--project", str(project.project), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "problem", finding
+    assert expected in finding["message"]
+    assert queried == []
+
+
+def test_validate_trusts_main_checkout_hooks_from_a_linked_worktree_project(
+    project, tmp_path, monkeypatch, capsys
+):
+    """Validate run in a linked worktree accepts the main checkout's hook config,
+    as Codex reports it, through the real trust check (only Codex is stubbed)."""
+    _codex_validate_project(project, _WORKTREE_POLICY)
+    main = project.project
+    git(main, "add", "-A")
+    # the worktree checks out its own copy of both (a global gitignore may carry .codex/)
+    git(main, "add", "-f", ".codex/hooks.json", ".bmad-loop/policy.toml")
+    git(main, "commit", "-q", "-m", "codex install")
+    worktree = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", "-b", "wt", str(worktree))
+    data = json.loads((main / ".codex/hooks.json").read_text(encoding="utf-8"))
+    _stub_codex(monkeypatch, _rpc(main, data), worktree)
+    capsys.readouterr()
+    cli.main(["validate", "--project", str(worktree), "--json"])
+    finding = _trust_finding(capsys)
+    assert finding["severity"] == "ok", finding
 
 
 def test_validate_trust_query_uses_selected_project(project, tmp_path, monkeypatch, capsys):
@@ -451,8 +1014,7 @@ def test_validate_refuses_codex_stage_extra_args_that_change_hook_root(
     capsys.readouterr()
     policy = project.project / ".bmad-loop/policy.toml"
     policy.write_text(
-        f'[adapter]\nname = "codex"\n[adapter.{role}]\n'
-        'extra_args = ["-C", "/another/project"]\n',
+        f'[adapter]\nname = "codex"\n[adapter.{role}]\nextra_args = ["-C", "/another/project"]\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -671,8 +1233,7 @@ def test_unverifiable_live_probe_gets_the_diagnostic_step_not_the_trust_step(tmp
 
     assert finding.hook_trust == "unverifiable" and harness.starts == []
     assert finding.next_steps[-1] == (
-        "Resolve the Codex hook trust diagnostic and re-run "
-        "`bmad-loop probe-adapter codex --probe`"
+        "Resolve the Codex hook trust diagnostic and re-run `bmad-loop probe-adapter codex --probe`"
     )
     assert not any("Open Codex once" in step for step in finding.next_steps)
 

@@ -955,6 +955,30 @@ def _relay_registration_problem(project: Path, profile: CLIProfile) -> str | Non
     return f"{registration.config_path} does not register the bmad-loop relay"
 
 
+def _codex_isolation_trust_message(
+    project: Path, worktree_hook_root: Callable[[Path], Path | None]
+) -> str | None:
+    """validate's `hooks.trust` failure under worktree isolation, or None to query.
+
+    Codex (>= 0.131) reads a linked worktree's hooks and hook trust from the main
+    checkout when the common dir is named `.git`, so a query at the project lands
+    on the same file and trust key every unit worktree uses. Other layouts keep
+    per-worktree trust, which no query at the project can vouch for."""
+    try:
+        shared_root = worktree_hook_root(project)
+    except (verify.GitError, OSError, RuntimeError) as e:
+        # RuntimeError: Path.resolve() on a symlink loop (3.11/3.12)
+        return f"hook trust unverifiable: could not read the git layout: {e}"
+    if shared_root is not None:
+        return None
+    return (
+        "hook trust unverifiable for future worktree sessions: this repository's "
+        "worktrees do not inherit the main checkout's Codex hooks (bare, "
+        "--separate-git-dir or submodule git dir), so each needs its own Codex trust "
+        "grant (a run escalates an untrusted worktree before launching Codex there)"
+    )
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
 
     project = _project(args)
@@ -1389,7 +1413,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
             )
 
         if profile.hooks.dialect == "codex-hooks-json":
-            from .codex_trust import hook_discovery_args_safe, project_hook_trust
+            from .codex_trust import (
+                hook_discovery_args_safe,
+                project_hook_trust,
+                worktree_hook_root,
+            )
 
             unsafe_roles = []
             if pol is not None:
@@ -1398,17 +1426,25 @@ def cmd_validate(args: argparse.Namespace) -> int:
                     if cfg.name == profile.name and not hook_discovery_args_safe(cfg.extra_args):
                         unsafe_roles.append(role)
 
+            isolation_message = None
+            if profile.packaged and not git_answers:
+                # git did not start or did not return above, and the trust query
+                # reads the git layout (worktree mapping) itself: another probe
+                # would re-pay the whole timeout to learn the same thing
+                isolation_message = (
+                    "hook trust unverifiable: git did not answer (see git.probe), "
+                    "so the git layout was not read"
+                )
+            elif profile.packaged and pol is not None and pol.scm.isolation == "worktree":
+                isolation_message = _codex_isolation_trust_message(project, worktree_hook_root)
+
             if not profile.packaged:
                 trust_message = (
                     "hook trust unverifiable: project-owned Codex profile may name an "
                     "untrusted executable; validation will not launch it"
                 )
-            elif pol is not None and pol.scm.isolation == "worktree":
-                trust_message = (
-                    "hook trust unverifiable for future worktree sessions: each isolated "
-                    "directory needs its own Codex trust grant (a run escalates an "
-                    "untrusted worktree before launching Codex there)"
-                )
+            elif isolation_message is not None:
+                trust_message = isolation_message
             elif not hooks_ok:
                 trust_message = "hook trust cannot pass: Codex relay hooks are not registered"
             elif unsafe_roles:

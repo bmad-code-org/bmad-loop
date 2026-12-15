@@ -1855,6 +1855,30 @@ def provision_worktree(
     return skipped
 
 
+def _codex_main_checkout(mount: Path) -> tuple[Path | None, str | None]:
+    """``(main-checkout counterpart of mount, layout fault)`` for Codex hook trust.
+
+    The checkout is the one whose Codex hooks and hook trust Codex applies to
+    ``mount``: :func:`codex_trust.worktree_hook_root`, keeping a nested mount's
+    offset below the worktree's toplevel (nested ``repo_root``), as Codex maps the
+    hook config at the same offset. It is None when Codex reads the worktree's own
+    (bare, ``--separate-git-dir`` or submodule git dir) — fault None — or when the
+    layout could not be read, which the fault string reports so the caller can say
+    so rather than pass the per-worktree remediation off as a verdict. A fault
+    never yields a checkout that may lack the offset."""
+    try:
+        root = codex_trust.worktree_hook_root(mount)
+        if root is None:
+            return None, None
+        top = verify.git_toplevel(mount)
+        if top is None:
+            return None, f"no git toplevel for {mount}"
+        return root / mount.resolve().relative_to(top), None
+    except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+        # RuntimeError: Path.resolve() on a symlink loop (3.11/3.12)
+        return None, str(e) or type(e).__name__
+
+
 @dataclass(frozen=True)
 class _AcceptedSpecEnds:
     """What :meth:`WorktreeFlow._accepted_spec_pair` actually resolved.
@@ -2221,9 +2245,14 @@ class WorktreeFlow:
         """Escalate the unit unless Codex trusts its hooks in the mount at
         ``worktree`` (DW-341).
 
-        Provisioning writes a fresh ``.codex/hooks.json`` per worktree path, and
-        Codex silently skips hooks without a trust grant for that path — the
-        session's Stop would never arrive. The path queried is the mount PROJECT,
+        Codex (>= 0.131) reads a linked worktree's hooks and hook trust from the
+        main checkout when the repository's git common dir is named ``.git``
+        (:func:`codex_trust.worktree_hook_root`): the worktree needs only its
+        provisioned ``.codex/`` dir, and one grant in the main checkout covers
+        every unit. If the main checkout's hook config is missing, Codex lists no
+        hooks at all. Bare ``*.git``, ``--separate-git-dir`` and submodule git-dir
+        layouts keep per-worktree hooks and trust. Either way Codex silently skips
+        hooks it does not trust — the session's Stop would never arrive. The path queried is the mount PROJECT,
         where both the hook config and the session cwd sit (DW-484): ``worktree``
         itself by default, ``<worktree>/<offset>`` under a nested ``repo_root``,
         where the mount root holds no hook config. So each Codex-dialect adapter among
@@ -2240,7 +2269,8 @@ class WorktreeFlow:
         (:data:`codex_trust.QUERY_FAILED_REASON` — spawn error, timeout) is
         retried exactly once; a real verdict never is. Fail closed — anything but
         ``trusted`` escalates, leaving the worktree mounted at its deterministic
-        path so the operator can grant trust there, re-arm, and resume. Codex's
+        path so the operator can grant trust (in the main checkout, or in the
+        worktree where Codex keeps per-worktree trust), re-arm, and resume. Codex's
         own trust state is never written. Adapters without a profile (test fakes)
         and non-Codex dialects are skipped; main-checkout sessions never reach here.
         """
@@ -2272,10 +2302,21 @@ class WorktreeFlow:
             if trust.status == "trusted":
                 continue
             self.escalate_unit(  # always raises RunPaused
-                task, self._codex_trust_reason(role, mount, trust.status, trust.reason)
+                task,
+                self._codex_trust_reason(
+                    role, mount, trust.status, trust.reason, layout_fault=trust.layout_fault
+                ),
             )
 
-    def _codex_trust_reason(self, role: str, worktree: Path, status: str, reason: str) -> str:
+    def _codex_trust_reason(
+        self,
+        role: str,
+        worktree: Path,
+        status: str,
+        reason: str,
+        *,
+        layout_fault: str | None = None,
+    ) -> str:
         """The operator-facing escalation text for a failed worktree trust query.
 
         Status-specific: accepting a trust prompt clears ``untrusted``, but an
@@ -2284,20 +2325,51 @@ class WorktreeFlow:
         out the recovery command: :meth:`escalate_unit` appends its own
         "resolve, then resume" suffix, and docs/setup-guide.md spells out the
         ``resolve --no-interactive`` recovery sequence.
+
+        Where Codex reads the worktree's hooks and trust from the main checkout
+        (:func:`codex_trust.worktree_hook_root`), the remediation names the main
+        checkout, since a prompt accepted in the worktree cannot clear the pause.
+        A fault reading the layout keeps the per-worktree text and says so,
+        naming the fault, since the main checkout may be the one to trust. A
+        `layout_fault` the trust query already met is reused rather than probed
+        again: after a git hang a second probe would re-pay the whole timeout
+        before the pause is published.
         """
+        if layout_fault is not None:
+            main_checkout = None
+        else:
+            main_checkout, layout_fault = _codex_main_checkout(worktree)
         head = (
             f"Codex hook trust is {status} for the {role} session's worktree {worktree} "
             f"({reason}) — Codex would skip its hooks and the session's Stop would never "
             "reach the orchestrator. "
         )
+        if layout_fault is not None:
+            head += (
+                "bmad-loop could not read the git layout to tell whether Codex applies "
+                f"the main checkout's hooks and trust here ({layout_fault}); if this is "
+                "a linked worktree of a normal checkout, accept the prompt in the main "
+                "checkout instead. "
+            )
         if status == "unverifiable":
             head += (
                 "bmad-loop could not verify Codex's hook trust for that worktree. Likely "
                 "fixes: remove stage `extra_args` or profile `launch_args` that may move "
                 "Codex hook discovery, make sure the Codex binary is on PATH, and make "
-                "sure the worktree's hook config is readable. "
+                + (
+                    "sure the worktree's hook config is readable. "
+                    if main_checkout is None
+                    else "sure the main checkout's hook config "
+                    f"{main_checkout / '.codex' / 'hooks.json'} is readable. "
+                )
             )
-        return head + "Open Codex in that worktree, accept its hook trust prompt"
+        if main_checkout is None:
+            return head + "Open Codex in that worktree, accept its hook trust prompt"
+        return head + (
+            f"Open Codex in the main checkout {main_checkout}, accept its hook trust "
+            "prompt (Codex applies the main checkout's hooks and hook trust to every "
+            "linked worktree)"
+        )
 
     def engine_agent_ids(self) -> list[str]:
         """The Unity-MCP `setup-mcp` agent ids for every CLI that runs in a
