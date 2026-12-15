@@ -452,6 +452,17 @@ def project_hook_trust(
     if entry["errors"] or entry["warnings"]:
         return TrustResult("unverifiable", "hook trust discovery reported errors or warnings")
     hooks = entry["hooks"]
+    # Codex trusting the relays in the queried directory's own hook file settles
+    # the verdict whatever the git layout: the layout only admits the mapped file
+    # of a linked worktree, which Codex reads instead of, never beside, its own.
+    # Reading the layout only when that does not settle it keeps a git fault from
+    # costing its timeout and then vanishing behind a trusted verdict.
+    own_only = frozenset({_path_key(str(config_path))})
+    verdict = _hook_verdict(
+        hooks, commands, profile, project, marker, config_path, own_only, None, None
+    )
+    if verdict.status == "trusted":
+        return verdict
     source_paths, mapped, checkout, git_fault = _hook_source_paths(project, config_path)
     verdict = _hook_verdict(
         hooks, commands, profile, project, marker, config_path, source_paths, mapped, git_fault

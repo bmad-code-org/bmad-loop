@@ -412,6 +412,28 @@ def test_trust_carries_a_layout_fault_on_any_verdict(project, monkeypatch):
     assert result.layout_fault == "git timed out"
 
 
+def test_trust_reads_no_git_layout_when_the_own_hook_file_is_trusted(project, monkeypatch):
+    """Codex trusting the relays in the queried directory's own hook file settles
+    the verdict, so the git layout is not read: a layout fault there would cost its
+    timeout and then be dropped by every caller of a trusted verdict.
+
+    Ablation: delete the own-path short-circuit in `project_hook_trust` and the
+    layout is read (one call), so this fails."""
+    main, data = _committed_hooks(project)
+    calls: list[Path] = []
+
+    def fail(cwd):
+        calls.append(cwd)
+        raise verify.GitTimeoutError("git timed out")
+
+    _stub_codex(monkeypatch, _rpc(main, data), main)
+    monkeypatch.setattr(codex_trust, "git_common_dir", fail)
+    result = codex_trust.project_hook_trust(main, get_profile("codex"))
+    assert result.status == "trusted"
+    assert calls == []
+    assert result.layout_fault is None and result.main_checkout is None
+
+
 def test_trust_degrades_when_installed_relay_disappears(tmp_path, monkeypatch):
     _config(tmp_path)
 
