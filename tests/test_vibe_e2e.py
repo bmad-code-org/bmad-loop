@@ -68,17 +68,28 @@ LIVE_OPT_IN = os.environ.get("BMAD_VIBE_E2E_LIVE") == "1"
 def _make_adapter(tmp_path, binary: str | None):
     run_dir = tmp_path / f"run-{uuid.uuid4().hex[:8]}"
     profile = get_profile("vibe")
+    events_dir = tmp_path / "state" / run_dir.name / "events"
     return GenericTmuxAdapter(
         run_dir=run_dir,
         policy=Policy(limits=LimitsPolicy()),
         profile=profile,
         binary=binary,
-        events_dir=tmp_path / "state" / run_dir.name / "events",
-    )
+        events_dir=events_dir,
+    ), events_dir
 
 
-def _spec(tmp_path, prompt: str, timeout_s: float = 60.0, extra_env: dict | None = None):
-    env = {"BMAD_LOOP_MODE": "1", "BMAD_LOOP_TASK_ID": "vibe-e2e-1"}
+def _spec(
+    tmp_path, prompt: str, events_dir, timeout_s: float = 60.0, extra_env: dict | None = None
+):
+    # The ENGINE normally injects these (engine.py:10233); calling adapter.run
+    # directly means the test must supply them, or the session's hooks have no
+    # channel and the pane dies instantly.
+    env = {
+        "BMAD_LOOP_MODE": "1",
+        "BMAD_LOOP_TASK_ID": "vibe-e2e-1",
+        "BMAD_LOOP_RUN_DIR": str(tmp_path / "run-x"),
+        "BMAD_LOOP_EVENTS_DIR": str(events_dir),
+    }
     if extra_env:
         env.update(extra_env)
     return SessionSpec(
@@ -116,7 +127,9 @@ def test_00_preconditions_report(capsys):
         if not HAVE_TMUX:
             missing.append("tmux")
         if missing:
-            pytest.fail("live e2e requested (BMAD_VIBE_E2E_LIVE=1) but missing: " + ", ".join(missing))
+            pytest.fail(
+                "live e2e requested (BMAD_VIBE_E2E_LIVE=1) but missing: " + ", ".join(missing)
+            )
 
 
 def test_01_vibe_profile_packaged_and_valid():
@@ -152,9 +165,16 @@ def test_03_probe_adapter_live_captures_hook_payloads(tmp_path):
     out = tmp_path / "probe.json"
     rc = cli.main(
         [
-            "probe-adapter", "vibe", "--probe", "--project", str(tmp_path),
-            "--timeout", "300",  # one real model turn + vibe app-server startup; default 90s is tight
-            "--json", "--out", str(out),
+            "probe-adapter",
+            "vibe",
+            "--probe",
+            "--project",
+            str(tmp_path),
+            "--timeout",
+            "300",  # one real model turn + vibe app-server startup; default 90s is tight
+            "--json",
+            "--out",
+            str(out),
         ]
     )
     assert rc == 0, "probe-adapter --probe failed; see its report for the live payload"
@@ -176,7 +196,8 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
-tid="$BMAD_LOOP_TASK_ID"; ed="$BMAD_LOOP_EVENTS_DIR"
+tid="${BMAD_LOOP_TASK_ID:-vibe-e2e-1}"
+ed="${BMAD_LOOP_EVENTS_DIR:-/tmp/bmad-vibe-fake-events}"
 mkdir -p "$ed"
 ts=$(date +%s%N)
 printf '{"ts": %s, "event": "SessionStart", "task_id": "%s", "session_id": "%s"}' \
@@ -197,9 +218,11 @@ def test_04_fake_vibe_completes_over_real_tmux(tmp_path, monkeypatch, force_tmux
     fake.parent.mkdir(parents=True)
     fake.write_text(FAKE_VIBE, encoding="utf-8")
     fake.chmod(0o755)
-    adapter = _make_adapter(tmp_path, binary=str(fake))
-    result = adapter.run(_spec(tmp_path, "do the thing"))
-    assert result.status == "completed", result
+    adapter, events_dir = _make_adapter(tmp_path, binary=str(fake))
+    result = adapter.run(_spec(tmp_path, "do the thing", events_dir))
+    log = adapter.logs_dir / "vibe-e2e-1.log"
+    pane = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else "<no pane log>"
+    assert result.status == "completed", f"{result}\npane log:\n{pane}"
     assert result.stop_seen
     assert result.session_id == "fake-vibe-1"
 
@@ -213,10 +236,11 @@ def test_05_live_real_vibe_turn_and_usage(tmp_path, monkeypatch, force_tmux_back
     usage parser reads Vibe's own session store (~/.vibe/logs/session/<id>/meta.json)."""
     home = tmp_path / "home"
     (home / ".vibe").mkdir(parents=True)
-    adapter = _make_adapter(tmp_path, binary=shutil.which("vibe"))
+    adapter, events_dir = _make_adapter(tmp_path, binary=shutil.which("vibe"))
     spec = _spec(
         tmp_path,
         "Reply with exactly: OK",
+        events_dir,
         timeout_s=180.0,
         extra_env={"HOME": str(home), "VIBE_HOME": str(home / ".vibe")},
     )
