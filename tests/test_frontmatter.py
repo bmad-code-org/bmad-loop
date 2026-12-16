@@ -1446,3 +1446,18 @@ def test_set_frontmatter_field_external_arm_refuses_a_swapped_pinned_root(tmp_pa
         spec, "baseline_revision", "abc", confine_root=mount, root_identity=identity
     )
     assert "baseline_revision: abc" in spec.read_text(encoding="utf-8")
+
+
+# --- a leading UTF-8 byte-order mark (U+FEFF) ahead of the opening delimiter ------------
+# Windows PowerShell 5.1 `Set-Content -Encoding UTF8` and "UTF-8 with signature" editors
+# write one. The BMAD v7 `tickets.py` and `TicketTree` read plans as `utf-8-sig`, so the
+# shared reader must see the same block they do rather than reading `{}` (#965).
+
+_BOM = "\ufeff"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_a_leading_bom_does_not_hide_the_frontmatter_block(tmp_path, newline):
+    text = newline.join(["---", "ticket: 1", "status: built", "---", "", "# plan", ""])
+    spec = _spec(tmp_path, _BOM + text)
+    assert frontmatter.read_frontmatter(spec) == {"ticket": 1, "status": "built"}

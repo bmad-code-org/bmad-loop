@@ -142,7 +142,9 @@ def read_frontmatter(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        text = path.read_text(encoding="utf-8")
+        # `utf-8-sig`, as the BMAD v7 `tickets.py` and `TicketTree` read a plan: a BOM
+        # (Windows PowerShell 5.1, "UTF-8 with signature" editors) must not hide the block.
+        text = path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError:
         # A non-UTF-8 file carries no readable frontmatter — degrade exactly like the
         # unparseable-YAML arm in `parse_frontmatter` above. Every status gate then
