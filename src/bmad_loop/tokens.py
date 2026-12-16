@@ -97,6 +97,8 @@ def read_usage(parser: str, transcript_path: Path) -> TokenUsage | None:
         return tally_copilot_events(transcript_path)
     if parser == "antigravity-transcript":
         return tally_antigravity_transcript(transcript_path)
+    if parser == "vibe-session-meta":
+        return tally_vibe_session_meta(transcript_path)
     return None
 
 
@@ -154,10 +156,79 @@ def find_codex_rollout(session_id: str | None, home: Path | None) -> Path | None
 
 def resolve_transcript(parser: str, session_id: str | None, env: Mapping[str, str]) -> Path | None:
     """The transcript ``parser`` reads for ``session_id``, found without the
-    hook's transcript_path. Only codex-rollout files are resolvable by id."""
-    if parser != "codex-rollout":
+    hook's transcript_path. Only codex-rollout and vibe-session-meta files are
+    resolvable by id."""
+    if parser == "codex-rollout":
+        return find_codex_rollout(session_id, codex_home(env))
+    if parser == "vibe-session-meta":
+        return find_vibe_session_meta(session_id, vibe_home(env))
+    return None
+
+
+def vibe_home(env: Mapping[str, str]) -> Path | None:
+    """Vibe's state root: ``VIBE_HOME`` when set and non-empty, else ``.vibe``
+    under the home ``env`` names (``USERPROFILE`` on Windows, ``HOME``
+    elsewhere, as ``Path.home()`` reads them), else under this process's home;
+    None when no home directory can be determined."""
+    configured = env.get("VIBE_HOME")
+    if configured:
+        return Path(configured)
+    home = env.get("USERPROFILE" if os.name == "nt" else "HOME")
+    if home:
+        return Path(home) / ".vibe"
+    try:
+        return Path.home() / ".vibe"
+    except RuntimeError:
         return None
-    return find_codex_rollout(session_id, codex_home(env))
+
+
+def find_vibe_session_meta(session_id: str | None, home: Path | None) -> Path | None:
+    """The ``meta.json`` Vibe wrote for ``session_id`` under ``home``, or None.
+
+    Session directories under ``logs/session`` are named by the full session
+    id, so the id is canonicalised as a UUID before it reaches the path, and a
+    hostile or garbled id (``*``, ``../x``) matches nothing."""
+    if home is None or session_id is None:
+        return None
+    try:
+        canonical = str(uuid.UUID(session_id))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    candidate = home / "logs" / "session" / canonical / "meta.json"
+    return candidate if candidate.is_file() else None
+
+
+def tally_vibe_session_meta(transcript_path: Path) -> TokenUsage | None:
+    """The session's usage: the ``token_usage`` snapshot in Vibe's ``meta.json``
+    (``~/.vibe/logs/session/<id>/meta.json``), or None when it carries none.
+
+    Vibe records the last measured usage (input/output/total/cached input) there
+    per session, so the file's single snapshot is the session total. A meta
+    file without a ``token_usage`` object (or with all-zero counts) reads as no
+    usage signal, matching the other parsers' None."""
+    try:
+        meta = json.loads(transcript_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    usage = meta.get("token_usage")
+    if not isinstance(usage, dict):
+        return None
+
+    def _count(key: str) -> int:
+        value = usage.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+    input_tokens = _count("input_tokens")
+    output_tokens = _count("output_tokens")
+    if not (input_tokens or output_tokens or _count("total_tokens")):
+        return None
+    return TokenUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=_count("cached_input_tokens"),
+    )
 
 
 def _jsonl_entries(transcript_path: Path):

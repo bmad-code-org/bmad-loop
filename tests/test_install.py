@@ -1093,6 +1093,50 @@ def test_merge_hooks_copilot_entry_shape():
     assert handler["command"].endswith("bmad_loop_hook.py Stop")
 
 
+def test_vibe_hooks_toml_round_trip_preserves_operator_file(tmp_path):
+    """The vibe-hooks-toml dialect reads Vibe's `.vibe/hooks.toml` (a top-level
+    `[[hooks]]` array of flat tables) via tomllib and writes it by block-level
+    text edits: managed relay blocks are replaced, operator hooks and comments
+    survive byte-for-byte, and the write is idempotent."""
+    profile = get_profile("vibe")
+    assert profile.hooks.dialect == "vibe-hooks-toml"
+    config_path = tmp_path / ".vibe" / "hooks.toml"
+    config_path.parent.mkdir(parents=True)
+    original = (
+        "# operator comment\n"
+        "[[hooks]]\n"
+        'name = "pre_tool"\n'
+        'type = "command"\n'
+        'command = "echo hi"\n'
+        "# trailing comment\n"
+        "\n"
+        "[[hooks]]\n"
+        'name = "post_agent"\n'
+        'type = "command"\n'
+        'command = "python3 /old-install/.bmad-loop/bmad_loop_hook.py Stop"\n'
+    )
+    config_path.write_text(original, encoding="utf-8")
+    config = install_mod.load_hook_config(config_path, profile.hooks.dialect)
+    assert config["hooks"]["pre_tool"][0]["command"] == "echo hi"
+    install_mod.strip_relay_hooks(config, profile.hooks.dialect)
+    config, changed = install_mod.merge_hooks(config, _registrations(profile), profile.hooks.dialect)
+    assert changed
+    written = install_mod.hook_config_text(config, profile.hooks.dialect, original)
+    # operator bytes survive, stale relay block is gone, fresh blocks appended
+    assert written.startswith(original.split("[[hooks]]")[0])
+    assert 'command = "echo hi"' in written and "# trailing comment" in written
+    assert "/old-install/" not in written
+    for native, canonical in profile.hooks.events.items():
+        assert f'name = "{native}"' in written
+        assert f"bmad_loop_hook.py {canonical}" in written
+    # idempotent: re-reading the written file and re-rendering changes nothing
+    config_path.write_text(written, encoding="utf-8")
+    reread = install_mod.load_hook_config(config_path, profile.hooks.dialect)
+    assert install_mod.hook_config_text(reread, profile.hooks.dialect, written) == written
+    assert install_mod.relay_registered(reread, profile.hooks.dialect, profile.hooks.events)
+    assert install_mod.missing_relay_events(reread, profile.hooks.dialect, profile.hooks.events) == []
+
+
 def test_merge_hooks_antigravity_entry_shape():
     # agy keys hooks.json by hook NAME at the top level ("bmad-loop"), and its Stop
     # event is FLAT (handler dict directly, no matcher/hooks wrapper).

@@ -2857,6 +2857,133 @@ def hook_event_container(config: dict, dialect: str) -> dict:
     return container if isinstance(container, dict) else {}
 
 
+VIBE_HOOKS_DIALECT = "vibe-hooks-toml"
+# Vibe hook timeouts are seconds (HookConfig.timeout: float | None).
+VIBE_HOOK_TIMEOUT_SEC = 30
+_VIBE_HOOKS_HEADER_RE = re.compile(r"^\[\[hooks\]\]\s*(?:#.*)?$")
+
+
+def load_hook_config(path: Path, dialect: str) -> dict:
+    """Parse a hook config file into the normalized dict every merge/strip/
+    registration helper works on.
+
+    JSON dialects parse exactly as before. The ``vibe-hooks-toml`` dialect reads
+    Vibe's TOML hooks file and normalizes its top-level ``[[hooks]]`` array of
+    flat tables into the generic ``{"hooks": {event: [handler, ...]}}``
+    container, so :func:`hook_event_container` and everything downstream need
+    no per-dialect branch. Entries without a string ``name``/``command`` are
+    dropped from the normalized view (the on-disk file is never rewritten by
+    this reader).
+
+    Raises ``json.JSONDecodeError`` / ``tomllib.TOMLDecodeError`` /
+    ``UnicodeDecodeError`` / ``OSError`` for unreadable or unparseable files;
+    callers that report a fault string catch those and name the dialect's format.
+    """
+    text = path.read_text(encoding="utf-8")
+    if dialect != VIBE_HOOKS_DIALECT:
+        return json.loads(text)
+    data = tomllib.loads(text)
+    if not isinstance(data, dict):
+        return data
+    hooks = data.get("hooks", [])
+    container: dict[str, list] = {}
+    if isinstance(hooks, list):
+        for entry in hooks:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            command = entry.get("command")
+            if not isinstance(name, str) or not isinstance(command, str):
+                continue
+            handler = {"type": entry.get("type", "command"), "command": command}
+            if entry.get("timeout") is not None:
+                handler["timeout"] = entry["timeout"]
+            if entry.get("match"):
+                handler["match"] = entry["match"]
+            container.setdefault(name, []).append(handler)
+    data["hooks"] = container
+    return data
+
+
+def _toml_basic_string(value: str) -> str:
+    # JSON string escaping is a valid TOML basic string for the BMP content a
+    # command line carries; json.dumps escapes control chars, quotes and
+    # backslashes, which is all TOML basic strings require beyond literal text.
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _vibe_relay_blocks(config: dict, dialect: str) -> list[tuple[str, str]]:
+    """(native event, relay command) pairs the merged config carries, in order."""
+    blocks: list[tuple[str, str]] = []
+    for event, handlers in hook_event_container(config, dialect).items():
+        if not isinstance(handlers, list):
+            continue
+        for handler in handlers:
+            for command in _executed_commands_in_handler(handler):
+                if _relay_command(command):
+                    blocks.append((event, command))
+    return blocks
+
+
+def _vibe_hook_block(native_event: str, command: str) -> str:
+    return (
+        "[[hooks]]\n"
+        f"name = {_toml_basic_string(native_event)}\n"
+        'type = "command"\n'
+        f"command = {_toml_basic_string(command)}\n"
+        f"timeout = {VIBE_HOOK_TIMEOUT_SEC}\n"
+    )
+
+
+def hook_config_text(config: dict, dialect: str, original_text: str | None = None) -> str:
+    """Serialize a merged hook config for writing.
+
+    JSON dialects re-serialize the whole parsed document, as init always has.
+    The ``vibe-hooks-toml`` dialect instead edits the ORIGINAL TEXT by block:
+    every ``[[hooks]]`` table whose command is a managed relay (or a probe capture)
+    is dropped, and one fresh ``[[hooks]]`` block per relay in the merged config is
+    appended at EOF. Operator hooks, comments and every other byte of the file
+    survive untouched — the core install has no comment-preserving TOML writer
+    (tomlkit ships only with the [tui] extra), the same constraint policy.py's
+    mux-backend writer documents. ``original_text=None`` builds a new file.
+    """
+    if dialect != VIBE_HOOKS_DIALECT:
+        return json.dumps(config, indent=2) + "\n"
+    desired = _vibe_relay_blocks(config, dialect)
+    head_lines: list[str] = []
+    kept_blocks: list[list[str]] = []
+    current: list[str] | None = None
+    for line in (original_text or "").splitlines(keepends=True):
+        if _VIBE_HOOKS_HEADER_RE.match(line.rstrip("\r\n")):
+            current = [line]
+            kept_blocks.append(current)
+        elif current is None:
+            head_lines.append(line)
+        else:
+            current.append(line)
+    kept: list[str] = list(head_lines)
+    for block in kept_blocks:
+        block_text = "".join(block)
+        try:
+            parsed = tomllib.loads(block_text)
+        except tomllib.TOMLDecodeError:
+            kept.extend(block)  # not ours to judge; leave it alone
+            continue
+        entry = parsed.get("hooks", [{}])[0] if isinstance(parsed.get("hooks"), list) else {}
+        command = entry.get("command") if isinstance(entry, dict) else None
+        if isinstance(command, str) and (_relay_command(command) or PROBE_MARKER in command):
+            continue  # managed relay/probe block: dropped, re-appended below
+        kept.extend(block)
+    text = "".join(kept)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    if desired:
+        if text and not text.endswith("\n\n"):
+            text += "\n"
+        text += "".join(_vibe_hook_block(event, command) + "\n" for event, command in desired)
+    return text
+
+
 def _relay_in_handlers(handlers) -> bool:
     """True if any handler in a native-event list executes the relay command."""
     return isinstance(handlers, list) and any(
@@ -3059,12 +3186,13 @@ def read_relay_registration(project: Path, profile: CLIProfile) -> RelayRegistra
     hook_config = project / profile.hooks.config_path
     if not hook_config.is_file():
         return RelayRegistration(hook_config, {}, False, None)
+    fmt = "TOML" if profile.hooks.dialect == VIBE_HOOKS_DIALECT else "JSON"
     try:
-        parsed: object = json.loads(hook_config.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return RelayRegistration(hook_config, {}, False, "is not valid JSON")
+        parsed: object = load_hook_config(hook_config, profile.hooks.dialect)
+    except (json.JSONDecodeError, tomllib.TOMLDecodeError):
+        return RelayRegistration(hook_config, {}, False, f"is not valid {fmt}")
     if not isinstance(parsed, dict):
-        return RelayRegistration(hook_config, parsed, False, "is not a JSON object")
+        return RelayRegistration(hook_config, parsed, False, f"is not a {fmt} object")
     registered = relay_registered(parsed, profile.hooks.dialect, profile.hooks.events)
     container = hook_event_container(parsed, profile.hooks.dialect)
     malformed = [
@@ -3499,11 +3627,14 @@ def _register_hooks(project: Path, profile: CLIProfile) -> int:
         return 1
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config: dict = {}
+    original_text: str | None = None
     if config_path.is_file():
+        original_text = config_path.read_text(encoding="utf-8")
         try:
-            config = json.loads(config_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            print(f"FAIL: {config_path} is not valid JSON; fix it and re-run init")
+            config = load_hook_config(config_path, profile.hooks.dialect)
+        except (json.JSONDecodeError, tomllib.TOMLDecodeError):
+            fmt = "TOML" if profile.hooks.dialect == VIBE_HOOKS_DIALECT else "JSON"
+            print(f"FAIL: {config_path} is not valid {fmt}; fix it and re-run init")
             return 1
     events, gate_notes = gated_hook_events(profile)
     try:
@@ -3547,7 +3678,9 @@ def _register_hooks(project: Path, profile: CLIProfile) -> int:
         # is a `PermissionError`, which is what the `write_text` this replaced
         # raised (#597).
         atomic_write_text(
-            config_path, json.dumps(config, indent=2) + "\n", require_writable_target=True
+            config_path,
+            hook_config_text(config, profile.hooks.dialect, original_text),
+            require_writable_target=True,
         )
         print(f"  hooks registered ({profile.name}): {config_path}")
     else:

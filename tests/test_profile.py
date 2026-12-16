@@ -251,9 +251,13 @@ def test_claude_maps_its_parked_notification_subtypes():
         "elicitation_url_dialog": "PermissionPrompt",
     }
     assert "agent_needs_input" not in claude.hooks.notification_types
-    # the other hook-driven built-ins opt in on their own evidence; none has yet
+    # the other hook-driven built-ins opt in on their own evidence: vibe maps
+    # approval_requested (Vibe's notification subtype for a permission prompt,
+    # cli-rust/src/hooks/kinds.rs); no other built-in has yet
+    vibe = get_profile("vibe")
+    assert vibe.hooks.notification_types == {"approval_requested": "PermissionPrompt"}
     for name, prof in load_profiles().items():
-        if name != "claude":
+        if name not in ("claude", "vibe"):
             assert prof.hooks.notification_types == {}, name
             assert prof.parked_prompt_patterns == (), name
 
@@ -963,13 +967,17 @@ def test_malformed_adapter_value_funnels_into_profile_error(tmp_path, value):
 # `session_id_flag` (DW-505: the CLI's launch flag for a caller-chosen session id)
 
 
-def test_only_claude_ships_a_session_id_flag():
-    """Claude Code honors `--session-id` (probed 2026-09-28); support in the other
-    CLIs is unverified, so they ship without one and attribution stays on the
-    first-start heuristic there."""
+def test_only_claude_and_vibe_ship_a_session_id_flag():
+    """Claude Code honors `--session-id` (probed 2026-09-28) and Vibe pins a
+    caller-chosen hyphenated UUID with the same flag (cli-rust/src/cli.rs); support
+    in the other CLIs is unverified, so they ship without one and attribution stays
+    on the first-start heuristic there."""
     profiles = load_profiles()
     assert profiles["claude"].session_id_flag == "--session-id"
-    others = {name: p.session_id_flag for name, p in profiles.items() if name != "claude"}
+    assert profiles["vibe"].session_id_flag == "--session-id"
+    others = {
+        name: p.session_id_flag for name, p in profiles.items() if name not in ("claude", "vibe")
+    }
     assert others and all(flag == "" for flag in others.values()), others
 
 
@@ -2271,6 +2279,7 @@ _PACKAGED_USER_SKILLS = {
             UserSkillRoot("~/.claude/skills"),
         ),
     ),
+    "vibe": UserSkillsSpec("project", (UserSkillRoot("~/.vibe/skills", ("VIBE_HOME",)),)),
 }
 
 
@@ -2288,7 +2297,7 @@ def test_packaged_profiles_declare_their_user_skill_roots():
     assert packaged == set(_PACKAGED_USER_SKILLS)
     profiles = load_profiles()
     assert {name: profiles[name].user_skills for name in packaged} == _PACKAGED_USER_SKILLS
-    extra = {"opencode-http": (".agents/skills",)}
+    extra = {"opencode-http": (".agents/skills",), "vibe": (".agents/skills",)}
     for name in packaged:
         assert profiles[name].extra_skill_trees == extra.get(name, ()), name
 

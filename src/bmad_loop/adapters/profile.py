@@ -63,6 +63,7 @@ USAGE_PARSERS = {
     "gemini-chat",
     "copilot-events",
     "antigravity-transcript",
+    "vibe-session-meta",
     "none",
 }
 # The subagent transcript tree a usage parser's CLI writes beside its session
@@ -76,6 +77,10 @@ HOOK_DIALECTS = {
     "gemini-settings-json",
     "copilot-settings-json",
     "antigravity-hooks-json",
+    # Vibe reads project hooks from a TOML file (.vibe/hooks.toml) whose
+    # [[hooks]] entries are flat tables; install.py loads it with tomllib and
+    # writes it by block-level text edits, so operator comments survive.
+    "vibe-hooks-toml",
     # hookless: the adapter observes completion itself (HTTP/SSE transport) —
     # no hook config is ever written, so config_path/events must stay empty.
     "none",

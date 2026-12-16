@@ -9,7 +9,7 @@ Plain Python drives the loop — **pick story → implement → adversarially re
 ![Status: early open beta](https://img.shields.io/badge/status-early%20open%20beta-orange)
 [![CI](https://github.com/bmad-code-org/bmad-loop/actions/workflows/ci.yml/badge.svg)](https://github.com/bmad-code-org/bmad-loop/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-blue)
-![CLIs](https://img.shields.io/badge/agents-claude%20%C2%B7%20codex%20%C2%B7%20gemini%20%C2%B7%20copilot%20%C2%B7%20antigravity%20%C2%B7%20opencode-8a2be2)
+![CLIs](https://img.shields.io/badge/agents-claude%20%C2%B7%20codex%20%C2%B7%20gemini%20%C2%B7%20copilot%20%C2%B7%20antigravity%20%C2%B7%20opencode%20%C2%B7%20vibe-8a2be2)
 ![No LLM in the loop](https://img.shields.io/badge/control%20loop-deterministic-success)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -38,7 +38,7 @@ bmad-loop runs BMAD stories unattended. It reads your sprint board (or a v6 `bma
 - 📒 **One board writer.** During a run bmad-loop is the only writer of `sprint-status.yaml` rows; board writes are serialized and never move a story backward, except that a review can return a `done` story to `awaiting-operator`. In ticket-tree mode bmad-loop writes a plan's status only through the project's `tickets.py mark`, and never while that ticket's session is live.
 - ♻️ **Built for unattended runs.** Every run is resumable on-disk state. A story that never converges is deferred and the run continues; a CRITICAL escalation pauses for `bmad-loop resolve`; work only a human can do parks until `bmad-loop confirm`.
 - 📋 **Deferred work gets done.** Split-off goals and review findings land in a ledger that `bmad-loop sweep` triages against the code and builds through the same pipeline.
-- 🔌 **Any of six coding CLIs.** `claude`, `codex`, `gemini`, `copilot`, `antigravity` and `opencode` are TOML profiles, mixable per stage, with cost-weighted token budgets.
+- 🔌 **Any of seven coding CLIs.** `claude`, `codex`, `gemini`, `copilot`, `antigravity`, `opencode` and `vibe` are TOML profiles, mixable per stage, with cost-weighted token budgets.
 - 🌿 **Optional worktree isolation.** Each story runs on its own branch and merges back locally, so your checkout stays free during a run.
 
 ## Requirements
@@ -159,7 +159,7 @@ To upgrade, run `claude "/bmad-loop-setup upgrade"`, or by hand `uv tool upgrade
 [gates]
 mode = "per-epic"            # none | per-epic | per-story-spec-approval
 [adapter]
-name = "claude"              # claude | codex | gemini | copilot | antigravity | opencode-http
+name = "claude"              # claude | codex | gemini | copilot | antigravity | opencode-http | vibe
 [adapter.review]
 name = "codex"               # optional: review on a different CLI
 [verify]
@@ -201,6 +201,7 @@ Each coding CLI is a declarative TOML profile; built-ins ship in `bmad_loop/data
 | `copilot`     | supported, E2E-verified | Copilot CLI (GA ≥ 2026-02), not the VS Code extension. Pin a capable model; the free default skips workflow steps.                                                                                                    |
 | `antigravity` | experimental            | `agy` ≥ 1.1.3. Folder trust is exact-path, so worktree isolation needs the project root trusted. Token usage read from the transcript (checked against agy 1.4.9; 1.1.3 writes none).                                 |
 | `opencode`    | supported, E2E-verified | OpenCode 1.x ≥ 1.18 or 2.x ≥ 2.0.21, detected from `--version` (profile `opencode-http`), over HTTP/SSE, no tmux window. Needs the `[opencode]` extra. On native Windows, 2.x is live-verified and 1.x is unverified. |
+| `vibe`        | experimental            | Mistral Vibe CLI. TUI in a tmux pane; hooks from `.vibe/hooks.toml` (`session_start`/`post_agent`/`session_end`/`notification`), `--session-id` pins attribution, `--auto-approve` for unattended runs, `--trust` per invocation. Token usage read from `~/.vibe/logs/session/<id>/meta.json`. |
 
 To add a CLI without Python, drop a profile in `.bmad-loop/profiles/<name>.toml` and finalize it with `bmad-loop probe-adapter <cli>`; see the [adapter authoring guide](docs/adapter-authoring-guide.md).
 

@@ -27,6 +27,7 @@ import json
 import posixpath
 import secrets
 import time
+import tomllib
 from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
@@ -85,6 +86,8 @@ from .install import (
 )
 from .install import skills_root as _skills_root
 from .install import (
+    hook_config_text,
+    load_hook_config,
     strip_event_relays,
     strip_relay_hooks,
 )
@@ -1668,10 +1671,12 @@ def provision_worktree(
             continue
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config: dict = {}
+        original_text: str | None = None
         if _is_file(config_path):
             try:
-                config = json.loads(config_path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                original_text = config_path.read_text(encoding="utf-8")
+                config = load_hook_config(config_path, profile.hooks.dialect)
+            except (json.JSONDecodeError, tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
                 # Refuse, exactly as `_register_hooks` does at init
                 # (install.py:1244-1248): same file, same merge, one policy (#592).
                 # JSON has no partial read, so a config that will not parse is
@@ -1795,7 +1800,7 @@ def provision_worktree(
             # reading `0444`. This is the operator's own settings file, round-tripped
             # through the parse above, so a read-only one earns the `PermissionError`
             # the `write_text` this replaced raised.
-            written_text = json.dumps(config, indent=2) + "\n"
+            written_text = hook_config_text(config, profile.hooks.dialect, original_text)
             atomic_write_text(config_path, written_text, require_writable_target=True)
             # Worktree-relative, offset included: the pin runs git from the worktree
             # root, and the recorded rel is read back against it (DW-368).
