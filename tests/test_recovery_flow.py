@@ -5863,3 +5863,19 @@ def test_owned_plan_restore_confined_to_store_root(project, tmp_path, inside):
         assert writer.calls == []
         assert spec.read_bytes() == baseline
         assert any("outside the store root" in reason for reason, *_ in flow.calls.pauses)
+
+
+@pytest.mark.skipif(
+    not platform_util.HANDLE_ANCHORED_WRITES, reason="needs a handle-anchored write arm"
+)
+def test_normalize_attempt_owned_spec_accepts_a_bom_prefixed_spec(tmp_path):
+    """The anchored writer moves a BOM-prefixed status and keeps the BOM (#965), so
+    the read-back must parse those bytes the same way, not refuse a landed write.
+
+    Ablation: decode the published bytes as plain `utf-8` and this raises
+    FrontmatterWriteError."""
+    root = tmp_path.resolve()
+    spec = root / "spec.md"
+    spec.write_bytes("﻿---\nstatus: in-review\n---\n\nbody\n".encode("utf-8"))
+    RecoveryFlow._normalize_attempt_owned_spec(spec, "ready-for-dev", confine_root=root)
+    assert spec.read_bytes() == "﻿---\nstatus: ready-for-dev\n---\n\nbody\n".encode("utf-8")

@@ -704,7 +704,8 @@ def _selected_sources(
             path=spec,
             at_least=True,
         )
-    fm = parse_frontmatter(spec_data.decode("utf-8"))
+    # `utf-8-sig`, as `read_frontmatter` reads the spec the shared gate accepted (#965).
+    fm = parse_frontmatter(spec_data.decode("utf-8-sig"))
     if not fm:
         raise PublicationError(f"invalid accepted spec frontmatter: {spec}")
     declarations = fm.get("artifact_deliverables", [])

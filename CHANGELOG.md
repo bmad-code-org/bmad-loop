@@ -313,6 +313,11 @@ breaking changes may land in a minor release.
 
 ### Fixed
 
+- Read a spec or ticket plan that starts with a UTF-8 byte-order mark as the frontmatter it
+  carries, as the BMAD v7 `tickets.py` does, so a plan saved with a BOM is no longer rejected as
+  "empty or invalid frontmatter" (retried, then deferred or paused). The status writers,
+  re-arm's baseline re-stamp and artifact publication handle the same block, and a write
+  keeps the BOM.
 - Journal a `worktree-teardown-degraded` line for each worktree-private submodule clone
   a unit-worktree teardown (close, resume discard, abandon, `clean`) destroys, naming the
   clone and the gitlink commit it holds, instead of deleting it unrecorded.

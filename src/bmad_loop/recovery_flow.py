@@ -451,7 +451,8 @@ class RecoveryFlow:
             raise _OwnedSpecAuthorityError(
                 f"attempt-owned spec target changed during normalization ({exc}): {spec_path}"
             ) from exc
-        text = published.data.decode("utf-8")  # the writer already decoded it
+        # the writer already decoded it; `utf-8-sig` because it keeps a leading BOM
+        text = published.data.decode("utf-8-sig")
         if verify.status_of(verify.parse_frontmatter(text)) != target_status:
             raise verify.FrontmatterWriteError(
                 f"could not normalize attempt-owned spec {spec_path} to status {target_status!r}"

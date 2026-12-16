@@ -42,7 +42,7 @@ from typing import Any
 
 from . import deferredwork
 from .fences import fenced as _fenced
-from .frontmatter import _edit_frontmatter_block, auto_dev_baseline_of, status_of
+from .frontmatter import _edit_frontmatter_block, _peel_bom, auto_dev_baseline_of, status_of
 from .model import ENV_FAULT_CLAIM_LIMIT
 from .platform_util import atomic_write_bytes, atomic_write_bytes_confined, require_root_pinned
 from .verify import DEV_WORKFLOW, operator_actions_of, read_frontmatter
@@ -1049,7 +1049,10 @@ def reset_spec_status(
     # change what counts as a line for every reader keyed on these patterns
     # (`^` in MULTILINE still would not follow), which is a larger contract than
     # this fix owns — no BMAD tool authors CR-only files.
-    text = spec_path.read_bytes().decode("utf-8")
+    #
+    # A leading UTF-8 BOM is set aside and written back, so this edits the block
+    # `read_frontmatter` (`utf-8-sig`) sees instead of answering `False` (#965).
+    bom, text = _peel_bom(spec_path.read_bytes().decode("utf-8"))
     fm = _FRONTMATTER_RE.match(text)
     if not fm:
         return False
@@ -1066,7 +1069,7 @@ def reset_spec_status(
         return False
     _atomic_write_spec(
         spec_path,
-        head + new_body + tail + text[fm.end() :],
+        bom + head + new_body + tail + text[fm.end() :],
         confine_root=confine_root,
         root_identity=root_identity,
     )

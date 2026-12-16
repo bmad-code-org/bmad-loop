@@ -5552,7 +5552,7 @@ def frontmatter_status_at_revision(repo: Path, revision: str, rel: str) -> str |
     if raw is None:
         return None
     try:
-        text = raw.decode("utf-8")
+        text = raw.decode("utf-8-sig")  # as `read_frontmatter` reads the live spec
     except UnicodeDecodeError:
         return None
     split = _split_frontmatter(text)
@@ -8663,8 +8663,7 @@ def set_frontmatter_field(
 
     ``keep_bom`` reads a file the way the BMAD v7 scripts do (``utf-8-sig``): a
     leading UTF-8 byte-order mark is set aside before the split and written back
-    ahead of the edit. Off, a BOM hides the block (``False``, nothing to change),
-    which matches what `read_frontmatter` sees in a spec.
+    ahead of the edit. Off, a BOM hides the block (``False``, nothing to change).
     """
     if not path.is_file():
         return False
