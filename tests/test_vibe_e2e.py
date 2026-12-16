@@ -198,14 +198,19 @@ while [ $# -gt 0 ]; do
 done
 tid="${BMAD_LOOP_TASK_ID:-vibe-e2e-1}"
 ed="${BMAD_LOOP_EVENTS_DIR:-/tmp/bmad-vibe-fake-events}"
-mkdir -p "$ed"
+rd="${BMAD_LOOP_RUN_DIR:-/tmp/bmad-vibe-fake-run}"
+mkdir -p "$ed" "$rd/tasks/$tid"
 ts=$(date +%s%N)
 printf '{"ts": %s, "event": "SessionStart", "task_id": "%s", "session_id": "%s"}' \
   "$ts" "$tid" "$sid" > "$ed/$ts-$tid-SessionStart.json"
+# a terminal result artifact BEFORE Stop, so the post-Stop window death reads
+# as a completed session, not a crash (mirrors the stories-e2e fake CLI)
+printf '{"status": "done"}' > "$rd/tasks/$tid/result.json"
 ts2=$(( ts + 1 ))
 printf '{"ts": %s, "event": "Stop", "task_id": "%s", "session_id": "%s"}' \
   "$ts2" "$tid" "$sid" > "$ed/$ts2-$tid-Stop.json"
-sleep 2
+# stay alive until the orchestrator kills the window after Stop
+sleep 30
 """
 
 
