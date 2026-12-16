@@ -153,6 +153,7 @@ def test_03_probe_adapter_live_captures_hook_payloads(tmp_path):
     rc = cli.main(
         [
             "probe-adapter", "vibe", "--probe", "--project", str(tmp_path),
+            "--timeout", "300",  # one real model turn + vibe app-server startup; default 90s is tight
             "--json", "--out", str(out),
         ]
     )
