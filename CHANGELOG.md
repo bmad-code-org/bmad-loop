@@ -9,6 +9,13 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- New `vibe` packaged profile for Mistral Vibe CLI (`mistralai/mistral-vibe`): TUI in a
+  tmux pane via the generic adapter, hooks from the project's `.vibe/hooks.toml` through a
+  new `vibe-hooks-toml` dialect (TOML read via tomllib, written by block-level text edits so
+  operator comments survive), `--session-id` attribution, `--auto-approve` bypass,
+  `--trust` per invocation, skills from `.vibe/skills` + `.agents/skills`, and a
+  `vibe-session-meta` usage parser reading `~/.vibe/logs/session/<id>/meta.json`.
+
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
   admitted once its `after` prerequisites have landed, and lands on the target in dispatch

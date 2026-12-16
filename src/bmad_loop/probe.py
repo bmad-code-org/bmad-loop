@@ -76,7 +76,12 @@ from .adapters.generic import PARKED_PROMPT_MATCH_TIMEOUT_S
 from .adapters.multiplexer import MultiplexerError, TerminalMultiplexer, get_multiplexer
 from .adapters.panematch import Hit, MatchTimeout, match_rows, screen_rows
 from .adapters.profile import CLIProfile
-from .install import gated_hook_events, merge_hooks, read_relay_registration
+from .install import (
+    gated_hook_events,
+    hook_config_text,
+    merge_hooks,
+    read_relay_registration,
+)
 from .process_host import ProcessHostError, get_process_host
 
 # cmd_probe catches `probe.LeakDetected` around the renderers, mirroring
@@ -951,8 +956,6 @@ def probe(
     keep_temp: bool = False,
     pseudo: sanitize.Pseudonymizer | None = None,
 ) -> ProfileFinding:
-    import json
-
     aliases = {orig: alias for _ns, orig, alias in pseudo.entries()} if pseudo else None
     binary = hints.binary or profile.binary
     finding = ProfileFinding(
@@ -1041,7 +1044,7 @@ def probe(
         config, _ = merge_hooks({}, registrations, profile.hooks.dialect)
         config_path = workspace / profile.hooks.config_path
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        config_path.write_text(hook_config_text(config, profile.hooks.dialect), encoding="utf-8")
 
         # The source checkout's trust says nothing about the probe workspace.
         # Query after writing its config and before launching a model turn.

@@ -1,0 +1,47 @@
+# Mistral Vibe CLI (mistralai/mistral-vibe), version >= 3.2.3: --session-id (added
+# in 3.2.3), --auto-approve and --model do not exist on older 2.x builds (2.9.4 rejects
+# them). Runs as a normal TUI in a tmux pane,
+# driven by the generic adapter; lifecycle signals arrive through Vibe's own hook
+# system, configured in the project's .vibe/hooks.toml (a [[hooks]] array of flat
+# tables — the vibe-hooks-toml dialect). Verified against Vibe's cli-rust hook
+# kinds: session_start / post_agent / notification / session_end, with the payload
+# delivered as JSON on the hook command's stdin carrying session_id and cwd.
+name = "vibe"
+binary = "vibe"
+prompt_template = "LOAD the FULL {skill_dir}/SKILL.md, read its entire contents and follow its directions exactly: {args}"
+# --trust answers Vibe's one-time working-directory trust gate for this invocation,
+# so an unattended pane never parks on the trust dialog (trust_gate.rs).
+launch_args = ["--trust"]
+# --auto-approve (alias --yolo) runs every tool call without prompting; Vibe
+# accepts it in interactive sessions too, which is what an unattended pane runs.
+bypass_args = ["--auto-approve"]
+model_flag = "--model"
+# Vibe starts a new session under a caller-chosen hyphenated UUID (--session-id),
+# which pins attribution the same way claude's --session-id does.
+session_id_flag = "--session-id"
+usage_parser = "vibe-session-meta"
+first_run_note = "run `vibe` once (or `vibe --setup`) and authenticate with your Mistral API key; requires a Vibe CLI build with hooks (.vibe/hooks.toml)"
+# Vibe reads project skills from .vibe/skills and .agents/skills and user skills
+# from $VIBE_HOME/skills (~/.vibe/skills).
+skill_tree = ".vibe/skills"
+extra_skill_trees = [".agents/skills"]
+
+[hooks]
+dialect = "vibe-hooks-toml"
+config_path = ".vibe/hooks.toml"
+# Vibe hook event names are snake_case (cli-rust/src/hooks/kinds.rs). post_agent
+# fires once per turn after the agent finishes — that is the Stop carrier.
+# notification covers approval_requested (a parked permission prompt) and
+# turn_completed; the latter duplicates post_agent, so it stays unmapped.
+events = { session_start = "SessionStart", post_agent = "Stop", session_end = "SessionEnd", notification = "Notification" }
+
+[hooks.notification_types]
+approval_requested = "PermissionPrompt"
+
+[user_skills]
+precedence = "project"
+roots = [
+  { path = "~/.vibe/skills", disabled_by = [
+    "VIBE_HOME",
+  ] },
+]
