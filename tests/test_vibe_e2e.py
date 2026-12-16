@@ -92,6 +92,33 @@ def _spec(tmp_path, prompt: str, timeout_s: float = 60.0, extra_env: dict | None
     )
 
 
+def test_00_preconditions_report(capsys):
+    """Step 0: automatic precondition check — no manual `which`/`--version` needed.
+
+    Always runs and prints the checklist (visible with `-s`). The always-on steps
+    (1-2) need nothing beyond this repo. The live steps (3-5) need `vibe` >= 3.2.3
+    and tmux; step 5 additionally needs BMAD_VIBE_E2E_LIVE=1. If you opted into
+    live runs and a precondition is missing, this FAILS with the exact gap instead
+    of letting later steps skip silently."""
+    lines = [
+        f"vibe binary: {shutil.which('vibe') or 'NOT FOUND'}",
+        f"vibe version: {'.'.join(map(str, VIBE_VERSION)) if VIBE_VERSION else 'unknown'}"
+        f" (profile requires >= {'.'.join(map(str, VIBE_MIN))})",
+        f"tmux: {shutil.which('tmux') or 'NOT FOUND'}",
+        f"live opt-in BMAD_VIBE_E2E_LIVE: {os.environ.get('BMAD_VIBE_E2E_LIVE') or 'unset'}",
+    ]
+    with capsys.disabled():
+        print("\npreconditions:\n  " + "\n  ".join(lines))
+    if LIVE_OPT_IN:
+        missing = []
+        if VIBE_VERSION is None or VIBE_VERSION < VIBE_MIN:
+            missing.append(f"vibe >= {'.'.join(map(str, VIBE_MIN))}")
+        if not HAVE_TMUX:
+            missing.append("tmux")
+        if missing:
+            pytest.fail("live e2e requested (BMAD_VIBE_E2E_LIVE=1) but missing: " + ", ".join(missing))
+
+
 def test_01_vibe_profile_packaged_and_valid():
     """Step 1: the profile ships packaged and validates against the registries."""
     profile = get_profile("vibe")
