@@ -3092,3 +3092,26 @@ def test_still_pinned_never_degrades_a_missing_identity(publication_case, unpinn
     _task, paths, _source = publication_case
     assert not publication._still_pinned(paths.implementation_artifacts, None)
     assert publication.drain_unpinned_observations() == []
+
+
+def test_bom_prefixed_accepted_spec_publishes(project, monkeypatch):
+    """The shared gate reads a BOM-prefixed spec's frontmatter (#965), so publication
+    must parse the same bytes the same way instead of refusing the accepted spec.
+
+    Ablation: decode the spec as plain `utf-8` and `prepare` raises PublicationError."""
+    source = project.rebased(project.project / "unit")
+    source.implementation_artifacts.mkdir(parents=True)
+    spec = source.implementation_artifacts / "spec.md"
+    spec.write_bytes(
+        "﻿---\nstatus: done\nartifact_deliverables: [report.bin]\n---\n".encode("utf-8")
+    )
+    (source.implementation_artifacts / "report.bin").write_bytes(b"report")
+    task = StoryTask(story_key="dw-fix", epic=0, dw_ids=["DW-1"], spec_file=str(spec))
+    monkeypatch.setattr(publication.verify, "path_ignored", lambda *_: True)
+    monkeypatch.setattr(publication.verify, "path_tracked", lambda *_: False)
+    publication.capture(task, project)
+    bind_and_prepare(task, project, source)
+    publication.publish(task, project)
+    assert (project.implementation_artifacts / "report.bin").read_bytes() == b"report"
+    assert (project.implementation_artifacts / "spec.md").read_bytes() == spec.read_bytes()
+    assert task.artifact_publication_complete

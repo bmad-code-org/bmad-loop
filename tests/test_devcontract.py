@@ -3220,3 +3220,23 @@ def test_find_fallback_result_artifact_matches_prefixed_names_only(tmp_path):
     b.unlink()
     assert devcontract.find_fallback_result_artifact(tmp_path, since_ns=1_000) == a
     assert devcontract.find_fallback_result_artifact(tmp_path / "ghost", since_ns=0) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("---\nstatus: done\n---\n\nbody\n", "---\nstatus: in-progress\n---\n\nbody\n"),
+        ("---\ntitle: t\n---\n\nbody\n", "---\ntitle: t\nstatus: in-progress\n---\n\nbody\n"),
+    ],
+    ids=["replace", "insert"],
+)
+def test_reset_spec_status_edits_behind_a_bom_and_keeps_it(tmp_path, text, expected):
+    """`read_frontmatter` reads a BOM-prefixed spec (#965), so the repair writer
+    must move the same block rather than answer `False` with the status unchanged.
+
+    Ablation: drop the BOM peel in `reset_spec_status` and it returns False."""
+    sp = tmp_path / "spec.md"
+    sp.write_bytes(("﻿" + text).encode("utf-8"))
+    assert devcontract.reset_spec_status(sp, "in-progress", confine_root=tmp_path) is True
+    assert sp.read_bytes() == ("﻿" + expected).encode("utf-8")
+    assert devcontract.reset_spec_status(sp, "in-progress", confine_root=tmp_path) is False

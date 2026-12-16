@@ -5552,7 +5552,7 @@ def frontmatter_status_at_revision(repo: Path, revision: str, rel: str) -> str |
     if raw is None:
         return None
     try:
-        text = raw.decode("utf-8")
+        text = raw.decode("utf-8-sig")  # as `read_frontmatter` reads the live spec
     except UnicodeDecodeError:
         return None
     split = _split_frontmatter(text)

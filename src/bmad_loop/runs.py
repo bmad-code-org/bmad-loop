@@ -7013,7 +7013,7 @@ def _redrive_spec_status(state: RunState, task: StoryTask, *, isolated_redrive: 
         return ""
     if not isolated_redrive:
         try:
-            text = (Path(state.project) / raw).read_text(encoding="utf-8")
+            text = (Path(state.project) / raw).read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError):
             return ""
         return status_of(parse_frontmatter(text))
@@ -7035,7 +7035,7 @@ def _redrive_spec_status(state: RunState, task: StoryTask, *, isolated_redrive: 
     if blob is None:
         return ""
     try:
-        text = blob.decode("utf-8")
+        text = blob.decode("utf-8-sig")  # as `read_frontmatter` reads the live spec
     except UnicodeDecodeError:
         return ""
     return status_of(parse_frontmatter(text))
@@ -8236,6 +8236,9 @@ def _rearm_escalation_locked(
                         task.baseline_commit,
                         confine_root=live_spec_root(task, state, live_project),
                         root_identity=live_spec_root_identity(task, state, live_project),
+                        # `read_frontmatter` reads a BOM-prefixed spec's claim (#965), so
+                        # the re-stamp must land behind the BOM, not no-op past it.
+                        keep_bom=True,
                     )
                 except (OSError, UnicodeDecodeError, verify.FrontmatterWriteError) as e:
                     # FrontmatterWriteError joins the tuple rather than getting its own

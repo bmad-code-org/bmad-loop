@@ -1461,3 +1461,32 @@ def test_a_leading_bom_does_not_hide_the_frontmatter_block(tmp_path, newline):
     text = newline.join(["---", "ticket: 1", "status: built", "---", "", "# plan", ""])
     spec = _spec(tmp_path, _BOM + text)
     assert frontmatter.read_frontmatter(spec) == {"ticket": 1, "status": "built"}
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_status_writer_edits_behind_a_bom_and_keeps_it(tmp_path, newline):
+    """The writer sees the block the reader sees: a BOM-prefixed spec whose status
+    `read_frontmatter` reads is moved, not answered with `False` (#965).
+
+    Ablation: drop the BOM peel in `set_frontmatter_status` and it returns False."""
+    text = newline.join(["---", "status: in-review", "---", "", "body", ""])
+    spec = _spec(tmp_path, _BOM + text)
+    assert frontmatter.set_frontmatter_status(spec, "done", confine_root=tmp_path) is True
+    assert spec.read_bytes() == (_BOM + text.replace("in-review", "done")).encode("utf-8")
+    assert frontmatter.read_frontmatter(spec)["status"] == "done"
+    # already at the target: `False` still means nothing to change
+    assert frontmatter.set_frontmatter_status(spec, "done", confine_root=tmp_path) is False
+
+
+@requires_anchored
+def test_anchored_status_writer_edits_behind_a_bom_and_keeps_it(tmp_path):
+    """Ablation: drop the BOM peel in `set_frontmatter_status_anchored` and the
+    file comes back unchanged."""
+    root, _ = _anchored_tree(tmp_path)
+    spec = _spec(root / "artifacts", _BOM + _CRLF)
+
+    published = frontmatter.set_frontmatter_status_anchored(spec, "done", confine_root=root)
+
+    expected = (_BOM + _CRLF.replace("status: in-review", "status: done")).encode("utf-8")
+    assert spec.read_bytes() == expected
+    assert published.data == expected

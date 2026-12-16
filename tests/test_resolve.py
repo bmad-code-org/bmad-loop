@@ -6571,3 +6571,36 @@ def test_epic_close_missing_reads_a_nested_repo_and_a_blank_status():
         + ", ".join(f"{_PREFIX}/t{i}.md" for i in range(5))
         + " and 2 more"
     ]
+
+
+def test_rearm_restamps_a_bom_prefixed_spec_and_keeps_the_bom(tmp_path):
+    """`read_frontmatter` reads a BOM-prefixed spec's stale claim (#965), so the
+    re-stamp must land behind the BOM too — not journal a restamp it never wrote.
+
+    Ablation: drop `keep_bom=True` from the re-arm's `set_frontmatter_field` call and
+    the stale claim stays on the spec."""
+    old_head = _resolve_repo(tmp_path)
+    run_dir, spec, new_head = _escalated_spec_run(tmp_path, old_head)
+    spec.write_bytes(b"\xef\xbb\xbf" + spec.read_bytes())
+
+    runs.rearm_escalation(run_dir, isolated_redrive=False, resolution_recorded=True)
+
+    assert spec.read_bytes().startswith(b"\xef\xbb\xbf---\n")
+    assert verify.read_frontmatter(spec)["baseline_revision"] == new_head
+    (entry,) = [e for e in _kinds(run_dir) if e["kind"] == "rearm-baseline-restamped"]
+    assert entry["baseline"] == new_head
+
+
+def test_spec_status_readers_see_a_bom_prefixed_spec(tmp_path):
+    """The git-blob and re-drive status readers parse a BOM-prefixed spec the way
+    `read_frontmatter` does (#965), rather than reading no status at all.
+
+    Ablation: decode either as plain `utf-8` and its row reads `None` / `""`."""
+    _resolve_repo(tmp_path)
+    (tmp_path / "spec.md").write_bytes("﻿---\nstatus: done\n---\n\nbody\n".encode("utf-8"))
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-q", "-m", "bom spec")
+    assert verify.frontmatter_status_at_revision(tmp_path, "HEAD", "spec.md") == "done"
+    state = SimpleNamespace(project=str(tmp_path))
+    task = SimpleNamespace(spec_file="spec.md")
+    assert runs._redrive_spec_status(state, task, isolated_redrive=False) == "done"

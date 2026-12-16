@@ -91,6 +91,12 @@ def _split_frontmatter(text: str) -> tuple[str, str, str] | None:
     return None
 
 
+def _peel_bom(text: str) -> tuple[str, str]:
+    """``(bom, rest)``: a leading UTF-8 byte-order mark set aside, so a writer edits
+    the block `read_frontmatter` (``utf-8-sig``) sees and writes the BOM back (#965)."""
+    return ("\ufeff", text[1:]) if text.startswith("\ufeff") else ("", text)
+
+
 def is_frontmatter_only(text: str) -> bool:
     """Whether ``text`` is a frontmatter block and nothing else (whitespace
     aside) — the shape ``tickets.py mark`` gives a plan it creates, before any
@@ -588,7 +594,8 @@ def set_frontmatter_status(
 
     Returns True when the file was rewritten. Returns False for **nothing to
     change** only: no file, no frontmatter block, no top-level `status` for
-    `read_frontmatter` to see, or already at the target. Raises
+    `read_frontmatter` to see, or already at the target. A leading UTF-8 BOM is
+    set aside before the split and written back, as `read_frontmatter` reads it. Raises
     `FrontmatterWriteError` when the reader CAN see a status the edit cannot
     safely move — `False` never means "I failed".
 
@@ -603,7 +610,7 @@ def set_frontmatter_status(
     """
     if not path.is_file():
         return False
-    text = path.read_bytes().decode("utf-8")
+    bom, text = _peel_bom(path.read_bytes().decode("utf-8"))
     split = _split_frontmatter(text)
     if split is None:
         return False
@@ -611,7 +618,7 @@ def set_frontmatter_status(
     edited = _edit_frontmatter_block(block, "status", status, pattern=_STATUS_KEY_RE)
     if edited is None:
         return False
-    payload = (before + edited + after).encode("utf-8")
+    payload = (bom + before + edited + after).encode("utf-8")
     if path.is_relative_to(confine_root):
         atomic_write_bytes_confined(
             path,
@@ -918,14 +925,15 @@ def set_frontmatter_status_anchored(
         current = _read_bound(dir_fd, name, path)
         if expected is not None and not _same_identity(expected, current):
             raise FrontmatterTargetChangedError(f"{path} changed since it was last established")
-        split = _split_frontmatter(current.data.decode("utf-8"))
+        bom, text = _peel_bom(current.data.decode("utf-8"))
+        split = _split_frontmatter(text)
         if split is None:
             return current
         before, block, after = split
         edited = _edit_frontmatter_block(block, "status", status, pattern=_STATUS_KEY_RE)
         if edited is None:
             return current
-        payload = (before + edited + after).encode("utf-8")
+        payload = (bom + before + edited + after).encode("utf-8")
 
         def revalidate() -> None:
             if not _same_identity(current, _read_bound(dir_fd, name, path)):
