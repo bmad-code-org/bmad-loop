@@ -8809,11 +8809,11 @@ def resolve_spec_path(spec_file: str, paths: ProjectPaths) -> Path:
     persisted ``spec_file`` relative to ``workspace.root`` — which equals
     ``paths.repo_root``, not ``paths.project``, under this config shape — so the stored
     spelling carries the nested project offset at its head and confirm needs exactly
-    this probe to find the spec back. The probe is gated on ``.is_file()``; the
-    ``implementation_artifacts`` fall-through is unchanged and no probe fires when the
-    override is absent (``paths.repo_root == paths.project``). Containment stays with
-    :func:`spec_within_roots` — a repo_root-rooted candidate that resolves outside the
-    orchestrator-owned roots is refused there (#1063).
+    this probe to find the spec back. The probe is gated on ``.is_file()`` and on
+    :func:`spec_within_roots`, so an unrelated file elsewhere in the outer repo cannot
+    shadow the artifact spec; the ``implementation_artifacts`` fall-through is unchanged
+    and no probe fires when the override is absent (``paths.repo_root == paths.project``)
+    (#1063).
 
     Neither branch promises the result exists — the fallback is returned unprobed
     when the project candidate is not a file — so every caller re-tests
@@ -8845,7 +8845,7 @@ def resolve_spec_path(spec_file: str, paths: ProjectPaths) -> Path:
         return candidate
     if paths.repo_root != paths.project:
         nested = paths.repo_root / p
-        if nested.is_file():
+        if nested.is_file() and spec_within_roots(nested, paths):
             return nested
     return paths.implementation_artifacts / p
 

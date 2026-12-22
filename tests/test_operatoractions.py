@@ -1197,3 +1197,29 @@ def test_resolve_spec_path_fallback_still_routes_an_unmatched_spelling_through_a
     assert not bound.is_file()
     assert not (paths.project / "ghost.md").exists()
     assert not (paths.repo_root / "ghost.md").exists()
+
+
+def test_resolve_ignores_an_out_of_root_file_that_shadows_the_artifact_spec(project):
+    """A file at the outer repo root sits outside every orchestrator-owned root, so it
+    must not win over the artifact-dir spec the same spelling falls back to: `resolve`
+    would report the unrelated file's status as drift and `confirm` would refuse."""
+    paths = nested_repo_root_paths(project)
+    sp = paths.implementation_artifacts / "spec.md"
+    write_spec(sp, "awaiting-operator", "base", operator_actions=ACTIONS)
+    outer = paths.repo_root / "spec.md"
+    write_spec(outer, "done", "base")
+    assert not verify.spec_within_roots(outer, paths)
+    write_sprint(paths, {"epic-1": "in-progress", "1-1-a": "awaiting-operator"})
+    operatoractions.record_park(
+        paths.project,
+        "1-1-a",
+        actions=list(ACTIONS),
+        spec_file="spec.md",
+        run_id="run-1",
+        parked_at="2026-07-28",
+    )
+
+    (story,) = operatoractions.resolve(paths.project, paths)
+
+    assert story.spec_path == sp
+    assert story.confirmable and story.drift() is None
