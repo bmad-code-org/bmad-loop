@@ -8802,6 +8802,19 @@ def resolve_spec_path(spec_file: str, paths: ProjectPaths) -> Path:
     ``recovery_flow.RecoveryFlow._attempt_owned_spec`` to bind restoration to exactly
     one trusted regular-file candidate after probing both locations.
 
+    When the project probe misses and the config sets a ``repo_root`` override that
+    makes ``paths.repo_root`` an ancestor of ``paths.project`` (the monorepo shape),
+    a second probe against ``paths.repo_root`` runs before the ``implementation_artifacts``
+    fallback. Under worktree isolation ``engine._park_spec_relpath`` spells the
+    persisted ``spec_file`` relative to ``workspace.root`` — which equals
+    ``paths.repo_root``, not ``paths.project``, under this config shape — so the stored
+    spelling carries the nested project offset at its head and confirm needs exactly
+    this probe to find the spec back. The probe is gated on ``.is_file()`` and on
+    :func:`spec_within_roots`, so an unrelated file elsewhere in the outer repo cannot
+    shadow the artifact spec; the ``implementation_artifacts`` fall-through is unchanged
+    and no probe fires when the override is absent (``paths.repo_root == paths.project``)
+    (#1063).
+
     Neither branch promises the result exists — the fallback is returned unprobed
     when the project candidate is not a file — so every caller re-tests
     ``.is_file()`` itself. Deliberately does NOT ``.resolve()``: callers needing
@@ -8830,6 +8843,10 @@ def resolve_spec_path(spec_file: str, paths: ProjectPaths) -> Path:
     candidate = paths.project / p
     if candidate.is_file():
         return candidate
+    if paths.repo_root != paths.project:
+        nested = paths.repo_root / p
+        if nested.is_file() and spec_within_roots(nested, paths):
+            return nested
     return paths.implementation_artifacts / p
 
 

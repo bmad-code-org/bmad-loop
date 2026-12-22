@@ -17,6 +17,7 @@ import pytest
 from conftest import (
     git,
     install_bmad_config,
+    nested_repo_root_paths,
     patch_publish_rename,
     real_publish_rename,
     spec_path,
@@ -1120,3 +1121,105 @@ def test_a_ticket_park_is_judged_by_its_plan_alone():
     assert not _ticket_park("done").resumable
     # a v6 record keeps its board join
     assert _ticket_park("blocked", source="").drift() == "its spec now says status: blocked"
+
+
+# ------------------------------- nested-monorepo park → confirm (issue #1063)
+
+
+def test_resolve_spec_path_binds_a_repo_root_relative_spelling_under_nested_override(
+    project,
+):
+    """`engine._park_spec_relpath` spells `spec_file` relative to `workspace.root`.
+    Under worktree isolation that root equals `paths.repo_root`, and for a MONOREPO
+    config (a `repo_root:` override making repo_root an ANCESTOR of the project)
+    the stored spelling carries the project offset at its head.
+
+    `resolve_spec_path` must bind that spelling back to the on-disk spec at confirm
+    time. The default probe against `paths.project` misses (the offset duplicates
+    the project prefix), so without a repo_root fall-back the result is routed to
+    the `implementation_artifacts` fallback — doubling the offset again — and the
+    parked story reports "its spec is missing or unreadable" with a hilariously
+    duplicated path. Regression: #1063.
+    """
+    paths = nested_repo_root_paths(project)
+    assert paths.project != paths.repo_root
+    assert paths.project.parent == paths.repo_root
+    sp = spec_path(paths, "1-1-a")
+    sp.write_text("---\nstatus: awaiting-operator\n---\n", encoding="utf-8")
+    repo_rel = sp.relative_to(paths.repo_root).as_posix()
+    # the shape the engine writes under this config: an `app/…` head
+    assert repo_rel.startswith("app/")
+
+    bound = verify.resolve_spec_path(repo_rel, paths)
+
+    assert bound.is_file()
+    assert bound.resolve() == sp.resolve()
+
+
+def test_resolve_confirms_a_parked_story_in_a_nested_monorepo(project):
+    """End-to-end: a park records `spec_file` relative to `repo_root`, and
+    `operatoractions.resolve` must still mark the story CONFIRMABLE under the
+    nested-repo_root override. Regression: #1063 — before the fix this resolves
+    to `drift() == "no spec file could be located for it"` with a path whose
+    project offset is spelled twice."""
+    paths = nested_repo_root_paths(project)
+    sp = spec_path(paths, "1-1-a")
+    write_spec(sp, "awaiting-operator", "base", operator_actions=ACTIONS)
+    write_sprint(paths, {"epic-1": "in-progress", "1-1-a": "awaiting-operator"})
+    operatoractions.record_park(
+        paths.project,
+        "1-1-a",
+        actions=list(ACTIONS),
+        spec_file=sp.relative_to(paths.repo_root).as_posix(),
+        run_id="run-1",
+        parked_at="2026-07-28",
+    )
+
+    (story,) = operatoractions.resolve(paths.project, paths)
+
+    assert story.confirmable and story.drift() is None
+    assert story.spec_status == "awaiting-operator"
+
+
+def test_resolve_spec_path_fallback_still_routes_an_unmatched_spelling_through_artifacts(
+    project,
+):
+    """The repo_root probe is gated on `.is_file()` — a spelling that matches
+    neither the project nor the repo_root candidate still falls through to
+    `implementation_artifacts`, so an upstream containment check (which uses
+    `spec_within_roots`, not this binding) is what refuses an out-of-tree path.
+    Pins the fall-through so a future edit does not short-circuit the fallback
+    to a partial match. Regression: #1063 companion."""
+    paths = nested_repo_root_paths(project)
+    bound = verify.resolve_spec_path("ghost.md", paths)
+    assert bound == paths.implementation_artifacts / "ghost.md"
+    # neither candidate exists; the return is unprobed on purpose
+    assert not bound.is_file()
+    assert not (paths.project / "ghost.md").exists()
+    assert not (paths.repo_root / "ghost.md").exists()
+
+
+def test_resolve_ignores_an_out_of_root_file_that_shadows_the_artifact_spec(project):
+    """A file at the outer repo root sits outside every orchestrator-owned root, so it
+    must not win over the artifact-dir spec the same spelling falls back to: `resolve`
+    would report the unrelated file's status as drift and `confirm` would refuse."""
+    paths = nested_repo_root_paths(project)
+    sp = paths.implementation_artifacts / "spec.md"
+    write_spec(sp, "awaiting-operator", "base", operator_actions=ACTIONS)
+    outer = paths.repo_root / "spec.md"
+    write_spec(outer, "done", "base")
+    assert not verify.spec_within_roots(outer, paths)
+    write_sprint(paths, {"epic-1": "in-progress", "1-1-a": "awaiting-operator"})
+    operatoractions.record_park(
+        paths.project,
+        "1-1-a",
+        actions=list(ACTIONS),
+        spec_file="spec.md",
+        run_id="run-1",
+        parked_at="2026-07-28",
+    )
+
+    (story,) = operatoractions.resolve(paths.project, paths)
+
+    assert story.spec_path == sp
+    assert story.confirmable and story.drift() is None
