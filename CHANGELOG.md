@@ -313,6 +313,13 @@ breaking changes may land in a minor release.
 
 ### Fixed
 
+- Bind a parked story's committed `spec_file` back to its on-disk spec at `confirm`
+  time when the config sets a `repo_root:` override making repo_root an ancestor of
+  the project (monorepo shape); the engine records the spec relative to
+  `workspace.root` (= repo_root) under worktree isolation, and `verify.resolve_spec_path`
+  now probes `paths.repo_root` before the artifact-dir fall-through so a parked
+  story no longer reports its spec as missing or unreadable with a duplicated path
+  prefix (#1063).
 - Journal a `worktree-teardown-degraded` line for each worktree-private submodule clone
   a unit-worktree teardown (close, resume discard, abandon, `clean`) destroys, naming the
   clone and the gitlink commit it holds, instead of deleting it unrecorded.
