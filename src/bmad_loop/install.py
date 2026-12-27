@@ -5112,11 +5112,14 @@ def install_into(
     *,
     skills: bool = True,
     force_skills: bool = False,
-    workspace: bool = False,
+    config_root: Path | None = None,
 ) -> int:
+    """Install hooks and skills into ``project``. ``config_root`` is the workspace
+    folder holding the policy and the CLI profiles when that is not ``project``; the
+    policy there is the operator's, so none is written here."""
     project = project.resolve()
     try:
-        available = load_profiles(project)
+        available = load_profiles(config_root or project)
         profiles = []
         for name in clis:
             key = ALIASES.get(name, name)
@@ -5167,7 +5170,7 @@ def install_into(
             return 1
 
     # 4. policy template
-    if workspace or policy_path.is_file():
+    if config_root is not None or policy_path.is_file():
         print("  policy exists, leaving untouched")
     else:
         # write_text, not atomic_write_text: #379 is about a truncating REWRITE of

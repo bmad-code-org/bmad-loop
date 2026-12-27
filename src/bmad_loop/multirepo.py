@@ -46,6 +46,7 @@ import yaml
 
 from . import sprintstatus, ticketlayout, verify, worksource
 from .platform_util import retrying_rmtree, safe_ref_segment, safe_segment
+from .policy import load_workspace
 
 if TYPE_CHECKING:
     from .bmadconfig import ProjectPaths
@@ -81,6 +82,14 @@ def workspace_root(run_dir: Path) -> Path:
 
 
 # ------------------------------------------------------------ configuration
+
+
+def documents_root(project: Path) -> Path:
+    """The BMAD project for the folder a command was pointed at: the documents
+    repository when that folder is a workspace, else the folder itself. Reads the
+    policy alone and judges nothing, so a poller can call it."""
+    cfg = load_workspace(project / ".bmad-loop" / "policy.toml")
+    return (project / cfg.bmad).resolve() if cfg.enabled else project
 
 
 def roots(parent: Path, cfg: WorkspacePolicy) -> tuple[Path, dict[str, Path]]:
@@ -202,10 +211,12 @@ def unmapped_items(
     elif source == worksource.SOURCE_STORIES:
         if not spec_folder:
             return []
-        entries = yaml.safe_load(
-            (paths.project / spec_folder / "stories.yaml").read_text(encoding="utf-8")
-        )
-        items = [(str(row.get("id")).strip(), "", "") for row in entries or []]
+        manifest = paths.project / spec_folder / "stories.yaml"
+        try:
+            entries = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+            items = [(str(row.get("id")).strip(), "", "") for row in entries or []]
+        except (yaml.YAMLError, TypeError, AttributeError) as exc:
+            raise WorkspaceError(f"{manifest} is not a list of stories: {exc}") from exc
     else:
         board = sprintstatus.load(paths.sprint_status)
         items = [(story.key, "", "") for story in board.stories if story.status != "done"]

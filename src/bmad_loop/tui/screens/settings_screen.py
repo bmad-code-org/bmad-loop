@@ -174,7 +174,7 @@ class SettingsScreen(Screen[None]):
         # project. A project whose BMAD config can't be read still edits its
         # policy, discovering from the project itself.
         try:
-            self._root = bmadconfig.load_paths(project).repo_root
+            self._root = bmadconfig.load_paths(project).plugin_root
         except bmadconfig.BmadConfigError:
             self._root = project
         self._grants = store.load_grants(project)

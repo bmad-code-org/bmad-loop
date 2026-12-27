@@ -33,6 +33,7 @@ from .. import (
     deferredwork,
     devcontract,
     frontmatter,
+    multirepo,
     policy,
     resolve,
     runs,
@@ -106,7 +107,9 @@ def _replan_ticket_tree(
     ``tickets.py`` under ``project_root`` (the plan's live root), pinned to the run's
     initiative, through a parent's child ``folder`` when given. Tests replace it
     with a ``FakeTicketTree``."""
-    return tickettree.TicketTree(project_root, pinned_initiative=pinned_initiative, folder=folder)
+    return tickettree.TicketTree(
+        multirepo.documents_root(project_root), pinned_initiative=pinned_initiative, folder=folder
+    )
 
 
 # Textual has no unlimited toast lifetime (`timeout=None` is the 5s default), and

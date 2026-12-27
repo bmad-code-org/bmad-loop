@@ -39,6 +39,7 @@ from .. import (
     bmadconfig,
     deferredwork,
     initiativechain,
+    multirepo,
     parked,
     policy,
     sprintstatus,
@@ -1253,7 +1254,11 @@ def _project_paths(project: Path, *, want_tickets: bool = False) -> bmadconfig.P
         bmadconfig.LEGACY_CONFIG_REL,
         bmadconfig.V7_MARKER_REL,
     )
-    config_sigs = tuple(_config_source_sig(project / rel) for rel in sources)
+    documents = multirepo.documents_root(project)  # a workspace's config lives there
+    config_sigs = (
+        documents,
+        *(_config_source_sig(documents / rel) for rel in sources),
+    )
     cached_paths = cache.get(project)
     if cached_paths is not None and cached_paths[0] == config_sigs:
         faults.pop(asked, None)
@@ -1398,9 +1403,10 @@ def _tickets_tree_sig(project: Path, folder: Path) -> object:
         bmadconfig.V7_MARKER_REL,
         bmadconfig.V7_CONFIG_UTILS_REL,
     )
+    documents = multirepo.documents_root(project)
     return (
         tuple(sorted(files, key=lambda f: f[0])),
-        tuple(_config_source_sig(project / rel) for rel in sources),
+        tuple(_config_source_sig(documents / rel) for rel in sources),
     )
 
 
@@ -1411,13 +1417,16 @@ def _board_ticket_tree(
     to ``initiative`` so a switched ``active_initiative`` reads as a fault, not
     as another initiative's board, through a parent's child ``folder`` when
     given. A seam: tests swap in a ``FakeTicketTree``."""
-    return tickettree.TicketTree(project, pinned_initiative=initiative, folder=folder)
+    return tickettree.TicketTree(
+        multirepo.documents_root(project), pinned_initiative=initiative, folder=folder
+    )
 
 
 def _parent_view(project: Path, parent: str, folder: Path) -> ticketmodel.ParentView:
     """``tickets.py next <folder>`` on the parent initiative ``parent``, pinned to
     it: its children, which are ready and what each waits on."""
-    return tickettree.TicketTree(project, pinned_initiative=parent).parent_next(folder)
+    tree = tickettree.TicketTree(multirepo.documents_root(project), pinned_initiative=parent)
+    return tree.parent_next(folder)
 
 
 def initiative_board(

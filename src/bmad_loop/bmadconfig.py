@@ -118,12 +118,27 @@ class ProjectPaths:
     # outside the project (``ticketstore``). Every artifact dir under it is shared:
     # :meth:`rebased` leaves it unmoved, and a worktree mount is redirected to it.
     shared_store: Path | None = None
+    # workspace mode only: the parent folder the run was launched from. ``project`` is
+    # then the BMAD documents repository beside the code (`multirepo`).
+    workspace_root: Path | None = None
 
     def __post_init__(self) -> None:
         if self.output_folder is None:
             object.__setattr__(self, "output_folder", (self.project / "_bmad-output").resolve())
         if self.repo_root is None:
             object.__setattr__(self, "repo_root", self.project)
+
+    @property
+    def config_root(self) -> Path:
+        """The folder whose ``.bmad-loop`` holds the policy, the CLI profiles, the
+        plugin grants and the runs. What BMAD itself reads (skills, hooks,
+        ``tickets.py``, park records) is always under ``project``."""
+        return self.workspace_root or self.project
+
+    @property
+    def plugin_root(self) -> Path:
+        """The folder a run discovers project plugins in."""
+        return self.workspace_root or self.repo_root
 
     @property
     def sprint_status(self) -> Path:
@@ -165,6 +180,7 @@ class ProjectPaths:
             ),
             ignored_v6_keys=self.ignored_v6_keys,
             shared_store=self.shared_store,
+            workspace_root=self.workspace_root,
         )
 
     def with_initiative(self, child: str) -> ProjectPaths:
@@ -715,7 +731,7 @@ def load_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
         raise BmadConfigError(
             f"{config}: every BMAD path must lie inside the workspace.bmad repository {docs}"
         )
-    return paths
+    return replace(paths, workspace_root=project.resolve())
 
 
 def _project_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
