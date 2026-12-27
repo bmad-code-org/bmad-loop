@@ -54,6 +54,7 @@ from bmad_loop.policy import (
     TicketsPolicy,
     TuiPolicy,
     VerifyPolicy,
+    WorkspacePolicy,
 )
 from bmad_loop.settings_schema import build_registry, load_core_schema
 
@@ -61,6 +62,7 @@ from bmad_loop.settings_schema import build_registry, load_core_schema
 # no longer a core section — it is the "unity" plugin, rendered from its own
 # manifest schema (see test_unity_plugin_settings_render_when_enabled).
 SECTION_DC = {
+    "workspace": WorkspacePolicy,
     "gates": GatesPolicy,
     "review": ReviewPolicy,
     "stories": StoriesPolicy,
@@ -112,6 +114,10 @@ OPTIONS_ENUM = {
 # Policy fields with no settings-screen control, by design. Each maps to a whole
 # section (the adapter stage sub-tables) or is intentionally hidden.
 HIDDEN = {
+    # Dynamic tables are edited in TOML.
+    ("workspace", "repos"),
+    ("workspace", "verify"),
+    ("workspace", "integration"),
     ("gates", "on_escalation"),  # CRITICAL escalations always pause; field reserved
     ("review", "on_status_contradiction"),  # a revoked sign-off always escalates; one value
     ("sweep", "max_migration_attempts"),  # rare legacy-ledger path; no UI knob

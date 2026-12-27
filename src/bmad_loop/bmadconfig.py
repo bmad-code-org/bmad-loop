@@ -697,6 +697,28 @@ def _load_legacy(config_path: Path) -> dict[object, object]:
 
 
 def load_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
+    """The BMAD paths of ``project``, or, when its policy enables a workspace, those of
+    the workspace's BMAD repository."""
+    from . import multirepo, policy, verify  # lazy: verify imports this module
+
+    config = project / ".bmad-loop" / "policy.toml"
+    workspace = policy.load_workspace(config)
+    if not workspace.enabled:
+        return _project_paths(project, want_tickets=want_tickets)
+    try:
+        docs, _ = multirepo.roots(project, workspace)
+    except (verify.GitError, OSError) as exc:
+        raise BmadConfigError(f"{config}: {exc}") from exc
+    paths = _project_paths(docs, want_tickets=want_tickets)
+    owned = (paths.output_folder, paths.implementation_artifacts, paths.planning_artifacts)
+    if paths.repo_root != docs or any(not folder.is_relative_to(docs) for folder in owned):
+        raise BmadConfigError(
+            f"{config}: every BMAD path must lie inside the workspace.bmad repository {docs}"
+        )
+    return paths
+
+
+def _project_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
     # `want_tickets`: the caller is about to drive the v7 ticket tree, so a mixed
     # install (v6 keys left beside the v7 marker) resolves as v7 — module docstring.
     # The root must canonicalize or there is no consistent ProjectPaths to hand back

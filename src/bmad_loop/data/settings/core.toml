@@ -653,3 +653,19 @@ kind = "switch"
 default_ref = "MuxPolicy.honor_ambient_psmux_data_dir"
 label = "honour your own PSMUX_DATA_DIR"
 description = "psmux only: on — an absolute PSMUX_DATA_DIR your profile exports into every shell is used as the registry instead of bmad-loop's derived per-project one · off (default) — it is overridden · leave off for a value typed into one shell · takes effect on the next bmad-loop invocation; a running TUI refuses launches until restarted"
+
+[[section]]
+name = "workspace"
+description = "One BMAD plan over several sibling Git repositories. Define [workspace.repos], [workspace.verify] and [[workspace.integration]] in policy.toml."
+[[section.field]]
+key = "enabled"
+kind = "switch"
+default_ref = "WorkspacePolicy.enabled"
+label = "multi-repository workspace"
+description = "run from a parent folder outside Git: the BMAD documents and the code live in sibling repositories · [scm] isolation then defaults to worktree · needs bmad and at least one [workspace.repos] entry"
+[[section.field]]
+key = "bmad"
+kind = "str"
+default_ref = "WorkspacePolicy.bmad"
+label = "BMAD repository"
+description = "folder of the repository holding the BMAD documents, directly under the workspace"

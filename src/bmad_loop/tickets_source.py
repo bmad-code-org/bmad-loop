@@ -822,6 +822,8 @@ def decide_ready(
     limit: int,
     latched_epics: frozenset[str] = frozenset(),
     busy_epics: frozenset[str] = frozenset(),
+    repo_targets: Callable[[TicketRow], tuple[str, ...]] | None = None,
+    reserved_repos: frozenset[str] = frozenset(),
 ) -> ReadySet:
     """Up to ``limit`` dispatches while the refs in ``pending`` await
     integration, per the module docstring's ready set. A candidate is held when
@@ -837,6 +839,7 @@ def decide_ready(
     touched = {key for key, phase in task_phases.items() if phase != Phase.ESCALATED}
     by_id = {(r.epic, r.id): row_label(r) for r in status_view.tickets if r.id is not None}
     held: list[tuple[str, str]] = []
+    occupied = set(reserved_repos)
     busy = set(busy_epics)
     taken: set[str] = set()  # labels this set dispatched: the pick notes them, never the latch
 
@@ -860,6 +863,15 @@ def decide_ready(
 
     def serial(row: TicketRow) -> bool:
         label = row_label(row)
+        if (
+            repo_targets
+            and label not in touched
+            and label not in taken
+            and occupied.intersection(repo_targets(row))
+        ):
+            if (label, "repo-busy") not in held:
+                held.append((label, "repo-busy"))
+            return False
         if label in touched or label in taken or row.epic not in latched_epics:
             return True
         if row.epic not in busy:
@@ -893,6 +905,8 @@ def decide_ready(
             break
         dispatches.append(decision)
         phases[decision.ref] = Phase.PENDING
+        if repo_targets:
+            occupied.update(repo_targets(decision.row))
         busy.add(decision.row.epic)
         taken.add(row_label(decision.row))
     return ReadySet(tuple(dispatches), tuple(held), stop, tuple(notes))
@@ -970,6 +984,8 @@ class TicketsWorkSource:
         limit: int,
         latched_epics: frozenset[str] = frozenset(),
         busy_epics: frozenset[str] = frozenset(),
+        repo_targets: Callable[[TicketRow], tuple[str, ...]] | None = None,
+        reserved_repos: frozenset[str] = frozenset(),
     ) -> ReadySet:
         """:func:`decide_ready` over one fresh read. A tree that cannot be read
         stops it at the ``pin-mismatch`` or ``tree-fault`` halt :meth:`decide`
@@ -993,6 +1009,8 @@ class TicketsWorkSource:
             limit=limit,
             latched_epics=latched_epics,
             busy_epics=busy_epics,
+            repo_targets=repo_targets,
+            reserved_repos=reserved_repos,
         )
 
     def pick(self, phases: Mapping[str, Phase], current_epic: int | None) -> Pick:

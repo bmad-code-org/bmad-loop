@@ -42,6 +42,7 @@ from . import (
     devcontract,
     envvars,
     gates,
+    multirepo,
     operatoractions,
     skill_locate,
     ticketstore,
@@ -113,10 +114,12 @@ from .model import (
 )
 from .mountpaths import rebased_project
 from .platform_util import (
+    LockUnavailableError,
     UnconfinedWriteError,
     atomic_replace,
     atomic_write_text,
     atomic_write_text_confined,
+    file_lock,
     make_dirs_confined,
     require_root_pinned,
     retrying_unlink,
@@ -1121,7 +1124,11 @@ class Engine:
         # resume, or the auto-sweep child's own — says why it never started.
         if registry is None:
             try:
-                registry = PluginRegistry.build(self.paths.repo_root, policy, grants=plugin_grants)
+                registry = PluginRegistry.build(
+                    self._control_root if policy.workspace.enabled else self.paths.repo_root,
+                    policy,
+                    grants=plugin_grants,
+                )
             except PluginTrustError as e:
                 for refusal in e.refusals:
                     self._journal_plugin_refusal(refusal, fatal=True)
@@ -1187,6 +1194,8 @@ class Engine:
         # pass vouched for. A root, not a flag: probes may be cwd-sensitive, so a
         # pass in one worktree vouches for nothing in another.
         self._env_probes_fresh_root: Path | None = None
+        # Another run holds this workspace's claim (`_workspace_claim`).
+        self._workspace_busy = False
         # `[verify] reuse_unchanged` (#1002): the green dev/fix pass a skip-review
         # gate may reuse, and why there is none. Transient on purpose — never
         # persisted: a resumed process has run no pass it could vouch for. Minted
@@ -1359,7 +1368,8 @@ class Engine:
             if slot_env:
                 env_token = install_env_overlay(slot_env)
         try:
-            return self._run_inner()
+            with self._workspace_claim():
+                return self._run_inner()
         finally:
             # A crash, or a nested re-raise, unwinding past `_run_inner` still banks
             # the open stretch. Best-effort: an IO error here must never mask the
@@ -1454,6 +1464,11 @@ class Engine:
             try:
                 # Before `_finish_inflight` (inside `_loop`) re-opens any clock: a
                 # clock still open here was left by an engine that never unwound.
+                if self._workspace_busy:
+                    self._escalation_pause(
+                        "another run is active in this workspace and may hold the same code "
+                        f"repositories; `bmad-loop resume {self.state.run_id}` once it ends"
+                    )
                 self._recover_work_clocks()
                 # Warn once per top-level run before pre_run: a plugin `pause` veto in
                 # _emit_run_boundary("pre_run") raises RunPaused, which would otherwise
@@ -2541,6 +2556,7 @@ class Engine:
         self._env_probes_fresh_root = None
         # The same holds for a green verify pass (#1002).
         self._invalidate_verify_reuse("rollback")
+        self._rewind_repos(task)
         self._recovery_flow.rollback_or_pause(task, cause=cause, restart=restart)
         self._after_code_rollback(task)
 
@@ -2634,6 +2650,7 @@ class Engine:
         `attempt_dirty` and `_rollback_cleanup_plan` both read as "nothing here is this
         attempt's to remove", and the same one `sweep`'s migration refusal already uses.
         """
+        self._rewind_repos(task, restart=True)
         discard_worktree(
             self.paths.repo_root,
             task.worktree_path,
@@ -4258,7 +4275,87 @@ class Engine:
         del task
         return None
 
+    @property
+    def _control_root(self) -> Path:
+        """The folder whose ``.bmad-loop`` holds this run: the workspace parent in
+        workspace mode, else the project."""
+        if self.policy.workspace.enabled:
+            return multirepo.workspace_root(self.run_dir)
+        return self.paths.project
+
+    @contextlib.contextmanager
+    def _workspace_claim(self) -> Iterator[None]:
+        """Hold the workspace for this run (one top-level run at a time), so a second
+        launch cannot take a code repository this one has reserved. A worker and a
+        nested child run under their owner's claim. A busy workspace is latched and
+        reported from inside the run, as a pause."""
+        if not self.policy.workspace.enabled or self.state.worker_of or self._is_nested:
+            yield
+            return
+        with contextlib.ExitStack() as held:
+            try:
+                held.enter_context(
+                    file_lock(self.run_dir.parents[1] / "workspace.lock", blocking=False)
+                )
+            except LockUnavailableError:
+                self._workspace_busy = True
+            yield
+
+    def _prepare_repos(self, task: StoryTask) -> None:
+        """Resolve ``task``'s target repositories and mount their checkouts, or pause
+        naming the metadata or checkout to fix. Nothing has been dispatched yet."""
+        workspace = self.policy.workspace
+        binding = task.ticket
+        try:
+            names = multirepo.resolve_item(
+                self.paths,
+                workspace,
+                task.story_key,
+                self.state.spec_folder,
+                binding.epic_slug if binding else "",
+                binding.id if binding else "",
+            )
+            multirepo.prepare(
+                self._control_root,
+                self.run_dir,
+                self.policy,
+                task,
+                names,
+                self._save,
+                self._worktree_flow.seed_code_checkout(task),
+            )
+        except (verify.GitError, OSError) as exc:
+            self._escalation_pause(
+                f"{task.story_key} cannot start: {exc}. Then `bmad-loop resume "
+                f"{self.state.run_id}`",
+                task.story_key,
+                cause=exc,
+            )
+        if self.policy.verify.commands:
+            return
+        for name in names:
+            if not dict(workspace.verify).get(name):
+                self.journal.append("workspace-unverified", story_key=task.story_key, repo=name)
+
+    def _rewind_repos(self, task: StoryTask, *, restart: bool = False) -> None:
+        """Undo a rejected attempt in the code checkouts, ahead of the documents
+        rollback: the attempt is parked on recovery refs first, and a checkout that
+        cannot be rewound pauses with it untouched."""
+        if not task.code_repos:
+            return
+        try:
+            if restart:
+                multirepo.restart(self.policy, task, self.state.run_id, self.journal, self._save)
+            else:
+                multirepo.rewind(self.policy, task, self.state.run_id, self.journal)
+        except (verify.GitError, OSError) as exc:
+            self._escalation_pause(
+                f"{exc}. Then `bmad-loop resume {self.state.run_id}`", task.story_key, cause=exc
+            )
+
     def _dev_phase(self, task: StoryTask, resume_result: SessionResult | None = None) -> bool:
+        if self.policy.workspace.enabled:
+            self._prepare_repos(task)
         if resume_result is None:
             # DW-523: probe before anything below mutates the task, so an
             # `environment` pause leaves nothing to roll back on resume.
@@ -5812,6 +5909,18 @@ class Engine:
         # annotation rides this story's own commit. `snapshot` is armed inside
         # the close, before its write, so both failure arms below hold the ids to
         # reopen no matter where in the window a raise lands.
+        if task.code_repos:
+            try:
+                multirepo.finalize(
+                    self._control_root, self.policy, task, message, self._save, self.journal
+                )
+            except (verify.GitError, OSError) as exc:
+                self._escalation_pause(
+                    f"cannot commit {task.story_key}'s code: {exc}. Then `bmad-loop resume "
+                    f"{self.state.run_id}`",
+                    task.story_key,
+                    cause=exc,
+                )
         snapshot: list[_ArmedClose] = []
         park_record: tuple[Path, str | None] | None = None
         plan_undo: object | None = None
@@ -5881,7 +5990,17 @@ class Engine:
             self._restore_deferred_closes(task, snapshot)
             self._restore_park_record(task, park_record)
             unrestored = self._undo_terminal_plan_write(task, plan_undo)
-            self._escalate(task, f"commit failed: {e}" + (f"; {unrestored}" if unrestored else ""))
+            reason = f"commit failed: {e}" + (f"; {unrestored}" if unrestored else "")
+            if task.code_repos:
+                # The code is committed and verified, so nothing is left to re-drive:
+                # the task stays COMMITTING and a resume retries this commit alone.
+                self._escalation_pause(
+                    f"{task.story_key}: the BMAD documents {reason}. Its code commits are kept; "
+                    f"clear the cause, then `bmad-loop resume {self.state.run_id}`",
+                    task.story_key,
+                    cause=e,
+                )
+            self._escalate(task, reason)
         except BaseException:
             # A failed commit is not the only way out of this window: the signal
             # handler `_run` installed raises RunStopped from wherever the main
@@ -7918,10 +8037,14 @@ class Engine:
             probe = self._run_environment_probes(task, site=f"verify:{verification_stage}")
             if not probe.ok:
                 return verify.environment_preflight_outcome(probe), NO_VERIFY_COMMANDS
-        mintable = self._verify_reuse_mintable(verification_stage)
+        mintable = not task.code_repos and self._verify_reuse_mintable(verification_stage)
         exclude = self._verify_reuse_exclude() if mintable else ()
         before = self._verify_reuse_snapshot(exclude) if mintable else None
-        results = tuple(verify.run_verify_commands(self.policy, self.workspace.root))
+        results = tuple(
+            multirepo.commands(self.policy, task.code_repos)
+            if task.code_repos
+            else verify.run_verify_commands(self.policy, self.workspace.root)
+        )
         sequence = self._journal_verify_command_results(task, verification_stage, results)
         self._stop_if_verify_interrupted(results)
         outcome = verify.verify_command_results_outcome(
@@ -10230,7 +10353,7 @@ class Engine:
             # value cannot drift from the directory `runsetup.make_adapters`
             # pointed this run's SignalWatcher at — the producer and the consumer
             # of one channel, derived by one function from the same two inputs.
-            "BMAD_LOOP_EVENTS_DIR": str(events_dir_for(self.paths.project, self.run_dir.name)),
+            "BMAD_LOOP_EVENTS_DIR": str(events_dir_for(self._control_root, self.run_dir.name)),
             "BMAD_LOOP_TASK_ID": task_id,
             "BMAD_LOOP_STORY_KEY": task.story_key,
             # A worker run's slot pair (`workerrun`); empty for every other run.
@@ -10405,6 +10528,27 @@ class Engine:
                         user_skill_rows.append(
                             (skill, found.root, module_record_version(found.path.parent, skill))
                         )
+        bystanders: dict[Path, object] = {}
+        if task.code_repos:
+            if cfg.permission_mode == "sandboxed":
+                # The packaged sandbox grants cover the session's own checkout only.
+                # Widening them is the operator's decision, never this loop's.
+                self._escalation_pause(
+                    f"[adapter] {role} runs {cfg.name} sandboxed, which cannot write the code "
+                    'repositories of a workspace item: set permission_mode = "bypass" for it, '
+                    f"then `bmad-loop resume {self.state.run_id}`",
+                    task.story_key,
+                )
+            try:
+                multirepo.validate_records(self._control_root, self.policy, task)
+                prompt += multirepo.session_context(task, self.run_dir)
+                bystanders = multirepo.observe_bystanders(self._control_root, self.policy, task)
+            except (OSError, verify.GitError) as exc:
+                self._escalation_pause(
+                    f"{exc}. Then `bmad-loop resume {self.state.run_id}`",
+                    task.story_key,
+                    cause=exc,
+                )
         spec = SessionSpec(
             task_id=task_id,
             role=role,
@@ -10692,6 +10836,25 @@ class Engine:
             owner = owner_run_dir()
             if owner is not None and read_stop_request_mode(owner) == "hard":
                 raise RunStopped(via="stop-request")
+        if bystanders:
+            # After the record is saved: a resume then continues from this session's
+            # result instead of paying for it again.
+            try:
+                strayed = multirepo.changed_bystanders(bystanders, self.policy)
+            except (OSError, verify.GitError) as exc:
+                self._escalation_pause(
+                    f"cannot tell whether {task_id} left the other checkouts alone: {exc}. "
+                    f"Then `bmad-loop resume {self.state.run_id}`",
+                    task.story_key,
+                    cause=exc,
+                )
+            if strayed:
+                self._escalation_pause(
+                    f"{', '.join(map(str, strayed))} changed during {task_id}, but "
+                    f"{task.story_key} does not work there. Nothing there was committed or "
+                    f"reset: inspect it, then `bmad-loop resume {self.state.run_id}`",
+                    task.story_key,
+                )
         self._emit(
             "post_session",
             task,

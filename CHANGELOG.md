@@ -9,6 +9,14 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Run one BMAD plan over several sibling Git repositories: `[workspace]` in the parent
+  folder's `policy.toml` names the BMAD repository and the code repositories, and each
+  story or ticket lists its own (`repos`). One dev and one review session cover them all;
+  code lands one repository at a time and the documents last, and a partial merge pauses
+  and resumes with what is left. `[workspace.verify]` and `[[workspace.integration]]` add
+  per-repository and cross-repository checks. Parallel tickets run together when their
+  repositories do not overlap. Sweeps are refused in a workspace.
+- Add the `bmad-loop-map-repos` skill, which proposes and saves each item's repositories.
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
   admitted once its `after` prerequisites have landed, and lands on the target in dispatch

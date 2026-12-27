@@ -1929,7 +1929,13 @@ def test_template_parses():
     doc = tomllib.loads(policy.POLICY_TEMPLATE)
     assert doc["gates"]["mode"] == "per-epic"
     assert doc["review"]["enabled"] is True
-    assert doc["scm"]["isolation"] == "none"
+    assert policy.loads(policy.POLICY_TEMPLATE).scm.isolation == "none"
+    assert (
+        policy.loads(
+            policy.POLICY_TEMPLATE + '\n[workspace]\nenabled=true\nbmad="docs"\nrepos={api="api"}'
+        ).scm.isolation
+        == "worktree"
+    )
     assert "engine" not in doc  # the game-engine layer is now a plugin
     assert doc["plugins"]["enabled"] == []
 

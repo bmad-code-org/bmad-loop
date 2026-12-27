@@ -362,11 +362,11 @@ class BmadLoopApp(App[None]):
             conflict = None
             if loaded is not None:
                 pol = self._load_policy()
-                conflict = bmadconfig.worktree_isolation_conflict(loaded, pol.scm.isolation)
+                conflict = bmadconfig.worktree_isolation_conflict(loaded, pol.unit_isolation)
                 if conflict is None:
                     # the ticket-store topology `cmd_run` refuses next (tickets mode)
                     conflict = ticketstore.store_conflict(
-                        self.project, pol.stories.source, pol.scm.isolation
+                        self.project, pol.stories.source, pol.unit_isolation
                     )
         except (policy.PolicyError, OSError):
             conflict = None
@@ -1520,7 +1520,7 @@ class BmadLoopApp(App[None]):
         try:
             pol, deprecations = load_policy_noting_deprecations(self.project / POLICY_FILE)
             self.call_from_thread(self.note_policy_deprecations, deprecations)
-            isolation = pol.scm.isolation
+            isolation = pol.unit_isolation
             recorded = load_state(run_dir)
         except (policy.PolicyError, OSError, KeyError, ValueError) as e:
             self.call_from_thread(
@@ -1729,7 +1729,7 @@ class BmadLoopApp(App[None]):
                 severity="error",
             )
             return
-        isolation = live_policy.scm.isolation
+        isolation = live_policy.unit_isolation
         # The lock-free read the locked re-read below is pinned to; None (unread,
         # or unreadable) leaves that re-read the first, by path.
         recorded: RunState | None

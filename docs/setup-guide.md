@@ -89,7 +89,7 @@ To drive the initiative's ticket tree, plan it with Sofia (`bmad-agent-po`), set
 ## Installed via the BMAD-method installer? (recommended on BMAD v6)
 
 The BMAD-method installer copies the three `bmad-loop-*` skill directories
-(`bmad-loop-setup`, `bmad-loop-sweep`, `bmad-loop-resolve`) into your project; `bmad-loop
+(`bmad-loop-setup`, `bmad-loop-sweep`, `bmad-loop-resolve`, `bmad-loop-map-repos`) into your project; `bmad-loop
 init` adds the `bmod-bmad-loop` record folder, which v6 ignores. It does **not** carry the orchestrator tool — the installer copies only skill
 directories, not their sibling files, so the tool can't ride along in the skill folder.
 It is installed separately from Git by the setup skill. The canonical source is

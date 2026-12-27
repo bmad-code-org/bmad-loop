@@ -458,6 +458,14 @@ def config_digest(
         if prof.linked_worktree_args:
             launch[role]["linked_worktree_args"] = list(prof.linked_worktree_args)
     payload = {
+        **(
+            {
+                "workspace": policy.to_dict()["workspace"],
+                "workspace_isolation": policy.unit_isolation,
+            }
+            if policy.workspace.enabled
+            else {}
+        ),
         "verify_commands": list(policy.verify.commands),
         "plugins_enabled": sorted(policy.plugins.enabled),
         "profiles": launch,
@@ -966,7 +974,7 @@ def _run_store_topology(
     (:func:`ticketstore.assess_store`)."""
     if source != worksource.SOURCE_TICKETS:
         return {}
-    result = ticketstore.assess_store(paths, policy.scm.isolation, chained=chained)
+    result = ticketstore.assess_store(paths, policy.unit_isolation, chained=chained)
     if result is None:
         return {}
     if isinstance(result, ticketstore.StoreRefusal):

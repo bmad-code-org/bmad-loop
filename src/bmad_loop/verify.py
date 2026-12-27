@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from stat import S_ISLNK, S_ISREG
 from typing import Any, Literal, NamedTuple, assert_never, overload
@@ -9107,6 +9108,11 @@ def _verify_shared_gates(
         byte-for-byte — while the observation arm records it as unknown rather
         than as a confident answer it never got.
         """
+        if task.code_repos:
+            # The documents checkout proves nothing about a workspace item's code.
+            from . import multirepo
+
+            return any(multirepo.patches(task.code_repos).values())
         return _changes_since(
             paths.repo_root,
             proof_baseline,
@@ -11085,8 +11091,13 @@ def verify_commands_outcome(
     on_results: CommandSink | None = None,
     on_probes: ProbeSink | None = None,
     reuse: VerifyReuse | None = None,
+    runner: Callable[[], list[CommandResult]] | None = None,
 ) -> VerifyOutcome:
     """Run the policy's deterministic verify commands and classify the results.
+
+    ``runner`` replaces :func:`run_verify_commands` alone, for a workspace item whose
+    commands run in several checkouts (:func:`multirepo.commands`): the preflight,
+    the sink and the classification are the same ones either way.
 
     ``on_results`` observes the results BEFORE they are classified, which is the
     same order ``Engine._verify_commands_with_results`` uses on the dev side:
@@ -11140,7 +11151,7 @@ def verify_commands_outcome(
         reuse.on_decision(decision)
         if decision.reused:
             return reuse.outcome
-    results = run_verify_commands(policy, cwd)
+    results = run_verify_commands(policy, cwd) if runner is None else runner()
     if on_results is not None:
         on_results(tuple(results))
     return verify_command_results_outcome(
@@ -11155,6 +11166,7 @@ def _verify_review_commands(
     policy: Policy,
     paths: ProjectPaths,
     *,
+    task: StoryTask | None = None,
     on_results: CommandSink | None = None,
     on_probes: ProbeSink | None = None,
     reuse: VerifyReuse | None = None,
@@ -11204,8 +11216,18 @@ def _verify_review_commands(
     fourth gate reaching past it would re-open #695. Enforced, not merely stated
     — see ``tests/test_portability_guard.py``.
     """
+    runner: Callable[[], list[CommandResult]] | None = None
+    if task is not None and task.code_repos:
+        from . import multirepo
+
+        runner = partial(multirepo.commands, policy, task.code_repos)
     return verify_commands_outcome(
-        policy, paths.repo_root, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy,
+        paths.repo_root,
+        on_results=on_results,
+        on_probes=on_probes,
+        reuse=reuse if runner is None else None,
+        runner=runner,
     )
 
 
@@ -11297,7 +11319,7 @@ def verify_review(
         )
 
     return _verify_review_commands(
-        policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
     )
 
 
@@ -11344,7 +11366,7 @@ def verify_review_stories(
     if status != "done":
         return VerifyOutcome.retry(f"spec status is {status!r}, expected 'done'")
     return _verify_review_commands(
-        policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
     )
 
 
@@ -11399,7 +11421,7 @@ def verify_review_tickets(
         if actions is not None:
             return actions
         return _verify_review_commands(
-            policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+            policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
         )
     expected = PLAN_DONE if entered_status == PLAN_DONE else PLAN_BUILT
     if status != expected:
@@ -11416,7 +11438,7 @@ def verify_review_tickets(
             )
         return VerifyOutcome.retry(f"plan status is {status!r}, expected {expected!r}: {plan}")
     return _verify_review_commands(
-        policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
     )
 
 
@@ -11510,7 +11532,7 @@ def verify_review_bundle(
         )
 
     return _verify_review_commands(
-        policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
     )
 
 

@@ -80,6 +80,7 @@ ANTIGRAVITY_HOOK_GROUP = "bmad-loop"
 MODULE_SKILLS = (
     "bmad-loop-resolve",
     "bmad-loop-sweep",
+    "bmad-loop-map-repos",
     "bmad-loop-setup",
     "bmod-bmad-loop",
 )
@@ -5111,6 +5112,7 @@ def install_into(
     *,
     skills: bool = True,
     force_skills: bool = False,
+    workspace: bool = False,
 ) -> int:
     project = project.resolve()
     try:
@@ -5165,7 +5167,7 @@ def install_into(
             return 1
 
     # 4. policy template
-    if policy_path.is_file():
+    if workspace or policy_path.is_file():
         print("  policy exists, leaving untouched")
     else:
         # write_text, not atomic_write_text: #379 is about a truncating REWRITE of

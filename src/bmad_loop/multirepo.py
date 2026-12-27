@@ -1,0 +1,723 @@
+"""Sibling-repository workspaces (``[workspace]`` in policy.toml).
+
+A workspace is a parent folder outside Git holding one BMAD documents repository
+and one or more code repositories beside it. The engine keeps driving the
+documents checkout exactly as it drives a single project, always from a unit
+worktree, so an item's status stays private until its code has landed. This
+module owns the other half: which code repositories an item targets, the
+checkouts its sessions edit, and one Git record per repository
+(``StoryTask.code_repos``).
+
+A record is a flat string mapping, persisted in ``state.json``:
+
+* ``repo`` / ``common``: the configured checkout and its Git common dir;
+* ``active`` / ``branch``: where sessions work. A worktree under
+  ``<run dir>/code/<item>/`` in worktree mode, ``repo`` itself in place;
+* ``base`` / ``target``: the commit the item started from and the branch it
+  lands on;
+* ``ready``: the checkout was mounted (a missing one is then a fault);
+* ``commit``: the item's verified result, ``base`` when nothing changed;
+* ``intent``: the exact revision about to land, saved BEFORE the target moves,
+  so a crash on either side of the merge is told apart from Git history alone;
+* ``landed``: the target revision that holds the item.
+
+Separate repositories cannot merge atomically. `integrate` therefore composes
+and checks every pending repository before the first target moves, lands them one
+at a time, and never undoes a landed one: a failure pauses the run and a resume
+continues with the repositories that are still pending. It runs only inside
+``WorktreeFlow.integration_guard``, which holds every involved repository's lock.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import tomllib
+from collections.abc import Callable, Iterable
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import yaml
+
+from . import sprintstatus, ticketlayout, verify, worksource
+from .platform_util import retrying_rmtree, safe_ref_segment, safe_segment
+
+if TYPE_CHECKING:
+    from .bmadconfig import ProjectPaths
+    from .journal import Journal
+    from .model import StoryTask
+    from .policy import Policy, WorkspacePolicy
+    from .worktree_flow import WorktreeFlow
+
+Record = dict[str, str]
+Records = dict[str, Record]
+# Copies the gitignored inputs a checkout needs: (source repo, new checkout).
+Seeder = Callable[[Path, Path], None]
+
+STORY_REPOS_FILE = "story-repos.yaml"
+CODE_DIRNAME = "code"
+CANDIDATES_DIRNAME = "code-candidates"
+# Same bound, and reason, as recovery_flow.PRESERVE_REF_PROBE_LIMIT: a free ref
+# name is looked for, never assumed, but not without end.
+_PARK_REF_PROBES = 100
+_SETTLE_PROBES = 5
+_SETTLE_DELAY_S = 1.0
+
+
+class WorkspaceError(verify.GitError):
+    """An unsafe mapping, an unavailable checkout or an incomplete integration."""
+
+
+def workspace_root(run_dir: Path) -> Path:
+    """The parent folder owning ``.bmad-loop/runs/<run id>``."""
+    return run_dir.parents[2]
+
+
+# ------------------------------------------------------------ configuration
+
+
+def roots(parent: Path, cfg: WorkspacePolicy) -> tuple[Path, dict[str, Path]]:
+    """The BMAD checkout and the code checkouts by name, each proven to be a
+    distinct Git repository directly under ``parent``. Errors name the setting."""
+    parent = parent.resolve()
+    seen: dict[Path, str] = {}
+
+    def checkout(setting: str, raw: str) -> Path:
+        path = (parent / raw).resolve()
+        if Path(raw).is_absolute() or path.parent != parent or path.name == ".bmad-loop":
+            raise WorkspaceError(
+                f"{setting} = {raw!r}: expected a Git repository directly under {parent}"
+            )
+        if not path.is_dir() or not (path / ".git").exists():
+            raise WorkspaceError(f"{setting} = {raw!r}: no Git checkout at {path}")
+        common = verify.git_common_dir(path)
+        if common in seen:
+            raise WorkspaceError(
+                f"{setting} = {raw!r}: duplicate of the repository {seen[common]} names"
+            )
+        seen[common] = setting
+        return path
+
+    docs = checkout("workspace.bmad", cfg.bmad)
+    return docs, {name: checkout(f"workspace.repos.{name}", raw) for name, raw in cfg.repos}
+
+
+def targets(cfg: WorkspacePolicy, raw: object, location: str) -> tuple[str, ...]:
+    """Validate one item's ``repos`` value. Missing metadata selects a sole
+    configured repository and is refused otherwise; nothing is ever guessed."""
+    names = dict(cfg.repos)
+    if raw is None and len(names) == 1:
+        return tuple(names)
+    if (
+        not isinstance(raw, list)
+        or not raw
+        or any(not isinstance(name, str) or name not in names for name in raw)
+        or len(set(raw)) != len(raw)
+    ):
+        raise WorkspaceError(
+            f"{location}: set repos to a nonempty list of distinct names from {sorted(names)}"
+        )
+    return tuple(sorted(raw))
+
+
+def resolve_item(
+    paths: ProjectPaths,
+    cfg: WorkspacePolicy,
+    key: str,
+    spec_folder: str = "",
+    epic: str = "",
+    entry_id: str = "",
+) -> tuple[str, ...]:
+    """The code repositories an item targets, read from its BMAD metadata: the
+    ticket's ``[[entry]]`` (``epic``), its ``stories.yaml`` entry
+    (``spec_folder``), or its key in ``story-repos.yaml`` beside the board."""
+    try:
+        if epic:
+            if not paths.initiative_folder:
+                raise WorkspaceError(f"{key}: no active initiative")
+            folder = ticketlayout.epic_folder(paths.initiative_folder, epic)
+            path = ticketlayout.breakdown_dir(folder) / "tickets.toml"
+            entries: Any = tomllib.loads(path.read_text(encoding="utf-8")).get("entry", [])
+        elif spec_folder:
+            path = paths.project / spec_folder / "stories.yaml"
+            entries = yaml.safe_load(path.read_text(encoding="utf-8"))
+        else:
+            path = paths.sprint_status.with_name(STORY_REPOS_FILE)
+            board: Any = (
+                yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else None
+            ) or {}
+            if not isinstance(board, dict):
+                raise WorkspaceError(f"{path}: expected a mapping of story key to repo names")
+            return targets(cfg, board.get(key), f"{path} ({key})")
+        matches = [row for row in entries if str(row.get("id")).strip() == (entry_id or key)]
+        if len(matches) != 1:
+            raise WorkspaceError(f"{path}: expected one entry for {key}, found {len(matches)}")
+        return targets(cfg, matches[0].get("repos"), f"{path} ({key})")
+    except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
+        raise WorkspaceError(f"cannot read the repo assignment of {key}: {exc}") from exc
+
+
+def unmapped_items(
+    paths: ProjectPaths, cfg: WorkspacePolicy, source: str, spec_folder: str = ""
+) -> list[str]:
+    """Why each unfinished item cannot be routed, for ``validate``; an item is named
+    once and a finished one never. Tickets are read from their breakdown files,
+    which hold no status, so a finished ticket without ``repos`` is listed too."""
+    items: list[tuple[str, str, str]] = []  # key, epic, entry id
+    if source == worksource.SOURCE_TICKETS:
+        folder = paths.initiative_folder
+        if folder is None:
+            return []
+        for path in sorted(ticketlayout.breakdown_dir(folder).glob("*/**/tickets.toml")):
+            epic = path.relative_to(ticketlayout.breakdown_dir(folder)).parts[0]
+            rows = tomllib.loads(path.read_text(encoding="utf-8")).get("entry", [])
+            items += [(f"{epic}/{row.get('id')}", epic, str(row.get("id"))) for row in rows]
+    elif source == worksource.SOURCE_STORIES:
+        if not spec_folder:
+            return []
+        entries = yaml.safe_load(
+            (paths.project / spec_folder / "stories.yaml").read_text(encoding="utf-8")
+        )
+        items = [(str(row.get("id")).strip(), "", "") for row in entries or []]
+    else:
+        board = sprintstatus.load(paths.sprint_status)
+        items = [(story.key, "", "") for story in board.stories if story.status != "done"]
+    problems: list[str] = []
+    for key, epic, entry_id in items:
+        try:
+            resolve_item(paths, cfg, key, spec_folder if not epic else "", epic, entry_id)
+        except WorkspaceError as exc:
+            problems.append(str(exc))
+    return problems
+
+
+# ---------------------------------------------------------------- checkouts
+
+
+def prepare(
+    parent: Path,
+    run_dir: Path,
+    policy: Policy,
+    task: StoryTask,
+    names: tuple[str, ...],
+    save: Callable[[], None],
+    seed: Seeder,
+) -> None:
+    """Record and mount the checkouts ``task`` works in. Idempotent: a recorded
+    checkout is re-validated, never re-cut, so a resume keeps its commits."""
+    _, repos = roots(parent, policy.workspace)
+    if task.code_repos and set(task.code_repos) != set(names):
+        raise WorkspaceError(
+            f"{task.story_key}: its repos changed from {sorted(task.code_repos)} to "
+            f"{sorted(names)} after it started; restore the assignment, then resume"
+        )
+    isolated = policy.scm.isolation == "worktree"
+    base_dir = run_dir / CODE_DIRNAME / safe_segment(task.story_key)
+    token = hashlib.sha256(
+        f"{run_dir.name}:{task.story_key}:{task.generation}".encode()
+    ).hexdigest()[:20]
+    # Every repository is checked before the first one is touched.
+    for name in names:
+        repo = repos[name]
+        active = base_dir / repo.name if isolated else repo
+        saved = task.code_repos.get(name)
+        if saved is not None:
+            if saved["repo"] != str(repo) or saved["active"] != str(active):
+                raise WorkspaceError(
+                    f"{name}: configured checkout changed after {task.story_key} started "
+                    f"(was {saved['repo']}, now {repo})"
+                )
+            continue
+        if not verify.worktree_clean(repo) or verify.merge_in_progress(repo):
+            raise WorkspaceError(f"{name}: {repo} has uncommitted changes; commit or stash them")
+        target = verify.current_branch(repo)
+        if not target or target == "HEAD":
+            raise WorkspaceError(f"{name}: {repo} has no branch checked out to land on")
+    for name in names:
+        repo = repos[name]
+        saved = task.code_repos.get(name)
+        if saved is None:
+            target = verify.current_branch(repo)
+            saved = {
+                "repo": str(repo),
+                "active": str(base_dir / repo.name if isolated else repo),
+                "base": verify.rev_parse_head(repo),
+                "target": target,
+                "common": str(verify.git_common_dir(repo)),
+                "branch": f"bmad-loop/{token}/{name}" if isolated else target,
+            }
+            task.code_repos[name] = saved
+            save()
+        active = Path(saved["active"])
+        if not active.exists():
+            if saved.get("ready"):
+                raise WorkspaceError(f"{name}: its worktree is missing at {active}")
+            active.parent.mkdir(parents=True, exist_ok=True)
+            verify.worktree_add(repo, active, saved["branch"], saved["base"])
+        check_mount(saved)
+        if not saved.get("ready"):
+            if isolated:
+                seed(repo, active)
+            saved["ready"] = "yes"
+            save()
+
+
+def _in_place(record: Record) -> bool:
+    return record["active"] == record["repo"]
+
+
+def check_mount(record: Record) -> None:
+    active = Path(record["active"])
+    if (
+        verify.git_common_dir(active) != Path(record["common"])
+        or verify.current_branch(active) != record["branch"]
+        or not verify.is_ancestor(active, record["base"], verify.rev_parse_head(active))
+    ):
+        raise WorkspaceError(
+            f"{active} is not on branch {record['branch']} above {record['base'][:12]}"
+        )
+
+
+def validate_records(parent: Path, policy: Policy, task: StoryTask) -> None:
+    """Refuse persisted checkouts the current configuration no longer names."""
+    _, repos = roots(parent, policy.workspace)
+    runs_dir = (parent / ".bmad-loop" / "runs").resolve()
+    for name, record in task.code_repos.items():
+        repo = repos.get(name)
+        if (
+            repo is None
+            or str(repo) != record["repo"]
+            or str(verify.git_common_dir(repo)) != record["common"]
+        ):
+            raise WorkspaceError(f"{name}: workspace.repos no longer names {record['repo']}")
+        if record.get("landed"):
+            continue  # its checkout has served its purpose, and may be gone already
+        active = Path(record["active"])
+        if policy.scm.isolation == "none":
+            if active != repo:
+                raise WorkspaceError(f"{name}: started in a worktree, but isolation is now none")
+        elif (
+            not active.resolve().is_relative_to(runs_dir)
+            or active.name != repo.name
+            or not verify.worktree_is_registered(repo, active)
+        ):
+            raise WorkspaceError(f"{name}: {active} is not a worktree this workspace created")
+        check_mount(record)
+
+
+def patches(records: Records) -> dict[str, str]:
+    """Each checkout's full change since its own base, untracked files included."""
+    result: dict[str, str] = {}
+    for name, record in records.items():
+        check_mount(record)
+        result[name] = verify.capture_diff(Path(record["active"]), record["base"])
+    return result
+
+
+# ----------------------------------------------------------------- sessions
+
+
+def session_context(task: StoryTask, run_dir: Path) -> str:
+    """The prompt suffix that points a session at its code checkouts.
+
+    Worded against the pinned ``bmad-build-auto`` contract: steps 3 and 4 stage one
+    ``{diff_file}`` from the plan's single ``baseline_revision`` and every review
+    lens reads that file, so a session launched among the documents would review a
+    docs-only diff unless told what else belongs in it."""
+    folder = run_dir / "repo-context" / safe_segment(task.story_key)
+    folder.mkdir(parents=True, exist_ok=True)
+    diff = folder / "changes.diff"
+    diff.write_text(
+        "".join(
+            f"\n### Repo {name} at {task.code_repos[name]['active']}\n{patch}"
+            for name, patch in patches(task.code_repos).items()
+        ),
+        encoding="utf-8",
+    )
+    checkouts = {
+        name: {"checkout": record["active"], "baseline": record["base"]}
+        for name, record in task.code_repos.items()
+    }
+    return (
+        "\nWorkspace instructions: this directory holds the BMAD documents only. The code for "
+        f"this item lives in these separate Git checkouts: {json.dumps(checkouts)}. Make every "
+        "code change and run every check there, and follow the agent instruction files in each "
+        "one. Do not edit any other checkout, and do not merge, push or switch branches: "
+        "bmad-loop integrates the result. Keep the plan's baseline_revision as the documents' "
+        "own commit; it does not cover the code. Whenever the skill stages {diff_file}, write "
+        "the change of every checkout above since its own baseline into it, untracked files "
+        "included, under one '### Repo <name>' heading each. The combined diff as this session "
+        f"starts is {diff}. Subagents do not see this message: repeat the checkout list and "
+        "baselines in every subagent prompt, the implementer's and each review lens's included."
+    )
+
+
+def _bystanders(parent: Path, policy: Policy, task: StoryTask) -> list[Path]:
+    """The configured code checkouts this item's sessions must leave alone: the
+    unselected ones, and in worktree mode the selected ones' own checkouts."""
+    _, repos = roots(parent, policy.workspace)
+    active = {record["active"] for record in task.code_repos.values()}
+    return [repo for repo in repos.values() if str(repo) not in active]
+
+
+def _settled_clean(repo: Path) -> bool:
+    """Whether ``repo`` is clean, given time to finish a merge: another ticket landing
+    there writes files before Git records them, which reads as dirt for a moment."""
+    for _ in range(_SETTLE_PROBES - 1):
+        if verify.worktree_clean(repo):
+            return True
+        time.sleep(_SETTLE_DELAY_S)
+    return verify.worktree_clean(repo)
+
+
+def observe_bystanders(parent: Path, policy: Policy, task: StoryTask) -> dict[Path, object]:
+    """What the checkouts a session must not touch look like before it starts.
+
+    A parallel run compares cleanliness only: another ticket may land a commit
+    there meanwhile, which moves HEAD but leaves the checkout clean."""
+    probe = verify.worktree_fingerprint if policy.scm.max_parallel == 1 else _settled_clean
+    return {repo: probe(repo) for repo in _bystanders(parent, policy, task)}
+
+
+def changed_bystanders(before: dict[Path, object], policy: Policy) -> list[Path]:
+    if policy.scm.max_parallel == 1:
+        return [r for r, seen in before.items() if verify.worktree_fingerprint(r) != seen]
+    # one already dirty beforehand proves nothing about this session
+    return [repo for repo, was_clean in before.items() if was_clean and not _settled_clean(repo)]
+
+
+# ------------------------------------------------------------- verification
+
+
+def commands(policy: Policy, records: Records) -> list[verify.CommandResult]:
+    """Run the shared and per-repo checks in every checkout, then each integration
+    check whose repositories are all present, from the folder holding them."""
+    extra = dict(policy.workspace.verify)
+    results: list[verify.CommandResult] = []
+
+    def run(label: str, cwd: Path, checks: tuple[str, ...]) -> bool:
+        local = replace(policy, verify=replace(policy.verify, commands=checks))
+        batch = verify.run_verify_commands(local, cwd)
+        results.extend(replace(item, command=f"[{label}] {item.command}") for item in batch)
+        return not any(item.interrupted for item in batch)
+
+    for name, record in records.items():
+        checks = (*policy.verify.commands, *extra.get(name, ()))
+        if checks and not run(name, Path(record["active"]), checks):
+            return results
+    if any(item.returncode != 0 for item in results):
+        return results
+    for names, command in policy.workspace.integration:
+        if set(names) <= records.keys():
+            folder = Path(records[names[0]]["active"]).parent
+            if not run("+".join(names), folder, (command,)):
+                break
+    return results
+
+
+# ------------------------------------------------------- rejected attempts
+
+
+def _park(record: Record, run_id: str, attempt: int) -> str | None:
+    """Park everything above ``base`` (commits and uncommitted work) on a recovery
+    ref in the code repository; None when there is nothing to lose."""
+    active = Path(record["active"])
+    head = verify.rev_parse_head(active)
+    dirty = not verify.worktree_clean(active)
+    if head == record["base"] and not dirty:
+        return None
+    stem = f"refs/attempt-preserve-dirty/{safe_ref_segment(run_id)}-{record['base'][:8]}-{attempt}"
+    ref = stem
+    for serial in range(2, _PARK_REF_PROBES + 2):
+        if not verify.ref_exists(active, ref):
+            break
+        ref = f"{stem}-r{serial}"
+    else:
+        raise verify.PreserveRefExhaustedError(f"no free recovery ref for {stem} in {active}")
+    if verify.snapshot_worktree(active, ref, baseline_untracked=[]) is None:
+        verify.create_ref(active, ref, head)
+    return ref
+
+
+def rewind(
+    policy: Policy, task: StoryTask, run_id: str, journal: Journal, *, forced: bool = False
+) -> None:
+    """Take every code checkout back to its base after a rejected attempt, parking
+    the attempt first. The operator's own checkouts (in-place mode) follow
+    ``scm.rollback_on_failure`` unless ``forced`` by a human-initiated re-drive."""
+    pending: list[tuple[str, Record]] = []
+    for name, record in task.code_repos.items():
+        check_mount(record)
+        active = Path(record["active"])
+        if verify.rev_parse_head(active) != record["base"] or not verify.worktree_clean(active):
+            pending.append((name, record))
+    blocked = [r for _, r in pending if _in_place(r)]
+    if blocked and not (forced or policy.scm.rollback_on_failure):
+        steps = "; ".join(f"`git -C {r['repo']} reset --hard {r['base'][:12]}`" for r in blocked)
+        raise WorkspaceError(
+            f"{task.story_key}: the rejected attempt is still in your own checkout and "
+            "[scm] rollback_on_failure is off. Save anything you want to keep, then go back to "
+            f"the starting commit ({steps}, and remove leftover untracked files)"
+        )
+    for name, record in pending:
+        active = Path(record["active"])
+        ref = _park(record, run_id, task.attempt)
+        verify.safe_rollback(active, record["base"], baseline_untracked=[])
+        record.pop("commit", None)
+        journal.append(
+            "workspace-attempt-parked", story_key=task.story_key, repo=name, snapshot_ref=ref or ""
+        )
+
+
+def _drop_worktree(record: Record) -> None:
+    """Remove a code worktree and its branch. Only a parked or landed one."""
+    repo, active = Path(record["repo"]), Path(record["active"])
+    if verify.worktree_is_registered(repo, active):
+        verify.worktree_remove(repo, active, force=True)
+    elif active.exists():
+        retrying_rmtree(active)
+    if verify.branch_exists(repo, record["branch"]):
+        verify.delete_branch(repo, record["branch"], force=True)
+
+
+def restart(
+    policy: Policy, task: StoryTask, run_id: str, journal: Journal, save: Callable[[], None]
+) -> None:
+    """Release every checkout so the item starts over from the current targets."""
+    if any(record.get("landed") for record in task.code_repos.values()):
+        raise WorkspaceError(
+            f"{task.story_key}: part of its code has already landed, so it cannot start over"
+        )
+    mounted = {n: r for n, r in task.code_repos.items() if not _in_place(r)}
+    if len(mounted) != len(task.code_repos):
+        rewind(policy, task, run_id, journal, forced=task.rearmed or task.resolved_redrive)
+    for name, record in mounted.items():
+        if Path(record["active"]).exists():
+            ref = _park(record, run_id, task.attempt)
+            journal.append(
+                "workspace-attempt-parked",
+                story_key=task.story_key,
+                repo=name,
+                snapshot_ref=ref or "",
+            )
+        _drop_worktree(record)
+    task.code_repos = {}
+    save()
+
+
+def discard(flow: WorktreeFlow, task: StoryTask) -> None:
+    """Close a deferred item's checkouts the way ``integrate_unit`` closes its
+    documents mount: a patch per repo, then keep or drop per ``keep_failed``."""
+    folder = flow.run_dir / "failed" / safe_segment(task.story_key)
+    for name, record in task.code_repos.items():
+        active = Path(record["active"])
+        if not active.exists():
+            continue
+        patch = verify.capture_diff(
+            active, record["base"], max_file_bytes=flow.failed_diff_max_bytes()
+        )
+        if patch:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{name}.patch").write_text(patch, encoding="utf-8")
+        if _in_place(record):
+            continue
+        kept = flow.policy.scm.keep_failed
+        if not kept:
+            _park(record, flow.state.run_id, task.attempt)
+            _drop_worktree(record)
+        flow.journal.append(
+            "workspace-closed", story_key=task.story_key, repo=name, path=str(active), kept=kept
+        )
+    if any(_in_place(record) for record in task.code_repos.values()):
+        rewind(flow.policy, task, flow.state.run_id, flow.journal)
+
+
+# -------------------------------------------------------------- integration
+
+
+def finalize(
+    parent: Path,
+    policy: Policy,
+    task: StoryTask,
+    message: str,
+    save: Callable[[], None],
+    journal: Journal,
+) -> None:
+    """Collapse each changed checkout into one commit on its base.
+
+    Saved per repository. A crash between a commit and its save squashes again on
+    resume, onto the same base and with the same tree, so no commit is doubled."""
+    validate_records(parent, policy, task)
+    changes = patches(task.code_repos)
+    if not any(changes.values()) and not task.ticket_park_pending:
+        raise WorkspaceError(f"{task.story_key}: no code changed in {', '.join(changes)}")
+    for name, record in task.code_repos.items():
+        active = Path(record["active"])
+        if record.get("commit"):
+            if verify.rev_parse_head(active) != record["commit"] or not verify.worktree_clean(
+                active
+            ):
+                raise WorkspaceError(f"{name}: {active} changed after its commit was recorded")
+            continue
+        head: str | None = record["base"]
+        if changes[name]:
+            head = verify.finalize_commit(active, record["base"], message)
+            if not head:
+                raise WorkspaceError(f"{name}: its changes in {active} produced no commit")
+        record["commit"] = head
+        save()
+        journal.append(
+            "workspace-commit",
+            story_key=task.story_key,
+            repo=name,
+            commit=head,
+            changed=bool(changes[name]),
+        )
+
+
+def fully_landed(task: StoryTask) -> bool:
+    return bool(task.code_repos) and all(r.get("landed") for r in task.code_repos.values())
+
+
+def _read_target(name: str, record: Record) -> str:
+    """The target's head, with ``landed`` set when Git history already proves it."""
+    repo = Path(record["repo"])
+    if (
+        verify.current_branch(repo) != record["target"]
+        or not verify.worktree_clean(repo)
+        or verify.merge_in_progress(repo)
+    ):
+        raise WorkspaceError(
+            f"{name}: {repo} must be clean, on {record['target']} and not mid-merge"
+        )
+    head = verify.rev_parse_head(repo)
+    if landed := record.get("landed"):
+        if not verify.is_ancestor(repo, landed, head):
+            raise WorkspaceError(
+                f"{name}: {record['target']} no longer contains the landed commit {landed[:12]}"
+            )
+        return head
+    if verify.rev_parse_head(Path(record["active"])) != record["commit"]:
+        raise WorkspaceError(f"{name}: {record['active']} moved after verification")
+    # Any of these on the target means the item is: the revision this run was about
+    # to land, or the item's own commit (in place, unchanged, or merged by hand).
+    for revision in (record.get("intent"), record["commit"]):
+        if revision and verify.is_ancestor(repo, revision, head):
+            record["landed"] = revision
+            break
+    else:
+        if _in_place(record):
+            raise WorkspaceError(f"{name}: {repo} no longer contains {record['commit'][:12]}")
+    return head
+
+
+def _drop_candidates(flow: WorktreeFlow, task: StoryTask, folder: Path) -> None:
+    for record in task.code_repos.values():
+        path = folder / Path(record["repo"]).name
+        if verify.worktree_is_registered(Path(record["repo"]), path):
+            verify.worktree_remove(Path(record["repo"]), path, force=True)
+    if folder.exists():
+        retrying_rmtree(folder)
+
+
+def integrate(flow: WorktreeFlow, task: StoryTask, seed: Seeder) -> None:
+    """Land every pending code repository, before the documents merge."""
+    policy = flow.policy
+    records = task.code_repos
+    validate_records(workspace_root(flow.run_dir), policy, task)
+    heads = {name: _read_target(name, record) for name, record in records.items()}
+    flow._save()
+    pending = [name for name, record in records.items() if not record.get("landed")]
+    if not pending:
+        return
+    folder = flow.run_dir / CANDIDATES_DIRNAME / safe_segment(task.story_key)
+    _drop_candidates(flow, task, folder)
+    moved = any(heads[name] != record["base"] for name, record in records.items())
+    configured = policy.scm.verify_candidate
+    check = configured == "always" or (configured == "if-moved" and moved)
+    # The checks need every repository side by side; without them only what lands.
+    composed: Records = {}
+    for name in records if check else pending:
+        record = records[name]
+        repo = Path(record["repo"])
+        path = folder / repo.name
+        folder.mkdir(parents=True, exist_ok=True)
+        verify.worktree_add_detached(repo, path, heads[name])
+        composed[name] = {**record, "active": str(path)}
+        if name in pending:
+            try:
+                verify.merge_branch(
+                    path,
+                    record["commit"],
+                    strategy=policy.scm.merge_strategy,
+                    message=f"Integrate {task.story_key} ({name})",
+                )
+            except verify.GitError as exc:
+                raise WorkspaceError(
+                    f"{name}: {record['branch']} does not merge into {record['target']}, which "
+                    f"was not touched. Merge {record['branch']} into {record['target']} in "
+                    f"{repo} yourself, then resume. {exc}"
+                ) from exc
+            record["intent"] = verify.rev_parse_head(path)
+    flow._save()
+    if check:
+        for name, record in composed.items():
+            seed(Path(record["repo"]), Path(record["active"]))
+        for result in commands(policy, composed):
+            flow.journal.append(
+                "workspace-check",
+                story_key=task.story_key,
+                command=result.command,
+                returncode=result.returncode,
+            )
+            if result.interrupted or result.returncode != 0:
+                raise WorkspaceError(
+                    f"the merged code failed `{result.command}` in {folder}, and nothing more "
+                    f"was merged: {result.output_tail}"
+                )
+    for name in pending:
+        record = records[name]
+        repo = Path(record["repo"])
+        if verify.rev_parse_head(repo) != heads[name] or not verify.worktree_clean(repo):
+            raise WorkspaceError(f"{name}: {repo} changed while its merge was being checked")
+        verify.merge_branch(repo, record["intent"], strategy="ff")
+        if verify.rev_parse_head(repo) != record["intent"]:
+            raise WorkspaceError(f"{name}: cannot confirm the merge in {repo}")
+        record["landed"] = record["intent"]
+        flow._save()
+        flow.journal.append(
+            "workspace-landed", story_key=task.story_key, repo=name, commit=record["landed"]
+        )
+    _drop_candidates(flow, task, folder)
+
+
+def cleanup(flow: WorktreeFlow, task: StoryTask) -> None:
+    """Retire a landed item's worktrees. Anything unexpected there is kept and
+    journaled: the code is safe on its target, so this never stops a run."""
+    for name, record in task.code_repos.items():
+        active = Path(record["active"])
+        if _in_place(record) or not record.get("landed") or not active.exists():
+            continue
+        try:
+            check_mount(record)
+            if verify.rev_parse_head(active) != record["commit"] or not verify.worktree_clean(
+                active
+            ):
+                raise WorkspaceError(f"changed after it landed: {active}")
+            verify.worktree_remove(Path(record["repo"]), active, force=True)
+            if flow.policy.scm.delete_branch:
+                verify.delete_branch(Path(record["repo"]), record["branch"], force=True)
+        except (OSError, verify.GitError) as exc:
+            flow.journal.append(
+                "workspace-cleanup-warning",
+                story_key=task.story_key,
+                repo=name,
+                reason=str(exc),
+            )
+
+
+def recorded_repos(tasks: Iterable[StoryTask]) -> list[Path]:
+    """Every code repository a run's items recorded, for run-dir reclaim."""
+    return sorted({Path(r["repo"]) for task in tasks for r in task.code_repos.values()})

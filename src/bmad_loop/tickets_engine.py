@@ -145,6 +145,7 @@ from typing import Any, NoReturn, Protocol
 from . import (
     deferredwork,
     gates,
+    multirepo,
     skill_locate,
     ticketlayout,
     ticketstore,
@@ -234,6 +235,7 @@ from .tickets_source import (
     epic_boundary,
     path_overlaps,
     plan_planned,
+    row_label,
     ticket_binding,
     wants_thorough,
 )
@@ -447,9 +449,11 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
             # parent-rooted ones raise here, before the base engine touches them
             tree_pin(state, paths)
         if state is not None and paths is not None and state.store_topology:
-            kwargs["paths"] = ticketstore.with_shared_store(
-                paths, live_store_topology(state, paths.project)
-            )
+            # recorded relative to where the run lives, a workspace's parent folder
+            policy = kwargs.get("policy")
+            in_workspace = policy is not None and policy.workspace.enabled
+            root = Path(state.project) if in_workspace else paths.project
+            kwargs["paths"] = ticketstore.with_shared_store(paths, live_store_topology(state, root))
         super().__init__(*args, **kwargs)
         # pin the mode so resume/resolve rebuild a TicketsEngine without policy.
         self.state.source = SOURCE_TICKETS
@@ -467,7 +471,7 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         """The ticket store the run recorded at its start, located on the live
         project (:func:`~bmad_loop.runs.live_store_topology`); None when it recorded
         none (no initiative to classify, or a run older than the record)."""
-        recorded = live_store_topology(self.state, self.paths.project)
+        recorded = live_store_topology(self.state, self._control_root)
         return ticketstore.StoreTopology.from_dict(recorded) if recorded else None
 
     @property
@@ -519,7 +523,48 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         """The ticket's placeholder: epic 0, bound to the binding its pick resolved."""
         task = StoryTask(story_key=key, epic=0)
         task.ticket = self._picked.pop(key, None)
+        if self.policy.workspace.enabled and task.ticket:
+            task.reserved_repos = self._binding_repos(key, task.ticket)
         return task
+
+    def _binding_repos(self, ref: str, binding: TicketBinding) -> tuple[str, ...]:
+        return multirepo.resolve_item(
+            self.paths,
+            self.policy.workspace,
+            ref,
+            epic=binding.epic_slug,
+            entry_id=binding.id,
+        )
+
+    def _row_repos(self, row: TicketRow) -> tuple[str, ...]:
+        """The repositories ``row`` would reserve. An unroutable ticket reserves them
+        all, so it waits for the running ones; its own pick then names the fault."""
+        try:
+            return multirepo.resolve_item(
+                self.paths,
+                self.policy.workspace,
+                row_label(row),
+                epic=row.epic,
+                entry_id=row.id or "",
+            )
+        except multirepo.WorkspaceError:
+            return tuple(dict(self.policy.workspace.repos))
+
+    def _reserved_repos(self) -> frozenset[str]:
+        """The repositories of every ticket between dispatch and landing, rebuilt from
+        run state, so a restarted coordinator holds what the last one did."""
+        workspace = self.policy.workspace
+        if not workspace.enabled:
+            return frozenset()
+        held: set[str] = set()
+        for ref in (
+            *self.state.in_flight_keys(),
+            *self.state.integration_queue,
+            *self.state.recut_pending,
+        ):
+            task = self.state.tasks[ref]
+            held.update(task.reserved_repos or task.code_repos or dict(workspace.repos))
+        return frozenset(held)
 
     def _admit(self) -> bool:
         """One admission round; True when the run has nothing left to do (the
@@ -584,6 +629,8 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         )
         ready = self._tickets_source.ready(
             self._phases(),
+            repo_targets=self._row_repos if self.policy.workspace.enabled else None,
+            reserved_repos=self._reserved_repos(),
             pending=pending,
             barrier_epics=barrier,
             limit=limit,
@@ -653,7 +700,13 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
                 Halt("tree-fault", decision.ref, decision.row, f"tickets.py {e.kind}: {e}")
             )
         self._gate_ignored_plan(decision.ref, decision.row, Path(found.plan))
-        self._picked[decision.ref] = ticket_binding(found)
+        binding = ticket_binding(found)
+        if self.policy.workspace.enabled:
+            try:
+                self._binding_repos(decision.ref, binding)
+            except multirepo.WorkspaceError as exc:
+                self._pause_ticket_pick(Halt("tree-fault", decision.ref, decision.row, str(exc)))
+        self._picked[decision.ref] = binding
         return TicketRef(key=decision.ref, row=decision.row)
 
     def _bind_worker_unit(self, key: str) -> None:
@@ -1360,7 +1413,7 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         resume after a project move reads it under the live project
         (:func:`~bmad_loop.runs.rebase_recorded_project_path`). A plan outside
         the recorded project is left as recorded."""
-        return rebase_recorded_project_path(Path(ticket.plan), self.state, self.paths.project)
+        return rebase_recorded_project_path(Path(ticket.plan), self.state, self._control_root)
 
     def _bound_plan(self, task: StoryTask) -> Path | None:
         """The ticket's plan as ``find`` named it at pick time (moved with the
@@ -2108,7 +2161,7 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         if plan is None or ticket is None:
             return
         record = WorkerRecord.from_dict(task.story_key, self.state.workers[task.story_key])
-        liveness = self._worker_liveness(record, run_dir_for(self.paths.project, record.run_id))
+        liveness = self._worker_liveness(record, run_dir_for(self._control_root, record.run_id))
         if record.state not in ("built", "deferred") or liveness != "dead":
             self._pause_rearm(
                 task,
@@ -2408,6 +2461,11 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         except TicketsError as e:
             self._pause_post_landing_mark(task, target, f"tickets.py {e.kind}: {e}")
         if not self._commit_marked_plan(task, target):
+            if task.code_repos:
+                # Later work must not start on documents that disagree with the code.
+                self._pause_post_landing_mark(
+                    task, target, "the BMAD documents commit failed (see the journal)"
+                )
             return  # latch kept: a resume marks (a no-op) and commits again
         task.ticket_done_pending = False
         task.ticket_park_pending = ""

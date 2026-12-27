@@ -658,6 +658,8 @@ class StoryTask:
     # The ``sweep-migrated`` row's counts (converted / entries_now / open_now),
     # persisted with the identity so a replay needs no migrate-* record reads.
     migration_delivery_counts: dict[str, int] | None = None
+    reserved_repos: tuple[str, ...] = ()
+    code_repos: dict[str, dict[str, str]] = field(default_factory=dict)
     baseline_commit: str | None = None
     # untracked, non-ignored paths present at baseline capture (repo-relative
     # posix). On rollback only paths NOT in this set are removed, so files the
@@ -1271,6 +1273,17 @@ class StoryTask:
             return None
         return record
 
+    def repo_summary(self) -> str:
+        def describe(record: dict[str, str]) -> str:
+            if record.get("commit") == record.get("base"):
+                return "unchanged"
+            for key in ("landed", "commit"):
+                if record.get(key):
+                    return f"{key} {record[key][:10]}"
+            return "pending"
+
+        return ", ".join(f"{name} {describe(r)}" for name, r in self.code_repos.items())
+
     def to_dict(self, mount_project: Path | None = None) -> dict[str, Any]:
         """``mount_project`` anchors the relative spec spellings: see
         :meth:`_serialized_worktree_path`. ``RunState.to_dict`` passes each task's."""
@@ -1301,6 +1314,8 @@ class StoryTask:
                 if self.migration_delivery_counts is not None
                 else None
             ),
+            **({"reserved_repos": list(self.reserved_repos)} if self.reserved_repos else {}),
+            **({"code_repos": self.code_repos} if self.code_repos else {}),
             "baseline_commit": self.baseline_commit,
             "baseline_untracked": self.baseline_untracked,
             "baseline_artifacts": self.baseline_artifacts,
@@ -1594,6 +1609,8 @@ class StoryTask:
                 if d.get("migration_delivery_counts") is not None
                 else None
             ),
+            reserved_repos=tuple(d.get("reserved_repos", ())),
+            code_repos=d.get("code_repos", {}),
             baseline_commit=d.get("baseline_commit"),
             baseline_untracked=(
                 [str(p) for p in d["baseline_untracked"]]

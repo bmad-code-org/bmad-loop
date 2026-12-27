@@ -25366,7 +25366,7 @@ def test_validate_is_silent_on_a_tracked_ledger_under_worktree_isolation(
 def _isolated_ledger_probe(tmp_path, ledger: Path) -> checks_mod.ValidationReport:
     report = checks_mod.ValidationReport()
     paths = types.SimpleNamespace(repo_root=tmp_path / "repo", deferred_work=ledger)
-    pol = types.SimpleNamespace(scm=types.SimpleNamespace(isolation="worktree"))
+    pol = types.SimpleNamespace(unit_isolation="worktree")
     cli._validate_isolated_ledger_ignored(paths, pol, report)  # type: ignore[arg-type]
     return report
 
@@ -31567,7 +31567,7 @@ def test_resolve_restore_patch_latches_the_evacuated_copy(project_v7):
     copy = runs.evacuated_patch_path(run.run_dir, "s1")
     copy.parent.mkdir(parents=True)
     copy.write_text("diff\n", encoding="utf-8")
-    pol = types.SimpleNamespace(scm=types.SimpleNamespace(isolation="none"))
+    pol = types.SimpleNamespace(unit_isolation="none")
 
     for raw in (str(plan.with_suffix(".patch")), str(copy)):
         args = argparse.Namespace(restore_patch=raw, interactive=False)

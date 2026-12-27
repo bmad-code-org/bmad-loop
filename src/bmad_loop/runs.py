@@ -4296,6 +4296,12 @@ def delete_run(
                 )
             if fault is not None:
                 notes.append(f"run {run_dir.name} deleted, but {fault}")
+        if state is not None:
+            from .multirepo import recorded_repos  # lazy: multirepo -> verify -> runs
+
+            for code_repo in recorded_repos(state.tasks.values()):
+                if (left := _prune_deleted_run_worktrees(code_repo, run_res)) is not None:
+                    notes.append(f"run {run_dir.name} deleted, but {left}")
         notes.extend(
             f"run {run_dir.name} deleted; {_pruned_clone_line(clone, line, fault)}"
             for clone, line in clone_records
@@ -4557,7 +4563,14 @@ def _archive_run_locked(project: Path, run_dir: Path) -> Path:
 # still see and resume, not one you can still re-read every artifact of. Imported
 # from the writer rather than re-spelled, so the reclaim cannot drift from the
 # directory `Journal.write_verify_stream` actually creates.
-_HEAVY_RUN_ENTRIES = ("worktrees", "candidates", "candidate-pool", VERIFY_DIR)
+_HEAVY_RUN_ENTRIES = (
+    "worktrees",
+    "candidates",
+    "candidate-pool",
+    "code",
+    "code-candidates",
+    VERIFY_DIR,
+)
 
 
 def heavy_run_entries(run_dir: Path) -> list[Path]:
@@ -4844,10 +4857,31 @@ def reconcile_orphan_worktrees(
     (:func:`~bmad_loop.workspace.private_submodule_clone_degrades`), pinned to the
     run's state; a line that cannot be journaled (state unreadable, append failed)
     joins ``fault`` rather than raising."""
+    from .multirepo import recorded_repos  # lazy: multirepo -> verify -> runs
+
+    run_res = run_dir.resolve()
+    state = _state_or_none(run_dir)
+    if state is not None and (code_repos := recorded_repos(state.tasks.values())):
+        # A workspace run also mounted worktrees of its code repositories. Each is
+        # reconciled on its own terms, so one that cannot be listed hides no other.
+        done: list[Path] = []
+        problems: list[str] = []
+        for each in dict.fromkeys([repo, *code_repos]):
+            part, problem = _reconcile_repo_worktrees(each, run_dir, run_res, dry_run=dry_run)
+            done += part
+            if problem is not None:
+                problems.append(f"{each}: {problem}")
+        return done, "; ".join(problems) or None
+    return _reconcile_repo_worktrees(repo, run_dir, run_res, dry_run=dry_run)
+
+
+def _reconcile_repo_worktrees(
+    repo: Path, run_dir: Path, run_res: Path, *, dry_run: bool
+) -> tuple[list[Path], str | None]:
+    """:func:`reconcile_orphan_worktrees` for one repository."""
     # lazy: workspace -> recovery_flow -> runs
     from .workspace import private_submodule_clone_degrades
 
-    run_res = run_dir.resolve()
     try:
         worktrees = verify.worktree_list(repo)
     except verify.GitError as exc:
