@@ -924,7 +924,7 @@ def build_run_state(
     ``store_topology``) and ``target_branch`` come verbatim from the seed — the
     coordinator's — instead of the arguments, the unit rides ``story_filter`` with
     ``max_stories = 1``, and the ``worker_*`` pins are stamped (``worker_carry``:
-    a re-cut unit's earlier spend)."""
+    a re-cut unit's earlier spend; ``worker_repos``: its reserved code repositories)."""
     tickets = source == worksource.SOURCE_TICKETS
     if worker is not None:
         initiative = worker.initiative
@@ -959,6 +959,7 @@ def build_run_state(
         state.worker_slots = worker.slots
         state.worker_base = worker.base
         state.worker_carry = dict(worker.carry) if worker.carry is not None else None
+        state.worker_repos = worker.repos
     return state
 
 

@@ -58,6 +58,8 @@ Record = dict[str, str]
 Records = dict[str, Record]
 # Copies the gitignored inputs a checkout needs: (source repo, new checkout).
 Seeder = Callable[[Path, Path], None]
+# An epic's slug to its breakdown file and that file's ``[[entry]]`` rows.
+EpicReader = Callable[[str], tuple[Path, list[Any]]]
 
 STORY_REPOS_FILE = "story-repos.yaml"
 CODE_DIRNAME = "code"
@@ -125,6 +127,27 @@ def targets(cfg: WorkspacePolicy, raw: object, location: str) -> tuple[str, ...]
     return tuple(sorted(raw))
 
 
+def _read_epic(paths: ProjectPaths, epic: str) -> tuple[Path, list[Any]]:
+    if not paths.initiative_folder:
+        raise WorkspaceError(f"{epic}: no active initiative")
+    folder = ticketlayout.epic_folder(paths.initiative_folder, epic)
+    path = ticketlayout.breakdown_dir(folder) / "tickets.toml"
+    return path, tomllib.loads(path.read_text(encoding="utf-8")).get("entry", [])
+
+
+def epic_reader(paths: ProjectPaths) -> EpicReader:
+    """A reader that parses each epic's breakdown once, for a caller that asks about
+    many of its tickets and wants one answer for all of them."""
+    seen: dict[str, tuple[Path, list[Any]]] = {}
+
+    def read(epic: str) -> tuple[Path, list[Any]]:
+        if epic not in seen:
+            seen[epic] = _read_epic(paths, epic)
+        return seen[epic]
+
+    return read
+
+
 def resolve_item(
     paths: ProjectPaths,
     cfg: WorkspacePolicy,
@@ -132,17 +155,16 @@ def resolve_item(
     spec_folder: str = "",
     epic: str = "",
     entry_id: str = "",
+    *,
+    read_epic: EpicReader | None = None,
 ) -> tuple[str, ...]:
     """The code repositories an item targets, read from its BMAD metadata: the
     ticket's ``[[entry]]`` (``epic``), its ``stories.yaml`` entry
     (``spec_folder``), or its key in ``story-repos.yaml`` beside the board."""
+    entries: Any
     try:
         if epic:
-            if not paths.initiative_folder:
-                raise WorkspaceError(f"{key}: no active initiative")
-            folder = ticketlayout.epic_folder(paths.initiative_folder, epic)
-            path = ticketlayout.breakdown_dir(folder) / "tickets.toml"
-            entries: Any = tomllib.loads(path.read_text(encoding="utf-8")).get("entry", [])
+            path, entries = read_epic(epic) if read_epic else _read_epic(paths, epic)
         elif spec_folder:
             path = paths.project / spec_folder / "stories.yaml"
             entries = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -375,20 +397,43 @@ def _settled_clean(repo: Path) -> bool:
     return verify.worktree_clean(repo)
 
 
-def observe_bystanders(parent: Path, policy: Policy, task: StoryTask) -> dict[Path, object]:
-    """What the checkouts a session must not touch look like before it starts.
+@dataclass(frozen=True)
+class Bystander:
+    """A checkout a session must not touch, as it was before that session."""
 
-    A parallel run compares cleanliness only: another ticket may land a commit
-    there meanwhile, which moves HEAD but leaves the checkout clean."""
-    probe = verify.worktree_fingerprint if policy.scm.max_parallel == 1 else _settled_clean
-    return {repo: probe(repo) for repo in _bystanders(parent, policy, task)}
+    seen: verify.TreeFingerprint
+    clean: bool
 
 
-def changed_bystanders(before: dict[Path, object], policy: Policy) -> list[Path]:
-    if policy.scm.max_parallel == 1:
-        return [r for r, seen in before.items() if verify.worktree_fingerprint(r) != seen]
-    # one already dirty beforehand proves nothing about this session
-    return [repo for repo, was_clean in before.items() if was_clean and not _settled_clean(repo)]
+def observe_bystanders(parent: Path, policy: Policy, task: StoryTask) -> dict[Path, Bystander]:
+    """What the checkouts a session must not touch look like before it starts."""
+    before: dict[Path, Bystander] = {}
+    for repo in _bystanders(parent, policy, task):
+        clean = _settled_clean(repo) if policy.scm.max_parallel > 1 else verify.worktree_clean(repo)
+        before[repo] = Bystander(verify.worktree_fingerprint(repo), clean)
+    return before
+
+
+def changed_bystanders(
+    before: dict[Path, Bystander], policy: Policy, landings: Callable[[], set[str]]
+) -> list[Path]:
+    """The checkouts whose commit or content moved. In a parallel run another ticket
+    may land there meanwhile: a checkout that was clean, is clean again and stands on
+    one of ``landings`` (the revisions the coordinator recorded) is accounted for."""
+
+    def landed(repo: Path, was: Bystander) -> bool:
+        return (
+            policy.scm.max_parallel > 1
+            and was.clean
+            and _settled_clean(repo)
+            and verify.rev_parse_head(repo) in landings()
+        )
+
+    return [
+        repo
+        for repo, was in before.items()
+        if verify.worktree_fingerprint(repo) != was.seen and not landed(repo, was)
+    ]
 
 
 # ------------------------------------------------------------- verification

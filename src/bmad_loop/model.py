@@ -1063,7 +1063,8 @@ class StoryTask:
     def recut_placeholder(self, preserve_ref: str) -> StoryTask:
         """The fresh PENDING task a re-cut unit is re-dispatched from.
 
-        It keeps what names the unit (``ticket``, ``dw_ids``, ``bundle_file``)
+        It keeps what names the unit (``ticket``, ``dw_ids``, ``bundle_file``,
+        ``reserved_repos``)
         and what accrues across every attempt (``tokens``, ``sessions``,
         ``token_budget_warned``, ``worked_s``, ``restart_worked_s``). It counts
         the re-cut (``recut_count``) and appends ``preserve_ref``, where the
@@ -1085,6 +1086,7 @@ class StoryTask:
             ticket=self.ticket,
             dw_ids=list(self.dw_ids),
             bundle_file=self.bundle_file,
+            reserved_repos=self.reserved_repos,
             tokens=deepcopy(self.tokens),
             sessions=deepcopy(self.sessions),
             token_budget_warned=self.token_budget_warned,
@@ -2034,6 +2036,10 @@ class RunState:
     # every carried session's. None for every other run; written present-only so
     # legacy-shaped state round-trips byte-stable.
     worker_carry: dict[str, Any] | None = None
+    # A worker run in a workspace only: the code repositories its coordinator reserved
+    # for the unit (`workerrun.WorkerSeed.repos`). The worker resolves its targets from
+    # the live metadata and refuses to mount any other set. Present-only as above.
+    worker_repos: tuple[str, ...] = ()
     # A NESTED auto-sweep's pin: the id of the run whose engine composed this
     # sweep in its own process (`runsetup.compose_sweep`, from
     # `runs.owner_run_dir()`), or None for a top-level `bmad-loop sweep`, a worker
@@ -2435,6 +2441,8 @@ class RunState:
         }
         if self.worker_carry is not None:
             d["worker_carry"] = dict(self.worker_carry)  # present-only
+        if self.worker_repos:
+            d["worker_repos"] = list(self.worker_repos)  # present-only
         return d
 
     @classmethod
@@ -2470,6 +2478,7 @@ class RunState:
             worker_slots=_optional_int(d.get("worker_slots")),
             worker_base=_optional_str(d.get("worker_base")),
             worker_carry=_optional_dict(d.get("worker_carry")),
+            worker_repos=tuple(d.get("worker_repos", ())),
             owner_run=_optional_str(d.get("owner_run")),
             sweep_options_version=int(d.get("sweep_options_version", 0)),
             sweep_options_digest=str(d.get("sweep_options_digest", "")),

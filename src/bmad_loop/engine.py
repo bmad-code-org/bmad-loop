@@ -4306,6 +4306,21 @@ class Engine:
                 self._workspace_busy = True
             yield
 
+    def _recorded_landings(self) -> set[str]:
+        """Every revision this run, or a worker's coordinator, recorded as landed or
+        about to land on a code target. Saved before the target moves, so a target
+        standing on anything else was moved by someone else."""
+        state = self.state
+        if state.worker_of:
+            state = load_state(run_dir_for(self._control_root, state.worker_of))
+        return {
+            record[field]
+            for task in state.tasks.values()
+            for record in task.code_repos.values()
+            for field in ("intent", "landed")
+            if field in record
+        }
+
     def _prepare_repos(self, task: StoryTask) -> None:
         """Resolve ``task``'s target repositories and mount their checkouts, or pause
         naming the metadata or checkout to fix. Nothing has been dispatched yet."""
@@ -4320,6 +4335,13 @@ class Engine:
                 binding.epic_slug if binding else "",
                 binding.id if binding else "",
             )
+            reserved = self.state.worker_repos
+            if reserved and set(names) != set(reserved):
+                raise multirepo.WorkspaceError(
+                    f"its coordinator reserved {', '.join(reserved)}, but it is now assigned "
+                    f"{', '.join(names)}, which another ticket may be working in. Restore the "
+                    "assignment"
+                )
             multirepo.prepare(
                 self._control_root,
                 self.run_dir,
@@ -10555,7 +10577,7 @@ class Engine:
                         user_skill_rows.append(
                             (skill, found.root, module_record_version(found.path.parent, skill))
                         )
-        bystanders: dict[Path, object] = {}
+        bystanders: dict[Path, multirepo.Bystander] = {}
         if task.code_repos:
             if cfg.permission_mode == "sandboxed":
                 # The packaged sandbox grants cover the session's own checkout only.
@@ -10867,8 +10889,10 @@ class Engine:
             # After the record is saved: a resume then continues from this session's
             # result instead of paying for it again.
             try:
-                strayed = multirepo.changed_bystanders(bystanders, self.policy)
-            except (OSError, verify.GitError) as exc:
+                strayed = multirepo.changed_bystanders(
+                    bystanders, self.policy, self._recorded_landings
+                )
+            except (OSError, ValueError, verify.GitError) as exc:
                 self._escalation_pause(
                     f"cannot tell whether {task_id} left the other checkouts alone: {exc}. "
                     f"Then `bmad-loop resume {self.state.run_id}`",

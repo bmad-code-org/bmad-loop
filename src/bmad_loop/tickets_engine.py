@@ -429,6 +429,8 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         self._noted: set[tuple[str, str, str]] = set()
         # ref -> binding resolved at pick time, attached when the task registers.
         self._picked: dict[str, TicketBinding] = {}
+        # This admission round's reading of the repo assignments (`_admit`).
+        self._read_epic: multirepo.EpicReader | None = None
         # story key -> plan status its last review launched on (`_verify_review`).
         self._review_entered: dict[str, str] = {}
         # One gate check's `v6_key` claims snapshot, read on the first v6
@@ -534,6 +536,7 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
             ref,
             epic=binding.epic_slug,
             entry_id=binding.id,
+            read_epic=self._read_epic,
         )
 
     def _row_repos(self, row: TicketRow) -> tuple[str, ...]:
@@ -546,6 +549,7 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
                 row_label(row),
                 epic=row.epic,
                 entry_id=row.id or "",
+                read_epic=self._read_epic,
             )
         except multirepo.WorkspaceError:
             return tuple(dict(self.policy.workspace.repos))
@@ -568,7 +572,16 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
 
     def _admit(self) -> bool:
         """One admission round; True when the run has nothing left to do (the
-        sequential path's max-stories stop or run end)."""
+        sequential path's max-stories stop or run end). In a workspace the round
+        judges and reserves every ticket on one reading of its epic's assignments."""
+        if self.policy.workspace.enabled:
+            self._read_epic = multirepo.epic_reader(self.paths)
+        try:
+            return self._admit_round()
+        finally:
+            self._read_epic = None
+
+    def _admit_round(self) -> bool:
         records = self._worker_records()
         max_parallel = self.policy.scm.max_parallel
         if (
