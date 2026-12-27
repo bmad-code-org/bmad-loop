@@ -6,12 +6,22 @@ The sandbox is a parent folder outside Git holding the documents repository
 touch. Sessions are scripted, so no test consumes a token.
 """
 
+import contextlib
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from conftest import copy_project, git, install_base_skills, install_bmad_config
+from conftest import (
+    _FAIL,
+    _OK,
+    copy_project,
+    git,
+    install_base_skills,
+    install_bmad_config,
+    machine_json,
+)
 from test_engine_worktree import (
     commit_sprint,
     wt_bad_dev,
@@ -22,9 +32,9 @@ from test_engine_worktree import (
 
 from bmad_loop import bmadconfig, cli, multirepo, policy, runs, ticketlayout, verify
 from bmad_loop.adapters.mock import MockAdapter
-from bmad_loop.engine import Engine
+from bmad_loop.engine import Engine, RunPaused
 from bmad_loop.journal import Journal, load_state, save_state
-from bmad_loop.model import Phase, RunState, StoryTask
+from bmad_loop.model import PAUSE_ESCALATION, Phase, RunState, StoryTask
 from bmad_loop.platform_util import file_lock
 
 KEY = "1-1-a"
@@ -100,7 +110,7 @@ def dev(project, *names, text="change", then=None):
 
     def effect(spec):
         checkouts = checkouts_of(spec)
-        for name in names:
+        for name in checkouts.keys() & set(names):
             (Path(checkouts[name]["checkout"]) / "src.txt").write_text(f"{name} {text}\n")
         if then is not None:
             then(checkouts)
@@ -174,6 +184,24 @@ def test_a_stories_manifest_entry_names_its_repos(siblings, project):
     assert len(problems) == 1 and "stories.yaml (2)" in problems[0]
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["- id: '1'\n  repos: [mobile\n", "just text\n", "- 1\n- 2\n"],
+    ids=["yaml", "str", "ints"],
+)
+def test_a_malformed_manifest_is_a_finding_not_a_crash(siblings, project, capsys, text):
+    install_bmad_config(project)
+    folder = project.project / "epic"
+    folder.mkdir()
+    (folder / "stories.yaml").write_text(text)
+    with pytest.raises(multirepo.WorkspaceError, match="stories.yaml"):
+        multirepo.unmapped_items(project, workspace(), "stories", "epic")
+    argv = ["validate", "--project", str(siblings), "--spec", "epic", "--json"]
+    findings = machine_json(argv, capsys, rc=1)["findings"]
+    (finding,) = [f for f in findings if f["check"] == "workspace.targets"]
+    assert finding["severity"] == "warning" and "cannot read" in finding["message"]
+
+
 def test_workspace_policy_refuses_auto_sweeps():
     with pytest.raises(policy.PolicyError, match="sweep.auto"):
         policy.loads(CONFIG + '[sweep]\nauto = "run-end"\n')
@@ -201,30 +229,70 @@ def test_documents_are_isolated_even_when_code_is_in_place():
 @pytest.mark.parametrize(
     "names,ran",
     [
-        (("backend",), ["[backend] true"]),
-        (PAIR, ["[backend] true", "[frontend] true", "[backend+frontend] true"]),
-        (
-            (*PAIR, "mobile"),
-            ["[backend] true", "[frontend] true", "[mobile] true", "[backend+frontend] true"],
-        ),
+        (("backend",), ["backend"]),
+        (PAIR, ["backend", "frontend", "backend+frontend"]),
+        ((*PAIR, "mobile"), ["backend", "frontend", "mobile", "backend+frontend"]),
     ],
 )
 def test_integration_checks_run_once_when_their_repos_are_all_there(siblings, names, ran):
     pol = workspace_policy(
-        '[[workspace.integration]]\nrepos = ["backend", "frontend"]\ncommand = "true"\n'
+        f'[[workspace.integration]]\nrepos = ["backend", "frontend"]\ncommand = "{_OK}"\n'
     )
-    pol = replace(pol, verify=replace(pol.verify, commands=("true",)))
+    pol = replace(pol, verify=replace(pol.verify, commands=(_OK,)))
     records = {name: {"active": str(siblings / name)} for name in names}
-    assert [r.command for r in multirepo.commands(pol, records)] == ran
+    results = multirepo.commands(pol, records)
+    assert [r.label for r in results] == ran
+    assert [r.command for r in results] == [_OK] * len(ran)
+    assert len(multirepo.effective_commands(pol, names)) == len(ran)
 
 
 def test_a_failed_repo_check_spares_the_integration_check(siblings):
     pol = workspace_policy(
-        CHECKS.replace('frontend = ["git status --short"]', "frontend=['false']")
+        f'[workspace.verify]\nbackend = ["{_OK}"]\nfrontend = ["{_FAIL}"]\n'
+        f'[[workspace.integration]]\nrepos = ["backend", "frontend"]\ncommand = "{_OK}"\n'
     )
     records = {name: {"active": str(siblings / name)} for name in PAIR}
     results = multirepo.commands(pol, records)
-    assert [r.command for r in results] == ["[backend] git status --short", "[frontend] false"]
+    assert [(r.label, r.returncode) for r in results] == [("backend", 0), ("frontend", 1)]
+
+
+def test_a_windows_failure_is_judged_by_the_command_that_ran(siblings, monkeypatch):
+    """The label must not read as the program, and a repo-relative tool is looked up
+    in the checkout it ran in, not in the documents."""
+    tool = siblings / "backend" / "tools" / "check.bat"
+    tool.parent.mkdir()
+    tool.write_text("exit 1\n")
+    monkeypatch.setattr(verify.sys, "platform", "win32")
+    result = verify.CommandResult(
+        "tools\\check.bat" if verify.os.sep == "\\" else "tools/check.bat",
+        1,
+        "2 checks failed",
+        label="backend",
+        cwd=siblings / "backend",
+    )
+    outcome = verify.verify_command_results_outcome([result], siblings / "sandbox")
+    assert outcome.fixable and not outcome.env_fault, outcome.reason
+    assert "[backend] tools" in outcome.reason
+
+
+@pytest.mark.parametrize(
+    "extra,probed",
+    [
+        ("", False),
+        (f'[workspace.verify]\nbackend = ["{_OK}"]\n', True),
+        (f'[workspace.verify]\nmobile = ["{_OK}"]\n', False),
+        (f'[[workspace.integration]]\nrepos=["backend","frontend"]\ncommand="{_OK}"\n', True),
+    ],
+    ids=["none", "own", "other-repo", "integration"],
+)
+def test_probes_run_when_the_item_has_any_check(siblings, extra, probed):
+    pol = workspace_policy(extra)
+    pol = replace(pol, environment=replace(pol.environment, probes=(_FAIL,)))
+    commands = multirepo.effective_commands(pol, PAIR)
+    assert verify.preflight_required(pol, commands) is probed
+    records = {name: {"active": str(siblings / name)} for name in PAIR}
+    outcome = verify.verify_commands_outcome(pol, siblings / "sandbox", records=records)
+    assert outcome.ok is not probed
 
 
 # --------------------------------------------------------------- whole runs
@@ -334,21 +402,52 @@ def test_an_edit_in_an_unselected_repo_pauses_and_is_kept(siblings, project):
     assert resumed.run().done == 1
 
 
-def test_a_parallel_run_tells_a_landing_ticket_from_a_stray_edit(siblings, monkeypatch):
-    pol = workspace_policy(max_parallel=2)
+@pytest.mark.parametrize("max_parallel", [1, 2])
+def test_a_commit_in_an_unselected_repo_is_noticed(siblings, max_parallel, monkeypatch):
+    """A commit leaves the checkout clean, so cleanliness alone would miss it. In a
+    parallel run another ticket's landing is the one move that is expected."""
+    pol = workspace_policy(max_parallel=max_parallel)
     task = StoryTask(story_key="1.1", epic=0)
-    before = multirepo.observe_bystanders(siblings, pol, task)
     backend = siblings / "backend"
-    git(backend, "commit", "--allow-empty", "-qm", "another ticket landed")
-    assert multirepo.changed_bystanders(before, pol) == []
+    before = multirepo.observe_bystanders(siblings, pol, task)
+    assert multirepo.changed_bystanders(before, pol, set) == []
 
+    git(backend, "commit", "--allow-empty", "-qm", "moved")
+    moved = head(siblings, "backend")
+    assert multirepo.changed_bystanders(before, pol, set) == [backend]
+    landed = multirepo.changed_bystanders(before, pol, lambda: {moved})
+    assert landed == ([] if max_parallel == 2 else [backend])
+
+    # a landing seen halfway through its checkout has settled a moment later
     (backend / "src.txt").write_text("half merged\n")
     monkeypatch.setattr(multirepo.time, "sleep", lambda _: git(backend, "checkout", "."))
-    assert multirepo.changed_bystanders(before, pol) == []  # clean once it settled
+    if max_parallel == 2:
+        assert multirepo.changed_bystanders(before, pol, lambda: {moved}) == []
 
-    monkeypatch.setattr(multirepo.time, "sleep", lambda _: None)
-    (backend / "src.txt").write_text("stray\n")
-    assert multirepo.changed_bystanders(before, pol) == [backend]
+
+def test_dirt_in_an_unselected_repo_is_compared_not_excused(siblings):
+    pol = workspace_policy(max_parallel=2)
+    mobile = siblings / "mobile" / "src.txt"
+    mobile.write_text("mine\n")
+    before = multirepo.observe_bystanders(siblings, pol, StoryTask(story_key="1.1", epic=0))
+    assert multirepo.changed_bystanders(before, pol, set) == []
+    mobile.write_text("the session's\n")
+    assert multirepo.changed_bystanders(before, pol, set) == [siblings / "mobile"]
+
+
+def test_a_worker_refuses_repos_its_ticket_did_not_reserve(siblings, project):
+    assign(project, "[frontend]")
+    engine = build(siblings, project, [])
+    engine.state.worker_of = "coordinator"
+    engine.state.worker_repos = ("backend",)
+    task = StoryTask(story_key=KEY, epic=1)
+    with pytest.raises(RunPaused, match="reserved backend"):
+        engine._prepare_repos(task)
+    assert not task.code_repos and not code_worktrees(siblings, "frontend")
+
+    engine.state.worker_repos = ("frontend",)
+    engine._prepare_repos(task)
+    assert set(task.code_repos) == {"frontend"}
 
 
 def test_a_second_run_cannot_enter_the_workspace(siblings, project):
@@ -411,6 +510,34 @@ def test_a_deferred_story_closes_its_code_worktrees(siblings, project, keep):
     assert bool(code_worktrees(siblings, "backend")) is keep
     if not keep:
         assert parked(siblings, "backend")
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_a_kept_deferral_can_be_reverified(siblings, project, fixed):
+    """`resolve --reverify` judges the kept checkouts again: they land, or the item is
+    deferred a second time with its patches rewritten."""
+    assign(project)
+    limits = policy.LimitsPolicy(max_dev_attempts=1)
+    failing = f'[workspace.verify]\nbackend = ["{_FAIL}"]\n'
+    engine = build(
+        siblings, project, [dev(project, *PAIR)], pol=workspace_policy(failing, limits=limits)
+    )
+    assert engine.run().deferred == 1
+    patch = engine.run_dir / "failed" / KEY / "backend.patch"
+    patch.unlink()
+    state = load_state(engine.run_dir)  # as if another item had paused the run
+    state.finished = False
+    state.record_pause("another item", PAUSE_ESCALATION, None)
+    save_state(engine.run_dir, state)
+    install_bmad_config(project)
+    runs.rearm_for_reverify(engine.run_dir, KEY, project_root=siblings, explicit_story=True)
+    pol = workspace_policy(CHECKS if fixed else failing, limits=limits)
+    script = [wt_review_effect(project, KEY, True)] if fixed else []
+    summary = resume(siblings, project, engine, script, pol=pol).run()
+    if fixed:
+        assert summary.done == 1 and content(siblings, "backend") == "backend change\n"
+    else:
+        assert summary.deferred == 1 and patch.exists(), str(summary)
 
 
 @pytest.mark.parametrize("rollback", [False, True])
@@ -547,32 +674,78 @@ def move_target(siblings, name: str, rel: str = "other.txt"):
     return move
 
 
-def test_a_conflict_is_finished_by_hand_and_resumed(siblings, project):
-    assign(project)
-    engine = build(
-        siblings,
-        project,
-        [
-            dev(project, *PAIR),
-            wt_review_effect(project, KEY, True),
-        ],
-    )
-    real_finalize = multirepo.finalize
+@contextlib.contextmanager
+def once_committed(action):
+    """Run ``action`` when the item's code is committed: every session has ended and
+    nothing has landed, which is when an operator's own commits get in the way."""
+    real = multirepo.finalize
 
-    def finalize_then_move(*args, **kwargs):
-        real_finalize(*args, **kwargs)
-        move_target(siblings, "frontend", "src.txt")({})
+    def finalize(*args, **kwargs):
+        real(*args, **kwargs)
+        action()
 
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(multirepo, "finalize", finalize_then_move)
+        patched.setattr(multirepo, "finalize", finalize)
+        yield
+
+
+def absent(rel: str) -> str:
+    """A verify command, quoted for TOML, that fails while ``rel`` exists in its cwd."""
+    return json.dumps(
+        f'"{sys.executable}" -c "import os, sys; sys.exit(os.path.exists(\'{rel}\'))"'
+    )
+
+
+def operator_commits(repo: Path, rel: str = "other.txt") -> None:
+    (repo / rel).write_text("operator\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "operator")
+
+
+def landing(siblings, project, extra: str = CHECKS, **scm) -> Engine:
+    script = [dev(project, *PAIR), wt_review_effect(project, KEY, True)]
+    return build(siblings, project, script, pol=workspace_policy(extra, **scm))
+
+
+def recorded(engine) -> dict[str, dict[str, str]]:
+    return load_state(engine.run_dir).tasks[KEY].code_repos
+
+
+def test_a_conflict_is_finished_by_hand_and_resumed(siblings, project):
+    assign(project)
+    engine = landing(siblings, project)
+    frontend = siblings / "frontend"
+    with once_committed(lambda: operator_commits(frontend, "src.txt")):
         summary = engine.run()
     assert summary.paused and "does not merge into" in str(summary.paused_reason)
     assert content(siblings, "frontend") == "operator\n"
-    branch = load_state(engine.run_dir).tasks[KEY].code_repos["frontend"]["branch"]
-    git(siblings / "frontend", "merge", "-q", "-X", "theirs", "-m", "by hand", branch)
+    branch = recorded(engine)["frontend"]["branch"]
+    git(frontend, "merge", "-q", "-X", "theirs", "-m", "by hand", branch)
     by_hand = head(siblings, "frontend")
     assert resume(siblings, project, engine).run().done == 1
     assert head(siblings, "frontend") == by_hand
+
+
+@pytest.mark.parametrize("repos", ["[frontend]", "[backend, frontend]"])
+def test_a_hand_merged_result_is_checked_before_the_item_is_done(siblings, project, repos):
+    assign(project, repos)
+    engine = landing(siblings, project, f"[workspace.verify]\nfrontend = [{absent('wrong.txt')}]\n")
+    frontend = siblings / "frontend"
+    with once_committed(lambda: operator_commits(frontend, "src.txt")):
+        assert engine.run().paused
+    branch = recorded(engine)["frontend"]["branch"]
+    git(frontend, "merge", "-q", "-X", "theirs", "-m", "by hand", branch)
+    operator_commits(frontend, "wrong.txt")
+
+    engine = resume(siblings, project, engine)
+    summary = engine.run()
+    assert summary.paused and "the merged code failed" in str(summary.paused_reason)
+    assert "landed" not in recorded(engine)["frontend"]
+    assert "done" not in project.sprint_status.read_text()
+
+    git(frontend, "rm", "-q", "wrong.txt")
+    git(frontend, "commit", "-qm", "repaired")
+    assert resume(siblings, project, engine).run().done == 1
 
 
 @pytest.mark.parametrize(
@@ -581,47 +754,187 @@ def test_a_conflict_is_finished_by_hand_and_resumed(siblings, project):
 )
 def test_the_merged_code_is_rechecked_when_it_differs(siblings, project, mode, moved, checked):
     assign(project)
-    engine = build(
-        siblings,
-        project,
-        [dev(project, *PAIR), wt_review_effect(project, KEY, True)],
-        pol=workspace_policy(verify_candidate=mode),
-    )
-    real_finalize = multirepo.finalize
-
-    def finalize_then_move(*args, **kwargs):
-        real_finalize(*args, **kwargs)
-        if moved:
-            move_target(siblings, "frontend")({})
-
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(multirepo, "finalize", finalize_then_move)
+    engine = landing(siblings, project, verify_candidate=mode)
+    with once_committed(lambda: operator_commits(siblings / "frontend") if moved else None):
         assert engine.run().done == 1
-    assert bool(rows(engine, "workspace-check")) is checked
+    assert bool(candidate_checks(engine)) is checked
+
+
+def candidate_checks(engine) -> list[str]:
+    results = rows(engine, "verify-command-result")
+    return [r["command"] for r in results if r["verification_stage"] == "candidate"]
 
 
 def test_a_failing_recheck_blocks_every_merge(siblings, project):
     assign(project)
     # passes on the item's own checkouts, fails once the operator's file is merged in
-    extra = '[workspace.verify]\nfrontend = ["test ! -e other.txt"]\n'
-    engine = build(
-        siblings,
-        project,
-        [dev(project, *PAIR), wt_review_effect(project, KEY, True)],
-        pol=workspace_policy(extra),
-    )
+    extra = f"[workspace.verify]\nfrontend = [{absent('other.txt')}]\n"
+    engine = landing(siblings, project, extra)
     backend = head(siblings, "backend")
-    real_finalize = multirepo.finalize
-
-    def finalize_then_move(*args, **kwargs):
-        real_finalize(*args, **kwargs)
-        move_target(siblings, "frontend")({})
-
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(multirepo, "finalize", finalize_then_move)
+    with once_committed(lambda: operator_commits(siblings / "frontend")):
         summary = engine.run()
     assert summary.paused and "the merged code failed" in str(summary.paused_reason)
     assert head(siblings, "backend") == backend
+
+
+def test_a_hook_that_rewrites_the_merge_triggers_the_checks(siblings, project):
+    """The target never moved, but the squash commit is not what was verified."""
+    assign(project)
+    extra = f"[workspace.verify]\nbackend = [{absent('generated.txt')}]\n"
+    engine = landing(siblings, project, extra, merge_strategy="squash")
+    before = head(siblings, "backend")
+    hook = siblings / "backend" / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+
+    def install_hook():
+        hook.write_text("#!/bin/sh\necho x > generated.txt\ngit add generated.txt\n")
+        hook.chmod(0o755)
+
+    with once_committed(install_hook):
+        summary = engine.run()
+    assert summary.paused and "the merged code failed" in str(summary.paused_reason)
+    assert head(siblings, "backend") == before
+
+
+def test_landing_never_moves_a_branch_it_was_not_given(siblings, project, monkeypatch):
+    assign(project)
+    engine = landing(siblings, project, verify_candidate="always")
+    backend = siblings / "backend"
+    before = head(siblings, "backend")
+    real = multirepo.commands
+
+    def switch_then_check(pol, records):
+        if any("code-candidates" in record["active"] for record in records.values()):
+            git(backend, "switch", "-q", "-c", "elsewhere")
+        return real(pol, records)
+
+    monkeypatch.setattr(multirepo, "commands", switch_then_check)
+    summary = engine.run()
+    assert summary.paused and "must be clean, on main" in str(summary.paused_reason)
+    assert verify.ref_revision(backend, "refs/heads/elsewhere") == before
+    assert verify.ref_revision(backend, "refs/heads/main") == before
+
+
+def test_a_hard_stop_during_the_recheck_is_a_stop_not_a_failure(siblings, project, monkeypatch):
+    assign(project)
+    engine = landing(siblings, project, verify_candidate="always")
+    real = multirepo.commands
+
+    def stopped(pol, records):
+        results = real(pol, records)
+        if any("code-candidates" in record["active"] for record in records.values()):
+            return [replace(results[0], returncode=-9, interrupted=True)]
+        return results
+
+    monkeypatch.setattr(multirepo, "commands", stopped)
+    summary = engine.run()
+    assert load_state(engine.run_dir).stopped and not summary.paused, str(summary)
+
+
+def test_a_documents_conflict_is_found_before_any_code_lands(siblings, project):
+    assign(project)
+    engine = landing(siblings, project)
+    before = {name: head(siblings, name) for name in PAIR}
+    docs = project.project
+    spec = (project.implementation_artifacts / f"spec-{KEY}.md").relative_to(docs).as_posix()
+    seen: list[dict[str, str]] = []
+    emit = engine._emit
+
+    def watch(stage, *args, **kwargs):
+        if stage == "pre_merge":
+            seen.append({name: head(siblings, name) for name in PAIR})
+        return emit(stage, *args, **kwargs)
+
+    engine._emit = watch
+    with once_committed(lambda: operator_commits(docs, spec)):
+        summary = engine.run()
+    assert summary.paused and "bmad-loop resume" in str(summary.paused_reason)
+    assert {name: head(siblings, name) for name in PAIR} == before
+    assert seen == [before]  # the hook runs ahead of the code landing
+
+    git(
+        docs,
+        "merge",
+        "-q",
+        "-X",
+        "theirs",
+        "-m",
+        "by hand",
+        load_state(engine.run_dir).tasks[KEY].branch,
+    )
+    summary = resume(siblings, project, engine).run()
+    assert summary.done == 1, str(summary)
+    assert content(siblings, "backend") == "backend change\n"
+    assert "done" in project.sprint_status.read_text()
+
+
+def test_dirt_in_the_documents_checkout_is_found_before_any_code_lands(siblings, project):
+    assign(project)
+    engine = landing(siblings, project)
+    before = head(siblings, "backend")
+    docs = project.project
+
+    def stage_unrelated():
+        (docs / "src.txt").write_text("operator\n")
+        git(docs, "add", "src.txt")
+
+    with once_committed(stage_unrelated):
+        summary = engine.run()
+    assert summary.paused and head(siblings, "backend") == before
+    git(docs, "commit", "-qm", "operator")
+    assert resume(siblings, project, engine).run().done == 1
+
+
+def test_a_park_that_owes_only_operator_actions_finishes(siblings, project):
+    assign(project)
+
+    def park(spec):
+        result = wt_dev_effect(
+            project,
+            KEY,
+            write_src=False,
+            final_status="awaiting-operator",
+            operator_actions=["publish the DNS record"],
+        )(spec)
+        result.result_json["park_asserted"] = True  # what lets a park change no code
+        return result
+
+    before = head(siblings, "backend")
+    engine = build(siblings, project, [park])
+    summary = engine.run()
+    assert not summary.paused and summary.awaiting_operator == 1, str(summary)
+    assert head(siblings, "backend") == before
+    assert "awaiting-operator" in project.sprint_status.read_text()
+
+
+@pytest.mark.parametrize("keep", [True, False])
+@pytest.mark.parametrize("failing", PAIR)
+def test_an_interrupted_deferral_is_closed_by_the_resume(
+    siblings, project, keep, failing, monkeypatch
+):
+    """Whichever repository it stopped at, the rest is closed and none of it twice."""
+    assign(project)
+    pol = workspace_policy(limits=policy.LimitsPolicy(max_dev_attempts=1), keep_failed=keep)
+    engine = build(siblings, project, [reject(project)], pol=pol)
+    patch = engine.run_dir / "failed" / KEY / "backend.patch"
+    real = verify.capture_diff
+
+    def full_disk(repo, *args, **kwargs):
+        if kwargs.get("max_file_bytes") and repo.name == failing:
+            raise OSError("disk full")
+        return real(repo, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(verify, "capture_diff", full_disk)
+        summary = engine.run()
+    assert summary.paused and "disk full" in str(summary.paused_reason)
+    assert patch.exists() is (failing == "frontend")
+
+    engine = resume(siblings, project, engine)
+    assert not engine.run().paused
+    assert "+rejected" in patch.read_text()
+    assert bool(code_worktrees(siblings, "backend")) is keep
+    assert [r["repo"] for r in rows(engine, "workspace-closed")] == ["backend", "frontend"]
 
 
 def test_a_failed_documents_commit_is_all_a_resume_retries(siblings, project, monkeypatch):
@@ -845,6 +1158,10 @@ class ParallelTickets:
         req = self.spawner.request(key)
         assert req.project == self.parent
         coordinator = load_state(runs.run_dir_for(self.parent, req.parent_run_id))
+        seed = workerrun.WorkerSeed.from_parent(
+            coordinator, unit=key, base=req.base, slot=req.slot, slots=req.slots
+        )
+        assert seed.repos == self.REPOS[key]
         binding = coordinator.tasks[key].ticket
         worker_dir = runs.run_dir_for(self.parent, req.run_id)
         worker_dir.mkdir(parents=True, exist_ok=True)
@@ -929,6 +1246,42 @@ def test_parallel_tickets_overlap_only_on_disjoint_repos(
     assert not code_worktrees(tickets.parent, "backend")
 
 
+def test_an_admission_round_reads_each_epic_once(
+    project_v7, _project_template, no_pid_probe, monkeypatch
+):
+    tickets = ParallelTickets(project_v7, _project_template)
+    reads: list[int] = []
+    real = multirepo.tomllib.loads
+
+    def counted(text):
+        reads.append(ticks[-1])
+        return real(text)
+
+    ticks = [0]
+
+    def on_tick(n):
+        ticks.append(n)
+        for key in tickets.spawner.running():
+            tickets.finish(key)
+
+    monkeypatch.setattr(multirepo.tomllib, "loads", counted)
+    engine = tickets.engine(on_tick)
+    epic = ticketlayout.breakdown_dir(project_v7.initiative_folder) / "epic-cart"
+    round_reads: list[int] = []
+    admit = engine._admit
+
+    def one_round():
+        before = len(reads)
+        try:
+            return admit()
+        finally:
+            round_reads.append(len(reads) - before)
+
+    monkeypatch.setattr(engine, "_admit", one_round)
+    assert epic.is_dir() and engine.run().done == 3
+    assert max(round_reads) == 1, round_reads
+
+
 def test_a_partial_merge_drains_the_other_workers_and_resumes_in_order(
     project_v7, _project_template, no_pid_probe, monkeypatch
 ):
@@ -977,8 +1330,8 @@ def test_dry_run_and_validate_from_the_parent(siblings, project, capsys):
     commit_sprint(project, {KEY: "ready-for-dev"})
     assert cli.main(["run", "--project", str(siblings), "--dry-run"]) == 0
     assert "isolation: worktree" in capsys.readouterr().out
-    cli.main(["validate", "--project", str(siblings), "--json"])
-    findings = json.loads(capsys.readouterr().out)["findings"]
+    argv = ["validate", "--project", str(siblings), "--json"]
+    findings = machine_json(argv, capsys, rc=1)["findings"]  # no skills are installed
     by_check = {f["check"]: f for f in findings}
     assert by_check["workspace.layout"]["severity"] == "ok"
     assert by_check["workspace.verify"]["severity"] == "warning"
@@ -1004,8 +1357,7 @@ def test_run_and_resume_from_the_parent_folder(siblings, project, monkeypatch, c
     cli.main(["status", "live", *at_parent])
     status = capsys.readouterr().out
     assert "backend landed" in status and "frontend commit" in status
-    cli.main(["status", "live", *at_parent, "--json"])
-    (task,) = json.loads(capsys.readouterr().out)["tasks"]
+    (task,) = machine_json(["status", "live", *at_parent, "--json"], capsys)["tasks"]
     assert "landed" in task["repositories"]["backend"]
     assert "landed" not in task["repositories"]["frontend"]
 
@@ -1016,6 +1368,57 @@ def test_run_and_resume_from_the_parent_folder(siblings, project, monkeypatch, c
     assert content(siblings, "frontend") == "frontend change\n"
     assert "done" in project.sprint_status.read_text()
     assert not (project.project / ".bmad-loop" / "runs").exists()
+
+
+def test_a_ticket_run_from_the_parent_folder(siblings, project, monkeypatch, capsys):
+    """`run`, `status` and `resume` over the real ``tickets.py`` and engine: only the
+    coding session is scripted, and one code merge fails on the way."""
+    from conftest import EntrySpec, EpicSpec, v7_layout, write_ticket_tree
+    from test_cli import TICKETS_POLICY, _make_tickets_validate_pass
+    from test_tickets_engine import _write_plan
+
+    from bmad_loop.adapters.base import SessionResult
+
+    _make_tickets_validate_pass(project, monkeypatch, capsys)
+    docs = project.project
+    layout = v7_layout(docs)
+    write_ticket_tree(layout, (EpicSpec(1, "epic-cart", "Cart", (EntrySpec(1, "Cart model"),)),))
+    folder = ticketlayout.epic_folder(layout.initiative_folder, "epic-cart")
+    breakdown = ticketlayout.breakdown_dir(folder) / "tickets.toml"
+    breakdown.write_text(
+        breakdown.read_text().replace("[[entry]]", '[[entry]]\nrepos = ["backend", "frontend"]', 1)
+    )
+    parent_policy(siblings, docs, TICKETS_POLICY)
+    git(docs, "add", "-A")
+    git(docs, "commit", "-qm", "map")
+
+    def session(spec):
+        for name, checkout in checkouts_of(spec).items():
+            (Path(checkout["checkout"]) / "src.txt").write_text(f"{name} ticket\n")
+        plan = Path(spec.expected_spec)
+        _write_plan(plan, "built", ticket="1", baseline=verify.rev_parse_head(Path(spec.cwd)))
+        result = {"workflow": "auto-dev", "spec_file": str(plan), "status": "built"}
+        return SessionResult(status="completed", result_json=result)
+
+    adapter = MockAdapter([session])
+    monkeypatch.setattr(cli, "_make_adapters", lambda *a, **k: dict.fromkeys(cli.ROLES, adapter))
+    at_parent = ["--project", str(siblings)]
+    with monkeypatch.context() as patched:
+        interrupt_merge(patched, siblings / "frontend", verify.MergePreflightError("forced"))
+        rc = cli.main(["run", *at_parent, "--run-id", "live", "--max-stories", "1"])
+    out = capsys.readouterr()
+    assert rc == 0 and content(siblings, "backend") == "backend ticket\n", out
+    assert content(siblings, "frontend") != "frontend ticket\n"
+    cli.main(["status", "live", *at_parent])
+    status = capsys.readouterr().out
+    assert "backend landed" in status and "tickets board unavailable" not in status
+
+    run_dir = siblings / ".bmad-loop" / "runs" / "live"
+    (run_dir / "engine.pid").unlink()  # it names this process; a real engine has exited
+    assert cli.main(["resume", "live", *at_parent]) == 0, capsys.readouterr().err
+    assert load_state(run_dir).tasks["1.1"].phase == Phase.DONE, capsys.readouterr()
+    assert content(siblings, "frontend") == "frontend ticket\n"
+    assert not (docs / ".bmad-loop" / "runs").exists()
 
 
 def test_init_installs_into_the_documents_repository(siblings, project, capsys):
@@ -1034,6 +1437,169 @@ def test_init_names_a_broken_layout(siblings, capsys):
     assert "workspace.repos.mobile" in capsys.readouterr().err
 
 
+def parent_policy(siblings, docs: Path, extra: str) -> None:
+    """The parent's policy, and none in the documents repository: a helper that reads
+    the wrong one finds only defaults."""
+    (siblings / ".bmad-loop" / "policy.toml").write_text(CONFIG + extra)
+    (docs / ".bmad-loop" / "policy.toml").unlink(missing_ok=True)
+
+
+@pytest.fixture
+def siblings_v7(project_v7, _project_template):
+    parent = project_v7.project.parent
+    for name in (*PAIR, "mobile"):
+        copy_project(_project_template, parent / name)
+    (parent / ".bmad-loop").mkdir()
+    parent_policy(parent, project_v7.project, TICKETS)
+    return parent
+
+
+TICKETS = '[stories]\nsource = "tickets"\n'
+
+
+def test_a_custom_profile_beside_the_policy_is_used_everywhere(siblings, project, capsys):
+    install_bmad_config(project)
+    packaged = Path(cli.__file__).parent / "data" / "profiles" / "claude.toml"
+    custom = siblings / ".bmad-loop" / "profiles" / "mine.toml"
+    custom.parent.mkdir()
+    custom.write_text(
+        packaged.read_text()
+        .replace('name = "claude"', 'name = "mine"')
+        .replace('skill_tree = ".claude/skills"', 'skill_tree = ".mine/skills"')
+    )
+    parent_policy(siblings, project.project, '[adapter]\nname = "mine"\n')
+    argv = ["--project", str(siblings)]
+    assert cli.main(["init", *argv]) == 0, capsys.readouterr().out
+    assert (project.project / ".mine" / "skills" / "bmad-loop-map-repos").is_dir()
+    capsys.readouterr()
+    findings = machine_json(["validate", *argv, "--json"], capsys, rc=1)["findings"]
+    assert not [f for f in findings if f["check"] == "adapter.profile"]
+    missing = [
+        f for f in findings if f["check"].startswith("skills.") and f["severity"] == "problem"
+    ]
+    assert missing and all(".mine/skills" in f["message"] for f in missing), missing
+
+
+def test_plugins_are_judged_where_the_engine_loads_them(siblings, project, capsys):
+    install_bmad_config(project)
+    for root, name in ((siblings, "beside-policy"), (project.project, "in-documents")):
+        folder = root / ".bmad-loop" / "plugins" / name
+        folder.mkdir(parents=True)
+        (folder / "plugin.toml").write_text(
+            f'[plugin]\nname = "{name}"\nversion = "1"\napi_version = 1\n'
+        )
+    paths = bmadconfig.load_paths(siblings)
+    assert (paths.plugin_root, paths.config_root) == (siblings, siblings)
+    assert paths.repo_root == project.project
+    cli.main(["plugins", "--project", str(siblings)])
+    listed = capsys.readouterr().out
+    assert "beside-policy" in listed and "in-documents" not in listed
+    engine = build(siblings, project, [])
+    assert engine._control_root == paths.plugin_root
+
+
+def test_confirm_marks_a_ticket_as_the_parent_policy_says(
+    siblings_v7, project_v7, monkeypatch, capsys
+):
+    from test_cli import _park_ticket
+
+    from bmad_loop import frontmatter
+
+    plan = _park_ticket(project_v7, policy_text="")
+    parent_policy(siblings_v7, project_v7.project, TICKETS + '[tickets]\nmark_done = "never"\n')
+    monkeypatch.setattr(cli, "_confirm", lambda _q: True)
+    assert cli.main(["confirm", "--project", str(siblings_v7), "1.1"]) == 0, capsys.readouterr()
+    assert frontmatter.status_of(frontmatter.read_frontmatter(plan)) == "built"
+
+
+@pytest.mark.parametrize(
+    "extra,refusal",
+    [
+        (f'[workspace.verify]\nbackend = ["{_FAIL}"]\n', "[backend]"),
+        (f'[verify]\ncommands = ["{_FAIL}"]\n', "[backend]"),
+        (
+            f'[[workspace.integration]]\nrepos = ["backend", "frontend"]\ncommand = "{_FAIL}"\n',
+            "[backend+frontend]",
+        ),
+        (f'[workspace.verify]\nmobile = ["{_FAIL}"]\nbackend = ["{_OK}"]\n', None),
+    ],
+    ids=["own", "shared", "integration", "other-repo"],
+)
+def test_confirm_reverifies_the_code_repositories(
+    siblings, project, extra, refusal, monkeypatch, capsys
+):
+    from test_cli import _park_story
+
+    install_bmad_config(project)
+    _park_story(project)
+    (project.implementation_artifacts / "story-repos.yaml").write_text(
+        f"{KEY}: [backend, frontend]\n"
+    )
+    parent_policy(siblings, project.project, extra)
+    monkeypatch.setattr(cli, "_confirm", lambda _q: True)
+    rc = cli.main(["confirm", "--project", str(siblings), KEY, "--reverify"])
+    err = capsys.readouterr().err
+    if refusal is None:
+        assert rc == 0, err
+    else:
+        assert rc == 1 and refusal in err
+        assert "awaiting-operator" in project.sprint_status.read_text()
+
+
+def test_confirm_refuses_to_reverify_what_it_cannot_route(siblings, project, monkeypatch, capsys):
+    from test_cli import _park_story
+
+    install_bmad_config(project)
+    _park_story(project)
+    parent_policy(siblings, project.project, f'[verify]\ncommands = ["{_OK}"]\n')
+    monkeypatch.setattr(cli, "_confirm", lambda _q: True)
+    assert cli.main(["confirm", "--project", str(siblings), KEY, "--reverify"]) == 1
+    assert "story-repos.yaml" in capsys.readouterr().err
+
+
+def test_status_reads_the_ticket_tree_from_the_documents(siblings_v7, project_v7, capsys):
+    run_dir = siblings_v7 / ".bmad-loop" / "runs" / "live"
+    run_dir.mkdir(parents=True)
+    state = RunState(
+        run_id="live",
+        project=str(siblings_v7),
+        repo_root=str(project_v7.project),
+        started_at="now",
+        source="tickets",
+        initiative=project_v7.initiative,
+        initiative_folder=str(project_v7.initiative_folder),
+    )
+    save_state(run_dir, state)
+    cli.main(["status", "live", "--project", str(siblings_v7)])
+    out = capsys.readouterr().out
+    assert "tickets board unavailable" not in out and "1.1" in out
+
+
+def test_an_initiative_chain_runs_from_the_parent(siblings, project, monkeypatch, capsys):
+    from test_cli import CHAIN_AUTH, CHAIN_BILLING, CHAIN_POLICY, _chain_project
+
+    built = _chain_project(project, monkeypatch, capsys, ["drain", "drain"])
+    parent_policy(siblings, project.project, CHAIN_POLICY)
+    rc = cli.main(["run", "--project", str(siblings)])
+    assert rc == 0, capsys.readouterr().err
+    assert [state.initiative for _, state, _ in built] == [CHAIN_AUTH, CHAIN_BILLING]
+    assert all(run_dir.is_relative_to(siblings / ".bmad-loop") for _, _, run_dir in built)
+
+
+def test_the_dashboard_follows_the_documents_config(siblings_v7, project_v7):
+    pytest.importorskip("textual")
+    from bmad_loop.tui import data
+
+    first = data._project_paths(siblings_v7, want_tickets=True)
+    assert first is not None and first.active_initiative == project_v7.initiative
+    board = data.project_tickets_overview(siblings_v7)
+    assert board.fault is None and board.rows
+    layer = project_v7.project / "_bmad" / "custom" / "config.user.toml"
+    layer.write_text('[core]\nactive_initiative = "initiative-other"\n')
+    second = data._project_paths(siblings_v7, want_tickets=True)
+    assert second is not None and second.active_initiative == "initiative-other"
+
+
 def test_sweep_is_refused_in_a_workspace(siblings, project, capsys):
     install_bmad_config(project)
     assert cli.main(["sweep", "--project", str(siblings)]) == 1
@@ -1049,6 +1615,43 @@ def test_deleting_a_run_deregisters_its_code_worktrees(siblings, project):
     assert not code_worktrees(siblings, "backend")
 
 
+def test_private_submodule_clones_are_named_before_they_go(siblings, project, tmp_path, capsys):
+    """A submodule a build initialized lives in the worktree's own admin dir, so its
+    unpushed commits go with the worktree. Deleting the run says so."""
+    from test_coordinator_io import _add_submodule
+
+    assign(project)
+
+    def with_submodule(spec):
+        _add_submodule(Path(checkouts_of(spec)["backend"]["checkout"]), tmp_path)
+        return reject(project)(spec)
+
+    pol = workspace_policy(limits=policy.LimitsPolicy(max_dev_attempts=1))
+    engine = build(siblings, project, [with_submodule], pol=pol)
+    assert engine.run().deferred == 1
+    capsys.readouterr()
+    runs.delete_run(siblings, engine.run_dir, force=True)
+    err = capsys.readouterr().err
+    assert "submodule clone" in err and "vendor/sub" in err
+
+
+def test_a_teardown_journals_the_clone_it_destroys(siblings, project, tmp_path):
+    from test_coordinator_io import _add_submodule
+
+    assign(project)
+
+    def with_submodule(spec):
+        _add_submodule(Path(checkouts_of(spec)["backend"]["checkout"]), tmp_path)
+        return reject(project)(spec)
+
+    limits = policy.LimitsPolicy(max_dev_attempts=1)
+    pol = workspace_policy(limits=limits, keep_failed=False)
+    engine = build(siblings, project, [with_submodule], pol=pol)
+    assert engine.run().deferred == 1
+    lines = [r["error"] for r in rows(engine, "worktree-teardown-degraded")]
+    assert any("vendor/sub" in line for line in lines), lines
+
+
 def test_records_survive_a_state_round_trip(siblings, project):
     state = RunState(run_id="test", project=str(siblings), started_at="now")
     record = {"repo": "/x", "active": "/x", "base": "a", "commit": "b", "landed": "b"}
@@ -1060,5 +1663,5 @@ def test_records_survive_a_state_round_trip(siblings, project):
     save_state(run_dir, state)
     loaded = load_state(run_dir).tasks[KEY]
     assert loaded.code_repos == {"backend": record}
-    assert multirepo.fully_landed(loaded) and "landed b" in loaded.repo_summary()
+    assert multirepo.committed(loaded) and "landed b" in loaded.repo_summary()
     assert "code_repos" not in StoryTask(story_key="x", epic=1).to_dict()

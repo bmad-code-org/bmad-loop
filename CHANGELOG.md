@@ -14,8 +14,10 @@ breaking changes may land in a minor release.
   story or ticket lists its own (`repos`). One dev and one review session cover them all;
   code lands one repository at a time and the documents last, and a partial merge pauses
   and resumes with what is left. `[workspace.verify]` and `[[workspace.integration]]` add
-  per-repository and cross-repository checks. Parallel tickets run together when their
-  repositories do not overlap. Sweeps are refused in a workspace.
+  per-repository and cross-repository checks. Every merge, the documents' included, is
+  composed before the first branch moves, and a result that differs from what was checked,
+  a conflict merged by hand included, is checked again. Parallel tickets run together when
+  their repositories do not overlap. Sweeps are refused in a workspace.
 - Add the `bmad-loop-map-repos` skill, which proposes and saves each item's repositories.
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
