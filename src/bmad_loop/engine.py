@@ -8029,7 +8029,7 @@ class Engine:
         ``pass-mutated-tree``, and the token carries a :class:`LedgerPin`.
         """
         self._invalidate_verify_reuse("superseded")
-        if verify.preflight_required(self.policy):
+        if verify.preflight_required(self.policy, self._workspace_commands(task.code_repos)):
             # The environment preflight (DW-523): a failed probe is an env fault
             # with cause "probe", returned BEFORE any command runs — so there are
             # no command records, and the env fault rides the existing escalation
@@ -8058,9 +8058,18 @@ class Engine:
             self._mint_verify_reuse(task, verification_stage, exclude, before, outcome, records)
         return outcome, records
 
-    def _verify_integration_candidate(self, task: StoryTask, cwd: Path) -> VerifyOutcome:
+    def _workspace_commands(self, records: multirepo.Records | None) -> tuple[str, ...] | None:
+        """What a verify pass over a workspace item's checkouts would run; None, the
+        ``[verify] commands`` themselves, for any other task."""
+        return multirepo.effective_commands(self.policy, records) if records else None
+
+    def _verify_integration_candidate(
+        self, task: StoryTask, cwd: Path, records: multirepo.Records | None = None
+    ) -> VerifyOutcome:
         """Run ``[verify] commands`` on a unit's composed integration candidate at
-        ``cwd`` (`WorktreeFlow._prepare_candidate`) and classify the result.
+        ``cwd`` (`WorktreeFlow._prepare_candidate`) and classify the result. With
+        ``records``, a workspace item's composed code checkouts, its own commands run
+        in those; ``cwd`` is the folder holding them.
 
         The environment preflight probes the candidate root first; the command
         results are journalled under the ``candidate`` verification stage, and a
@@ -8074,11 +8083,15 @@ class Engine:
         overlay = self._candidate_verify_env()
         env_token = install_env_overlay(overlay) if overlay else None
         try:
-            if verify.preflight_required(self.policy):
+            if verify.preflight_required(self.policy, self._workspace_commands(records)):
                 probe = self._run_environment_probes(task, site="verify:candidate", root=cwd)
                 if not probe.ok:
                     return verify.environment_preflight_outcome(probe)
-            results = tuple(verify.run_verify_commands(self.policy, cwd))
+            results = tuple(
+                multirepo.commands(self.policy, records)
+                if records
+                else verify.run_verify_commands(self.policy, cwd)
+            )
             self._journal_verify_command_results(task, "candidate", results)
             self._stop_if_verify_interrupted(results)
             return verify.verify_command_results_outcome(
@@ -8784,7 +8797,7 @@ class Engine:
                 verification_stage=verification_stage,
                 verification_sequence=verification_sequence,
                 command_index=command_index,
-                command=result.command,
+                command=result.shown,
                 returncode=result.returncode,
                 output_tail=result.output_tail,
                 # The discriminator rides the record because its readers are

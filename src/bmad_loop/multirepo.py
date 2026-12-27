@@ -391,29 +391,44 @@ def changed_bystanders(before: dict[Path, object], policy: Policy) -> list[Path]
 # ------------------------------------------------------------- verification
 
 
+def _checks(policy: Policy, names: Iterable[str]) -> tuple[dict[str, tuple[str, ...]], Any]:
+    """The commands an item targeting ``names`` runs: each repository's own, and the
+    integration entries whose repositories are all among them."""
+    present = set(names)
+    extra = dict(policy.workspace.verify)
+    own = {name: (*policy.verify.commands, *extra.get(name, ())) for name in names}
+    return own, [entry for entry in policy.workspace.integration if present.issuperset(entry[0])]
+
+
+def effective_commands(policy: Policy, names: Iterable[str]) -> tuple[str, ...]:
+    """Every command :func:`commands` could run for ``names``, for a caller that only
+    asks whether there is one."""
+    own, integration = _checks(policy, list(names))
+    return (*(c for checks in own.values() for c in checks), *(c for _, c in integration))
+
+
 def commands(policy: Policy, records: Records) -> list[verify.CommandResult]:
     """Run the shared and per-repo checks in every checkout, then each integration
-    check whose repositories are all present, from the folder holding them."""
-    extra = dict(policy.workspace.verify)
+    check whose repositories are all present, from the folder holding them. Each
+    result names the repositories it ran for and the directory it ran in."""
+    own, integration = _checks(policy, list(records))
     results: list[verify.CommandResult] = []
 
     def run(label: str, cwd: Path, checks: tuple[str, ...]) -> bool:
         local = replace(policy, verify=replace(policy.verify, commands=checks))
         batch = verify.run_verify_commands(local, cwd)
-        results.extend(replace(item, command=f"[{label}] {item.command}") for item in batch)
+        results.extend(replace(item, label=label, cwd=cwd) for item in batch)
         return not any(item.interrupted for item in batch)
 
-    for name, record in records.items():
-        checks = (*policy.verify.commands, *extra.get(name, ()))
-        if checks and not run(name, Path(record["active"]), checks):
+    for name, checks in own.items():
+        if checks and not run(name, Path(records[name]["active"]), checks):
             return results
     if any(item.returncode != 0 for item in results):
         return results
-    for names, command in policy.workspace.integration:
-        if set(names) <= records.keys():
-            folder = Path(records[names[0]]["active"]).parent
-            if not run("+".join(names), folder, (command,)):
-                break
+    for names, command in integration:
+        folder = Path(records[names[0]]["active"]).parent
+        if not run("+".join(names), folder, (command,)):
+            break
     return results
 
 
