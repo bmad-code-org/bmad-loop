@@ -2001,7 +2001,9 @@ class WorktreeFlow:
         ledger_left_out_of_unit_commit: Callable[[], bool] = lambda: False,
         sprint_board: Callable[[], bool] | None = None,
         hard_stop: Callable[[], NoReturn] | None = None,
-        verify_candidate: Callable[[StoryTask, Path], VerifyOutcome] | None = None,
+        verify_candidate: (
+            Callable[[StoryTask, Path, multirepo.Records | None], VerifyOutcome] | None
+        ) = None,
     ) -> None:
         self.paths = paths
         self.policy = policy
@@ -4338,7 +4340,7 @@ class WorktreeFlow:
                     project=self.paths.project,
                     user_roots=self.policy.skills.user_roots,
                 )
-                outcome = self._verify_candidate(task, path)
+                outcome = self._verify_candidate(task, path, None)
                 mode, ok = "ran", outcome.ok
         if record:
             recorded = task.integration_candidate
@@ -4475,8 +4477,8 @@ class WorktreeFlow:
         )
         if (
             isinstance(e, verify.MergeConflictError)
-            # landed code cannot be rebuilt: only the documents merge is retried
-            and not multirepo.fully_landed(task)
+            # a workspace item's code is committed: only the merges are retried
+            and not task.code_repos
             and self._recut_requested(task, "conflict")
         ):
             # Raised inside `integration_guard`; the coordinator re-cuts the unit
@@ -4612,6 +4614,52 @@ class WorktreeFlow:
                 f"worker run {self.state.run_id} must not integrate {task.story_key}"
             )
 
+    def _compose_code(self, task: StoryTask) -> multirepo.Landing:
+        """Merge and check a workspace item's code on the side, or pause."""
+        verifier = self._verify_candidate
+
+        def check(folder: Path, records: multirepo.Records) -> VerifyOutcome:
+            if verifier is None:
+                return VerifyOutcome.passed()
+            return verifier(task, folder, records)
+
+        try:
+            return multirepo.compose(self, task, self.seed_code_checkout(task), check)
+        except (verify.GitError, OSError) as exc:
+            self._pause_unmerged_code(task, exc)
+
+    def _require_documents_mergeable(self, task: StoryTask, target: str, revision: str) -> None:
+        """Raise now, while no code repository has moved, whatever the main checkout's
+        state would refuse the documents merge for once they have. Reads only."""
+        repo = self.paths.repo_root
+        try:
+            verify.plan_incoming_collisions(
+                repo, target, revision, protected=self._carried_artifact_rels(repo, task)
+            )
+        except (verify.GitError, OSError, RuntimeError) as exc:
+            self._pause(
+                f"{task.story_key}: the BMAD documents cannot be merged into {target} as its "
+                f"checkout stands, so no code was merged either: {exc}. Clear that, then "
+                f"`bmad-loop resume {self.state.run_id}`",
+                task.story_key,
+                cause=exc,
+            )
+
+    def _land_code(self, task: StoryTask, landing: multirepo.Landing) -> None:
+        try:
+            multirepo.land(self, task, landing)
+        except (verify.GitError, OSError) as exc:
+            self._pause_unmerged_code(task, exc)
+
+    def _pause_unmerged_code(self, task: StoryTask, exc: Exception) -> NoReturn:
+        self._pause(
+            f"{task.story_key} is not fully merged ({task.repo_summary()}): {exc}. "
+            "Merged repositories are kept; "
+            f"`bmad-loop resume {self.state.run_id}` lands the rest",
+            task.story_key,
+            cause=exc,
+        )
+
     def merge_local(
         self,
         task: StoryTask,
@@ -4646,17 +4694,6 @@ class WorktreeFlow:
         self._refuse_worker_integration(task)
         self.require_target_checked_out(task)
         self.require_target_not_mid_merge(task)
-        if task.code_repos:
-            try:
-                multirepo.integrate(self, task, self.seed_code_checkout(task))
-            except (verify.GitError, OSError) as exc:
-                self._pause(
-                    f"{task.story_key} is not fully merged ({task.repo_summary()}): {exc}. "
-                    "Merged repositories are kept; "
-                    f"`bmad-loop resume {self.state.run_id}` lands the rest",
-                    task.story_key,
-                    cause=exc,
-                )
         if first_integration:
             self._emit("pre_integrate", task)
         if not replay or first_integration:
@@ -4673,6 +4710,9 @@ class WorktreeFlow:
                 )
         if not replay or first_integration:
             self._emit("pre_merge", task)
+        # A workspace item: its code is merged and checked on the side here, the
+        # documents are composed below, and only then does any target move.
+        code = self._compose_code(task) if task.code_repos else None
         scm = self.policy.scm
         merge_strategy = scm.merge_strategy if replay_strategy is None else replay_strategy
         repo = self.paths.repo_root
@@ -4925,6 +4965,10 @@ class WorktreeFlow:
                 )
                 merge_ref = candidate.sha
                 advance_strategy = "ff"
+        if code is not None:
+            if candidate is not None:
+                self._require_documents_mergeable(task, target, merge_ref)
+            self._land_code(task, code)
         try:
             if landed:
                 collision_plan = verify.IncomingCollisionPlan((), (), ())
@@ -6508,8 +6552,8 @@ class WorktreeFlow:
         sweep unit is offered only the re-arm, because `runs.adopt_refusal` refuses
         `--adopt-branch` for sweep runs."""
         run = self.state.run_id
-        if multirepo.fully_landed(task):
-            return f"`bmad-loop resume {run}` to retry the documents merge alone"
+        if multirepo.committed(task):
+            return f"`bmad-loop resume {run}` to retry the merge"
         rearm = f"`bmad-loop resolve {run}` to re-arm and re-drive it"
         if self.state.run_type == "sweep" or task.dw_ids:
             return f"{rearm}; a plain resume skips an escalated story"
@@ -6532,13 +6576,13 @@ class WorktreeFlow:
         pinned-config edits as the DEFERRED arm's does (DW-501); the worktree is kept,
         so the pinned-config record stays.
 
-        A workspace item whose code has already landed pauses instead, with nothing
-        torn down: escalation would offer a re-drive of merged code, while a resume
-        retries only the documents merge that is still owed."""
-        if multirepo.fully_landed(task):
+        A workspace item pauses instead once its code is committed, with nothing torn
+        down: escalation would offer a re-drive of finished code, while a resume
+        retries only the merges that are still owed."""
+        if multirepo.committed(task):
             self._pause(
-                f"{task.story_key}: its code is merged ({task.repo_summary()}) but the BMAD "
-                f"documents are not, so it is not marked done. {reason}",
+                f"{task.story_key}: the BMAD documents are not merged, so it is not marked done "
+                f"({task.repo_summary()}). {reason}",
                 task.story_key,
             )
         close_unit_workspace(

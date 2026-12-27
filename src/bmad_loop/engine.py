@@ -1245,7 +1245,11 @@ class Engine:
             unit_branch_epic=lambda task: self._unit_branch_epic(task),
             ledger_left_out_of_unit_commit=lambda: self._ledger_left_out_of_unit_commit(),
             sprint_board=lambda: self._has_sprint_board(),
-            verify_candidate=lambda task, cwd: self._verify_integration_candidate(task, cwd),
+            verify_candidate=lambda task, cwd, records: (
+                self._verify_integration_candidate(task, cwd, records)
+                if records
+                else self._verify_integration_candidate(task, cwd)
+            ),
         )
         # Attempt rollback + recovery-ref preservation flow (issue #244 PR 2/2).
         # Same narrow-deps + engine-callbacks pattern as _worktree_flow: `emit` is

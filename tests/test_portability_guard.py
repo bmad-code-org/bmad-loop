@@ -1640,9 +1640,8 @@ JOURNAL_KINDS = frozenset(
         # multirepo.py, plus the engine's `workspace-unverified` and worktree_flow's
         # `workspace-seed-undelivered`: a workspace item's code repositories. `repo` is
         # the operator's own alias or checkout name, `commit`/`ref` name its Git
-        # objects, `path`/`paths` its checkouts, `command` a [verify] line.
+        # objects, `path`/`paths` its checkouts.
         "workspace-attempt-parked",
-        "workspace-check",
         "workspace-cleanup-warning",
         "workspace-closed",
         "workspace-commit",

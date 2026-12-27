@@ -17,15 +17,18 @@ A record is a flat string mapping, persisted in ``state.json``:
   lands on;
 * ``ready``: the checkout was mounted (a missing one is then a fault);
 * ``commit``: the item's verified result, ``base`` when nothing changed;
-* ``intent``: the exact revision about to land, saved BEFORE the target moves,
-  so a crash on either side of the merge is told apart from Git history alone;
-* ``landed``: the target revision that holds the item.
+* ``intent``: the exact revision about to land, saved once its checks passed and
+  BEFORE the target moves, so a crash on either side of the merge is told apart
+  from Git history alone;
+* ``landed``: the target revision that holds the item;
+* ``closed``: a deferral dealt with this checkout.
 
-Separate repositories cannot merge atomically. `integrate` therefore composes
-and checks every pending repository before the first target moves, lands them one
-at a time, and never undoes a landed one: a failure pauses the run and a resume
-continues with the repositories that are still pending. It runs only inside
-``WorktreeFlow.integration_guard``, which holds every involved repository's lock.
+Separate repositories cannot merge atomically. `compose` therefore merges and
+checks every pending repository on the side, the documents are composed next, and
+only then does `land` move the targets, one at a time and never back: a failure
+pauses the run and a resume continues with the repositories that are still pending.
+Both run only inside ``WorktreeFlow.integration_guard``, which holds every involved
+repository's lock.
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ import json
 import time
 import tomllib
 from collections.abc import Callable, Iterable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -592,12 +595,22 @@ def finalize(
         )
 
 
-def fully_landed(task: StoryTask) -> bool:
-    return bool(task.code_repos) and all(r.get("landed") for r in task.code_repos.values())
+def committed(task: StoryTask) -> bool:
+    """Whether every code repository holds the item's verified commit. From here on
+    nothing is left to re-drive: whatever fails is retried by a resume."""
+    return bool(task.code_repos) and all(r.get("commit") for r in task.code_repos.values())
 
 
-def _read_target(name: str, record: Record) -> str:
-    """The target's head, with ``landed`` set when Git history already proves it."""
+@dataclass(frozen=True)
+class Landing:
+    """A composed and checked merge of an item's code, ready for :func:`land`."""
+
+    heads: dict[str, str]  # each target's head the merge was composed on
+    pending: tuple[str, ...]  # the repositories still to land
+
+
+def _require_target(name: str, record: Record) -> str:
+    """The head of the target's checkout, proven to be on the target branch."""
     repo = Path(record["repo"])
     if (
         verify.current_branch(repo) != record["target"]
@@ -607,7 +620,14 @@ def _read_target(name: str, record: Record) -> str:
         raise WorkspaceError(
             f"{name}: {repo} must be clean, on {record['target']} and not mid-merge"
         )
-    head = verify.rev_parse_head(repo)
+    return verify.rev_parse_head(repo)
+
+
+def _read_target(name: str, record: Record) -> str:
+    """The target's head, with ``landed`` set when Git history already proves that
+    this run put the item there, or that there was nothing to put."""
+    repo = Path(record["repo"])
+    head = _require_target(name, record)
     if landed := record.get("landed"):
         if not verify.is_ancestor(repo, landed, head):
             raise WorkspaceError(
@@ -616,15 +636,13 @@ def _read_target(name: str, record: Record) -> str:
         return head
     if verify.rev_parse_head(Path(record["active"])) != record["commit"]:
         raise WorkspaceError(f"{name}: {record['active']} moved after verification")
-    # Any of these on the target means the item is: the revision this run was about
-    # to land, or the item's own commit (in place, unchanged, or merged by hand).
-    for revision in (record.get("intent"), record["commit"]):
-        if revision and verify.is_ancestor(repo, revision, head):
-            record["landed"] = revision
-            break
-    else:
-        if _in_place(record):
+    intent = record.get("intent")
+    if intent and verify.is_ancestor(repo, intent, head):
+        record["landed"] = intent
+    elif record["commit"] == record["base"] or _in_place(record):
+        if not verify.is_ancestor(repo, record["commit"], head):
             raise WorkspaceError(f"{name}: {repo} no longer contains {record['commit'][:12]}")
+        record["landed"] = record["commit"]
     return head
 
 
@@ -637,75 +655,114 @@ def _drop_candidates(flow: WorktreeFlow, task: StoryTask, folder: Path) -> None:
         retrying_rmtree(folder)
 
 
-def integrate(flow: WorktreeFlow, task: StoryTask, seed: Seeder) -> None:
-    """Land every pending code repository, before the documents merge."""
+def _candidate_folder(flow: WorktreeFlow, task: StoryTask) -> Path:
+    return flow.run_dir / CANDIDATES_DIRNAME / safe_segment(task.story_key)
+
+
+def compose(
+    flow: WorktreeFlow,
+    task: StoryTask,
+    seed: Seeder,
+    check: Callable[[Path, Records], verify.VerifyOutcome],
+) -> Landing:
+    """Merge every pending repository in a throwaway worktree and check the result.
+    No target moves, so any refusal here leaves all of them as they were.
+
+    An item's commit found on its target without this run having recorded it there
+    was merged by hand. That merge is the operator's work and was never verified, so
+    it counts as landed only once these checks have passed over it."""
     policy = flow.policy
     records = task.code_repos
     validate_records(workspace_root(flow.run_dir), policy, task)
     heads = {name: _read_target(name, record) for name, record in records.items()}
     flow._save()
-    pending = [name for name, record in records.items() if not record.get("landed")]
-    if not pending:
-        return
-    folder = flow.run_dir / CANDIDATES_DIRNAME / safe_segment(task.story_key)
+    unlanded = [name for name, record in records.items() if not record.get("landed")]
+    if not unlanded:
+        return Landing(heads, ())
+    by_hand = [
+        name
+        for name in unlanded
+        if verify.is_ancestor(Path(records[name]["repo"]), records[name]["commit"], heads[name])
+    ]
+    pending = tuple(name for name in unlanded if name not in by_hand)
+    folder = _candidate_folder(flow, task)
     _drop_candidates(flow, task, folder)
-    moved = any(heads[name] != record["base"] for name, record in records.items())
-    configured = policy.scm.verify_candidate
-    check = configured == "always" or (configured == "if-moved" and moved)
-    # The checks need every repository side by side; without them only what lands.
     composed: Records = {}
-    for name in records if check else pending:
-        record = records[name]
-        repo = Path(record["repo"])
-        path = folder / repo.name
+    results = dict(heads)
+
+    def mount(name: str) -> Path:
+        path = folder / Path(records[name]["repo"]).name
         folder.mkdir(parents=True, exist_ok=True)
-        verify.worktree_add_detached(repo, path, heads[name])
-        composed[name] = {**record, "active": str(path)}
-        if name in pending:
-            try:
-                verify.merge_branch(
-                    path,
-                    record["commit"],
-                    strategy=policy.scm.merge_strategy,
-                    message=f"Integrate {task.story_key} ({name})",
-                )
-            except verify.GitError as exc:
-                raise WorkspaceError(
-                    f"{name}: {record['branch']} does not merge into {record['target']}, which "
-                    f"was not touched. Merge {record['branch']} into {record['target']} in "
-                    f"{repo} yourself, then resume. {exc}"
-                ) from exc
-            record["intent"] = verify.rev_parse_head(path)
-    flow._save()
-    if check:
-        for name, record in composed.items():
-            seed(Path(record["repo"]), Path(record["active"]))
-        for result in commands(policy, composed):
-            flow.journal.append(
-                "workspace-check",
-                story_key=task.story_key,
-                command=result.command,
-                returncode=result.returncode,
-            )
-            if result.interrupted or result.returncode != 0:
-                raise WorkspaceError(
-                    f"the merged code failed `{result.command}` in {folder}, and nothing more "
-                    f"was merged: {result.output_tail}"
-                )
+        verify.worktree_add_detached(Path(records[name]["repo"]), path, heads[name])
+        composed[name] = {**records[name], "active": str(path)}
+        return path
+
     for name in pending:
         record = records[name]
+        path = mount(name)
+        try:
+            verify.merge_branch(
+                path,
+                record["commit"],
+                strategy=policy.scm.merge_strategy,
+                message=f"Integrate {task.story_key} ({name})",
+            )
+        except verify.GitError as exc:
+            raise WorkspaceError(
+                f"{name}: {record['branch']} does not merge into {record['target']}, which "
+                f"was not touched. Merge {record['branch']} into {record['target']} in "
+                f"{record['repo']} yourself, then resume. {exc}"
+            ) from exc
+        results[name] = verify.rev_parse_head(path)
+    # Asked of the results, not of the targets: a commit hook can rewrite a merge
+    # onto a target that never moved.
+    differs = any(
+        verify.revision_tree_oid(Path(record["repo"]), results[name])
+        != verify.revision_tree_oid(Path(record["repo"]), record["commit"])
+        for name, record in records.items()
+    )
+    configured = policy.scm.verify_candidate
+    if configured == "always" or (configured == "if-moved" and differs):
+        for name in records:  # the checks see every repository side by side
+            if name not in composed:
+                mount(name)
+        for record in composed.values():
+            seed(Path(record["repo"]), Path(record["active"]))
+        ordered = {name: composed[name] for name in records}
+        outcome = check(folder, ordered)
+        if not outcome.ok:
+            raise WorkspaceError(
+                f"the merged code failed its checks in {folder}, and nothing more was merged: "
+                f"{outcome.reason}"
+            )
+    for name in pending:
+        records[name]["intent"] = results[name]
+    for name in by_hand:
+        records[name]["landed"] = records[name]["commit"]
+    flow._save()
+    return Landing(heads, pending)
+
+
+def land(flow: WorktreeFlow, task: StoryTask, landing: Landing) -> None:
+    """Move each pending target onto its composed merge, one at a time."""
+    for name in landing.pending:
+        record = task.code_repos[name]
         repo = Path(record["repo"])
-        if verify.rev_parse_head(repo) != heads[name] or not verify.worktree_clean(repo):
-            raise WorkspaceError(f"{name}: {repo} changed while its merge was being checked")
+        if _require_target(name, record) != landing.heads[name]:
+            raise WorkspaceError(f"{name}: {repo} moved while its merge was being checked")
         verify.merge_branch(repo, record["intent"], strategy="ff")
-        if verify.rev_parse_head(repo) != record["intent"]:
-            raise WorkspaceError(f"{name}: cannot confirm the merge in {repo}")
+        # By name: git moves whatever is checked out, HEAD would vouch for any branch.
+        if verify.ref_revision(repo, f"refs/heads/{record['target']}") != record["intent"]:
+            raise WorkspaceError(
+                f"{name}: the merge in {repo} did not reach {record['target']}; its checkout "
+                "changed branch meanwhile"
+            )
         record["landed"] = record["intent"]
         flow._save()
         flow.journal.append(
             "workspace-landed", story_key=task.story_key, repo=name, commit=record["landed"]
         )
-    _drop_candidates(flow, task, folder)
+    _drop_candidates(flow, task, _candidate_folder(flow, task))
 
 
 def cleanup(flow: WorktreeFlow, task: StoryTask) -> None:
