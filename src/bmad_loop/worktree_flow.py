@@ -3454,16 +3454,22 @@ class WorktreeFlow:
             # A torn-down worktree takes the record's purpose with it; a kept one
             # keeps the record, which gc_run_worktrees' refusal reads (DW-502).
             self._drop_pinned_config_record(task)
-            if task.code_repos:
-                try:
-                    multirepo.discard(self, task)
-                except (verify.GitError, OSError) as exc:
-                    self._pause(
-                        f"{task.story_key} was deferred, but its code checkouts could not be "
-                        f"closed: {exc}. Then `bmad-loop resume {self.state.run_id}`",
-                        task.story_key,
-                        cause=exc,
-                    )
+            self.close_code_checkouts(task)
+
+    def close_code_checkouts(self, task: StoryTask) -> None:
+        """Close a deferred workspace item's code checkouts, or pause. Called where it
+        is deferred, and again by a resume when that was cut short."""
+        if not multirepo.unclosed(task):
+            return
+        try:
+            multirepo.discard(self, task)
+        except (verify.GitError, OSError) as exc:
+            self._pause(
+                f"{task.story_key} was deferred, but its code checkouts could not be "
+                f"closed: {exc}. Then `bmad-loop resume {self.state.run_id}`",
+                task.story_key,
+                cause=exc,
+            )
 
     def seed_code_checkout(self, task: StoryTask) -> multirepo.Seeder:
         """The seeder for ``task``'s code worktrees and their merge candidates: the

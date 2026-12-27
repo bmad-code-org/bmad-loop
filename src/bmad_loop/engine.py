@@ -1495,6 +1495,7 @@ class Engine:
                 if not self.state.worker_of:
                     self._ensure_target_branch()
                     self._prune_preserve_refs()
+                self._close_deferred_repos()
                 self._replay_unlatched_ledger_carries()
                 if not self.state.worker_of:
                     self._replay_post_landing_writes()
@@ -4340,6 +4341,13 @@ class Engine:
         for name in names:
             if not dict(workspace.verify).get(name):
                 self.journal.append("workspace-unverified", story_key=task.story_key, repo=name)
+
+    def _close_deferred_repos(self) -> None:
+        """Finish a deferral that was cut short before every code checkout of its item
+        was closed. The item is settled, so no other resume path comes back to it."""
+        for task in self.state.tasks.values():
+            if task.phase == Phase.DEFERRED:
+                self._worktree_flow.close_code_checkouts(task)
 
     def _rewind_repos(self, task: StoryTask, *, restart: bool = False) -> None:
         """Undo a rejected attempt in the code checkouts, ahead of the documents
@@ -8861,6 +8869,8 @@ class Engine:
         re-latches the replay through `_finish_inflight`'s post-replay arm instead of
         falling to resume-restart. Every other outcome clears it."""
         origin = task.reverify_from
+        for checkout in task.code_repos.values():
+            checkout.pop("closed", None)  # kept by the deferral, and in use again
         record = latest_completed_dev_record(task)
         if record is None or record.result_json is None:
             task.reverify_from = ""

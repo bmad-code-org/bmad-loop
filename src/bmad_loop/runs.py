@@ -4277,6 +4277,7 @@ def delete_run(
             if held_worktrees
             else []
         )
+        code_clone_records = _code_worktree_clone_degrades(run_res, state)
         retrying_rmtree(run_dir)
         notes: list[str] = []
         fault: str | None = None
@@ -4296,12 +4297,14 @@ def delete_run(
                 )
             if fault is not None:
                 notes.append(f"run {run_dir.name} deleted, but {fault}")
-        if state is not None:
-            from .multirepo import recorded_repos  # lazy: multirepo -> verify -> runs
-
-            for code_repo in recorded_repos(state.tasks.values()):
-                if (left := _prune_deleted_run_worktrees(code_repo, run_res)) is not None:
-                    notes.append(f"run {run_dir.name} deleted, but {left}")
+        for code_repo, records in code_clone_records.items():
+            left = _prune_deleted_run_worktrees(code_repo, run_res)
+            if left is not None:
+                notes.append(f"run {run_dir.name} deleted, but {left}")
+            notes.extend(
+                f"run {run_dir.name} deleted; {_pruned_clone_line(clone, line, left)}"
+                for clone, line in records
+            )
         notes.extend(
             f"run {run_dir.name} deleted; {_pruned_clone_line(clone, line, fault)}"
             for clone, line in clone_records
@@ -4409,6 +4412,37 @@ def _kept_worktree_clone_degrades(
                 f"({e}); {DESTROYED_UNRECORDED}",
             )
         ]
+
+
+def _code_worktree_clone_degrades(
+    run_res: Path, state: RunState | None
+) -> dict[Path, list[CloneDegrade]]:
+    """:func:`_kept_worktree_clone_degrades` for a workspace run's code repositories:
+    each one the run recorded, with the clones its prune is about to take. A
+    repository with nothing to report is still named, since it is pruned as well."""
+    if state is None:
+        return {}
+    # lazy: workspace -> recovery_flow -> runs, and multirepo -> verify -> runs
+    from .multirepo import recorded_repos
+    from .workspace import private_submodule_clone_records, stranded_submodule_clone_records
+
+    found: dict[Path, list[CloneDegrade]] = {}
+    for repo in recorded_repos(state.tasks.values()):
+        seen: set[Path] = set()
+        records: list[CloneDegrade] = []
+        try:
+            for wt in verify.worktree_list(repo):
+                resolved = wt.resolve()
+                if resolved.is_relative_to(run_res) and os.path.lexists(resolved / ".git"):
+                    seen.add(resolved)
+                    records.extend(private_submodule_clone_records(repo, wt))
+            records.extend(stranded_submodule_clone_records(repo, seen))
+        except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+            records.append(
+                (None, f"cannot inspect {repo}'s worktrees for private submodule clones ({e})")
+            )
+        found[repo] = records
+    return found
 
 
 def _prune_deleted_run_worktrees(repo: Path, run_res: Path) -> str | None:
@@ -8849,9 +8883,15 @@ def _mounted_reverify_refusal(
         exclude = verify.verify_dev_exclude_relpaths(
             wt_paths, spec_path, task.restore_patch, root=wt_paths.repo_root
         )
-        has_product = bool(verify.commits_above(wt, baseline)) or verify.attempt_dirty(
-            wt, baseline, task.baseline_untracked, exclude=exclude
-        )
+        if task.code_repos:
+            # A workspace item's product is in its code checkouts, never in this one.
+            from .multirepo import patches  # lazy: multirepo -> verify -> runs
+
+            has_product = any(patches(task.code_repos).values())
+        else:
+            has_product = bool(verify.commits_above(wt, baseline)) or verify.attempt_dirty(
+                wt, baseline, task.baseline_untracked, exclude=exclude
+            )
     except verify.GitError as e:
         return f"cannot inspect the worktree for story {story_key}'s attempt ({e})"
     if not has_product:

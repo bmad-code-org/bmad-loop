@@ -489,11 +489,22 @@ def rewind(
         )
 
 
-def _drop_worktree(record: Record) -> None:
+def _remove_worktree(repo: Path, path: Path, task: StoryTask, journal: Journal) -> None:
+    """``git worktree remove --force``, journaling first each submodule clone that
+    lives in the worktree's own admin dir and goes with it, as every unit teardown
+    does (`workspace.private_submodule_clone_degrades`)."""
+    from .workspace import private_submodule_clone_degrades  # lazy: -> runs -> here
+
+    for line in private_submodule_clone_degrades(repo, path):
+        journal.append("worktree-teardown-degraded", story_key=task.story_key, error=line)
+    verify.worktree_remove(repo, path, force=True)
+
+
+def _drop_worktree(record: Record, task: StoryTask, journal: Journal) -> None:
     """Remove a code worktree and its branch. Only a parked or landed one."""
     repo, active = Path(record["repo"]), Path(record["active"])
     if verify.worktree_is_registered(repo, active):
-        verify.worktree_remove(repo, active, force=True)
+        _remove_worktree(repo, active, task, journal)
     elif active.exists():
         retrying_rmtree(active)
     if verify.branch_exists(repo, record["branch"]):
@@ -520,36 +531,50 @@ def restart(
                 repo=name,
                 snapshot_ref=ref or "",
             )
-        _drop_worktree(record)
+        _drop_worktree(record, task, journal)
     task.code_repos = {}
     save()
 
 
+def unclosed(task: StoryTask) -> bool:
+    """Whether a deferral was cut short before every checkout was closed."""
+    return any(not record.get("closed") for record in task.code_repos.values())
+
+
 def discard(flow: WorktreeFlow, task: StoryTask) -> None:
     """Close a deferred item's checkouts the way ``integrate_unit`` closes its
-    documents mount: a patch per repo, then keep or drop per ``keep_failed``."""
+    documents mount: a patch per repo, then keep or drop per ``keep_failed``.
+
+    Each is marked ``closed`` and saved, so a resume after a fault finishes the rest.
+    The mark is what tells: a checkout kept on purpose is still there afterwards."""
     folder = flow.run_dir / "failed" / safe_segment(task.story_key)
     for name, record in task.code_repos.items():
         active = Path(record["active"])
-        if not active.exists():
+        if record.get("closed"):
             continue
-        patch = verify.capture_diff(
-            active, record["base"], max_file_bytes=flow.failed_diff_max_bytes()
-        )
-        if patch:
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / f"{name}.patch").write_text(patch, encoding="utf-8")
+        if active.exists():
+            patch = verify.capture_diff(
+                active, record["base"], max_file_bytes=flow.failed_diff_max_bytes()
+            )
+            if patch:
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / f"{name}.patch").write_text(patch, encoding="utf-8")
         if _in_place(record):
-            continue
+            continue  # closed below, once the operator's checkout is rewound
         kept = flow.policy.scm.keep_failed
-        if not kept:
+        if not kept and active.exists():
             _park(record, flow.state.run_id, task.attempt)
-            _drop_worktree(record)
+            _drop_worktree(record, task, flow.journal)
+        record["closed"] = "yes"
+        flow._save()
         flow.journal.append(
             "workspace-closed", story_key=task.story_key, repo=name, path=str(active), kept=kept
         )
-    if any(_in_place(record) for record in task.code_repos.values()):
+    if unclosed(task):
         rewind(flow.policy, task, flow.state.run_id, flow.journal)
+        for record in task.code_repos.values():
+            record["closed"] = "yes"
+        flow._save()
 
 
 # -------------------------------------------------------------- integration
@@ -569,7 +594,8 @@ def finalize(
     resume, onto the same base and with the same tree, so no commit is doubled."""
     validate_records(parent, policy, task)
     changes = patches(task.code_repos)
-    if not any(changes.values()) and not task.ticket_park_pending:
+    # A park may owe nothing but the operator's actions, so it may change no code.
+    if not any(changes.values()) and not (task.operator_actions or task.ticket_park_pending):
         raise WorkspaceError(f"{task.story_key}: no code changed in {', '.join(changes)}")
     for name, record in task.code_repos.items():
         active = Path(record["active"])
@@ -650,7 +676,7 @@ def _drop_candidates(flow: WorktreeFlow, task: StoryTask, folder: Path) -> None:
     for record in task.code_repos.values():
         path = folder / Path(record["repo"]).name
         if verify.worktree_is_registered(Path(record["repo"]), path):
-            verify.worktree_remove(Path(record["repo"]), path, force=True)
+            _remove_worktree(Path(record["repo"]), path, task, flow.journal)
     if folder.exists():
         retrying_rmtree(folder)
 
@@ -778,7 +804,7 @@ def cleanup(flow: WorktreeFlow, task: StoryTask) -> None:
                 active
             ):
                 raise WorkspaceError(f"changed after it landed: {active}")
-            verify.worktree_remove(Path(record["repo"]), active, force=True)
+            _remove_worktree(Path(record["repo"]), active, task, flow.journal)
             if flow.policy.scm.delete_branch:
                 verify.delete_branch(Path(record["repo"]), record["branch"], force=True)
         except (OSError, verify.GitError) as exc:
