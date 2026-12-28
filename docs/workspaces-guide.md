@@ -104,6 +104,8 @@ A resume never repeats a merge that landed and starts no new session for finishe
 
 A rejected attempt is saved in each code repository under `refs/attempt-preserve-dirty/`, and the next attempt starts from the original commit. With `isolation = "none"` this happens only under `[scm] rollback_on_failure`; otherwise the run pauses and tells you which commit to go back to.
 
+When you resolve an escalation, the next attempt starts from the target branch, so commit any code it needs first there. With `isolation = "none"` that is the checkout the attempt edited: commit only your fix, and the rest is set aside.
+
 A deferred item leaves one patch per repository in `.bmad-loop/runs/<run-id>/failed/<item>/`.
 
 ## Parallel tickets
@@ -112,4 +114,5 @@ A deferred item leaves one patch per repository in `.bmad-loop/runs/<run-id>/fai
 
 ## Limits
 
+- A ticket is never re-cut in a workspace, so `[parallel] recut_attempts` has no effect. When its documents overlap another ticket's, the run pauses.
 - Deferred-work sweeps are not available in a workspace. `bmad-loop sweep` and `[sweep] auto` are refused, because a ledger entry does not say which repositories it concerns.

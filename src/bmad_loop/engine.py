@@ -10856,6 +10856,7 @@ class Engine:
                         )
                 except Exception:  # nosec B110
                     pass
+        multirepo.note_tips(task, self.journal)
         self._save()
         self._note_story_token_budget(task)
         # A hard stop request that raise site A could not see as an abort: it

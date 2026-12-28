@@ -1106,14 +1106,23 @@ def test_a_branch_that_could_not_be_deleted_is_deleted_by_the_resume(
 
 
 @pytest.mark.parametrize("close", ["restart", "deferral"])
-def test_commits_outlive_a_worktree_removed_by_hand(siblings, project, close):
+@pytest.mark.parametrize("how", ["git", "rm"])
+def test_commits_outlive_a_worktree_removed_by_hand(siblings, project, close, how, tmp_path):
+    """Git keeps listing a worktree whose folder was just deleted, and refuses to
+    delete a branch it thinks is still checked out there."""
+    from test_coordinator_io import _add_submodule
+
     assign(project)
     engine = landing(siblings, project, keep_failed=False)
     with once_committed(lambda: operator_commits(siblings / "frontend", "src.txt")):
         assert engine.run().paused
     task = engine.state.tasks[KEY]
     record = task.code_repos["backend"]
-    git(siblings / "backend", "worktree", "remove", "--force", record["active"])
+    if how == "git":
+        git(siblings / "backend", "worktree", "remove", "--force", record["active"])
+    else:
+        _add_submodule(Path(record["active"]), tmp_path)
+        shutil.rmtree(record["active"])
     if close == "restart":
         multirepo.restart(engine.policy, task, "test", engine.journal, engine._save)
     else:
@@ -1122,6 +1131,22 @@ def test_commits_outlive_a_worktree_removed_by_hand(siblings, project, close):
     (ref,) = parked(siblings, "backend")
     assert verify.ref_revision(siblings / "backend", ref) == record["commit"]
     assert ref in [r["snapshot_ref"] for r in rows(engine, "workspace-attempt-parked")]
+    lost = [r["error"] for r in rows(engine, "worktree-teardown-degraded")]
+    assert any("vendor/sub" in line for line in lost) is (how == "rm"), lost
+
+
+def test_a_deleted_merge_folder_is_composed_again(siblings, project):
+    """The folder a failed check points at is the operator's to look at, and to delete."""
+    assign(project)
+    engine = landing(siblings, project, f"[workspace.verify]\nfrontend = [{absent('other.txt')}]\n")
+    frontend = siblings / "frontend"
+    with once_committed(lambda: operator_commits(frontend)):
+        assert engine.run().paused
+    shutil.rmtree(engine.run_dir / multirepo.CANDIDATES_DIRNAME)
+    git(frontend, "rm", "-q", "other.txt")
+    git(frontend, "commit", "-qm", "repaired")
+    summary = resume(siblings, project, engine).run()
+    assert summary.done == 1, str(summary)
 
 
 def test_a_failed_documents_commit_is_all_a_resume_retries(siblings, project, monkeypatch):
@@ -1175,6 +1200,73 @@ def test_a_resolved_escalation_is_redriven_from_the_base(siblings, project, isol
     assert summary.done == 1, str(summary)
     assert content(siblings, "backend") == "backend change\n"
     assert parked(siblings, "backend") and parked(siblings, "frontend")
+
+
+@pytest.mark.parametrize("attempt_commits", [False, True])
+@pytest.mark.parametrize("fix", [True, False])
+def test_an_in_place_redrive_keeps_what_the_operator_committed(
+    siblings, project, attempt_commits, fix
+):
+    """In place, the rejected attempt and the operator's fix share one checkout. The
+    attempt goes; a commit made after it stopped is what the re-drive builds on."""
+    assign(project)
+    backend = siblings / "backend"
+    base = head(siblings, "backend")
+
+    def attempt(spec):
+        result = escalate(project)(spec)
+        if attempt_commits:
+            git(backend, "commit", "-qam", "attempt")
+        return result
+
+    pol = workspace_policy(isolation="none")
+    engine = build(siblings, project, [attempt], pol=pol)
+    assert engine.run().escalated == 1
+    tip = head(siblings, "backend")
+    if fix:
+        (backend / "fix.txt").write_text("needed first\n")
+        git(backend, "add", "fix.txt")
+        git(backend, "commit", "-qm", "operator fix")
+    runs.rearm_escalation(engine.run_dir, KEY, isolated_redrive=True, resolution_recorded=True)
+    script = [dev(project, *PAIR), wt_review_effect(project, KEY, True)]
+    engine = resume(siblings, project, engine, script)
+    summary = engine.run()
+    if (
+        fix and attempt_commits
+    ):  # the fix stands on the rejected commit: only its author can move it
+        assert summary.paused and "top of the rejected attempt" in str(summary.paused_reason)
+        assert (backend / "fix.txt").exists()
+        git(backend, "rebase", "-q", "--onto", base, tip)
+        engine = resume(siblings, project, engine, script)
+        summary = engine.run()
+    assert summary.done == 1, str(summary)
+    assert (backend / "fix.txt").exists() is fix
+    assert content(siblings, "backend") == "backend change\n"
+    subjects = git(backend, "log", "--format=%s", f"{base}..HEAD")
+    assert ("operator fix" in subjects) is fix and "attempt" not in subjects.split("\n")
+    assert parked(siblings, "backend") or (fix and attempt_commits)
+
+
+def test_an_in_place_redrive_never_keeps_the_loops_own_commit(siblings, project, monkeypatch):
+    """The item was committed after its last session, so that commit is the attempt too."""
+    assign(project)
+    backend, base = siblings / "backend", head(siblings, "backend")
+    engine = landing(siblings, project, isolation="none")
+    real = verify.finalize_commit
+
+    def finalize(repo, *args, **kwargs):
+        if repo.name in PAIR:
+            return real(repo, *args, **kwargs)
+        raise verify.GitError("documents hook refused")
+
+    monkeypatch.setattr(verify, "finalize_commit", finalize)
+    assert engine.run().paused
+    task = engine.state.tasks[KEY]
+    assert head(siblings, "backend") == task.code_repos["backend"]["commit"] != base
+    task.rearmed = True
+    multirepo.restart(engine.policy, task, "test", engine.journal, engine._save)
+    assert head(siblings, "backend") == base and parked(siblings, "backend")
+    assert verify.worktree_clean(backend)
 
 
 def test_an_adopted_escalation_lands_the_kept_code(siblings, project):
@@ -1469,6 +1561,60 @@ def test_an_admission_round_reads_each_epic_once(
     assert max(round_reads) == 1, round_reads
 
 
+def test_a_ticket_in_a_workspace_is_never_recut(project_v7, _project_template, no_pid_probe):
+    """Its code is committed in repositories a re-cut would not start over, so an
+    overlap in the documents pauses even when ``[parallel]`` allows re-cuts."""
+    tickets = ParallelTickets(project_v7, _project_template)
+    parallel = policy.ParallelPolicy(recut_attempts=2, recut_on=("conflict", "verify"))
+    tickets.policy = replace(tickets.policy, parallel=parallel)
+
+    def on_tick(n):
+        if n == 2:
+            (tickets.docs / "unit-1.1.txt").write_text("someone else's\n")
+            git(tickets.docs, "add", "-A")
+            git(tickets.docs, "commit", "-qm", "overlap")
+            tickets.finish("1.1")
+        if n == 4:
+            tickets.finish("1.3")
+
+    engine = tickets.engine(on_tick)
+    summary = engine.run()
+    assert summary.paused and "unit-1.1.txt" in str(summary.paused_reason), str(summary)
+    state = load_state(engine.run_dir)
+    assert not state.recut_pending and not state.tasks["1.1"].recut_count
+    assert tickets.spawned == ["1.1", "1.3"]
+
+
+def test_a_ticket_that_moved_after_it_was_judged_waits(project_v7, _project_template, no_pid_probe):
+    """Its repositories were compared under its old epic. A renumbering before the
+    dispatch makes the same ref another ticket, with repositories nobody compared."""
+    tickets = ParallelTickets(project_v7, _project_template)
+    judged = tickets.tree.finds["1.3"]
+    folder = ticketlayout.epic_folder(project_v7.initiative_folder, "epic-late")
+    folder.mkdir(parents=True)
+    (folder / "tickets.toml").write_text(
+        f'[[entry]]\nid = {json.dumps(judged.row.id)}\nrepos = ["backend"]\n'
+    )
+    git(tickets.docs, "add", "-A")
+    git(tickets.docs, "commit", "-qm", "renumber")
+    tickets.tree.finds["1.3"] = replace(judged, row=replace(judged.row, epic="epic-late"))
+
+    def on_tick(n):
+        if n == 3:
+            assert tickets.spawned == ["1.1"]  # it would have shared the backend
+            tickets.tree.finds["1.3"] = judged
+        if n == 5:
+            assert tickets.spawned == ["1.1", "1.3"]
+        for key in tickets.spawner.running() if n > 5 else ():
+            tickets.finish(key)
+
+    engine = tickets.engine(on_tick)
+    summary = engine.run()
+    assert summary.done == 3, str(summary)
+    held = [r for r in rows(engine, "admission-held") if r.get("cause") == "binding-moved"]
+    assert [r["story_key"] for r in held] == ["1.3"]
+
+
 def test_a_partial_merge_drains_the_other_workers_and_resumes_in_order(
     project_v7, _project_template, no_pid_probe, monkeypatch
 ):
@@ -1557,7 +1703,8 @@ def test_run_and_resume_from_the_parent_folder(siblings, project, monkeypatch, c
     assert not (project.project / ".bmad-loop" / "runs").exists()
 
 
-def test_a_ticket_run_from_the_parent_folder(siblings, project, monkeypatch, capsys):
+@pytest.mark.parametrize("entry_id", ["1", '"01"'])
+def test_a_ticket_run_from_the_parent_folder(siblings, project, entry_id, monkeypatch, capsys):
     """`run`, `status` and `resume` over the real ``tickets.py`` and engine: only the
     coding session is scripted, and one code merge fails on the way."""
     from conftest import EntrySpec, EpicSpec, v7_layout, write_ticket_tree
@@ -1572,9 +1719,13 @@ def test_a_ticket_run_from_the_parent_folder(siblings, project, monkeypatch, cap
     write_ticket_tree(layout, (EpicSpec(1, "epic-cart", "Cart", (EntrySpec(1, "Cart model"),)),))
     folder = ticketlayout.epic_folder(layout.initiative_folder, "epic-cart")
     breakdown = ticketlayout.breakdown_dir(folder) / "tickets.toml"
-    breakdown.write_text(
-        breakdown.read_text().replace("[[entry]]", '[[entry]]\nrepos = ["backend", "frontend"]', 1)
-    )
+    text = breakdown.read_text()
+    assert "\nid = 1\n" in text
+    text = text.replace("\nid = 1\n", f"\nid = {entry_id}\n")  # tickets.py reads both as 1
+    breakdown.write_text(text.replace("[[entry]]", '[[entry]]\nrepos = ["backend", "frontend"]', 1))
+    paths = replace(project, initiative_folder=layout.initiative_folder)
+    unmapped = multirepo.unmapped_items(paths, workspace(), "tickets")
+    assert unmapped and not [line for line in unmapped if "epic-cart/" in line]
     parent_policy(siblings, docs, TICKETS_POLICY)
     git(docs, "add", "-A")
     git(docs, "commit", "-qm", "map")
@@ -1764,6 +1915,85 @@ def test_the_resolve_agent_starts_where_its_skill_is(siblings, project, mode, mo
         assert context["stories"]["story"]["title"] == "Log in"
 
 
+def test_an_epic_is_closed_from_the_parent_folder(siblings, project, monkeypatch, capsys):
+    """`resolve` at an epic boundary: the agent needs its skill, its working directory
+    and the ticket tree, and all three are in the BMAD repository."""
+    from test_cli import _EPIC_CART_DIR, TICKETS_POLICY, _make_tickets_validate_pass
+
+    from bmad_loop import resolve, ticketstore
+
+    _make_tickets_validate_pass(project, monkeypatch, capsys)
+    docs = project.project
+    parent_policy(siblings, docs, TICKETS_POLICY)
+    skill = docs / ".claude" / "skills" / resolve.EPIC_CLOSE_SKILL / "SKILL.md"
+    skill.parent.mkdir(parents=True, exist_ok=True)
+    skill.write_text("---\nname: bmad-agent-po\n---\n")
+    git(docs, "add", "-A")
+    git(docs, "commit", "-qm", "setup")
+    paths = bmadconfig.load_paths(siblings, want_tickets=True)
+    topology = ticketstore.assess_store(paths, "worktree")
+    state = RunState(
+        run_id="live",
+        project=str(siblings),
+        repo_root=str(docs),
+        started_at="now",
+        source="tickets",
+        initiative=paths.active_initiative,
+        initiative_folder=str(paths.initiative_folder),
+        store_topology=topology.to_dict(),
+        policy_snapshot=policy.load(siblings / ".bmad-loop" / "policy.toml").to_dict(),
+        ticket_epic_closures={"epic-cart": "accepted"},
+        paused_stage="epic-boundary",
+        paused_reason="close epic-cart",
+        paused_story_key="epic-cart",
+    )
+    run_dir = siblings / ".bmad-loop" / "runs" / "live"
+    run_dir.mkdir(parents=True)
+    save_state(run_dir, state)
+    started = []
+
+    def close(spec):
+        started.append(Path(spec.cwd))
+        epic = docs / _EPIC_CART_DIR / "epic-cart.md"
+        epic.write_text(epic.read_text().replace("status: in-progress", "status: done"))
+        git(docs, "commit", "-qam", "close epic-cart")
+        return [sys.executable, "-c", "pass"]
+
+    adapter = scripted(monkeypatch, [])
+    monkeypatch.setattr(adapter, "interactive_argv", close, raising=False)
+    monkeypatch.setattr(adapter, "interactive_env", lambda spec: {}, raising=False)
+    capsys.readouterr()
+    rc = cli.main(["resolve", "live", "--project", str(siblings), "--no-resume"])
+    assert rc == 0, capsys.readouterr().err
+    assert started == [docs]
+    assert "epic-close-verified" in [e.get("kind") for e in Journal(run_dir).entries()]
+
+
+def test_the_resolve_context_follows_a_moved_workspace(siblings, project):
+    from bmad_loop import resolve
+
+    assign(project)
+    engine = build(siblings, project, [escalate(project)])
+    assert engine.run().escalated == 1
+    moved = siblings.with_name(siblings.name + "-moved")
+    siblings.rename(moved)
+    run_dir = moved / engine.run_dir.relative_to(siblings)
+    path, _, _ = resolve.build_context(
+        load_state(run_dir),
+        run_dir,
+        KEY,
+        isolation="worktree",
+        project_root=moved,
+        code_root=moved / "sandbox",
+    )
+    context = json.loads(path.read_text())
+    assert context["project_root"] == (moved / "sandbox").as_posix()
+    assert context["code_repos"].keys() == set(PAIR)
+    for name, repo in context["code_repos"].items():
+        assert repo["repository"] == (moved / name).as_posix()
+        assert Path(repo["checkout"]).is_dir() and Path(repo["checkout"]).is_relative_to(moved)
+
+
 def test_a_moved_workspace_takes_its_ticket_store_along(siblings, project):
     """`resume` after the parent folder was renamed: the engine, its mounts and its
     marks must agree on where the store is now."""
@@ -1816,6 +2046,41 @@ def test_an_unresolvable_documents_folder_is_a_board_fault_not_a_crash(
     assert data._project_paths(siblings) is None
     assert "network name was deleted" in data._paths_fault[siblings]
     assert data.project_tickets_overview(siblings).fault
+
+
+@pytest.mark.parametrize("chosen_has_tea", [True, False])
+async def test_settings_judge_plugins_by_the_repository_being_saved(
+    siblings, project, _project_template, monkeypatch, chosen_has_tea
+):
+    """Editing ``workspace.bmad`` in the form moves what a plugin's own check reads."""
+    pytest.importorskip("textual")
+    from textual.app import App
+    from textual.widgets import Input
+
+    from bmad_loop.tui.screens.settings_screen import SettingsScreen
+    from bmad_loop.tui.settings import PolicyDoc
+
+    install_bmad_config(project)
+    other = siblings / "other-docs"
+    copy_project(_project_template, other)
+    tea = (other if chosen_has_tea else project.project) / "_bmad" / "tea" / "config.yaml"
+    tea.parent.mkdir(parents=True)
+    tea.write_text("test_artifacts: '{project-root}/test-artifacts'\n")
+    parent_policy(siblings, project.project, '[plugins]\nenabled = ["tea"]\n')
+    path = siblings / ".bmad-loop" / "policy.toml"
+    errors: list[str | None] = []
+    app = App()
+    async with app.run_test() as pilot:
+        screen = SettingsScreen(siblings, PolicyDoc.load(path))
+        monkeypatch.setattr(screen, "_show_errors", lambda text: errors.append(text))
+        await app.push_screen(screen)
+        await pilot.pause()
+        screen.query_one("#workspace-bmad", Input).value = "other-docs"
+        screen.action_save()
+        await pilot.pause()
+    saved = policy.load_workspace(path).bmad
+    assert saved == ("other-docs" if chosen_has_tea else "sandbox"), errors
+    assert any("not installed" in str(e) for e in errors) is not chosen_has_tea
 
 
 async def test_settings_can_be_saved_with_a_plugin_that_reads_the_documents(

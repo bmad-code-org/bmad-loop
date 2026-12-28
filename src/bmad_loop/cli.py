@@ -9492,9 +9492,11 @@ def _resolve_epic_close(
                 file=sys.stderr,
             )
             return 1
-        skill = project / epic_scope.tree / resolve.EPIC_CLOSE_SKILL / "SKILL.md"
+        # The skill, the ticket tree and the hooks are in the BMAD project, which in a
+        # workspace is not the folder the command was pointed at.
+        skill = paths.project / epic_scope.tree / resolve.EPIC_CLOSE_SKILL / "SKILL.md"
         if epic_scope.tree and (
-            skill_locate.locate(project, epic_scope, resolve.EPIC_CLOSE_SKILL) is None
+            skill_locate.locate(paths.project, epic_scope, resolve.EPIC_CLOSE_SKILL) is None
         ):
             print(
                 f"cannot resolve {run_id}: the dev adapter's skill tree has no "
@@ -9567,13 +9569,13 @@ def _resolve_epic_close(
             try:
                 session_rc = resolve.run_epic_close_session(
                     adapter,
-                    project,
+                    paths.project,
                     run_dir,
                     slug,
                     prompt,
                     model=dev_cfg.model,
                     effort=dev_cfg.effort,
-                    skill_dir=skill_locate.prompt_skill_dir(project, epic_scope, prompt),
+                    skill_dir=skill_locate.prompt_skill_dir(paths.project, epic_scope, prompt),
                 )
             except NotImplementedError:
                 print(

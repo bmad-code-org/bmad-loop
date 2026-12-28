@@ -79,7 +79,8 @@ one code repository the item targets:
 
 Read `checkout` to see what the escalated attempt did there. The re-drive does not
 continue it: it starts over from `target`, so a code fix the human must make first belongs
-in `repository`, committed on `target`.
+in `repository`, committed on `target`. When both paths are the same folder, the attempt's
+edits are still in it: commit only the fix, and the re-drive sets the rest aside.
 
 **`spec_reaches_the_redrive` says whether your edit has a future.** The re-drive
 reads one tree; `spec_file` may name another. Under worktree isolation the run's mount

@@ -17,6 +17,8 @@ A record is a flat string mapping, persisted in ``state.json``:
   lands on;
 * ``ready``: the checkout was mounted (a missing one is then a fault);
 * ``commit``: the item's verified result, ``base`` when nothing changed;
+* ``tip``: in place, where the last session left the checkout. What stands there later
+  is the operator's;
 * ``intent``: the exact revision about to land, saved once its checks passed and
   BEFORE the target moves, so a crash on either side of the merge is told apart
   from Git history alone;
@@ -84,12 +86,13 @@ def workspace_root(run_dir: Path) -> Path:
 # ------------------------------------------------------------ configuration
 
 
-def documents_root(project: Path) -> Path:
+def documents_root(project: Path, cfg: WorkspacePolicy | None = None) -> Path:
     """The BMAD project for the folder a command was pointed at: the documents
     repository when that folder is a workspace, else the folder itself. Reads the
     policy alone, judges nothing and never raises, so a poller can call it: a folder
-    the host cannot resolve is `load_paths`' fault to report."""
-    cfg = load_workspace(project / ".bmad-loop" / "policy.toml")
+    the host cannot resolve is `load_paths`' fault to report. ``cfg`` answers for a
+    policy that is not saved yet."""
+    cfg = cfg or load_workspace(project / ".bmad-loop" / "policy.toml")
     return resolve_or_lexical(project / cfg.bmad) if cfg.enabled else project
 
 
@@ -145,6 +148,13 @@ def _read_epic(paths: ProjectPaths, epic: str) -> tuple[Path, list[Any]]:
     return path, tomllib.loads(path.read_text(encoding="utf-8")).get("entry", [])
 
 
+def _ticket_id(value: object) -> str:
+    """A ticket id as ``tickets.py`` compares it, where digits alone are a number: the
+    ``06`` someone wrote is the ``6`` every view of the tree returns."""
+    text = str(value).strip()
+    return str(int(text)) if text.isdecimal() else text
+
+
 def epic_reader(paths: ProjectPaths) -> EpicReader:
     """A reader that parses each epic's breakdown once, for a caller that asks about
     many of its tickets and wants one answer for all of them."""
@@ -186,7 +196,8 @@ def resolve_item(
             if not isinstance(board, dict):
                 raise WorkspaceError(f"{path}: expected a mapping of story key to repo names")
             return targets(cfg, board.get(key), f"{path} ({key})")
-        matches = [row for row in entries if str(row.get("id")).strip() == (entry_id or key)]
+        same = _ticket_id if epic else lambda value: str(value).strip()
+        matches = [row for row in entries if same(row.get("id")) == same(entry_id or key)]
         if len(matches) != 1:
             raise WorkspaceError(f"{path}: expected one entry for {key}, found {len(matches)}")
         return targets(cfg, matches[0].get("repos"), f"{path} ({key})")
@@ -569,11 +580,26 @@ def _remove_worktree(repo: Path, path: Path, task: StoryTask, journal: Journal) 
     """``git worktree remove --force``, journaling first each submodule clone that
     lives in the worktree's own admin dir and goes with it, as every unit teardown
     does (`workspace.private_submodule_clone_degrades`)."""
-    from .workspace import private_submodule_clone_degrades  # lazy: -> runs -> here
+    # lazy: -> runs -> here
+    from .workspace import private_submodule_clone_records, stranded_submodule_clone_records
 
-    for line in private_submodule_clone_degrades(repo, path):
+    if path.exists():
+        lost = private_submodule_clone_records(repo, path)
+    else:
+        lost = stranded_submodule_clone_records(repo, checkout=path)
+    for _, line in lost:
         journal.append("worktree-teardown-degraded", story_key=task.story_key, error=line)
     verify.worktree_remove(repo, path, force=True)
+
+
+def _unmount(repo: Path, path: Path, task: StoryTask, journal: Journal) -> None:
+    """Remove the worktree at ``path``: its folder, and Git's entry for it. Either may
+    be gone already. Git keeps the entry of a folder deleted by hand, and until that
+    goes too it neither deletes the branch nor mounts anything there again."""
+    if path.exists() and not verify.worktree_is_registered(repo, path):
+        retrying_rmtree(path)
+    if any(listed.resolve() == path.resolve() for listed in verify.worktree_list(repo)):
+        _remove_worktree(repo, path, task, journal)
 
 
 def _release(name: str, record: Record, task: StoryTask, run_id: str, journal: Journal) -> None:
@@ -583,13 +609,43 @@ def _release(name: str, record: Record, task: StoryTask, run_id: str, journal: J
         journal.append(
             "workspace-attempt-parked", story_key=task.story_key, repo=name, snapshot_ref=ref
         )
-    repo, active = Path(record["repo"]), Path(record["active"])
-    if verify.worktree_is_registered(repo, active):
-        _remove_worktree(repo, active, task, journal)
-    elif active.exists():
-        retrying_rmtree(active)
+    repo = Path(record["repo"])
+    _unmount(repo, Path(record["active"]), task, journal)
     if verify.branch_exists(repo, record["branch"]):
         verify.delete_branch(repo, record["branch"], force=True)
+
+
+def note_tips(task: StoryTask, journal: Journal) -> None:
+    """Record where a session left the operator's own checkouts (in-place mode), so a
+    re-drive can tell the attempt's commits from the operator's. An unread one has no
+    tip, and a re-drive then parks whatever is there."""
+    for name, record in task.code_repos.items():
+        if not _in_place(record):
+            continue
+        record.pop("tip", None)
+        try:
+            record["tip"] = verify.rev_parse_head(Path(record["repo"]))
+        except (OSError, verify.GitError) as exc:
+            journal.append(
+                "workspace-tip-unread", story_key=task.story_key, repo=name, reason=str(exc)
+            )
+
+
+def _keep_fixes(name: str, record: Record) -> None:
+    """Start a re-drive from what the operator committed in place once the attempt had
+    stopped, as a single project's re-arm does. Everything else there is the attempt."""
+    repo, base = Path(record["repo"]), record["base"]
+    tip = record.get("commit") or record.get("tip")  # the loop's own commit is the attempt's
+    head = verify.rev_parse_head(repo)
+    if tip is None or head in (tip, base) or not verify.is_ancestor(repo, base, head):
+        return
+    if tip != base and verify.is_ancestor(repo, tip, head):
+        raise WorkspaceError(
+            f"{name}: your commits in {repo} stand on top of the rejected attempt's own, so "
+            "one cannot be kept without the other. With nothing uncommitted there, move "
+            f"yours off it (`git -C {repo} rebase --onto {base[:12]} {tip[:12]}`)"
+        )
+    record["base"] = head
 
 
 def restart(
@@ -602,7 +658,11 @@ def restart(
         )
     mounted = {n: r for n, r in task.code_repos.items() if not _in_place(r)}
     if len(mounted) != len(task.code_repos):
-        rewind(policy, task, run_id, journal, forced=task.rearmed or task.resolved_redrive)
+        redrive = task.rearmed or task.resolved_redrive
+        if redrive:
+            for name, record in task.code_repos.items():
+                _keep_fixes(name, record)
+        rewind(policy, task, run_id, journal, forced=redrive)
     for name, record in mounted.items():
         _release(name, record, task, run_id, journal)
     task.code_repos = {}
@@ -746,9 +806,8 @@ def _read_target(name: str, record: Record) -> str:
 
 def _drop_candidates(flow: WorktreeFlow, task: StoryTask, folder: Path) -> None:
     for record in task.code_repos.values():
-        path = folder / Path(record["repo"]).name
-        if verify.worktree_is_registered(Path(record["repo"]), path):
-            _remove_worktree(Path(record["repo"]), path, task, flow.journal)
+        repo = Path(record["repo"])
+        _unmount(repo, folder / repo.name, task, flow.journal)
     if folder.exists():
         retrying_rmtree(folder)
 

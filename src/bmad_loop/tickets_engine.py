@@ -675,6 +675,10 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
                 with self._quiet_pause_probe():
                     self._dispatch_ref(decision)
                     self._refuse_gated_story(decision.ref)
+                    if self._moved_since_judged(decision):
+                        self._picked.pop(decision.ref, None)
+                        self._note_hold(decision.ref, HOLD_PICK_HALT, cause=HALT_BINDING_MOVED)
+                        break
             except RunPaused as p:
                 # Not a pause while units are pending: the ticket waits, and the
                 # sequential pick at zero pending meets the same gate for real.
@@ -685,6 +689,15 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
                 break
             self._dispatch_worker(decision.ref)
         return False
+
+    def _moved_since_judged(self, decision: Dispatch) -> bool:
+        """Whether ``find`` bound the ref to another ticket than the row this round
+        compared against the reserved repositories: a renumbering in between. The next
+        round reads the tree again and judges the ticket it finds."""
+        if not self.policy.workspace.enabled:
+            return False
+        binding, row = self._picked[decision.ref], decision.row
+        return (binding.epic_slug, binding.id) != (row.epic, row.id or "")
 
     # --------------------------------------------------------------- picking
 

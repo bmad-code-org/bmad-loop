@@ -1647,6 +1647,7 @@ JOURNAL_KINDS = frozenset(
         "workspace-commit",
         "workspace-landed",
         "workspace-seed-undelivered",
+        "workspace-tip-unread",
         "workspace-unverified",
         # adapters/generic.py — the only adapter-side writer. The engine hands its
         # `Journal` to every adapter it owns (`CodingCLIAdapter.journal`, #680) so

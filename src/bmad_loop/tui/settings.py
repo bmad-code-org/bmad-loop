@@ -99,7 +99,7 @@ class PolicyDoc:
         plugin_schemas: dict[str, Any] | None = None,
         project: Path | None = None,
         grants: GrantSet | None = None,
-        bmad_project: Path | None = None,
+        policy_root: Path | None = None,
     ) -> str | None:
         """Authoritative validation via policy.loads(); None when valid.
 
@@ -115,8 +115,9 @@ class PolicyDoc:
         plugin a launch would refuse — an ungranted project plugin named in
         ``enabled``, or one changed since its grant — fails here with the same
         message (`PluginTrustError` is a `PluginError`) before anything executes.
-        ``bmad_project`` is the BMAD project a plugin's own check reads (the engine's
-        ``paths.project``), when that is not the discovery root.
+        ``policy_root`` is the folder whose policy this is, when that is not the
+        discovery root: a plugin's own check reads the BMAD project (the engine's
+        ``paths.project``), which the policy being validated names.
         Building the registry imports only builtins trusted in [plugins] enabled
         and project plugins granted in ``grants``."""
         try:
@@ -124,13 +125,16 @@ class PolicyDoc:
         except policy_mod.PolicyError as e:
             return str(e)
         if project is not None:
+            from .. import multirepo
             from ..plugins.model import PluginError
             from ..plugins.registry import PluginRegistry
 
             try:
                 PluginRegistry.build(
                     project, pol, grants=grants if grants is not None else GrantSet.empty()
-                ).validate(pol, project=bmad_project or project)
+                ).validate(
+                    pol, project=multirepo.documents_root(policy_root or project, pol.workspace)
+                )
             except (policy_mod.PolicyError, PluginError) as e:
                 return str(e)
         return None

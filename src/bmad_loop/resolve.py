@@ -489,8 +489,12 @@ def build_context(
     if task and task.code_repos:
         context["code_repos"] = {
             name: {
-                "checkout": Path(record["active"]).as_posix(),
-                "repository": Path(record["repo"]).as_posix(),
+                **{
+                    field: rebase_recorded_project_path(
+                        Path(record[key]), state, current_project_root
+                    ).as_posix()
+                    for field, key in (("checkout", "active"), ("repository", "repo"))
+                },
                 "target": record["target"],
             }
             for name, record in task.code_repos.items()
