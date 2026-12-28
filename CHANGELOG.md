@@ -327,6 +327,8 @@ breaking changes may land in a minor release.
 - Journal a `worktree-teardown-degraded` line for each worktree-private submodule clone
   a unit-worktree teardown (close, resume discard, abandon, `clean`) destroys, naming the
   clone and the gitlink commit it holds, instead of deleting it unrecorded.
+- Save TUI settings with the TEA plugin enabled when `repo_root` is a folder above the BMAD
+  project: the screen looked for TEA in the code root, not in the project as a run does.
 - Warn, after `delete` removes a run, about each worktree-private submodule clone its kept
   unit worktrees held, naming the clone and gitlink commit, also for any checkout already
   gone that the repository-wide prune takes, and reporting a clone the prune kept (a

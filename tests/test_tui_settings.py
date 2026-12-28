@@ -1354,6 +1354,25 @@ async def test_settings_screen_discovers_from_repo_root(project, tmp_path):
     assert record.path == (USER_PLUGINS_REL / "hooky").as_posix()
 
 
+async def test_settings_save_checks_tea_in_the_project_not_the_code_root(project, tmp_path):
+    """A plugin's own check reads the BMAD project, as it does when a run starts."""
+    write_policy(project)
+    policy_file = project.project / POLICY_FILE
+    policy_file.write_text(policy_file.read_text().replace("enabled = []", 'enabled = ["tea"]', 1))
+    code_root = tmp_path / "code"
+    code_root.mkdir()
+    write_repo_root_override(project, code_root)
+    tea = project.project / "_bmad" / "tea" / "config.yaml"
+    tea.parent.mkdir(parents=True)
+    tea.write_text("test_artifacts: '{project-root}/test-artifacts'\n", encoding="utf-8")
+    app = BmadLoopApp(project.project)
+    async with app.run_test(size=(100, 40)) as pilot:
+        screen = await open_settings(app, pilot)
+        assert screen.query_one("#plugin-enabled-tea", Switch).value is True
+        await pilot.press("ctrl+s")
+        await until(pilot, lambda: isinstance(app.screen, DashboardScreen))
+
+
 PY_PLUGIN_MANIFEST = (
     '[plugin]\nname = "pyplug"\napi_version = 1\n[python]\nmodule = "hooks.py"\nclass = "P"\n'
 )

@@ -2235,6 +2235,17 @@ class RunState:
         rather than to a path that does not exist."""
         return Path(self.repo_root or self.project)
 
+    @property
+    def bmad_root(self) -> Path:
+        """The BMAD project of this run's main checkout: where its specs, stories and
+        ticket tree are. ``project``, except in a workspace run: that one is launched
+        from the parent folder, and its code root is always the BMAD repository
+        (``bmadconfig.load_paths`` refuses any other layout)."""
+        workspace: object = self.policy_snapshot.get("workspace")
+        if isinstance(workspace, dict) and cast("dict[str, object]", workspace).get("enabled"):
+            return self.code_root
+        return Path(self.project)
+
     def mount_project(self, task: StoryTask) -> Path | None:
         """The mount project of ``task``'s recorded mount, or None without one.
 

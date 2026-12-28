@@ -451,10 +451,11 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
             # parent-rooted ones raise here, before the base engine touches them
             tree_pin(state, paths)
         if state is not None and paths is not None and state.store_topology:
-            # recorded relative to where the run lives, a workspace's parent folder
+            # recorded relative to where the run lives, which in a workspace is the
+            # parent folder: the rule of `_control_root`, before there is a self
             policy = kwargs.get("policy")
             in_workspace = policy is not None and policy.workspace.enabled
-            root = Path(state.project) if in_workspace else paths.project
+            root = multirepo.workspace_root(kwargs["run_dir"]) if in_workspace else paths.project
             kwargs["paths"] = ticketstore.with_shared_store(paths, live_store_topology(state, root))
         super().__init__(*args, **kwargs)
         # pin the mode so resume/resolve rebuild a TicketsEngine without policy.

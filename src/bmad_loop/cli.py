@@ -6392,7 +6392,7 @@ def _print_stories_status(state: RunState, project: Path) -> None:
     markers and title, read from the run's pinned spec folder. Mode-aware
     counterpart of the sprint-backlog line — the run stamped ``source`` and
     ``spec_folder`` at start, so no flag is needed to re-derive the mode."""
-    folder = stories_mod.resolve_spec_folder(project, state.spec_folder)
+    folder = stories_mod.resolve_spec_folder(multirepo.documents_root(project), state.spec_folder)
     try:
         rows = stories_mod.story_rows(folder)
     except stories_mod.StoriesError as e:
@@ -8606,9 +8606,12 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 project_root=project,
                 code_root=pre_session_code_root,
             )
-            if pre_session_code_root != project:
+            # The skill, the specs and the hooks are in the BMAD project, which in a
+            # workspace is not the folder the command was pointed at.
+            session_root = multirepo.documents_root(project)
+            if pre_session_code_root != session_root:
                 print(
-                    f"warning: resolve session stays project-rooted at {project.as_posix()!r}; "
+                    f"warning: resolve session stays project-rooted at {session_root.as_posix()!r}; "
                     "code fixes and commits belong in the run's code root at "
                     f"{pre_session_code_root.as_posix()!r}",
                     file=sys.stderr,
@@ -8620,7 +8623,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             try:
                 produced = resolve.run_session(
                     adapters["dev"],
-                    project,
+                    session_root,
                     run_dir,
                     story_key,
                     # This CALL precedes the re-arm below, so the generation it passes is

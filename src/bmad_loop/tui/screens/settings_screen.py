@@ -48,7 +48,7 @@ from textual.widgets import (
     TextArea,
 )
 
-from ... import bmadconfig
+from ... import bmadconfig, multirepo
 from ... import policy as policy_mod
 from ... import runs
 from ...plugins import store
@@ -177,6 +177,8 @@ class SettingsScreen(Screen[None]):
             self._root = bmadconfig.load_paths(project).plugin_root
         except bmadconfig.BmadConfigError:
             self._root = project
+        # What a plugin's own check reads is in the BMAD project (`Engine.__init__`).
+        self._bmad_project = multirepo.documents_root(project)
         self._grants = store.load_grants(project)
         self._registry = build_registry(project, pol, root=self._root, grants=self._grants)
         # Toggle states at open: a project plugin's grant changes only on a flip.
@@ -573,7 +575,10 @@ class SettingsScreen(Screen[None]):
         # ABLATION (test_failed_validate_records_no_grant) — record the grant
         # first and a blocked save leaves it behind.
         error = self._doc.validate(
-            self._registry.plugin_schemas, project=self._root, grants=candidate
+            self._registry.plugin_schemas,
+            project=self._root,
+            grants=candidate,
+            bmad_project=self._bmad_project,
         )
         if error:
             self._show_errors(error)

@@ -5858,10 +5858,10 @@ def task_spec_root(task: StoryTask, state: RunState) -> Path:
     """
     mount_project = state.mount_project(task)
     if mount_project is None:
-        return Path(state.project)
+        return state.bmad_root
     raw = Path(task.spec_file or "")
     if raw.is_absolute() and not raw.is_relative_to(mount_project):
-        return Path(state.project)
+        return state.bmad_root
     return mount_project
 
 
@@ -5907,13 +5907,13 @@ def task_stories_root(task: StoryTask | None, state: RunState) -> Path:
     Accepts `None` so the two call sites do not each re-spell the no-task fallback.
     """
     if task is None or not task.worktree_path:
-        return Path(state.project)
+        return state.bmad_root
     mount = Path(task.worktree_path)
     try:
         if not mount.is_dir():
-            return Path(state.project)
+            return state.bmad_root
     except OSError:
-        return Path(state.project)
+        return state.bmad_root
     # The mount's PROJECT, as `_stories_folder` joins on `workspace.paths.project`
     # (DW-379): the mount itself unless the project is nested in the code root.
     return state.mount_project(task) or mount
@@ -6467,7 +6467,7 @@ def _upstream_artifacts_folder(state: RunState) -> Path:
     """
     from .stories import resolve_spec_folder
 
-    return resolve_spec_folder(Path(state.project), state.spec_folder)
+    return resolve_spec_folder(state.bmad_root, state.spec_folder)
 
 
 def stories_reach_the_redrive(task: StoryTask, state: RunState, *, isolated_redrive: bool) -> bool:
@@ -7081,7 +7081,7 @@ def _redrive_spec_status(state: RunState, task: StoryTask, *, isolated_redrive: 
         return ""
     if not isolated_redrive:
         try:
-            text = (Path(state.project) / raw).read_text(encoding="utf-8")
+            text = (state.bmad_root / raw).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return ""
         return status_of(parse_frontmatter(text))

@@ -103,6 +103,7 @@ def build(siblings, project, script, *, pol=None, state=None) -> Engine:
             project=str(siblings),
             repo_root=str(project.project),
             started_at="now",
+            policy_snapshot=(pol or workspace_policy()).to_dict(),
         ),
     )
 
@@ -1604,6 +1605,245 @@ def test_a_ticket_run_from_the_parent_folder(siblings, project, monkeypatch, cap
     assert load_state(run_dir).tasks["1.1"].phase == Phase.DONE, capsys.readouterr()
     assert content(siblings, "frontend") == "frontend ticket\n"
     assert not (docs / ".bmad-loop" / "runs").exists()
+
+
+def stories_project(siblings, project, capsys) -> None:
+    """A parent folder ready for `bmad-loop run --spec epic`: two stories, the first
+    with a checkpoint once it has landed."""
+    from conftest import install_dev_base_skills
+    from test_stories_engine import entry, setup_stories
+
+    install_bmad_config(project)
+    install_dev_base_skills(project.project, folder_id=True)
+    assert cli.main(["init", "--project", str(siblings)]) == 0
+    parent_policy(siblings, project.project, "[review]\nenabled = false\n" + CHECKS)
+    stories = [
+        entry("1", title="Log in", repos=["backend"], done_checkpoint=True),
+        entry("2", title="Log out", repos=["frontend"]),
+    ]
+    setup_stories(project, stories, spec_folder="epic")
+    capsys.readouterr()
+
+
+def stories_dev(*, escalation: str = ""):
+    from test_stories_engine import stories_dev_effect
+
+    def effect(spec):
+        for name, checkout in checkouts_of(spec).items():
+            (Path(checkout["checkout"]) / "src.txt").write_text(f"{name} story\n")
+        result = stories_dev_effect(write_src=False)(spec)
+        if escalation:
+            result.result_json["escalations"] = [
+                {"type": "gap", "severity": "CRITICAL", "detail": escalation}
+            ]
+        return result
+
+    return effect
+
+
+def scripted(monkeypatch, script) -> MockAdapter:
+    adapter = MockAdapter(list(script))
+    monkeypatch.setattr(cli, "_make_adapters", lambda *a, **k: dict.fromkeys(cli.ROLES, adapter))
+    return adapter
+
+
+def test_a_stories_run_from_the_parent_folder(siblings, project, monkeypatch, capsys):
+    """`run`, `status` and `resume` in stories mode. The first story's documents
+    worktree is gone by the time its checkpoint card reads the manifest."""
+    stories_project(siblings, project, capsys)
+    scripted(monkeypatch, [stories_dev(), stories_dev()])
+    at_parent = ["--project", str(siblings)]
+    rc = cli.main(["run", *at_parent, "--run-id", "live", "--spec", "epic"])
+    out = capsys.readouterr()
+    run_dir = siblings / ".bmad-loop" / "runs" / "live"
+    state = load_state(run_dir)
+    assert rc == 0 and state.paused_reason, out
+    assert content(siblings, "backend") == "backend story\n", (out, state.paused_reason)
+
+    cli.main(["status", "live", *at_parent])
+    status = capsys.readouterr().out
+    assert "Log in" in status and "Log out" in status, status
+    task = state.tasks["1"]
+    assert not Path(task.worktree_path).exists()
+    for root in (
+        runs.task_stories_root(task, state),
+        runs.live_stories_root(task, state, siblings),
+    ):
+        assert root == project.project
+    assert runs.stories_reach_the_redrive(task, state, isolated_redrive=True) is False
+    assert runs._upstream_artifacts_folder(state) == project.project / "epic"
+
+    (run_dir / "engine.pid").unlink()  # it names this process; a real engine has exited
+    assert cli.main(["resume", "live", *at_parent]) == 0, capsys.readouterr().err
+    assert load_state(run_dir).finished, capsys.readouterr()
+    assert content(siblings, "frontend") == "frontend story\n"
+
+
+def test_the_dashboard_reads_a_stories_manifest_from_the_documents(siblings, project, capsys):
+    pytest.importorskip("textual")
+    from bmad_loop.tui import data
+
+    stories_project(siblings, project, capsys)
+    state = RunState(
+        run_id="live", project=str(siblings), started_at="now", source="stories", spec_folder="epic"
+    )
+    board = data.BOARD_LOADERS["stories"](siblings, state)
+    assert [row.title for row in board] == ["Log in", "Log out"]
+    assert data.stories_overview(siblings, str(project.project / "epic"))
+
+
+async def test_the_start_dialog_previews_stories_from_the_documents(
+    siblings, project, monkeypatch, capsys
+):
+    pytest.importorskip("textual")
+    from textual.app import App
+    from textual.widgets import Input, Select, Static
+
+    from bmad_loop.tui.screens.modals import StartRunModal
+
+    stories_project(siblings, project, capsys)
+    app = App()
+    async with app.run_test() as pilot:
+        modal = StartRunModal(siblings)
+        await app.push_screen(modal)
+        await pilot.pause()
+        modal.query_one("#source", Select).value = "stories"
+        modal.query_one("#spec-folder", Input).value = "epic"
+        modal._refresh_preview()
+        body = str(modal.query_one("#preview-body", Static).render())
+    assert "2 stories" in body and "Log in" in body, body
+
+
+@pytest.mark.parametrize("mode", ["sprint", "stories"])
+def test_the_resolve_agent_starts_where_its_skill_is(siblings, project, mode, monkeypatch, capsys):
+    if mode == "stories":
+        stories_project(siblings, project, capsys)
+        key, extra, script = "1", ["--spec", "epic"], [stories_dev(escalation="which login?")]
+    else:
+        install_bmad_config(project)
+        install_base_skills(project)
+        assert cli.main(["init", "--project", str(siblings)]) == 0
+        parent_policy(siblings, project.project, CHECKS)
+        assign(project)
+        key, extra, script = KEY, [], [escalate(project)]
+    adapter = scripted(monkeypatch, script)
+    at_parent = ["--project", str(siblings)]
+    assert cli.main(["run", *at_parent, "--run-id", "live", *extra]) == 0
+    run_dir = siblings / ".bmad-loop" / "runs" / "live"
+    assert load_state(run_dir).tasks[key].phase == Phase.ESCALATED, capsys.readouterr()
+    (run_dir / "engine.pid").unlink()  # it names this process; a real engine has exited
+
+    started = []
+
+    def argv(spec):
+        started.append(Path(spec.cwd))
+        return [sys.executable, "-c", "import os; print('agent in', os.getcwd())"]
+
+    monkeypatch.setattr(adapter, "interactive_argv", argv, raising=False)
+    monkeypatch.setattr(adapter, "interactive_env", lambda spec: {}, raising=False)
+    monkeypatch.setattr(cli, "_confirm", lambda _q: False)
+    capsys.readouterr()
+    cli.main(["resolve", "live", *at_parent])
+    (cwd,) = started
+    assert cwd == project.project and list(cwd.glob(".*/skills/bmad-loop-resolve"))
+    assert "stays project-rooted" not in capsys.readouterr().err
+    context = json.loads((run_dir / "resolve" / key / "context.json").read_text())
+    assert context["project_root"] == project.project.as_posix()
+    records = load_state(run_dir).tasks[key].code_repos
+    assert context["code_repos"] == {
+        name: {
+            "checkout": Path(record["active"]).as_posix(),
+            "repository": (siblings / name).as_posix(),
+            "target": "main",
+        }
+        for name, record in records.items()
+    }
+    assert "backend" in context["code_repos"]
+    if mode == "stories":
+        assert context["stories"]["story"]["title"] == "Log in"
+
+
+def test_a_moved_workspace_takes_its_ticket_store_along(siblings, project):
+    """`resume` after the parent folder was renamed: the engine, its mounts and its
+    marks must agree on where the store is now."""
+    from bmad_loop.tickets_engine import TicketsEngine
+    from bmad_loop.ticketstore import StoreTopology
+
+    install_bmad_config(project)
+    before = siblings.parent / "before-the-move"
+    store = StoreTopology("T2", "shared-in-project", "none", before / "sandbox" / "_bmad-output")
+    pol = workspace_policy()
+    state = RunState(
+        run_id="test",
+        project=str(before),
+        repo_root=str(project.project),
+        started_at="now",
+        source="tickets",
+        store_topology=store.to_dict(),
+        policy_snapshot=pol.to_dict(),
+    )
+    run_dir = siblings / ".bmad-loop" / "runs" / "test"
+    engine = TicketsEngine(
+        paths=bmadconfig.load_paths(siblings),
+        policy=pol,
+        adapter=MockAdapter([]),
+        run_dir=run_dir,
+        journal=Journal(run_dir),
+        state=state,
+    )
+    assert engine.paths.shared_store == project.project / "_bmad-output"
+    assert engine.store_topology.store_root == engine.paths.shared_store
+
+
+def test_an_unresolvable_documents_folder_is_a_board_fault_not_a_crash(
+    siblings, project, monkeypatch
+):
+    pytest.importorskip("textual")
+    from bmad_loop.tui import data
+
+    install_bmad_config(project)
+    real = Path.resolve
+
+    def resolve(self, strict=False):
+        if self.name == "sandbox":
+            raise OSError(64, "the network name was deleted")
+        return real(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    data._paths_cache.clear()
+    assert multirepo.documents_root(siblings) == project.project
+    assert data._project_paths(siblings) is None
+    assert "network name was deleted" in data._paths_fault[siblings]
+    assert data.project_tickets_overview(siblings).fault
+
+
+async def test_settings_can_be_saved_with_a_plugin_that_reads_the_documents(
+    siblings, project, monkeypatch
+):
+    pytest.importorskip("textual")
+    from textual.app import App
+
+    from bmad_loop.tui.screens.settings_screen import SettingsScreen
+    from bmad_loop.tui.settings import PolicyDoc
+
+    install_bmad_config(project)
+    tea = project.project / "_bmad" / "tea" / "config.yaml"
+    tea.parent.mkdir()
+    tea.write_text("test_artifacts: '{project-root}/test-artifacts'\n")
+    parent_policy(siblings, project.project, '[plugins]\nenabled = ["tea"]\n')
+    path = siblings / ".bmad-loop" / "policy.toml"
+    app = App()
+    async with app.run_test() as pilot:
+        screen = SettingsScreen(siblings, PolicyDoc.load(path))
+        errors = []
+        monkeypatch.setattr(screen, "_show_errors", lambda text: errors.append(text))
+        await app.push_screen(screen)
+        await pilot.pause()
+        path.unlink()
+        screen.action_save()
+        await pilot.pause()
+    assert path.is_file(), errors
+    assert "tea" in path.read_text()
 
 
 def test_init_installs_into_the_documents_repository(siblings, project, capsys):

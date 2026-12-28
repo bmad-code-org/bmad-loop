@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from . import sprintstatus, ticketlayout, verify, worksource
-from .platform_util import retrying_rmtree, safe_ref_segment, safe_segment
+from .platform_util import resolve_or_lexical, retrying_rmtree, safe_ref_segment, safe_segment
 from .policy import load_workspace
 
 if TYPE_CHECKING:
@@ -87,9 +87,10 @@ def workspace_root(run_dir: Path) -> Path:
 def documents_root(project: Path) -> Path:
     """The BMAD project for the folder a command was pointed at: the documents
     repository when that folder is a workspace, else the folder itself. Reads the
-    policy alone and judges nothing, so a poller can call it."""
+    policy alone, judges nothing and never raises, so a poller can call it: a folder
+    the host cannot resolve is `load_paths`' fault to report."""
     cfg = load_workspace(project / ".bmad-loop" / "policy.toml")
-    return (project / cfg.bmad).resolve() if cfg.enabled else project
+    return resolve_or_lexical(project / cfg.bmad) if cfg.enabled else project
 
 
 def roots(parent: Path, cfg: WorkspacePolicy) -> tuple[Path, dict[str, Path]]:

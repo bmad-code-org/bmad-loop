@@ -2079,7 +2079,7 @@ class BmadLoopApp(App[None]):
         task = self._paused_task(state)
         if task:
             return runs.live_spec_root(task, state, self.project)
-        return runs.rebase_recorded_project_path(Path(state.project), state, self.project)
+        return runs.rebase_recorded_project_path(state.bmad_root, state, self.project)
 
     def _paused_spec_root_identity(self, state: RunState) -> os.stat_result | None:
         """The pin for `_paused_spec_root` (DW-423) — kept beside it so the root and its

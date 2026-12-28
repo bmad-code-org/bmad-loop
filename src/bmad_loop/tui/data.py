@@ -1308,7 +1308,7 @@ def stories_overview(project: Path, spec_folder: str) -> list[stories.StoryRow] 
     dashboard's rescan cadence."""
     if not spec_folder:
         return None
-    folder = stories.resolve_spec_folder(project, spec_folder)
+    folder = stories.resolve_spec_folder(multirepo.documents_root(project), spec_folder)
     try:
         return stories.story_rows(folder)
     except stories.StoriesError:
