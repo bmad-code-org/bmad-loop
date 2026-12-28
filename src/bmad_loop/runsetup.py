@@ -376,6 +376,11 @@ def config_digest(
       ``enabled``, or a project plugin whose exact bytes an operator granted — so
       they act inside that plugin's blast radius rather than as a way past the
       trust gate. A residual, documented as one, not a gap this digest closes.
+    * ``[workspace.apps]`` — the one workspace key left out; the repositories, their
+      checks and the integration commands are all hashed. The groups are session
+      prompt text (``multirepo.application_context``) built from names the loader
+      restricts to identifiers. They pick no checkout, command or program, so an edit
+      to them must not hold a parallel run or refuse an auto-sweep.
 
     The plugin allowlist is pinned by NAME only, and on purpose. Names were never
     the whole plugin exec surface — a project ``.bmad-loop/plugins/<name>/`` could
@@ -460,7 +465,11 @@ def config_digest(
     payload = {
         **(
             {
-                "workspace": policy.to_dict()["workspace"],
+                "workspace": {
+                    key: value
+                    for key, value in policy.to_dict()["workspace"].items()
+                    if key != "apps"
+                },
                 "workspace_isolation": policy.unit_isolation,
             }
             if policy.workspace.enabled

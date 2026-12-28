@@ -983,7 +983,7 @@ class Policy:
     def to_dict(self) -> dict[str, Any]:
         snapshot = asdict(self)
         if not self.workspace.apps:
-            # Keep existing workspace snapshots and trusted launch digests byte-identical.
+            # Keep existing workspace snapshots byte-identical.
             del snapshot["workspace"]["apps"]
         return snapshot
 
