@@ -8,6 +8,7 @@ touch. Sessions are scripted, so no test consumes a token.
 
 import contextlib
 import json
+import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -2075,6 +2076,33 @@ def test_a_teardown_journals_the_clone_it_destroys(siblings, project, tmp_path):
     assert engine.run().deferred == 1
     lines = [r["error"] for r in rows(engine, "worktree-teardown-degraded")]
     assert any("vendor/sub" in line for line in lines), lines
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_reclaiming_a_run_names_the_clones_of_other_lost_worktrees(
+    siblings, project, tmp_path, locked
+):
+    """The prune covers a whole code repository, other runs' leftovers included."""
+    from test_coordinator_io import _add_submodule
+
+    backend = siblings / "backend"
+    lost = tmp_path / "lost-worktree"
+    git(backend, "worktree", "add", "-q", "--detach", str(lost))
+    _add_submodule(lost, tmp_path)
+    clone = Path(git(lost, "rev-parse", "--absolute-git-dir").strip()) / "modules/vendor/sub"
+    if locked:
+        git(backend, "worktree", "lock", str(lost))
+    shutil.rmtree(lost)
+
+    assign(project)
+    pol = workspace_policy(limits=policy.LimitsPolicy(max_dev_attempts=1))
+    engine = build(siblings, project, [reject(project)], pol=pol)
+    assert engine.run().deferred == 1
+    handled, fault = runs.reconcile_orphan_worktrees(project.project, engine.run_dir)
+    assert handled and fault is None
+    assert clone.exists() is locked
+    (line,) = [r["error"] for r in rows(engine, "worktree-teardown-degraded")]
+    assert str(clone) in line and ("survived" in line) is locked
 
 
 def test_records_survive_a_state_round_trip(siblings, project):

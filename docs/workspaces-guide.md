@@ -40,7 +40,7 @@ One story or ticket can change any combination of the code repositories. A singl
 
    Every path is a folder directly under the parent. The names on the left are the ones stories and tickets use.
 
-   CLI profiles, plugins and their grants belong beside this policy, in `my-project/.bmad-loop/`.
+   CLI profiles and plugins belong beside this policy, in `my-project/.bmad-loop/`. Plugin grants are kept outside the project: run `bmad-loop plugins enable <name>` in `my-project/` to record one.
 
 2. Run `bmad-loop init` in `my-project/`. It installs the hooks and skills into the BMAD repository and leaves your policy as it is. Commit what it added there.
 3. Say which repositories each item targets (next section).

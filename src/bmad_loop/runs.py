@@ -4886,7 +4886,10 @@ def reconcile_orphan_worktrees(
     ``handled`` — reporting it removed would be false.
 
     Before each removal (never under dry_run), every worktree-private submodule
-    clone it is about to destroy is journaled to ``run_dir`` as a
+    clone it is about to destroy, and after the prune every one that took or spared of a
+    checkout already gone
+    (:func:`~bmad_loop.workspace.stranded_submodule_clone_records`), is journaled to
+    ``run_dir`` as a
     ``worktree-teardown-degraded`` record
     (:func:`~bmad_loop.workspace.private_submodule_clone_degrades`), pinned to the
     run's state; a line that cannot be journaled (state unreadable, append failed)
@@ -4914,33 +4917,45 @@ def _reconcile_repo_worktrees(
 ) -> tuple[list[Path], str | None]:
     """:func:`reconcile_orphan_worktrees` for one repository."""
     # lazy: workspace -> recovery_flow -> runs
-    from .workspace import private_submodule_clone_degrades
+    from .workspace import private_submodule_clone_degrades, stranded_submodule_clone_records
 
     try:
         worktrees = verify.worktree_list(repo)
     except verify.GitError as exc:
         return [], f"cannot list git worktrees, so none were reconciled: {exc}"
-    handled: list[Path] = []
-    left: list[str] = []
-    unjournaled: list[str] = []
-    journal: Journal | None = None
+    owned: list[Path] = []
     for wt in worktrees:
         try:
             wt.resolve().relative_to(run_res)
         except (ValueError, OSError):
             continue  # not this run's worktree (incl. the main checkout)
+        owned.append(wt)
+    handled: list[Path] = []
+    left: list[str] = []
+    unjournaled: list[str] = []
+    journal: Journal | None = None
+
+    def record(path: Path, line: str) -> None:
+        nonlocal journal
+        if journal is None:
+            try:
+                journal = Journal(run_dir, pin=load_state(run_dir))
+            except Exception as exc:  # unreadable/corrupt state: no pin to write under
+                unjournaled.append(f"{line} (unjournaled, run state unreadable: {exc})")
+                return
+        try:
+            journal.append("worktree-teardown-degraded", path=str(path), error=line)
+        except OSError as exc:
+            unjournaled.append(f"{line} (journal append failed: {exc})")
+
+    # The prune below is repository-wide: it also takes the admin entry, and any
+    # submodule clone in it, of every checkout that is already gone, whichever run held
+    # it. Read before the removals, whose own clones the loop reports.
+    stranded = stranded_submodule_clone_records(repo) if owned and not dry_run else []
+    for wt in owned:
         if not dry_run:
             for line in private_submodule_clone_degrades(repo, wt):
-                if journal is None:
-                    try:
-                        journal = Journal(run_dir, pin=load_state(run_dir))
-                    except Exception as exc:  # unreadable/corrupt state: no pin to write under
-                        unjournaled.append(f"{line} (unjournaled, run state unreadable: {exc})")
-                        continue
-                try:
-                    journal.append("worktree-teardown-degraded", path=str(wt), error=line)
-                except OSError as exc:
-                    unjournaled.append(f"{line} (journal append failed: {exc})")
+                record(wt, line)
             try:
                 verify.worktree_remove(repo, wt, force=True)
             except verify.GitError:
@@ -4951,6 +4966,8 @@ def _reconcile_repo_worktrees(
         handled.append(wt)
     if (handled or left) and not dry_run:
         verify.worktree_prune(repo)
+        for clone, line in stranded:
+            record(clone or repo, _pruned_clone_line(clone, line, None))
     faults: list[str] = []
     if left:
         faults.append("worktree(s) still on disk after a failed removal: " + ", ".join(left))

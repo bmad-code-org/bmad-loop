@@ -130,8 +130,9 @@ class ProjectPaths:
 
     @property
     def config_root(self) -> Path:
-        """The folder whose ``.bmad-loop`` holds the policy, the CLI profiles, the
-        plugin grants and the runs. What BMAD itself reads (skills, hooks,
+        """The folder whose ``.bmad-loop`` holds the policy, the CLI profiles and the
+        runs, and whose path keys the plugin grants, which live outside it
+        (``runs.plugin_grants_path``). What BMAD itself reads (skills, hooks,
         ``tickets.py``, park records) is always under ``project``."""
         return self.workspace_root or self.project
 
