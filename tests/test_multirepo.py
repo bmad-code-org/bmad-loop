@@ -428,11 +428,22 @@ def test_sandboxed_sessions_are_refused_not_widened(siblings, project):
     assert summary.paused and "permission_mode" in str(summary.paused_reason)
 
 
-def test_an_edit_in_an_unselected_repo_pauses_and_is_kept(siblings, project):
+@pytest.mark.parametrize("usage_crash", [False, True])
+def test_an_edit_in_an_unselected_repo_pauses_and_is_kept(
+    siblings, project, usage_crash, monkeypatch
+):
     assign(project)
     stray = siblings / "mobile" / "src.txt"
     script = [dev(project, *PAIR, then=lambda _: stray.write_text("stray\n"))]
     engine = build(siblings, project, script)
+    if usage_crash:
+
+        def interrupted(result):
+            raise RuntimeError("usage interrupted")
+
+        monkeypatch.setattr(engine.adapters["dev"], "read_usage", interrupted)
+        assert engine.run().crashed
+        engine = resume(siblings, project, engine)
     summary = engine.run()
     assert summary.paused and str(siblings / "mobile") in str(summary.paused_reason)
     assert stray.read_text() == "stray\n"
@@ -504,7 +515,13 @@ def test_an_unused_checkout_that_cannot_be_compared_pauses(siblings, project, ma
     assert "vendor/sub" in str(summary.paused_reason)
 
     (mobile / "vendor" / "sub" / "local.txt").unlink()
-    script = script if before else script[1:]
+    if not before:
+        # The first pause could not compare this checkout. Once readable, its
+        # new submodule commit still needs to be reported before review.
+        engine = resume(siblings, project, engine)
+        retry = engine.run()
+        assert retry.paused and f"{mobile} changed during" in str(retry.paused_reason)
+        script = script[1:]
     assert resume(siblings, project, engine, script).run().done == 1
 
 
@@ -546,6 +563,39 @@ def test_a_second_run_cannot_enter_the_workspace(siblings, project):
     with file_lock(siblings / ".bmad-loop" / "workspace.lock", blocking=False):
         summary = engine.run()
     assert summary.paused and "another run is active" in str(summary.paused_reason)
+
+
+@pytest.mark.parametrize("composed", [True, False])
+def test_a_detached_worker_keeps_its_workspace_after_coordinator_exit(siblings, project, composed):
+    assign(project)
+    engine = build(siblings, project, [])
+    worker = runs.run_dir_for(siblings, "detached")
+    if composed:
+        save_state(worker, replace(engine.state, run_id="detached", worker_of="owner"))
+        runs.write_pid(worker)
+    else:
+        # The coordinator saved the launch but died before recording its pid.
+        owner = replace(engine.state, run_id="owner", source="tickets")
+        owner.workers = {"1.1": {"run_id": "detached", "state": "running", "pid": 0}}
+        save_state(runs.run_dir_for(siblings, "owner"), owner)
+
+    summary = engine.run()
+    assert summary.paused and "owner" in str(summary.paused_reason)
+    assert not engine.state.tasks
+
+    # The owning coordinator must be able to resume and readopt its own worker.
+    owner_engine = build(siblings, project, [], state=replace(engine.state, run_id="owner"))
+    owner_engine.run_dir = runs.run_dir_for(siblings, "owner")
+    with owner_engine._workspace_claim():
+        assert not owner_engine._workspace_busy
+
+    # Once the worker has composed and exited, another run can enter again.
+    if composed:
+        (worker / runs.PID_FILE).unlink()
+    else:
+        save_state(worker, replace(engine.state, run_id="detached", worker_of="owner"))
+    with engine._workspace_claim():
+        assert not engine._workspace_busy
 
 
 # ------------------------------------------------------- rejected attempts

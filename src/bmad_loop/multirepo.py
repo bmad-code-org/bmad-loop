@@ -40,7 +40,7 @@ import json
 import time
 import tomllib
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -444,6 +444,26 @@ def observe_bystanders(parent: Path, policy: Policy, task: StoryTask) -> dict[Pa
     for repo in _bystanders(parent, policy, task):
         clean = _settled_clean(repo) if policy.scm.max_parallel > 1 else verify.worktree_clean(repo)
         before[repo] = Bystander(_fingerprint(repo), clean)
+    return before
+
+
+def checkpoint_bystanders(task: StoryTask, before: dict[Path, Bystander]) -> None:
+    task.pending_bystanders = {str(repo): asdict(was) for repo, was in before.items()}
+
+
+def pending_bystanders(parent: Path, policy: Policy, task: StoryTask) -> dict[Path, Bystander]:
+    """Read only configured checkouts, never paths supplied by the saved state."""
+    repos = _bystanders(parent, policy, task)
+    if set(map(str, repos)) != set(task.pending_bystanders):
+        raise WorkspaceError("the set of checkouts to compare changed after the session")
+    before = {}
+    for repo in repos:
+        saved = task.pending_bystanders[str(repo)]
+        seen = saved["seen"]
+        fingerprint = verify.TreeFingerprint(
+            seen["head"], seen["tree"], tuple(tuple(row) for row in seen["submodules"])
+        )
+        before[repo] = Bystander(fingerprint, saved["clean"])
     return before
 
 

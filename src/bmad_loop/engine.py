@@ -1194,8 +1194,8 @@ class Engine:
         # pass vouched for. A root, not a flag: probes may be cwd-sensitive, so a
         # pass in one worktree vouches for nothing in another.
         self._env_probes_fresh_root: Path | None = None
-        # Another run holds this workspace's claim (`_workspace_claim`).
-        self._workspace_busy = False
+        # Why this workspace could not be claimed (`_workspace_claim`).
+        self._workspace_busy: str | None = None
         # `[verify] reuse_unchanged` (#1002): the green dev/fix pass a skip-review
         # gate may reuse, and why there is none. Transient on purpose — never
         # persisted: a resumed process has run no pass it could vouch for. Minted
@@ -1470,9 +1470,11 @@ class Engine:
                 # clock still open here was left by an engine that never unwound.
                 if self._workspace_busy:
                     self._escalation_pause(
-                        "another run is active in this workspace and may hold the same code "
-                        f"repositories; `bmad-loop resume {self.state.run_id}` once it ends"
+                        f"{self._workspace_busy}. Once clear, `bmad-loop resume {self.state.run_id}`"
                     )
+                for task in self.state.tasks.values():
+                    if task.pending_bystanders:
+                        self._check_bystanders(task)
                 self._recover_work_clocks()
                 # Warn once per top-level run before pre_run: a plugin `pause` veto in
                 # _emit_run_boundary("pre_run") raises RunPaused, which would otherwise
@@ -4303,8 +4305,70 @@ class Engine:
                     file_lock(self.run_dir.parents[1] / "workspace.lock", blocking=False)
                 )
             except LockUnavailableError:
-                self._workspace_busy = True
+                self._workspace_busy = "another run is active in this workspace"
+            else:
+                self._workspace_busy = self._workspace_worker_blocker()
             yield
+
+    def _workspace_worker_blocker(self) -> str | None:
+        """A detached worker can outlive the process holding workspace.lock.
+        Check both the worker and its coordinator's launch record under the lock:
+        the worker may not have published its state yet. Leave our own workers
+        to normal re-adoption on resume."""
+        from .coordinator_io import workers_that_may_run
+        from .runs import engine_liveness, list_run_dirs
+
+        project = self._control_root
+        dirs, fault = list_run_dirs(project)
+        if fault:
+            return f"cannot check workspace workers: {fault}"
+        for directory in dirs:
+            if directory.name == self.state.run_id:
+                continue
+            try:
+                other = load_state(directory)
+                if other.worker_of:
+                    if (
+                        other.worker_of != self.state.run_id
+                        and engine_liveness(directory) != "dead"
+                    ):
+                        return (
+                            f"worker {directory.name} of run {other.worker_of} may still be active"
+                        )
+                elif other.workers:
+                    keys, faults = workers_that_may_run(project, other)
+                    if faults:
+                        return f"cannot check worker {faults[0][1]} of run {directory.name}: {faults[0][2]}"
+                    if keys:
+                        return f"worker for {keys[0]} of run {directory.name} may still be active"
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                return f"cannot check workspace workers for run {directory.name}: {exc}"
+        return None
+
+    def _check_bystanders(self, task: StoryTask) -> None:
+        """Check before consuming a saved result, including after a crash or stop."""
+        task_id = task.sessions[-1].task_id
+        try:
+            before = multirepo.pending_bystanders(self._control_root, self.policy, task)
+            strayed = multirepo.changed_bystanders(before, self.policy, self._recorded_landings)
+        except (OSError, ValueError, KeyError, TypeError, verify.GitError) as exc:
+            self._escalation_pause(
+                f"cannot tell whether {task_id} left the other checkouts alone: {exc}. "
+                f"Then `bmad-loop resume {self.state.run_id}`",
+                task.story_key,
+                cause=exc,
+            )
+        # A change consumes the check with the pause record. Resuming that
+        # specific pause acknowledges it. An unreadable checkout stays pending.
+        task.pending_bystanders.clear()
+        if strayed:
+            self._escalation_pause(
+                f"{', '.join(map(str, strayed))} changed during {task_id}, but "
+                f"{task.story_key} does not work there. Nothing there was committed or "
+                f"reset: inspect it, then `bmad-loop resume {self.state.run_id}`",
+                task.story_key,
+            )
+        self._save()
 
     def _recorded_landings(self) -> set[str]:
         """Every revision this run, or a worker's coordinator, recorded as landed or
@@ -10810,6 +10874,8 @@ class Engine:
             # that window, the resume path can see the session instead of a stale
             # dev-running task with no evidence; usage stays best-effort metadata,
             # not a durability gate.
+            if bystanders:
+                multirepo.checkpoint_bystanders(task, bystanders)
             self._save()
             usage = adapter.read_usage(result)
             task.attach_session_usage(task_id, usage)
@@ -10897,26 +10963,7 @@ class Engine:
             if owner is not None and read_stop_request_mode(owner) == "hard":
                 raise RunStopped(via="stop-request")
         if bystanders:
-            # After the record is saved: a resume then continues from this session's
-            # result instead of paying for it again.
-            try:
-                strayed = multirepo.changed_bystanders(
-                    bystanders, self.policy, self._recorded_landings
-                )
-            except (OSError, ValueError, verify.GitError) as exc:
-                self._escalation_pause(
-                    f"cannot tell whether {task_id} left the other checkouts alone: {exc}. "
-                    f"Then `bmad-loop resume {self.state.run_id}`",
-                    task.story_key,
-                    cause=exc,
-                )
-            if strayed:
-                self._escalation_pause(
-                    f"{', '.join(map(str, strayed))} changed during {task_id}, but "
-                    f"{task.story_key} does not work there. Nothing there was committed or "
-                    f"reset: inspect it, then `bmad-loop resume {self.state.run_id}`",
-                    task.story_key,
-                )
+            self._check_bystanders(task)
         self._emit(
             "post_session",
             task,

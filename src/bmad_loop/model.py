@@ -660,6 +660,8 @@ class StoryTask:
     migration_delivery_counts: dict[str, int] | None = None
     reserved_repos: tuple[str, ...] = ()
     code_repos: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Saved with a session until its unassigned checkouts have been compared.
+    pending_bystanders: dict[str, dict[str, Any]] = field(default_factory=dict)
     baseline_commit: str | None = None
     # untracked, non-ignored paths present at baseline capture (repo-relative
     # posix). On rollback only paths NOT in this set are removed, so files the
@@ -1318,6 +1320,7 @@ class StoryTask:
             ),
             **({"reserved_repos": list(self.reserved_repos)} if self.reserved_repos else {}),
             **({"code_repos": self.code_repos} if self.code_repos else {}),
+            **({"pending_bystanders": self.pending_bystanders} if self.pending_bystanders else {}),
             "baseline_commit": self.baseline_commit,
             "baseline_untracked": self.baseline_untracked,
             "baseline_artifacts": self.baseline_artifacts,
@@ -1613,6 +1616,7 @@ class StoryTask:
             ),
             reserved_repos=tuple(d.get("reserved_repos", ())),
             code_repos=d.get("code_repos", {}),
+            pending_bystanders=d.get("pending_bystanders", {}),
             baseline_commit=d.get("baseline_commit"),
             baseline_untracked=(
                 [str(p) for p in d["baseline_untracked"]]
