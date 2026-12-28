@@ -416,12 +416,22 @@ class Bystander:
     clean: bool
 
 
+def _fingerprint(repo: Path) -> verify.TreeFingerprint:
+    try:
+        return verify.worktree_fingerprint(repo)
+    except verify.FingerprintRefused as exc:
+        raise WorkspaceError(
+            f"{repo} holds a submodule folder that cannot be watched for changes ({exc}). "
+            "Initialize that submodule, or leave its folder there and empty"
+        ) from exc
+
+
 def observe_bystanders(parent: Path, policy: Policy, task: StoryTask) -> dict[Path, Bystander]:
     """What the checkouts a session must not touch look like before it starts."""
     before: dict[Path, Bystander] = {}
     for repo in _bystanders(parent, policy, task):
         clean = _settled_clean(repo) if policy.scm.max_parallel > 1 else verify.worktree_clean(repo)
-        before[repo] = Bystander(verify.worktree_fingerprint(repo), clean)
+        before[repo] = Bystander(_fingerprint(repo), clean)
     return before
 
 
@@ -429,21 +439,20 @@ def changed_bystanders(
     before: dict[Path, Bystander], policy: Policy, landings: Callable[[], set[str]]
 ) -> list[Path]:
     """The checkouts whose commit or content moved. In a parallel run another ticket
-    may land there meanwhile: a checkout that was clean, is clean again and stands on
-    one of ``landings`` (the revisions the coordinator recorded) is accounted for."""
+    may land there meanwhile: a checkout that was clean, is clean again and moved
+    forward to one of ``landings`` (the revisions the coordinator recorded) is
+    accounted for. Those include older landings, which only a rewind goes back to."""
 
     def landed(repo: Path, was: Bystander) -> bool:
-        return (
-            policy.scm.max_parallel > 1
-            and was.clean
-            and _settled_clean(repo)
-            and verify.rev_parse_head(repo) in landings()
-        )
+        if policy.scm.max_parallel <= 1 or not was.clean or not _settled_clean(repo):
+            return False
+        now = verify.rev_parse_head(repo)
+        return now in landings() and verify.is_ancestor(repo, was.seen.head, now)
 
     return [
         repo
         for repo, was in before.items()
-        if verify.worktree_fingerprint(repo) != was.seen and not landed(repo, was)
+        if _fingerprint(repo) != was.seen and not landed(repo, was)
     ]
 
 
@@ -496,22 +505,32 @@ def commands(policy: Policy, records: Records) -> list[verify.CommandResult]:
 
 def _park(record: Record, run_id: str, attempt: int) -> str | None:
     """Park everything above ``base`` (commits and uncommitted work) on a recovery
-    ref in the code repository; None when there is nothing to lose."""
-    active = Path(record["active"])
-    head = verify.rev_parse_head(active)
-    dirty = not verify.worktree_clean(active)
+    ref in the code repository; None when there is nothing to lose. A checkout that is
+    already gone, removed by hand or by a teardown cut short, leaves its branch, whose
+    commits are parked unless the attempt's own ref holds them."""
+    repo, active = Path(record["repo"]), Path(record["active"])
+    mounted = active.exists()
+    if mounted:
+        head = verify.rev_parse_head(active)
+    elif verify.branch_exists(repo, record["branch"]):
+        head = verify.ref_revision(repo, f"refs/heads/{record['branch']}")
+    else:
+        return None
+    dirty = mounted and not verify.worktree_clean(active)
     if head == record["base"] and not dirty:
         return None
     stem = f"refs/attempt-preserve-dirty/{safe_ref_segment(run_id)}-{record['base'][:8]}-{attempt}"
     ref = stem
     for serial in range(2, _PARK_REF_PROBES + 2):
-        if not verify.ref_exists(active, ref):
+        if not verify.ref_exists(repo, ref):
             break
+        if not dirty and verify.is_ancestor(repo, head, ref):
+            return ref
         ref = f"{stem}-r{serial}"
     else:
-        raise verify.PreserveRefExhaustedError(f"no free recovery ref for {stem} in {active}")
-    if verify.snapshot_worktree(active, ref, baseline_untracked=[]) is None:
-        verify.create_ref(active, ref, head)
+        raise verify.PreserveRefExhaustedError(f"no free recovery ref for {stem} in {repo}")
+    if not dirty or verify.snapshot_worktree(active, ref, baseline_untracked=[]) is None:
+        verify.create_ref(repo, ref, head)
     return ref
 
 
@@ -556,8 +575,13 @@ def _remove_worktree(repo: Path, path: Path, task: StoryTask, journal: Journal) 
     verify.worktree_remove(repo, path, force=True)
 
 
-def _drop_worktree(record: Record, task: StoryTask, journal: Journal) -> None:
-    """Remove a code worktree and its branch. Only a parked or landed one."""
+def _release(name: str, record: Record, task: StoryTask, run_id: str, journal: Journal) -> None:
+    """Park what a code worktree holds, then remove it and its branch. Each step finds
+    what an earlier, interrupted call left."""
+    if ref := _park(record, run_id, task.attempt):
+        journal.append(
+            "workspace-attempt-parked", story_key=task.story_key, repo=name, snapshot_ref=ref
+        )
     repo, active = Path(record["repo"]), Path(record["active"])
     if verify.worktree_is_registered(repo, active):
         _remove_worktree(repo, active, task, journal)
@@ -579,15 +603,7 @@ def restart(
     if len(mounted) != len(task.code_repos):
         rewind(policy, task, run_id, journal, forced=task.rearmed or task.resolved_redrive)
     for name, record in mounted.items():
-        if Path(record["active"]).exists():
-            ref = _park(record, run_id, task.attempt)
-            journal.append(
-                "workspace-attempt-parked",
-                story_key=task.story_key,
-                repo=name,
-                snapshot_ref=ref or "",
-            )
-        _drop_worktree(record, task, journal)
+        _release(name, record, task, run_id, journal)
     task.code_repos = {}
     save()
 
@@ -618,9 +634,8 @@ def discard(flow: WorktreeFlow, task: StoryTask) -> None:
         if _in_place(record):
             continue  # closed below, once the operator's checkout is rewound
         kept = flow.policy.scm.keep_failed
-        if not kept and active.exists():
-            _park(record, flow.state.run_id, task.attempt)
-            _drop_worktree(record, task, flow.journal)
+        if not kept:
+            _release(name, record, task, flow.state.run_id, flow.journal)
         record["closed"] = "yes"
         flow._save()
         flow.journal.append(
@@ -737,6 +752,23 @@ def _drop_candidates(flow: WorktreeFlow, task: StoryTask, folder: Path) -> None:
         retrying_rmtree(folder)
 
 
+def _require_unchanged(checked: Records, results: dict[str, str]) -> None:
+    """Refuse a pass whose commands changed what they were checking: the composed
+    commits are what lands, and what passed was something else. Files Git does not
+    track are build output and land nowhere."""
+    for name, record in checked.items():
+        path = Path(record["active"])
+        moved = verify.rev_parse_head(path) != results[name]
+        edited = sorted(rel for rel, xy in verify.dirty_paths(path).items() if xy != "??")
+        if moved or edited:
+            what = ", ".join(edited) or "the commit they ran on"
+            raise WorkspaceError(
+                f"{name}: the checks passed but changed {what} in {path}, so what passed is "
+                f"not what would land, and nothing more was merged. Commit that change on "
+                f"{record['target']} if it belongs there, or stop the check from making it"
+            )
+
+
 def _candidate_folder(flow: WorktreeFlow, task: StoryTask) -> Path:
     return flow.run_dir / CANDIDATES_DIRNAME / safe_segment(task.story_key)
 
@@ -796,15 +828,17 @@ def compose(
                 f"{record['repo']} yourself, then resume. {exc}"
             ) from exc
         results[name] = verify.rev_parse_head(path)
-    # Asked of the results, not of the targets: a commit hook can rewrite a merge
-    # onto a target that never moved.
-    differs = any(
-        verify.revision_tree_oid(Path(record["repo"]), results[name])
+    # The rule a single project follows (`_verify_candidate_or_escalate`): the item's own
+    # verification stands only while no target moved and every result holds the same
+    # files, since a commit hook can rewrite a merge onto a target that never moved.
+    stale = any(
+        heads[name] != record.get("landed", record["base"])
+        or verify.revision_tree_oid(Path(record["repo"]), results[name])
         != verify.revision_tree_oid(Path(record["repo"]), record["commit"])
         for name, record in records.items()
     )
     configured = policy.scm.verify_candidate
-    if configured == "always" or (configured == "if-moved" and differs):
+    if configured == "always" or (configured == "if-moved" and stale):
         for name in records:  # the checks see every repository side by side
             if name not in composed:
                 mount(name)
@@ -817,6 +851,7 @@ def compose(
                 f"the merged code failed its checks in {folder}, and nothing more was merged: "
                 f"{outcome.reason}"
             )
+        _require_unchanged(ordered, results)
     for name in pending:
         records[name]["intent"] = results[name]
     for name in by_hand:

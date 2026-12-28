@@ -361,7 +361,7 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
   - Every targeted repository is checked, only changed ones get a commit, and a documents-only change never completes an item.
   - `[[workspace.integration]]` commands run once when all the repositories they name are targeted, on the versions about to land.
   - Every merge, the documents' included, is composed before the first branch moves; code then lands one repository at a time and the documents last. A failure pauses the run, keeps the landed merges and leaves the item open; resume lands only the rest, without a new session.
-  - A merged result that differs from what was checked is checked again before it counts as landed, a conflict merged by hand included.
+  - A merged result that differs from what was checked is checked again before it counts as landed, a conflict merged by hand included. A check that rewrites tracked files on that pass pauses the run.
   - An edit or commit in a repository the item does not target pauses the run and is kept as it is.
   - A rejected attempt is parked on a recovery ref in each code repository before the next one starts from the original commit.
   - Parallel tickets run together only when their code repositories do not overlap, and one run at a time is active in a workspace.

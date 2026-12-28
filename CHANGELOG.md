@@ -16,7 +16,8 @@ breaking changes may land in a minor release.
   and resumes with what is left. `[workspace.verify]` and `[[workspace.integration]]` add
   per-repository and cross-repository checks. Every merge, the documents' included, is
   composed before the first branch moves, and a result that differs from what was checked,
-  a conflict merged by hand included, is checked again. Parallel tickets run together when
+  a conflict merged by hand included, is checked again. A check that rewrites tracked files
+  on that pass pauses the run. Parallel tickets run together when
   their repositories do not overlap. Sweeps are refused in a workspace.
 - Add the `bmad-loop-map-repos` skill, which proposes and saves each item's repositories.
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree

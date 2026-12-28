@@ -2126,23 +2126,18 @@ class WorktreeFlow:
         repo = self.paths.repo_root
         with ExitStack() as stack:
             try:
-                stack.enter_context(
-                    integrationlock.integration_lock(
-                        repo,
-                        journal=self.journal,
-                        timeout_s=self._integration_lock_timeout_s(),
-                        run_id=self.state.run_id,
-                        story_key=key,
-                    )
-                )
-                # A workspace item lands in its code repositories too: one order for
-                # every run (documents first, then by Git common dir), so two runs
-                # never wait on each other.
-                code_repos = task.code_repos.values() if task else ()
-                for record in sorted(code_repos, key=lambda r: r["common"]):
+                repos = [repo]
+                if task and task.code_repos:
+                    # A workspace item lands in its code repositories too. Every run
+                    # takes its locks in one order, by Git common dir and whatever
+                    # part each repository plays, so two runs never wait on each other.
+                    by_common = {r["common"]: Path(r["repo"]) for r in task.code_repos.values()}
+                    by_common[str(verify.git_common_dir(repo))] = repo
+                    repos = [by_common[common] for common in sorted(by_common)]
+                for each in repos:
                     stack.enter_context(
                         integrationlock.integration_lock(
-                            Path(record["repo"]),
+                            each,
                             journal=self.journal,
                             timeout_s=self._integration_lock_timeout_s(),
                             run_id=self.state.run_id,

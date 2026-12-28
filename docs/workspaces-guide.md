@@ -69,7 +69,7 @@ Commit the change in the BMAD repository. With a single code repository the assi
 
 The BMAD documents always get a worktree, so an item shows as done only once its code has landed.
 
-An edit or a commit in a code repository the item does not target pauses the run. It is neither committed nor undone. In a parallel run, another ticket landing there is expected and does not pause.
+An edit or a commit in a code repository the item does not target pauses the run. It is neither committed nor undone. In a parallel run, another ticket landing there is expected and does not pause. A submodule folder there that holds files but was never initialized cannot be watched, so it pauses the run too: initialize the submodule or empty the folder.
 
 ## Checks
 
@@ -81,6 +81,8 @@ An item needs a code change in at least one of its repositories. An unchanged on
 
 The checks run again before anything lands whenever the merged result differs from what the item was checked on: a target branch moved, a commit hook changed the merge, or you merged a conflict by hand (`[scm] verify_candidate`).
 
+On this second pass a check must leave tracked files as it found them. One that rewrites them, such as a code generator, pauses the run, because what passed is not what would land. Files Git does not track are ignored.
+
 `bmad-loop confirm --reverify` runs the same commands in the item's code repositories.
 
 ## When a merge fails
@@ -91,6 +93,7 @@ Git cannot merge several repositories in one step. bmad-loop first merges and ch
 | --------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | a branch does not merge into its target | Merge that branch in that repository yourself, then `bmad-loop resume <run-id>`                   |
 | the merged code failed its checks       | Fix the cause on the target branch, then resume; the checks run again                             |
+| the checks passed but changed a file    | Commit that change on the target branch, or stop the check from making it, then resume            |
 | a repository must be clean              | Commit or stash your changes there, then resume                                                   |
 | the BMAD documents are not merged       | Clear the cause it names, or merge the item's branch in the BMAD repository yourself, then resume |
 | the target no longer contains a commit  | Its history was rewritten after the merge. Restore the commit, then resume                        |

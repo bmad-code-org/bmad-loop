@@ -30,7 +30,16 @@ from test_engine_worktree import (
     wt_review_effect,
 )
 
-from bmad_loop import bmadconfig, cli, multirepo, policy, runs, ticketlayout, verify
+from bmad_loop import (
+    bmadconfig,
+    cli,
+    integrationlock,
+    multirepo,
+    policy,
+    runs,
+    ticketlayout,
+    verify,
+)
 from bmad_loop.adapters.mock import MockAdapter
 from bmad_loop.engine import Engine, RunPaused
 from bmad_loop.journal import Journal, load_state, save_state
@@ -435,6 +444,56 @@ def test_dirt_in_an_unselected_repo_is_compared_not_excused(siblings):
     assert multirepo.changed_bystanders(before, pol, set) == [siblings / "mobile"]
 
 
+def unreadable_submodule(repo: Path) -> None:
+    """A submodule nobody initialized, with a file in its folder. Git calls such a
+    checkout clean, yet cannot say whether that folder changes."""
+    link = f"160000,{verify.rev_parse_head(repo)},vendor/sub"
+    git(repo, "update-index", "--add", "--cacheinfo", link)
+    (repo / ".gitmodules").write_text('[submodule "sub"]\n\tpath = vendor/sub\n\turl = ./x\n')
+    git(repo, "add", ".gitmodules")
+    git(repo, "commit", "-qm", "submodule")
+    (repo / "vendor" / "sub").mkdir(parents=True)
+    (repo / "vendor" / "sub" / "local.txt").write_text("mine\n")
+
+
+@pytest.mark.parametrize("max_parallel", [1, 2])
+@pytest.mark.parametrize("before", [True, False], ids=["before", "during"])
+def test_an_unused_checkout_that_cannot_be_compared_pauses(siblings, project, max_parallel, before):
+    assign(project)
+    mobile = siblings / "mobile"
+    if before:
+        unreadable_submodule(mobile)
+        assert verify.worktree_clean(mobile)
+    spoil = None if before else lambda _checkouts: unreadable_submodule(mobile)
+    script = [dev(project, *PAIR, then=spoil), wt_review_effect(project, KEY, True)]
+    engine = build(siblings, project, script, pol=workspace_policy(max_parallel=max_parallel))
+    summary = engine.run()
+    assert summary.paused and not summary.crashed, str(summary)
+    assert f"{mobile} holds" in str(summary.paused_reason)
+    assert "vendor/sub" in str(summary.paused_reason)
+
+    (mobile / "vendor" / "sub" / "local.txt").unlink()
+    script = script if before else script[1:]
+    assert resume(siblings, project, engine, script).run().done == 1
+
+
+def test_a_rewind_to_an_earlier_landing_is_not_a_landing(siblings):
+    """Another ticket only ever moves a target forward."""
+    pol = workspace_policy(max_parallel=2)
+    backend = siblings / "backend"
+    landings = []
+    for name in ("first", "second", "third"):
+        git(backend, "commit", "--allow-empty", "-qm", name)
+        landings.append(head(siblings, "backend"))
+    first, second, third = landings
+    git(backend, "reset", "-q", "--hard", second)
+    before = multirepo.observe_bystanders(siblings, pol, StoryTask(story_key="1.1", epic=0))
+    git(backend, "reset", "-q", "--hard", third)
+    assert multirepo.changed_bystanders(before, pol, lambda: set(landings)) == []
+    git(backend, "reset", "-q", "--hard", first)
+    assert multirepo.changed_bystanders(before, pol, lambda: set(landings)) == [backend]
+
+
 def test_a_worker_refuses_repos_its_ticket_did_not_reserve(siblings, project):
     assign(project, "[frontend]")
     engine = build(siblings, project, [])
@@ -796,6 +855,79 @@ def test_a_hook_that_rewrites_the_merge_triggers_the_checks(siblings, project):
     assert head(siblings, "backend") == before
 
 
+def test_a_moved_target_is_rechecked_even_with_the_same_content(siblings, project):
+    assign(project)
+    engine = landing(siblings, project)
+    frontend = siblings / "frontend"
+    with once_committed(lambda: git(frontend, "commit", "--allow-empty", "-qm", "operator")):
+        assert engine.run().done == 1
+    assert candidate_checks(engine)
+
+
+def python_check(code: str) -> str:
+    """A verify command running ``code``, quoted for TOML."""
+    return json.dumps(f'"{sys.executable}" -c "{code}"')
+
+
+@pytest.mark.parametrize(
+    "code,named",
+    [
+        ("open('src.txt', 'a').write('generated')", "src.txt"),
+        ("import subprocess as s; s.run(['git', 'commit', '--allow-empty', '-qm', 'x'])", "commit"),
+        ("open('report.txt', 'w').write('build output')", None),
+    ],
+    ids=["edits", "commits", "leaves-output"],
+)
+def test_a_check_that_changes_what_it_checks_blocks_every_merge(siblings, project, code, named):
+    """What passed is then not what would land. Output Git does not track is fine."""
+    assign(project)
+    extra = f"[workspace.verify]\nfrontend = [{python_check(code)}]\n"
+    engine = landing(siblings, project, extra, verify_candidate="always")
+    before = {name: head(siblings, name) for name in PAIR}
+    with only_on_candidates():
+        summary = engine.run()
+    if named is None:
+        assert summary.done == 1, str(summary)
+        return
+    assert summary.paused, str(summary)
+    assert "frontend: the checks passed" in str(summary.paused_reason)
+    assert named in str(summary.paused_reason)
+    assert {name: head(siblings, name) for name in PAIR} == before
+    assert "intent" not in recorded(engine)["frontend"]
+
+
+@contextlib.contextmanager
+def only_on_candidates():
+    """Skip the item's own checks, so a command that edits files meets only the merge."""
+    real = multirepo.commands
+
+    def commands(pol, records):
+        if any("code-candidates" in record["active"] for record in records.values()):
+            return real(pol, records)
+        return []
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(multirepo, "commands", commands)
+        yield
+
+
+def test_every_lock_of_a_landing_is_taken_in_one_order(siblings, project, monkeypatch):
+    """Another workspace may hold the same repositories with the roles swapped, so the
+    documents cannot simply come first."""
+    assign(project)
+    order: list[str] = []
+    real = integrationlock.integration_lock
+
+    def lock(repo, **kwargs):
+        order.append(str(verify.git_common_dir(repo)))
+        return real(repo, **kwargs)
+
+    monkeypatch.setattr(integrationlock, "integration_lock", lock)
+    assert landing(siblings, project).run().done == 1
+    held = [str(siblings / name / ".git") for name in ("backend", "frontend", "sandbox")]
+    assert order[:3] == held, order
+
+
 def test_landing_never_moves_a_branch_it_was_not_given(siblings, project, monkeypatch):
     assign(project)
     engine = landing(siblings, project, verify_candidate="always")
@@ -935,6 +1067,59 @@ def test_an_interrupted_deferral_is_closed_by_the_resume(
     assert "+rejected" in patch.read_text()
     assert bool(code_worktrees(siblings, "backend")) is keep
     assert [r["repo"] for r in rows(engine, "workspace-closed")] == ["backend", "frontend"]
+
+
+def test_a_branch_that_could_not_be_deleted_is_deleted_by_the_resume(
+    siblings, project, monkeypatch
+):
+    assign(project)
+
+    def commit_then_reject(spec):
+        result = reject(project)(spec)
+        checkout = Path(checkouts_of(spec)["backend"]["checkout"])
+        git(checkout, "add", "-A")
+        git(checkout, "commit", "-qm", "attempt")
+        return result
+
+    pol = workspace_policy(limits=policy.LimitsPolicy(max_dev_attempts=1), keep_failed=False)
+    engine = build(siblings, project, [commit_then_reject], pol=pol)
+    real = verify.delete_branch
+
+    def locked(repo, *args, **kwargs):
+        if repo.name == "backend":
+            raise verify.GitError("ref is locked")
+        return real(repo, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(verify, "delete_branch", locked)
+        summary = engine.run()
+    assert summary.paused and "ref is locked" in str(summary.paused_reason)
+    branch = recorded(engine)["backend"]["branch"]
+    assert not code_worktrees(siblings, "backend")
+
+    engine = resume(siblings, project, engine)
+    assert not engine.run().paused
+    assert not verify.branch_exists(siblings / "backend", branch)
+    assert len(parked(siblings, "backend")) == 1  # the attempt was saved the first time
+
+
+@pytest.mark.parametrize("close", ["restart", "deferral"])
+def test_commits_outlive_a_worktree_removed_by_hand(siblings, project, close):
+    assign(project)
+    engine = landing(siblings, project, keep_failed=False)
+    with once_committed(lambda: operator_commits(siblings / "frontend", "src.txt")):
+        assert engine.run().paused
+    task = engine.state.tasks[KEY]
+    record = task.code_repos["backend"]
+    git(siblings / "backend", "worktree", "remove", "--force", record["active"])
+    if close == "restart":
+        multirepo.restart(engine.policy, task, "test", engine.journal, engine._save)
+    else:
+        multirepo.discard(engine._worktree_flow, task)
+    assert not verify.branch_exists(siblings / "backend", record["branch"])
+    (ref,) = parked(siblings, "backend")
+    assert verify.ref_revision(siblings / "backend", ref) == record["commit"]
+    assert ref in [r["snapshot_ref"] for r in rows(engine, "workspace-attempt-parked")]
 
 
 def test_a_failed_documents_commit_is_all_a_resume_retries(siblings, project, monkeypatch):
