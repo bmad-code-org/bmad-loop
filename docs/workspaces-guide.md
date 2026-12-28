@@ -104,7 +104,9 @@ A resume never repeats a merge that landed and starts no new session for finishe
 
 A rejected attempt is saved in each code repository under `refs/attempt-preserve-dirty/`, and the next attempt starts from the original commit. With `isolation = "none"` this happens only under `[scm] rollback_on_failure`; otherwise the run pauses and tells you which commit to go back to.
 
-When you resolve an escalation, the next attempt starts from the target branch, so commit any code it needs first there. With `isolation = "none"` that is the checkout the attempt edited: commit only your fix, and the rest is set aside.
+When you resolve an escalation, commit any fix the next attempt needs on the target branch. With `isolation = "none"`, you share the checkout with the rejected attempt. Commit only your fix. The run sets uncommitted edits aside.
+
+If your fix still includes any rejected commit in its history, the run pauses. Start with a clean checkout and use the two revisions in the pause message to run `git -C <repository> rebase --onto <original-base> <rejected-tip>`. This replays your commits on the original baseline without the rejected commits. Check the result, then run `bmad-loop resume <run-id>` from the workspace root.
 
 A deferred item leaves one patch per repository in `.bmad-loop/runs/<run-id>/failed/<item>/`.
 

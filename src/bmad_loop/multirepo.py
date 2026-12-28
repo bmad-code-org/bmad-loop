@@ -639,13 +639,20 @@ def _keep_fixes(name: str, record: Record) -> None:
     head = verify.rev_parse_head(repo)
     if tip is None or head in (tip, base) or not verify.is_ancestor(repo, base, head):
         return
-    if tip != base and verify.is_ancestor(repo, tip, head):
+    # A partial reset can leave an earlier rejected commit under the fix even
+    # when the rejected tip itself is no longer reachable.
+    if tip != base and not set(verify.commits_above(repo, base, tip)).isdisjoint(
+        verify.commits_above(repo, base, head)
+    ):
         raise WorkspaceError(
             f"{name}: your commits in {repo} stand on top of the rejected attempt's own, so "
             "one cannot be kept without the other. With nothing uncommitted there, move "
             f"yours off it (`git -C {repo} rebase --onto {base[:12]} {tip[:12]}`)"
         )
-    record["base"] = head
+    # A sibling can pause this restart before rewind. A retry must judge any
+    # further fixes against the accepted baseline, even after a loop commit.
+    record["base"] = record["tip"] = head
+    record.pop("commit", None)
 
 
 def restart(

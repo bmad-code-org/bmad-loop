@@ -10676,6 +10676,12 @@ class Engine:
             skill_dir=skill_dir,
             user_skill_ids=user_skill_ids,
         )
+        # A process death during dispatch must not leave the preceding session's
+        # tip as evidence that new in-place commits belong to the operator.
+        if any("tip" in record for record in task.code_repos.values()):
+            for record in task.code_repos.values():
+                record.pop("tip", None)
+            self._save()
         self.journal.set_active_log(task_id)
         for skill, root, version in user_skill_rows:
             self.journal.append(
@@ -10703,7 +10709,12 @@ class Engine:
         result: SessionResult | None = None
         ended = False
         try:
-            result = adapter.run(spec)
+            try:
+                result = adapter.run(spec)
+            finally:
+                # Persist with the replayable result (or the crash/stop state),
+                # before usage accounting can fail.
+                multirepo.note_tips(task, self.journal)
             # Worked time leaves out what the adapter measured as waiting, not
             # working: a usage-window quota wait and a prompt parked on a human.
             # Banked first, so the subtraction meets the stretch that holds them.
@@ -10856,7 +10867,6 @@ class Engine:
                         )
                 except Exception:  # nosec B110
                     pass
-        multirepo.note_tips(task, self.journal)
         self._save()
         self._note_story_token_budget(task)
         # A hard stop request that raise site A could not see as an abort: it

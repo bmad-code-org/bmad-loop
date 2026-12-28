@@ -1354,6 +1354,59 @@ async def test_settings_screen_discovers_from_repo_root(project, tmp_path):
     assert record.path == (USER_PLUGINS_REL / "hooky").as_posix()
 
 
+@pytest.mark.parametrize("enable", [True, False])
+async def test_workspace_toggle_checks_grants_under_the_pending_root(project, tmp_path, enable):
+    from textual.app import App
+
+    parent = project.project
+    code = tmp_path / "code"
+    code.mkdir()
+    write_repo_root_override(project, code)
+    opening = code if enable else parent
+    write_hook_plugin(opening)
+    grant_plugin(opening, "hooky", store_project=parent)
+    path = parent / POLICY_FILE
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(
+        f'[workspace]\nenabled = {str(not enable).lower()}\nbmad = "docs"\n'
+        '[workspace.repos]\napp = "app"\n'
+    )
+    app = App()
+    async with app.run_test() as pilot:
+        screen = SettingsScreen(parent, PolicyDoc.load(path))
+        await app.push_screen(screen)
+        await pilot.pause()
+        screen.query_one("#workspace-enabled", Switch).value = enable
+        screen.action_save()
+        assert "no longer discovered" in _errors(screen)
+        assert policy_mod.load_workspace(path).enabled is not enable
+        # Revoking the old grant makes the switch safe.
+        screen.query_one("#plugin-enabled-hooky", Switch).value = False
+        screen.action_save()
+        await pilot.pause()
+    assert policy_mod.load_workspace(path).enabled is enable
+    assert store.load_grants(parent).records == ()
+
+
+async def test_workspace_toggle_cannot_grant_a_plugin_from_the_old_root(project, tmp_path):
+    parent = project.project
+    code = tmp_path / "code"
+    write_repo_root_override(project, code)
+    for root in (parent, code):
+        write_hook_plugin(root)
+    path = parent / POLICY_FILE
+    path.write_text('[workspace]\nbmad = "docs"\n[workspace.repos]\napp = "app"\n')
+    app = BmadLoopApp(parent)
+    async with app.run_test(size=(100, 40)) as pilot:
+        screen = await open_settings(app, pilot)
+        screen.query_one("#workspace-enabled", Switch).value = True
+        screen.query_one("#plugin-enabled-hooky", Switch).value = True
+        screen.action_save()
+        assert "reopen settings" in _errors(screen)
+    assert not policy_mod.load_workspace(path).enabled
+    assert store.load_grants(parent).records == ()
+
+
 async def test_settings_save_checks_tea_in_the_project_not_the_code_root(project, tmp_path):
     """A plugin's own check reads the BMAD project, as it does when a run starts."""
     write_policy(project)

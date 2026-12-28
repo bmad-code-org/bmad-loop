@@ -721,12 +721,12 @@ def load_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
     config = project / ".bmad-loop" / "policy.toml"
     workspace = policy.load_workspace(config)
     if not workspace.enabled:
-        return _project_paths(project, want_tickets=want_tickets)
+        return load_project_paths(project, want_tickets=want_tickets)
     try:
         docs, _ = multirepo.roots(project, workspace)
     except (verify.GitError, OSError) as exc:
         raise BmadConfigError(f"{config}: {exc}") from exc
-    paths = _project_paths(docs, want_tickets=want_tickets)
+    paths = load_project_paths(docs, want_tickets=want_tickets)
     owned = (paths.output_folder, paths.implementation_artifacts, paths.planning_artifacts)
     if paths.repo_root != docs or any(not folder.is_relative_to(docs) for folder in owned):
         raise BmadConfigError(
@@ -735,7 +735,8 @@ def load_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
     return replace(paths, workspace_root=project.resolve())
 
 
-def _project_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
+def load_project_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
+    """Read this BMAD project directly, ignoring any workspace policy on disk."""
     # `want_tickets`: the caller is about to drive the v7 ticket tree, so a mixed
     # install (v6 keys left beside the v7 marker) resolves as v7 — module docstring.
     # The root must canonicalize or there is no consistent ProjectPaths to hand back

@@ -2,7 +2,12 @@
 code = "bmad-loop"
 version = "0.13.2"
 update_source = "github:bmad-code-org/bmad-loop/skills"
-skills = ["bmad-loop-setup", "bmad-loop-resolve", "bmad-loop-sweep", "bmad-loop-map-repos"]
+skills = [
+  "bmad-loop-setup",
+  "bmad-loop-resolve",
+  "bmad-loop-sweep",
+  "bmad-loop-map-repos",
+]
 required_skills = [
   { skill = "bmad", version = "6.13.0", source = "github:bmad-code-org/BMAD-METHOD/skills/core-tools" },
   { skill = "bmad-build-auto", version = "6.13.0", source = "github:bmad-code-org/BMAD-METHOD/skills/method" },

@@ -144,6 +144,35 @@ def content(siblings, name: str) -> str:
     return (siblings / name / "src.txt").read_text()
 
 
+@pytest.mark.parametrize("failure", ["review", "usage"])
+def test_review_tip_survives_interruption(siblings, project, monkeypatch, failure):
+    assign(project)
+    backend = siblings / "backend"
+    base = head(siblings, "backend")
+    dispatched = []
+
+    def review(spec):
+        dispatched.append(load_state(engine.run_dir).tasks[KEY].code_repos["backend"].copy())
+        git(backend, "commit", "-qam", "review attempt")
+        if failure == "review":
+            raise RuntimeError("interrupted review")
+        return wt_review_effect(project, KEY, True)(spec)
+
+    def usage(result):
+        if dispatched:
+            raise RuntimeError("interrupted usage")
+
+    engine = build(
+        siblings, project, [dev(project, *PAIR), review], pol=workspace_policy(isolation="none")
+    )
+    monkeypatch.setattr(engine.adapters["review"], "read_usage", usage)
+    summary = engine.run()
+    assert summary.crashed and f"interrupted {failure}" in str(summary.crash_error), summary
+    record = load_state(engine.run_dir).tasks[KEY].code_repos["backend"]
+    assert record["tip"] == head(siblings, "backend") != base
+    assert "tip" not in dispatched[0]
+
+
 def rows(engine, kind: str) -> list[dict]:
     return [e for e in Journal(engine.run_dir).entries() if e.get("kind") == kind]
 
@@ -1245,6 +1274,48 @@ def test_an_in_place_redrive_keeps_what_the_operator_committed(
     subjects = git(backend, "log", "--format=%s", f"{base}..HEAD")
     assert ("operator fix" in subjects) is fix and "attempt" not in subjects.split("\n")
     assert parked(siblings, "backend") or (fix and attempt_commits)
+
+
+def test_an_in_place_fix_must_drop_even_earlier_attempt_commits(siblings):
+    repo = siblings / "backend"
+    base = verify.rev_parse_head(repo)
+    git(repo, "commit", "--allow-empty", "-qm", "first rejected commit")
+    git(repo, "commit", "--allow-empty", "-qm", "last rejected commit")
+    tip = verify.rev_parse_head(repo)
+    record = {"repo": str(repo), "base": base, "tip": tip}
+    git(repo, "reset", "--hard", "HEAD~1")
+    operator_commits(repo)
+    with pytest.raises(multirepo.WorkspaceError, match="top of the rejected attempt"):
+        multirepo._keep_fixes("backend", record)
+    assert record["base"] == base
+    git(repo, "rebase", "-q", "--onto", base, tip)
+    multirepo._keep_fixes("backend", record)
+    assert record["base"] == verify.rev_parse_head(repo)
+    assert verify.commits_above(repo, base) == [record["base"]]
+
+
+def test_an_accepted_fix_becomes_the_baseline_while_a_sibling_pauses(siblings):
+    backend, frontend = (siblings / name for name in PAIR)
+    pol = workspace_policy(isolation="none")
+    task = StoryTask(story_key=KEY, epic=1, rearmed=True)
+    run_dir = siblings / ".bmad-loop" / "runs" / "test-run"
+    journal = Journal(run_dir)
+    multirepo.prepare(siblings, run_dir, pol, task, PAIR, lambda: None, lambda *_: None)
+    for name, record in task.code_repos.items():
+        git(siblings / name, "commit", "--allow-empty", "-qm", "rejected")
+        record["commit"] = head(siblings, name)
+    first, second = (task.code_repos[name] for name in PAIR)
+    git(backend, "reset", "--hard", first["base"])
+    operator_commits(backend)
+    operator_commits(frontend)
+    with pytest.raises(multirepo.WorkspaceError, match="frontend:"):
+        multirepo.restart(pol, task, "test-run", journal, lambda: None)
+    assert first["base"] == first.get("tip") == verify.rev_parse_head(backend)
+    assert "commit" not in first
+    operator_commits(backend, "another.txt")
+    git(frontend, "rebase", "-q", "--onto", second["base"], second["commit"])
+    multirepo.restart(pol, task, "test-run", journal, lambda: None)
+    assert (backend / "another.txt").exists() and (frontend / "other.txt").exists()
 
 
 def test_an_in_place_redrive_never_keeps_the_loops_own_commit(siblings, project, monkeypatch):

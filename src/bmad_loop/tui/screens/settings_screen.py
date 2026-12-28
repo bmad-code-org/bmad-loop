@@ -169,20 +169,23 @@ class SettingsScreen(Screen[None]):
             pol = policy_mod.loads(doc.dumps())
         except policy_mod.PolicyError:
             pol = policy_mod.Policy()
-        # Plugins are discovered from the code root a run loads, as `bmad-loop
-        # plugins` and a launch do, while the grant store stays keyed by the
-        # project. A project whose BMAD config can't be read still edits its
-        # policy, discovering from the project itself.
-        try:
-            self._root = bmadconfig.load_paths(project).plugin_root
-        except bmadconfig.BmadConfigError:
-            self._root = project
+        self._root = self._plugin_root()
         self._grants = store.load_grants(project)
         self._registry = build_registry(project, pol, root=self._root, grants=self._grants)
         # Toggle states at open: a project plugin's grant changes only on a flip.
         self._initial_on = {p.name: self._initial_toggle(p) for p in self._registry.plugins}
         # The TextArea currently in cursor-edit mode (None = navigation mode).
         self._editing: Widget | None = None
+
+    def _plugin_root(self) -> Path:
+        """Discover as a launch of the policy under edit would, even before save."""
+        if self._doc.get("workspace", "enabled"):
+            return self._project
+        try:
+            return bmadconfig.load_project_paths(self._project).repo_root
+        except bmadconfig.BmadConfigError:
+            # A project without readable BMAD config can still edit its policy.
+            return self._project
 
     # ------------------------------------------------------------- compose
 
@@ -561,6 +564,15 @@ class SettingsScreen(Screen[None]):
         # Re-read, so a `bmad-loop plugins` change made while the screen was open
         # survives; the grant write below is refused if the store moves off it.
         base = store.load_grants(self._project)
+        root = self._plugin_root()
+        if root != self._root and to_grant:
+            # The toggles describe the old tree. Even an identical name in the
+            # new tree is not a plugin the operator has chosen to trust.
+            self._show_errors(
+                "plugin discovery root changed — undo new grants, save and reopen settings "
+                "to grant plugins under the new root"
+            )
+            return
         candidate = self._candidate_grants(base, to_grant, to_revoke)
         if isinstance(candidate, str):
             self._show_errors(candidate)
@@ -572,9 +584,16 @@ class SettingsScreen(Screen[None]):
         # a launch would refuse blocks it too. Nothing is written before this:
         # ABLATION (test_failed_validate_records_no_grant) — record the grant
         # first and a blocked save leaves it behind.
+        registry = self._registry
+        if root != self._root:
+            try:
+                registry = build_registry(self._project, root=root, grants=candidate)
+            except PluginError as e:
+                self._show_errors(str(e))
+                return
         error = self._doc.validate(
-            self._registry.plugin_schemas,
-            project=self._root,
+            registry.plugin_schemas,
+            project=root,
             grants=candidate,
             policy_root=self._project,
         )
