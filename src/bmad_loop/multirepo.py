@@ -370,7 +370,24 @@ def patches(records: Records) -> dict[str, str]:
 # ----------------------------------------------------------------- sessions
 
 
-def session_context(task: StoryTask, run_dir: Path) -> str:
+def application_context(cfg: WorkspacePolicy, targets: Iterable[str] | None = None) -> str:
+    """Describe the applications touched by an item, or the whole layout for validation."""
+    selected = set(targets) if targets is not None else None
+    apps = [app for app in cfg.apps if selected is None or selected.intersection(app.repos)]
+    if not apps:
+        return ""
+    groups = []
+    for app in apps:
+        roles = ", ".join(f"{role}={'+'.join(names)}" for role, names in app.roles)
+        groups.append(f"{app.name} ({roles})")
+    members = {name for app in apps for name in app.repos}
+    shared = [name for name in cfg.shared_repos if name in members]
+    if shared:
+        groups.append("shared repositories: " + ", ".join(shared))
+    return "Applications: " + "; ".join(groups)
+
+
+def session_context(task: StoryTask, run_dir: Path, cfg: WorkspacePolicy) -> str:
     """The prompt suffix that points a session at its code checkouts.
 
     Worded against the pinned ``bmad-build-auto`` contract: steps 3 and 4 stage one
@@ -391,6 +408,11 @@ def session_context(task: StoryTask, run_dir: Path) -> str:
         name: {"checkout": record["active"], "baseline": record["base"]}
         for name, record in task.code_repos.items()
     }
+    context = application_context(cfg, task.code_repos)
+    if context:
+        context = (
+            f"\n{context}. These roles are context only. Edit only the assigned checkouts above."
+        )
     return (
         "\nWorkspace instructions: this directory holds the BMAD documents only. The code for "
         f"this item lives in these separate Git checkouts: {json.dumps(checkouts)}. Make every "
@@ -402,6 +424,7 @@ def session_context(task: StoryTask, run_dir: Path) -> str:
         "included, under one '### Repo <name>' heading each. The combined diff as this session "
         f"starts is {diff}. Subagents do not see this message: repeat the checkout list and "
         "baselines in every subagent prompt, the implementer's and each review lens's included."
+        f"{context}"
     )
 
 

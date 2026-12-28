@@ -898,7 +898,9 @@ def _check_hook_events_complete(
 
 def _workspace_line(pol: policy_mod.Policy, paths: bmadconfig.ProjectPaths) -> str:
     repos = ", ".join(f"{name}={path}" for name, path in pol.workspace.repos)
-    return f"workspace: BMAD {paths.project}, code {repos} (isolation: {pol.scm.isolation})"
+    line = f"workspace: BMAD {paths.project}, code {repos} (isolation: {pol.scm.isolation})"
+    context = multirepo.application_context(pol.workspace)
+    return f"{line}. {context}" if context else line
 
 
 def _validate_workspace(

@@ -303,7 +303,7 @@ Terminal-multiplexer backend (machine-specific — policy.toml is gitignored).
 
 ### `[workspace]`
 
-One BMAD plan over several sibling Git repositories. Define [workspace.repos], [workspace.verify] and [[workspace.integration]] in policy.toml.
+One BMAD plan over several sibling Git repositories. Define [workspace.repos], optional [workspace.apps.&lt;name&gt;] role mappings, [workspace.verify] and [[workspace.integration]] in policy.toml.
 
 | Key | Type | Default | Allowed | Description |
 | --- | --- | --- | --- | --- |

@@ -259,6 +259,60 @@ def test_a_malformed_manifest_is_a_finding_not_a_crash(siblings, project, capsys
     assert finding["severity"] == "warning" and "cannot read" in finding["message"]
 
 
+APPS = """
+[workspace.apps.shop]
+backend = "backend"
+frontend = ["frontend", "mobile"]
+
+[workspace.apps.admin]
+backend = "backend"
+"""
+
+
+def test_workspace_apps_are_optional_and_share_repositories(siblings):
+    assert "apps" not in policy.loads(CONFIG).to_dict()["workspace"]
+    cfg = workspace(APPS)
+    assert cfg.shared_repos == ("backend",)
+    assert dict(cfg.apps[0].roles)["frontend"] == ("frontend", "mobile")
+    path = siblings / ".bmad-loop" / "policy.toml"
+    path.write_text(CONFIG + APPS)
+    assert policy.load_workspace(path) == cfg
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        'shop = "backend"',
+        '"bad name" = {web = "frontend"}',
+        "shop = {}",
+        'shop = {backend = "missing"}',
+        "shop = {frontend = []}",
+        'shop = {frontend = ["frontend", "frontend"]}',
+        'shop = {frontend = ["frontend", 2]}',
+        'shop = {"bad role" = "mobile"}',
+    ],
+)
+def test_invalid_workspace_apps_name_the_setting(bad):
+    with pytest.raises(policy.PolicyError, match=r"workspace[.]apps"):
+        workspace("[workspace.apps]\n" + bad)
+
+
+def test_app_context_reaches_both_sessions_without_expanding_scope(siblings, project):
+    assign(project, "[backend]")
+    pol = workspace_policy(APPS + CHECKS)
+    engine = build(
+        siblings, project, [dev(project, "backend"), wt_review_effect(project, KEY, True)], pol=pol
+    )
+    assert engine.run().done == 1
+    sessions = engine.adapters["dev"].sessions
+    assert [spec.role for spec in sessions] == ["dev", "review"]
+    for spec in sessions:
+        assert set(checkouts_of(spec)) == {"backend"}
+        assert "shop" in spec.prompt and "admin" in spec.prompt
+        assert "shared" in spec.prompt and "mobile" in spec.prompt
+    assert multirepo.effective_commands(pol, ["backend"]) == ("git status --short",)
+
+
 def test_workspace_policy_refuses_auto_sweeps():
     with pytest.raises(policy.PolicyError, match="sweep.auto"):
         policy.loads(CONFIG + '[sweep]\nauto = "run-end"\n')
@@ -1796,15 +1850,23 @@ def test_a_partial_merge_drains_the_other_workers_and_resumes_in_order(
 # ---------------------------------------------------------------------- CLI
 
 
-def test_dry_run_and_validate_from_the_parent(siblings, project, capsys):
+@pytest.mark.parametrize("apps", ["", APPS], ids=["flat", "grouped"])
+def test_dry_run_and_validate_from_the_parent(siblings, project, capsys, apps):
+    (siblings / ".bmad-loop" / "policy.toml").write_text(CONFIG + apps)
     install_bmad_config(project)
     commit_sprint(project, {KEY: "ready-for-dev"})
     assert cli.main(["run", "--project", str(siblings), "--dry-run"]) == 0
-    assert "isolation: worktree" in capsys.readouterr().out
+    preview = capsys.readouterr().out
+    assert "isolation: worktree" in preview
     argv = ["validate", "--project", str(siblings), "--json"]
     findings = machine_json(argv, capsys, rc=1)["findings"]  # no skills are installed
     by_check = {f["check"]: f for f in findings}
     assert by_check["workspace.layout"]["severity"] == "ok"
+    if apps:
+        for layout in (preview, by_check["workspace.layout"]["message"]):
+            assert "shop (backend=backend, frontend=frontend+mobile)" in layout
+            assert "admin (backend=backend)" in layout
+            assert "shared repositories: backend" in layout
     assert by_check["workspace.verify"]["severity"] == "warning"
     assert KEY in by_check["workspace.targets"]["message"]
     assert not (siblings / ".git").exists()

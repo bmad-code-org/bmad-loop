@@ -656,7 +656,7 @@ description = "psmux only: on — an absolute PSMUX_DATA_DIR your profile export
 
 [[section]]
 name = "workspace"
-description = "One BMAD plan over several sibling Git repositories. Define [workspace.repos], [workspace.verify] and [[workspace.integration]] in policy.toml."
+description = "One BMAD plan over several sibling Git repositories. Define [workspace.repos], optional [workspace.apps.<name>] role mappings, [workspace.verify] and [[workspace.integration]] in policy.toml."
 [[section.field]]
 key = "enabled"
 kind = "switch"

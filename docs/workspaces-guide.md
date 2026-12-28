@@ -48,6 +48,40 @@ One story or ticket can change any combination of the code repositories. A singl
 
 Each repository must be clean and on the branch you want the work to land on. Sessions need `permission_mode = "bypass"`: the packaged sandbox profiles only grant the folder a session starts in, so a sandboxed run pauses before its first session.
 
+## Group repositories by application (optional)
+
+Use `[workspace.apps.<name>]` to describe how the repositories fit together. For example, a shop and an admin portal can have separate APIs and share sign-in. In this example the shop also has a mobile client.
+
+```toml
+[workspace]
+enabled = true
+bmad = "bmad-docs"
+
+[workspace.repos]
+shop_api = "shop-api"
+shop_web = "shop-web"
+shop_mobile = "shop-mobile"
+admin_api = "admin-api"
+admin_web = "admin-web"
+auth = "auth-service"
+
+[workspace.apps.shop]
+backend = "shop_api"
+frontend = ["shop_web", "shop_mobile"]
+identity = "auth"
+
+[workspace.apps.admin]
+backend = "admin_api"
+frontend = "admin_web"
+identity = "auth"
+```
+
+Each role takes a repository name from `[workspace.repos]` or a nonempty list of distinct names. Choose your own role names. Application and role names start with a letter and may contain letters, digits, underscores and hyphens. A repository can serve several roles in one app. Listing it in two or more apps marks it as shared. Repositories can also stay ungrouped.
+
+`validate` and `run --dry-run` show the groups and shared repositories. The mapping skill uses them to propose assignments. Dev and review sessions see the groups that include at least one assigned repository.
+
+For example, `3-2-login: [shop_web, shop_api]` leaves the mobile client and shared auth service alone. Add `auth` explicitly if it needs changes or verification. A session targeting `auth` sees both applications. The item's `repos` still determines checkouts, checks and parallel ticket reservations. Keep using repository names in integration checks.
+
 ## Map items to repositories
 
 Start your agent in the BMAD repository (`cd bmad-docs`), where `init` installed the skills, and run `/bmad-loop-map-repos` after planning. An agent started in the parent folder may not find the skill. It proposes the repositories for each item and saves what you approve. You can also write them by hand:

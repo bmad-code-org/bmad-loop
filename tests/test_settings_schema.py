@@ -116,6 +116,7 @@ OPTIONS_ENUM = {
 HIDDEN = {
     # Dynamic tables are edited in TOML.
     ("workspace", "repos"),
+    ("workspace", "apps"),
     ("workspace", "verify"),
     ("workspace", "integration"),
     ("gates", "on_escalation"),  # CRITICAL escalations always pause; field reserved

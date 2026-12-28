@@ -832,6 +832,18 @@ class PluginsPolicy:
 
 
 @dataclass(frozen=True)
+class WorkspaceApp:
+    """Roles describe relationships only. Items still select individual repositories."""
+
+    name: str
+    roles: tuple[tuple[str, tuple[str, ...]], ...]
+
+    @property
+    def repos(self) -> set[str]:
+        return {name for _, names in self.roles for name in names}
+
+
+@dataclass(frozen=True)
 class WorkspacePolicy:
     """Sibling Git repositories under a parent folder (`multirepo`). ``bmad`` names
     the documents repository and ``repos`` the code ones, both relative to that
@@ -843,6 +855,48 @@ class WorkspacePolicy:
     repos: tuple[tuple[str, str], ...] = ()
     verify: tuple[tuple[str, tuple[str, ...]], ...] = ()
     integration: tuple[tuple[tuple[str, ...], str], ...] = ()
+    apps: tuple[WorkspaceApp, ...] = ()
+
+    @property
+    def shared_repos(self) -> tuple[str, ...]:
+        """Count each application once, even when a full-stack repo has two roles."""
+        seen: set[str] = set()
+        shared: set[str] = set()
+        for app in self.apps:
+            members = app.repos
+            shared.update(seen & members)
+            seen.update(members)
+        return tuple(name for name, _ in self.repos if name in shared)
+
+
+_WORKSPACE_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]*")
+
+
+def _workspace_apps(cfg: dict[str, Any], repos: dict[str, Any]) -> tuple[WorkspaceApp, ...]:
+    raw: Any = cfg.get("apps", {})
+    if not isinstance(raw, dict):
+        raise PolicyError("workspace.apps must be a table of applications")
+    apps: list[WorkspaceApp] = []
+    for app, entries in raw.items():
+        if not _WORKSPACE_NAME.fullmatch(app) or not isinstance(entries, dict) or not entries:
+            raise PolicyError(f"invalid workspace.apps.{app}: expected a named table of roles")
+        roles: list[tuple[str, tuple[str, ...]]] = []
+        for role, value in entries.items():
+            names = [value] if isinstance(value, str) else value
+            if (
+                not _WORKSPACE_NAME.fullmatch(role)
+                or not isinstance(names, list)
+                or not names
+                or not all(isinstance(name, str) and name in repos for name in names)
+                or len(set(names)) != len(names)
+            ):
+                raise PolicyError(
+                    f"invalid workspace.apps.{app}.{role}: expected a role with one or more "
+                    f"distinct names from [workspace.repos], got {value!r}"
+                )
+            roles.append((role, tuple(names)))
+        apps.append(WorkspaceApp(app, tuple(roles)))
+    return tuple(apps)
 
 
 def _workspace(doc: dict[str, Any]) -> WorkspacePolicy:
@@ -853,11 +907,7 @@ def _workspace(doc: dict[str, Any]) -> WorkspacePolicy:
     if enabled and (not bmad.strip() or not repos):
         raise PolicyError("workspace requires bmad and at least one workspace.repos entry")
     for name, path in repos.items():
-        if (
-            not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", name)
-            or not isinstance(path, str)
-            or not path.strip()
-        ):
+        if not _WORKSPACE_NAME.fullmatch(name) or not isinstance(path, str) or not path.strip():
             raise PolicyError(f"invalid workspace.repos entry {name!r}")
     checks: dict[str, tuple[str, ...]] = {}
     for name, commands in _section(cfg, "verify").items():
@@ -889,7 +939,14 @@ def _workspace(doc: dict[str, Any]) -> WorkspacePolicy:
                 "workspace.integration requires distinct configured repos and a command"
             )
         pairs.append((tuple(names), command))
-    return WorkspacePolicy(enabled, bmad, tuple(repos.items()), tuple(checks.items()), tuple(pairs))
+    return WorkspacePolicy(
+        enabled,
+        bmad,
+        tuple(repos.items()),
+        tuple(checks.items()),
+        tuple(pairs),
+        _workspace_apps(cfg, repos),
+    )
 
 
 @dataclass(frozen=True)
@@ -924,7 +981,11 @@ class Policy:
         return "worktree" if self.workspace.enabled else self.scm.isolation
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        snapshot = asdict(self)
+        if not self.workspace.apps:
+            # Keep existing workspace snapshots and trusted launch digests byte-identical.
+            del snapshot["workspace"]["apps"]
+        return snapshot
 
     def plugin_setting(self, name: str, key: str, default: Any = None) -> Any:
         """A single setting for plugin ``name`` from its [plugins.<name>] table,
@@ -2160,6 +2221,9 @@ enabled = true
 # enabled = true
 # bmad = "bmad-docs"            # the repository with _bmad/ and the plan
 # [workspace.repos]             # the names stories and tickets list under `repos`
+# backend = "backend"
+# frontend = "frontend"
+# [workspace.apps.shop]         # optional roles; reuse a repo across apps to share it
 # backend = "backend"
 # frontend = "frontend"
 # [workspace.verify]            # per repository, after [verify] commands

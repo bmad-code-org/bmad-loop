@@ -9,6 +9,8 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Group repositories by application in `[workspace.apps.<name>]` and show shared
+  repositories during mapping, validation, development and review.
 - Run one BMAD plan over several sibling Git repositories: `[workspace]` in the parent
   folder's `policy.toml` names the BMAD repository and the code repositories, and each
   story or ticket lists its own (`repos`). One dev and one review session cover them all;

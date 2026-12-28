@@ -10654,7 +10654,7 @@ class Engine:
                 )
             try:
                 multirepo.validate_records(self._control_root, self.policy, task)
-                prompt += multirepo.session_context(task, self.run_dir)
+                prompt += multirepo.session_context(task, self.run_dir, self.policy.workspace)
                 bystanders = multirepo.observe_bystanders(self._control_root, self.policy, task)
             except (OSError, verify.GitError) as exc:
                 self._escalation_pause(
