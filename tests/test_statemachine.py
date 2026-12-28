@@ -287,6 +287,12 @@ EXPECTED: dict[str, dict[tuple[str, str], str]] = {
         ("in-review", "built"): "write",
         ("built", "built"): "noop",
     },
+    # a dev park re-opened for its review (#1106): only from the session-declared
+    # park, never from a `blocked` park the commit window already wrote
+    "park-review": {
+        ("awaiting-operator", "built"): "write",
+        ("built", "built"): "noop",
+    },
 }
 
 
@@ -432,15 +438,20 @@ def test_stale_blocked_at_is_not_a_noop(reason, status, blocked, expected):
 def test_session_declared_park_converts_to_blocked():
     """A build session parks by writing `awaiting-operator` itself; the
     commit-time conversion to an operator-park `blocked` is a legal `park` write,
-    and no other reason may move an `awaiting-operator` plan.
+    the re-open for the review a selected ticket owes (#1106) is a legal
+    `park-review` write to `built` only, and no other reason may move an
+    `awaiting-operator` plan.
 
     Ablation: drop `PLAN_AWAITING_OPERATOR` from the park rule's sources and the
     first assertion reddens (the park is refused)."""
     assert PLAN_AWAITING_OPERATOR == "awaiting-operator"
     assert _decide("park", "awaiting-operator", "blocked") == "write"
     assert _decide("park", "awaiting-operator", "blocked", blocked=ESCALATION) == "refuse"
+    assert _decide("park-review", "awaiting-operator", "built") == "write"
     for reason in sorted(set(EXPECTED) - {"park"}):
         for target in PLAN_STATUSES:
+            if (reason, target) == ("park-review", "built"):
+                continue
             assert _decide(reason, "awaiting-operator", target) == "refuse", (reason, target)
 
 

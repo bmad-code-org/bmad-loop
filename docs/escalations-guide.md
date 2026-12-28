@@ -233,7 +233,7 @@ In tickets mode the park lives on the ticket's plan, not a board. The unit's com
 
 ### When a parked story's build recommended a follow-up review
 
-A park skips the review loop: a review would either re-park the story or finalize the park away before the human acts. When the build session recommended a follow-up review, that pass is still owed, and the park keeps the recommendation. It shows in the park notification, in `confirm --list` (a `follow-up review recommended at park time` line under the actions), as `followup_review_recommended` in `confirm --json` and `status --json`, and on the `story-awaiting-operator` journal row. A park recorded before the field existed reads `null` and shows no line.
+A park skips the review loop: a review would either re-park the story or finalize the park away before the human acts. The exception is a tickets-mode ticket `[tickets] thorough_review` selects: it gets one review loop before it parks, with its actions latched so the review cannot finalize the park away (see the [tickets guide](tickets-guide.md)). When the build session recommended a follow-up review, that pass is still owed, and the park keeps the recommendation. It shows in the park notification, in `confirm --list` (a `follow-up review recommended at park time` line under the actions), as `followup_review_recommended` in `confirm --json` and `status --json`, and on the `story-awaiting-operator` journal row. A park recorded before the field existed reads `null` and shows no line.
 
 To run the owed pass:
 

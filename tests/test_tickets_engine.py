@@ -1751,7 +1751,7 @@ def test_unselected_ticket_skips_review_visibly(project_v7, monkeypatch):
     assert len(_kinds(engine, "review-not-recommended")) == 1
     assert summary.unreviewed == ("1.1",)
     first = summary.render().splitlines()[0]
-    assert ": 1 done (1 without a review pass: 1.1), 0 deferred" in first
+    assert ": 1 done, 0 deferred, 0 escalated, 1 without a review pass (1.1), " in first
 
 
 def test_tickets_review_walked_back_plan_escalates(project_v7, monkeypatch):
@@ -3177,6 +3177,132 @@ def test_review_demotion_parks_to_blocked(project_v7, monkeypatch):
     )
     assert board.read_bytes() == before
     assert task.board_advance_intended in (None, "")
+
+
+def _reviews_park(layout: V7Layout, tree: FakeTicketTree, plan: Path, seen: list, status: str):
+    """A review pass of a dev park: records the plan status it was launched on,
+    then finalizes the plan at ``status``: ``awaiting-operator`` re-parks it with
+    its actions, ``built`` drops the park."""
+
+    def review(spec: SessionSpec) -> SessionResult:
+        here = Path(spec.cwd) / plan.relative_to(layout.project)
+        seen.append(status_of(parse_frontmatter(here.read_text(encoding="utf-8"))))
+        if status == "built":
+            _write_plan(here, "built", baseline=verify.rev_parse_head(Path(spec.cwd)))
+        else:
+            _write_parked_plan(here, status)
+        tree.finds["1.1"] = dataclasses.replace(
+            tree.finds["1.1"], row=ticket_row("1.1", status=status)
+        )
+        result = {"workflow": "auto-dev", "spec_file": str(here), "status": status}
+        result["followup_review_recommended"] = False
+        return SessionResult(status="completed", result_json=result)
+
+    return review
+
+
+def test_thorough_park_gets_review_before_it_parks(project_v7, monkeypatch):
+    """#1106: a ticket `[tickets] thorough_review` selects that its dev session
+    parks at `awaiting-operator` gets the orchestrator's review pass before it
+    parks, not none. The plan is re-opened to `built` (reason `park-review`, the
+    one status build-auto routes to a review), the review prompt says to keep the
+    owed actions and park again, and the re-park is gated and committed as the
+    same `blocked` park. The summary names no unit as unreviewed.
+    Ablation (performed): drop the `_review_required` branch from
+    `_park_awaiting_operator` and the park commits through
+    `review-skipped-awaiting-operator` with one session, and this FAILS; skip
+    the re-open in `_reset_spec_for_review` and the review is launched on the
+    park status, and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1", risk="high"),))
+    plan = Path(tree.finds["1.1"].plan)
+    _park_marking_tree(tree, plan, monkeypatch)
+    pol = dataclasses.replace(_policy(), review=ReviewPolicy(enabled=True))
+    seen: list[str] = []
+    script = [
+        _parks(project_v7, tree, plan),
+        _reviews_park(project_v7, tree, plan, seen, "awaiting-operator"),
+    ]
+    engine, adapter = make_engine(project_v7, tree, policy=pol, script=script, max_stories=1)
+
+    summary = engine.run()
+
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.AWAITING_OPERATOR and task.commit_sha
+    assert task.operator_actions == PARK_ACTIONS
+    assert len(adapter.sessions) == 2  # the build and the required review pass
+    review = adapter.sessions[1].prompt
+    assert review.startswith(f"/{engine._dev_skill('review')} ticket 1.1 thorough")
+    assert "parked this ticket for the operator" in review
+    assert "awaiting-operator" in review and "`" not in review
+    assert seen == ["built"]
+    reason = "awaiting operator: " + "; ".join(PARK_ACTIONS)
+    assert [(m.target, m.reason, m.blocked) for m in tree.marks] == [
+        ("built", "park-review", None),
+        ("blocked", "park", reason),
+    ]
+    assert [e["reason"] for e in _kinds(engine, "review-required")] == ["thorough-review"]
+    assert _kinds(engine, "review-skipped-awaiting-operator") == []
+    assert _committed_status(project_v7, task.commit_sha, plan) == "blocked"
+    assert summary.unreviewed == ()
+    assert "without a review pass" not in summary.render()
+
+
+def test_park_review_that_finishes_built_still_parks(project_v7, monkeypatch):
+    """#1106: a review of a dev park that finalizes the plan `built` (drops the
+    park) cannot commit the ticket as finished: the dev's owed actions were
+    latched before the review, so the commit parks on them and the plan is
+    marked the `blocked` park, never accepted `done`.
+    Ablation (performed): latch the actions only on the skip-review path (after
+    the `_review_required` branch) and the ticket commits `done` with an accept
+    mark, and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1", risk="high"),))
+    plan = Path(tree.finds["1.1"].plan)
+    _park_marking_tree(tree, plan, monkeypatch)
+    pol = dataclasses.replace(_policy(), review=ReviewPolicy(enabled=True))
+    seen: list[str] = []
+    script = [
+        _parks(project_v7, tree, plan),
+        _reviews_park(project_v7, tree, plan, seen, "built"),
+    ]
+    engine, adapter = make_engine(project_v7, tree, policy=pol, script=script, max_stories=1)
+
+    engine.run()
+
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.AWAITING_OPERATOR and task.commit_sha
+    assert task.operator_actions == PARK_ACTIONS
+    assert len(adapter.sessions) == 2
+    assert [(m.target, m.reason) for m in tree.marks] == [
+        ("built", "park-review"),
+        ("blocked", "park"),
+    ]
+    assert _committed_status(project_v7, task.commit_sha, plan) == "blocked"
+
+
+def test_unselected_park_is_named_unreviewed(project_v7, monkeypatch):
+    """#1106: a park `thorough_review` does not select still skips the review
+    loop, but the run's summary names it beside the park count, so a unit parked
+    with no review pass is visible where the run's outcome is read.
+    Ablation (performed): count only DONE units in `Engine.summary`'s
+    `unreviewed` and the parked ticket is not named, and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1", risk="medium"),))
+    plan = Path(tree.finds["1.1"].plan)
+    _park_marking_tree(tree, plan, monkeypatch)
+    pol = dataclasses.replace(_policy(), review=ReviewPolicy(enabled=True))
+    engine, adapter = make_engine(
+        project_v7, tree, policy=pol, script=[_parks(project_v7, tree, plan)], max_stories=1
+    )
+
+    summary = engine.run()
+
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.AWAITING_OPERATOR and task.commit_sha
+    assert len(adapter.sessions) == 1
+    assert len(_kinds(engine, "review-skipped-awaiting-operator")) == 1
+    assert summary.unreviewed == ("1.1",)
+    first = summary.render().splitlines()[0]
+    assert ": 0 done, 0 deferred, 0 escalated, 1 awaiting operator, " in first
+    assert "1 awaiting operator, 1 without a review pass (1.1), " in first
 
 
 def test_rollback_restores_plan_preimage_through_chokepoint(project_v7, monkeypatch):

@@ -163,7 +163,15 @@ OPERATOR_PARK_PREFIX: Final = "awaiting operator: "
 PLAN_AWAITING_OPERATOR: Final = "awaiting-operator"
 
 PlanWriteReason = Literal[
-    "accept", "park", "confirm", "repair", "rearm", "rollback", "replan", "salvage"
+    "accept",
+    "park",
+    "confirm",
+    "repair",
+    "rearm",
+    "rollback",
+    "replan",
+    "salvage",
+    "park-review",
 ]
 
 _BUILD_STATUSES: Final = frozenset(PLAN_STATUS_ORDER[1:6])  # draft..built
@@ -206,6 +214,11 @@ PLAN_TRANSITIONS: Final[dict[PlanWriteReason, PlanRule]] = {
     # A review that timed out after its work verified: the plan lands at `built`,
     # never `done` — acceptance stays with `accept`, after the orchestrator's gates.
     "salvage": PlanRule(frozenset({"in-progress", "in-review"}), frozenset({"built"})),
+    # A session-declared park re-opened for the review a thorough-selected ticket
+    # owes before it parks (#1106): build-auto routes `built` to a review pass and
+    # has no route for PLAN_AWAITING_OPERATOR. The plan's other keys, its owed
+    # `operator_actions` among them, are kept.
+    "park-review": PlanRule(frozenset({PLAN_AWAITING_OPERATOR}), frozenset({"built"})),
 }
 
 

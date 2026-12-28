@@ -86,8 +86,8 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Description:** When the dev pass flags a follow-up (or on every story with `trigger = "always"`), a separate review session re-reviews the finished spec without the implementer's context, before anything is committed. The review loop is bounded and you can turn it off.
 - **Properties:**
   - The review runs as its own session, apart from the dev session, and can use a different CLI and model via `[adapter.review]`.
-  - With `trigger = "recommended"`, the review session runs only when the dev pass flags a follow-up; `always` reviews every story. In tickets mode a ticket `[tickets] thorough_review` selects is reviewed either way.
-  - A story committed with no review session is counted and named on the run summary (`N without a review pass`).
+  - With `trigger = "recommended"`, the review session runs only when the dev pass flags a follow-up; `always` reviews every story. In tickets mode a ticket `[tickets] thorough_review` selects is reviewed either way, also before it parks for the operator.
+  - A story committed or parked with no review session is counted and named on the run summary (`N without a review pass`).
   - `[review] enabled = false` skips the review session. The verify commands still gate the commit.
   - Review passes are capped at `max_review_cycles`. A pass that keeps recommending its own follow-up is honored at most `max_followup_reviews` times, then the story converges.
   - If a clean review leaves verify commands failing, a fix session repairs them and the story is reviewed again.

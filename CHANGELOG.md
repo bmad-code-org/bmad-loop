@@ -317,8 +317,12 @@ breaking changes may land in a minor release.
   build did not recommend a follow-up under `[review] trigger = "recommended"`. The flag
   is written by the build's own review step, so a build that skipped that step sent a
   high-risk ticket to `done` with no review (#1106).
-- Count and name every story committed with no review session on the run summary
-  (`N without a review pass`), so a skipped review shows in `run` output and
+- Review such a ticket before it parks for the operator, too. A dev session that parked
+  it at `awaiting-operator` skipped the review loop, so it committed with no review. Its
+  plan is now re-opened to `built` (plan reason `park-review`) for the review loop, and
+  the owed actions latched first keep it parked whatever status that pass leaves (#1106).
+- Count and name every story committed or parked with no review session on the run
+  summary (`N without a review pass`), so a skipped review shows in `run` output and
   ATTENTION, not only the journal (#1106).
 - Journal a `worktree-teardown-degraded` line for each worktree-private submodule clone
   a unit-worktree teardown (close, resume discard, abandon, `clean`) destroys, naming the

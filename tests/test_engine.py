@@ -7300,7 +7300,9 @@ def test_review_not_recommended_skips_review_session(project):
     assert "review-not-recommended" in kinds and "review-skipped" in kinds
     # #1106: the skip is in the run's own summary, not only the journal
     assert summary.unreviewed == ("1-1-a",)
-    assert ": 1 done (1 without a review pass: 1-1-a), 0 deferred" in summary.render()
+    assert (
+        ": 1 done, 0 deferred, 0 escalated, 1 without a review pass (1-1-a), " in summary.render()
+    )
     assert "review-required" not in kinds
 
 

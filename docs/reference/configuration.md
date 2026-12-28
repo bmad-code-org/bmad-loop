@@ -74,7 +74,7 @@ BMAD v7 ticket-tree runs (stories.source = tickets).
 | Key | Type | Default | Allowed | Description |
 | --- | --- | --- | --- | --- |
 | `mark_done` | string | `"auto"` | `auto` / `never` | auto: bmad-loop marks a ticket done once its build passes verify and review · never: leave the plan at built for a human |
-| `thorough_review` | string | `"high-risk"` | `always` / `high-risk` / `never` | when a ticket gets the thorough review: high-risk (its risk is high), always, or never · a selected ticket always gets the follow-up review pass, even under review.trigger = recommended |
+| `thorough_review` | string | `"high-risk"` | `always` / `high-risk` / `never` | when a ticket gets the thorough review: high-risk (its risk is high), always, or never · a selected ticket always gets the follow-up review pass, even under review.trigger = recommended, and before it parks for the operator |
 
 ### `[limits]`
 

@@ -446,7 +446,7 @@ class RunPaused(Exception):
         self.usage_limit: UsageLimitPause | None = None
 
 
-SpecWriteReason = Literal["salvage", "reconcile", "adoption", "repair"]
+SpecWriteReason = Literal["salvage", "reconcile", "adoption", "repair", "park-review"]
 """Why an engine site writes a spec's frontmatter ``status`` — the token
 :meth:`Engine._spec_status_write` receives, one per writer site."""
 
@@ -556,11 +556,13 @@ class RunSummary:
     # frozen+eq synthesizes `__hash__` from the field tuple. Nothing hashes one
     # today, which is exactly why that would go unnoticed. `summary()` converts.
     sweeps_refused: tuple[tuple[str, str], ...] = ()
-    # Built units committed `done` with no orchestrator review session:
-    # `review.enabled = false`, or `trigger = "recommended"` with no follow-up
-    # recommended. Journal-only before #1106, where a build that skipped its own
-    # review step reached `done` with no review at all and the run read clean.
-    # A tuple for the same frozen-snapshot reason as `sweeps_refused`.
+    # Built units committed `done`, or parked `awaiting-operator`, with no
+    # orchestrator review session: `review.enabled = false`, `trigger =
+    # "recommended"` with no follow-up recommended, or a dev park (which skips the
+    # review loop unless the unit requires one). Journal-only before #1106, where a
+    # build that skipped its own review step reached `done` with no review at all
+    # and the run read clean. A tuple for the same frozen-snapshot reason as
+    # `sweeps_refused`.
     unreviewed: tuple[str, ...] = ()
 
     def render(self) -> str:
@@ -582,16 +584,17 @@ class RunSummary:
         # clause that matters on the run where it is not zero.
         parked = f", {self.awaiting_operator} awaiting operator" if self.awaiting_operator else ""
         # Same non-zero rule, on the same line: a skipped review must show where
-        # the run's outcome is read, not only in the journal (#1106).
+        # the run's outcome is read, not only in the journal (#1106). It counts
+        # done and parked units alike, so it follows both counts.
         unreviewed = (
-            f" ({len(self.unreviewed)} without a review pass: "
-            f"{gates.notice_line(', '.join(self.unreviewed))})"
+            f", {len(self.unreviewed)} without a review pass "
+            f"({gates.notice_line(', '.join(self.unreviewed))})"
             if self.unreviewed
             else ""
         )
         lines = [
-            f"run {self.run_id}: {self.done} done{unreviewed}, {self.deferred} deferred, "
-            f"{self.escalated} escalated{parked}, {tokens}"
+            f"run {self.run_id}: {self.done} done, {self.deferred} deferred, "
+            f"{self.escalated} escalated{parked}{unreviewed}, {tokens}"
         ]
         # The two embedded reasons are routinely multi-line (a CRITICAL carrying a
         # verify tail, a crash traceback tail): fold each onto its own line, so the
@@ -2096,13 +2099,14 @@ class Engine:
             # state, and the tuple makes the copy structural rather than a
             # convention a later edit could drop.
             sweeps_refused=tuple(self.state.sweeps_refused.items()),
-            # A built unit (a primary dev session ran) that reached DONE with no
-            # review session; a sweep's empty migration or triage plan reaches
-            # DONE with no build at all and is not a skipped review.
+            # A built unit (a primary dev session ran) that reached DONE or parked
+            # at AWAITING_OPERATOR with no review session; a sweep's empty
+            # migration or triage plan reaches DONE with no build at all and is
+            # not a skipped review.
             unreviewed=tuple(
                 key
                 for key, t in self.state.tasks.items()
-                if t.phase == Phase.DONE
+                if t.phase in (Phase.DONE, Phase.AWAITING_OPERATOR)
                 and t.review_cycle == 0
                 and any(r.role == "dev" and not r.label for r in t.sessions)
             ),
@@ -4892,7 +4896,8 @@ class Engine:
         # on_review_demotion = "park" is a review demotion (DW-383), not a dev park
         # (a dev park never reaches a review session): the loop below replays it
         # into `_park_review_demotion`, which owns the board regression and intent.
-        replayed_demotion = resume_result is not None and self._review_demotion_parks()
+        # So is a replayed pass of a dev park under review (`_reviewing_park`).
+        replayed_demotion = resume_result is not None and self._review_may_park(task)
         if not replayed_demotion and self._park_awaiting_operator(task):
             return
         if not self.policy.review.enabled and not task.salvage_refile_pending:
@@ -5202,8 +5207,12 @@ class Engine:
             # that is a converging outcome, gated and committed like `done` (the
             # park is chosen downstream by `_finalize_commit_phase` from the
             # latched actions). Under the default "escalate" it is not taken: the
-            # status falls through as non-terminal, exactly as before.
-            demoted = status == verify.AWAITING_OPERATOR and self._review_demotion_parks()
+            # status falls through as non-terminal, exactly as before. A dev park
+            # under review (`_reviewing_park`, #1106) takes the same arm, and a pass
+            # of it that converges `built` or `done` instead still commits as the
+            # park: the dev's actions are latched, so no review pass can finish it
+            # unparked.
+            demoted = status == verify.AWAITING_OPERATOR and self._review_may_park(task)
             if demoted or (converged and (not followup or damped)):
                 if demoted:
                     outcome = self._park_review_demotion(task, result)
@@ -5597,8 +5606,29 @@ class Engine:
         # the actions already on the persisted task — and that arm re-derives
         # AWAITING_OPERATOR from them with no change of its own (#115).
         task.operator_actions = list(verify.operator_actions_of(fm))
+        if self.policy.review.enabled and self._review_required(task) is not None:
+            # A unit that requires a review pass gets it before it parks (#1106):
+            # the latch, saved here, is what keeps the review loop holding the unit
+            # to a re-park (`_reviewing_park`) across a host loss.
+            self._save()
+            return False
         self._skip_review_and_commit(task, kind="review-skipped-awaiting-operator")
         return True
+
+    def _reviewing_park(self, task: StoryTask) -> bool:
+        """Whether the review loop is reviewing a dev park: the actions a dev
+        session parked on are latched (``_park_awaiting_operator``) and parking is
+        live. Only a unit whose ``_review_required`` names a reason reaches the loop
+        latched. The latch decides the commit's park whatever status the pass
+        leaves (``StoryTask.landing_phase``), so a review cannot finish it
+        unparked."""
+        return bool(task.operator_actions) and self._operator_park_enabled()
+
+    def _review_may_park(self, task: StoryTask) -> bool:
+        """Whether a review pass that finalizes ``awaiting-operator`` is taken as a
+        park: a demotion under ``[operator] on_review_demotion = "park"``, or the
+        re-park of a dev park under review."""
+        return self._review_demotion_parks() or self._reviewing_park(task)
 
     def _review_demotion_parks(self) -> bool:
         """Whether a review pass may demote a ``done`` story to an

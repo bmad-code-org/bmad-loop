@@ -274,6 +274,9 @@ PLAN_WRITE_REASONS: Mapping[tuple[SpecWriteReason, str], PlanWriteReason] = {
     # a timed-out review's verified work lands at `built` ({in-progress, in-review}
     # → built); salvage never targets `done`, which stays the acceptance's
     ("salvage", verify.PLAN_BUILT): "salvage",
+    # a dev park re-opened for the review it owes before it parks (#1106):
+    # awaiting-operator → built, the one status build-auto routes to a review pass
+    ("park-review", verify.PLAN_BUILT): "park-review",
 }
 """The engine status writes tickets mode makes, as ``(engine reason, target) →
 plan-transition reason``; every other pair is refused
@@ -1653,14 +1656,17 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         """The follow-up review re-dispatches the same ticket (upstream routes a
         ``built`` or ``done`` plan to a fresh review pass), ``thorough`` per the
         plan's risk, with the base ledger sentence and clauses. The base pins
-        ``"append"`` out of the whole prompt; nothing here spells it."""
-        park = self._operator_park_instruction() if self._review_demotion_parks() else ""
+        ``"append"`` out of the whole prompt; nothing here spells it. A dev park
+        under review (``_reviewing_park``) is told to keep its actions and park
+        again, and offered the park clause."""
+        park = self._operator_park_instruction() if self._review_may_park(task) else ""
         clauses = [
             c
             for c in (
                 self._sprint_board_instruction(),
                 self._board_handback_redirect(),
                 self._environment_claim_instruction(),
+                self._park_review_instruction() if self._reviewing_park(task) else "",
                 park,
             )
             if c
@@ -1694,6 +1700,18 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         return (
             "If the ticket cannot be finished without a human decision, HALT with "
             "status blocked and say why. That is the hand-back channel."
+        )
+
+    def _park_review_instruction(self) -> str:
+        """The review of a dev park (#1106): the plan was re-opened to built only
+        so build-auto routes it to a review pass. Bare sentences, backtick-free."""
+        return (
+            "The dev session parked this ticket for the operator: the plan "
+            "frontmatter lists what a human still owes under operator_actions, and "
+            "the plan reads built only so this review can run. Review the work an "
+            "agent did, keep that list (correct an entry only if this review shows "
+            "it is wrong), and finalize the plan at status awaiting-operator again, "
+            "never at built or done."
         )
 
     def _operator_park_instruction(self) -> str:
@@ -1982,7 +2000,27 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
 
     def _reset_spec_for_review(self, task: StoryTask) -> SpecSnapshot | None:
         """The base strip and snapshot, plus the plan status the review entered at
-        (the snapshot's), which :meth:`_verify_review` holds the review to."""
+        (the snapshot's), which :meth:`_verify_review` holds the review to.
+
+        A dev park under review (``_reviewing_park``, #1106) whose plan reads
+        ``awaiting-operator`` is first re-opened to ``built`` (reason
+        ``park-review``): build-auto routes ``built`` to a review pass and has no
+        route for the park status. Its owed actions stay on the plan and latched
+        on the task, and the pass must park it again. Before every launch, so a
+        repair leg that re-parks is re-opened for the next pass too."""
+        if self._reviewing_park(task):
+            plan = self._bound_plan(task)
+            # Read raising, as the repair writes do: a review dispatched on a plan
+            # still reading the park status has no route in build-auto.
+            if plan is not None and plan.is_file():
+                if verify.status_of(verify.read_frontmatter(plan)) == verify.AWAITING_OPERATOR:
+                    self._spec_status_write(
+                        task,
+                        plan,
+                        verify.PLAN_BUILT,
+                        "park-review",
+                        confine_root=self.workspace.paths.project,
+                    )
         snapshot = super()._reset_spec_for_review(task)
         if snapshot is not None:
             self._review_entered[task.story_key] = snapshot.fm_status
