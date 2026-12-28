@@ -957,18 +957,28 @@ def test_prepare_refuses_an_unreleased_reopened_below_the_release(monkeypatch, t
 
 
 # --- check holds the promote-and-reopen result ------------------------------ #
-def _check(monkeypatch, tmp_path, changelog_text, *, canonical="0.5.0", sync_rc=0):
+def _check(monkeypatch, tmp_path, changelog_text, *, canonical="0.5.0", sync_rc=0, origin=REPO_URL):
     cl = tmp_path / "CHANGELOG.md"
     cl.write_text(changelog_text)
     monkeypatch.setattr(release, "CHANGELOG", cl)
     monkeypatch.setattr(release.sync_version, "read_canonical", lambda: canonical)
     monkeypatch.setattr(release.sync_version, "check", lambda: sync_rc)
-    monkeypatch.setattr(release, "repo_url", lambda: REPO_URL)
+    monkeypatch.setattr(release, "repo_url", lambda: origin)
     return release.cmd_check(SimpleNamespace())
 
 
 def test_check_passes_on_a_promoted_changelog(monkeypatch, tmp_path):
     assert _check(monkeypatch, tmp_path, PROMOTED) == 0
+
+
+def test_check_accepts_the_upstream_compare_only_for_an_inherited_release(monkeypatch, tmp_path):
+    fork = "https://github.com/contributor/bmad-loop"
+    assert _check(monkeypatch, tmp_path, PROMOTED, origin=fork) == 0
+    assert _check(monkeypatch, tmp_path, STALE_UNRELEASED_REF, origin=fork) == 1
+    own_release = PROMOTED.replace(f"{REPO_URL}/releases/tag/v0.5.0", f"{fork}/releases/tag/v0.5.0")
+    assert _check(monkeypatch, tmp_path, own_release, origin=fork) == 1
+    own_compare = own_release.replace(f"{REPO_URL}/compare", f"{fork}/compare")
+    assert _check(monkeypatch, tmp_path, own_compare, origin=fork) == 0
 
 
 def test_check_flags_a_consumed_unreleased_heading(monkeypatch, capsys, tmp_path):
