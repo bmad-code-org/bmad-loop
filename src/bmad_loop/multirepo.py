@@ -103,7 +103,10 @@ def roots(parent: Path, cfg: WorkspacePolicy) -> tuple[Path, dict[str, Path]]:
     seen: dict[Path, str] = {}
 
     def checkout(setting: str, raw: str) -> Path:
-        path = (parent / raw).resolve()
+        try:
+            path = (parent / raw).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise WorkspaceError(f"{setting} = {raw!r}: cannot resolve checkout: {exc}") from exc
         if Path(raw).is_absolute() or path.parent != parent or path.name == ".bmad-loop":
             raise WorkspaceError(
                 f"{setting} = {raw!r}: expected a Git repository directly under {parent}"

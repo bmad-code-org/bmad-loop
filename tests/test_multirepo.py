@@ -190,6 +190,23 @@ def test_paths_resolve_to_the_documents_repository(siblings, project):
 
 
 @pytest.mark.parametrize(
+    "folder,setting", [("sandbox", "workspace.bmad"), ("backend", "workspace.repos.backend")]
+)
+def test_workspace_symlink_loop_is_a_config_error(siblings, monkeypatch, folder, setting):
+    # Python 3.11 and 3.12 raise RuntimeError on a loop even with strict=False.
+    resolve = Path.resolve
+
+    def resolve_with_loop(path, *args, **kwargs):
+        if path == siblings / folder:
+            raise RuntimeError("Symlink loop")
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_with_loop)
+    with pytest.raises(bmadconfig.BmadConfigError, match=rf"policy\.toml.*{setting}.*Symlink loop"):
+        bmadconfig.load_paths(siblings)
+
+
+@pytest.mark.parametrize(
     "bmad,repos,setting,why",
     [
         ("sandbox", {"x": "sandbox"}, "workspace.repos.x", "duplicate"),
