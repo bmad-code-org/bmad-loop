@@ -1872,6 +1872,7 @@ spec_folder = ""
 #   "never" -> the plan stays at `built` for a human to mark.
 mark_done = "auto"           # auto | never
 # When a ticket gets the thorough review: "high-risk" (its risk is high), "always", "never".
+# A selected ticket always gets the follow-up review pass, even under trigger = "recommended".
 thorough_review = "high-risk"  # never | high-risk | always
 
 [adapter]

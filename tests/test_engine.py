@@ -7298,6 +7298,10 @@ def test_review_not_recommended_skips_review_session(project):
     assert [s.role for s in adapter.sessions] == ["dev"]
     kinds = {e["kind"] for e in Journal(engine.run_dir).entries()}
     assert "review-not-recommended" in kinds and "review-skipped" in kinds
+    # #1106: the skip is in the run's own summary, not only the journal
+    assert summary.unreviewed == ("1-1-a",)
+    assert ": 1 done (1 without a review pass: 1-1-a), 0 deferred" in summary.render()
+    assert "review-required" not in kinds
 
 
 def test_review_recommended_runs_review_session(project):
@@ -7320,6 +7324,7 @@ def test_review_recommended_runs_review_session(project):
     assert [s.role for s in adapter.sessions] == ["dev", "review"]
     kinds = {e["kind"] for e in Journal(engine.run_dir).entries()}
     assert "review-not-recommended" not in kinds
+    assert summary.unreviewed == () and "without a review pass" not in summary.render()
 
 
 def test_review_trigger_always_runs_without_recommendation(project):

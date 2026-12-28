@@ -95,7 +95,7 @@ kind = "select"
 options_ref = "TICKETS_THOROUGH_REVIEW_MODES"
 default_ref = "TicketsPolicy.thorough_review"
 label = "thorough review"
-description = "when a ticket gets the thorough review: high-risk (its risk is high), always, or never"
+description = "when a ticket gets the thorough review: high-risk (its risk is high), always, or never · a selected ticket always gets the follow-up review pass, even under review.trigger = recommended"
 
 [[section]]
 name = "limits"

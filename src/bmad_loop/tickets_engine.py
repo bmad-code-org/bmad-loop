@@ -1536,6 +1536,18 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
                     risk = planned
         return wants_thorough(self.policy.tickets.thorough_review, risk)
 
+    def _review_required(self, task: StoryTask) -> str | None:
+        """A ticket ``[tickets] thorough_review`` selects, by the find row's risk
+        or the plan's own (an unreadable plan reads ``high``), gets the review
+        pass whatever its build's ``followup_review_recommended`` says: that flag
+        is written by the build's own step-04, so a build that skipped step-04
+        leaves it at its default and the ticket would reach ``done`` unreviewed
+        (#1106). Either risk counts, so a plan that lowers its risk below the
+        ticket's does not talk its way out of review."""
+        if self._dev_thorough(task) or self._review_thorough(task):
+            return "thorough-review"
+        return None
+
     def _dev_prompt(self, task: StoryTask, feedback: Path | None) -> str:
         """``ticket <ref>`` on every leg: build-auto resolves the ref with
         ``tickets.py find`` and routes an existing plan by its status, before its

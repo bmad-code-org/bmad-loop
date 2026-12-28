@@ -556,6 +556,12 @@ class RunSummary:
     # frozen+eq synthesizes `__hash__` from the field tuple. Nothing hashes one
     # today, which is exactly why that would go unnoticed. `summary()` converts.
     sweeps_refused: tuple[tuple[str, str], ...] = ()
+    # Built units committed `done` with no orchestrator review session:
+    # `review.enabled = false`, or `trigger = "recommended"` with no follow-up
+    # recommended. Journal-only before #1106, where a build that skipped its own
+    # review step reached `done` with no review at all and the run read clean.
+    # A tuple for the same frozen-snapshot reason as `sweeps_refused`.
+    unreviewed: tuple[str, ...] = ()
 
     def render(self) -> str:
         # Lead with weighted (what spend actually costs) and name both units:
@@ -575,8 +581,16 @@ class RunSummary:
         # a standing ", 0 awaiting operator" would train readers to skip the very
         # clause that matters on the run where it is not zero.
         parked = f", {self.awaiting_operator} awaiting operator" if self.awaiting_operator else ""
+        # Same non-zero rule, on the same line: a skipped review must show where
+        # the run's outcome is read, not only in the journal (#1106).
+        unreviewed = (
+            f" ({len(self.unreviewed)} without a review pass: "
+            f"{gates.notice_line(', '.join(self.unreviewed))})"
+            if self.unreviewed
+            else ""
+        )
         lines = [
-            f"run {self.run_id}: {self.done} done, {self.deferred} deferred, "
+            f"run {self.run_id}: {self.done} done{unreviewed}, {self.deferred} deferred, "
             f"{self.escalated} escalated{parked}, {tokens}"
         ]
         # The two embedded reasons are routinely multi-line (a CRITICAL carrying a
@@ -2082,6 +2096,16 @@ class Engine:
             # state, and the tuple makes the copy structural rather than a
             # convention a later edit could drop.
             sweeps_refused=tuple(self.state.sweeps_refused.items()),
+            # A built unit (a primary dev session ran) that reached DONE with no
+            # review session; a sweep's empty migration or triage plan reaches
+            # DONE with no build at all and is not a skipped review.
+            unreviewed=tuple(
+                key
+                for key, t in self.state.tasks.items()
+                if t.phase == Phase.DONE
+                and t.review_cycle == 0
+                and any(r.role == "dev" and not r.label for r in t.sessions)
+            ),
         )
 
     def _remaining_estimate(self) -> int | None:
@@ -4907,6 +4931,12 @@ class Engine:
         # the last pass's flag, which the uninterrupted loop never re-checks: a
         # done/followup-False pass whose verify gate failed fixably re-reviews
         # after its fix, and a non-terminal pass loops regardless of the flag.
+        #
+        # The flag is authored by the very review step it gates, so a build whose
+        # own review never ran leaves it at its default False, indistinguishable
+        # from "reviewed, no follow-up needed" (#1106). A unit whose own config
+        # calls for a review (`_review_required`) therefore starts the loop
+        # whatever the flag says.
         if (
             resume_result is None
             and not resumed_loop
@@ -4914,9 +4944,12 @@ class Engine:
             and not task.followup_review_recommended
             and not task.salvage_refile_pending
         ):
-            self.journal.append("review-not-recommended", story_key=task.story_key)
-            self._skip_review_and_commit(task)
-            return
+            required = self._review_required(task)
+            if required is None:
+                self.journal.append("review-not-recommended", story_key=task.story_key)
+                self._skip_review_and_commit(task)
+                return
+            self.journal.append("review-required", story_key=task.story_key, reason=required)
         if self._vetoed(self._emit("pre_review_phase", task), task):
             return
         clean = False
@@ -5691,6 +5724,16 @@ class Engine:
                 "after the review-demotion gate passed"
             )
         return outcome
+
+    def _review_required(self, task: StoryTask) -> str | None:
+        """Why ``task`` must get the orchestrator's review pass under ``review.trigger
+        = "recommended"`` even when its build did not recommend one, or None when
+        the build's ``followup_review_recommended`` alone decides. None here: a
+        sprint or stories unit carries no review requirement of its own. The
+        tickets engine requires it for a ticket ``[tickets] thorough_review``
+        selects (#1106)."""
+        del task
+        return None
 
     def _skip_review_and_commit(self, task: StoryTask, *, kind: str = "review-skipped") -> None:
         """review.enabled = false: no separate review session runs. The

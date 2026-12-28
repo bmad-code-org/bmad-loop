@@ -1678,6 +1678,82 @@ def test_review_converges_on_a_built_plan(project_v7, monkeypatch):
     assert git(project_v7.project, "status", "--porcelain") == ""
 
 
+def _plan_risk_after(layout: V7Layout, build, plan: Path, risk: str):
+    """``build``, after which the plan in the session's tree carries ``risk``, as
+    build-auto settles it at or above the ticket's."""
+
+    def effect(spec: SessionSpec) -> SessionResult:
+        result = build(spec)
+        here = Path(spec.cwd) / plan.relative_to(layout.project)
+        text = here.read_text(encoding="utf-8")
+        here.write_bytes(text.replace("status: built", f"status: built\nrisk: {risk}").encode())
+        return result
+
+    return effect
+
+
+@pytest.mark.parametrize("where", ["ticket", "plan"])
+def test_thorough_ticket_gets_review_though_build_recommends_none(project_v7, monkeypatch, where):
+    """#1106: under the default `review.trigger = "recommended"` a ticket
+    `[tickets] thorough_review = "high-risk"` selects, by the find row's risk or
+    the plan's own, gets the orchestrator's review pass even though its build
+    left `followup_review_recommended` unset: that flag is written by the build's
+    own step-04, so a build that skipped it reads as "no follow-up needed".
+    Ablation (performed): make `TicketsEngine._review_required` return None and
+    the run journals `review-not-recommended`, runs no review session, and this
+    FAILS."""
+    row_risk = "high" if where == "ticket" else ""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1", risk=row_risk),))
+    plan = Path(tree.finds["1.1"].plan)
+    _marking_tree(tree, plan, monkeypatch)
+    pol = dataclasses.replace(_policy(), review=ReviewPolicy(enabled=True))
+    assert pol.review.trigger == "recommended"
+    assert pol.tickets.thorough_review == "high-risk"
+    build = _builds(project_v7, tree, plan)
+    if where == "plan":
+        build = _plan_risk_after(project_v7, build, plan, "high")
+    script = [build] + [_reviews(project_v7, plan)] * 3
+    engine, adapter = make_engine(project_v7, tree, policy=pol, script=script, max_stories=1)
+
+    summary = engine.run()
+
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.DONE and task.commit_sha and not task.defer_reason
+    assert len(adapter.sessions) == 2  # the build and the required review pass
+    assert adapter.sessions[1].prompt.startswith(
+        f"/{engine._dev_skill('review')} ticket 1.1 thorough"
+    )
+    assert [e["reason"] for e in _kinds(engine, "review-required")] == ["thorough-review"]
+    assert _kinds(engine, "review-not-recommended") == []
+    assert summary.unreviewed == ()
+    assert "without a review pass" not in summary.render()
+
+
+def test_unselected_ticket_skips_review_visibly(project_v7, monkeypatch):
+    """#1106: a ticket `thorough_review` does not select still skips the review
+    when its build recommends none, but the skip reaches the run's own summary
+    (printed by `run` and written to ATTENTION), not only the journal.
+    Ablation (performed): drop the `unreviewed` count from `Engine.summary` and
+    the summary's first line does not name the ticket, and this FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1", risk="medium"),))
+    plan = Path(tree.finds["1.1"].plan)
+    _marking_tree(tree, plan, monkeypatch)
+    pol = dataclasses.replace(_policy(), review=ReviewPolicy(enabled=True))
+    script = [_builds(project_v7, tree, plan)]
+    engine, adapter = make_engine(project_v7, tree, policy=pol, script=script, max_stories=1)
+
+    summary = engine.run()
+
+    task = load_state(engine.run_dir).tasks["1.1"]
+    assert task.phase == Phase.DONE and task.commit_sha
+    assert len(adapter.sessions) == 1
+    assert _kinds(engine, "review-required") == []
+    assert len(_kinds(engine, "review-not-recommended")) == 1
+    assert summary.unreviewed == ("1.1",)
+    first = summary.render().splitlines()[0]
+    assert ": 1 done (1 without a review pass: 1.1), 0 deferred" in first
+
+
 def test_tickets_review_walked_back_plan_escalates(project_v7, monkeypatch):
     """A review that enters at `done` (a human accepted the plan once dev
     verified) and converges with the plan finalized at `built` pauses the run

@@ -1988,6 +1988,9 @@ JOURNAL_KINDS = frozenset(
         "review-budget-ledger-unreadable",
         "review-followup-damped",
         "review-not-recommended",
+        # #1106: a ticket whose `[tickets] thorough_review` selects it gets the review
+        # pass though its build recommended none; `reason` is a closed token.
+        "review-required",
         "review-result",
         "review-retry",
         "review-skipped",
