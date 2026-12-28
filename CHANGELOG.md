@@ -313,6 +313,10 @@ breaking changes may land in a minor release.
 
 ### Fixed
 
+- Let a tickets-mode review session write the plan status build-auto's step-04
+  requires (`in-review`, then its final status). The prompt forbade every plan-status
+  write, so with `[review] trigger = "always"` every review halted `blocked`. The
+  ticket's `done` mark stays the orchestrator's (#1110).
 - Journal a `worktree-teardown-degraded` line for each worktree-private submodule clone
   a unit-worktree teardown (close, resume discard, abandon, `clean`) destroys, naming the
   clone and the gitlink commit it holds, instead of deleting it unrecorded.

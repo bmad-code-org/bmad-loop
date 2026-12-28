@@ -1422,6 +1422,29 @@ def test_review_prompt_has_no_append_and_no_board_text(project_v7):
     assert "awaiting-operator" not in plain
 
 
+def test_review_prompt_leaves_step_four_its_plan_status_writes(project_v7):
+    """#1110: build-auto's step-04 writes the plan status itself (in-review, then
+    its final status), so the review prompt must leave it that write while still
+    keeping the ticket's done mark and tickets.py mark for the orchestrator. The
+    dev leg carries the same clause. Ablation (performed): restore the old
+    "The ticket plan's status belongs to the orchestrator" clause and this
+    FAILS."""
+    tree = _tree(project_v7, ready_to_start=(ticket_row("1.1"),))
+    engine, _ = make_engine(project_v7, tree)
+    task = _bound(engine, tree)
+    plan = Path(tree.finds["1.1"].plan)
+    _write_plan(plan, "built")
+    task.spec_file = str(plan)
+
+    for prompt in (engine._review_prompt(task), engine._dev_prompt(task, None)):
+        assert "plan's status belongs to the orchestrator" not in prompt
+        assert "Writing the plan frontmatter status" in prompt
+        assert "in-review during review" in prompt and "step-04" in prompt
+        assert "never mark the ticket done" in prompt
+        assert "do not run tickets.py mark except through build-auto's own HALT" in prompt
+        assert "append" not in prompt.lower() and "board" not in prompt.lower()
+
+
 def test_expected_spec_pinned_on_attempt_one(project_v7):
     """The read-back is pinned to the bound plan from the first dev attempt —
     before the plan exists, with no recorded spec — and to the same plan on the

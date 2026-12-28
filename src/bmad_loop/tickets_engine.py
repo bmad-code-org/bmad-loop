@@ -1665,15 +1665,20 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         ) + (f" {tail}" if tail else "")
 
     def _sprint_board_instruction(self) -> str:
-        """Tickets mode has no sprint board; the ticket plan's status is what the
-        orchestrator owns instead. Build-auto marks its own plan ``blocked`` when it
-        HALTs, so that is the one ``mark`` a session may run. Bare sentence,
-        backtick-free, never the word the review seam bans."""
+        """Tickets mode has no sprint board; the ticket's terminal ``done`` is what
+        the orchestrator owns instead. Build-auto marks its own plan ``blocked`` when
+        it HALTs, so that is the one ``mark`` a session may run. The plan status
+        build-auto's own steps write (step-04's ``in-review``, then its final
+        ``built``, or ``done`` on a follow-up of a ``done`` plan) stays the
+        session's: forbidding it leaves a review pass no legal completion (#1110).
+        Bare sentences, backtick-free, never the word the review seam bans."""
         return (
-            "The ticket plan's status belongs to the orchestrator: never mark the "
+            "The ticket's done status belongs to the orchestrator: never mark the "
             "ticket done, and do not run tickets.py mark except through "
-            "build-auto's own HALT. The orchestrator marks the ticket done after its "
-            "own verification."
+            "build-auto's own HALT. Writing the plan frontmatter status that "
+            "build-auto's own steps require (in-review during review, then the final "
+            "status step-04 sets) is part of this session. The orchestrator marks the "
+            "ticket done after its own verification."
         )
 
     def _board_handback_redirect(self) -> str:
