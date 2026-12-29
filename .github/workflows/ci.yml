@@ -130,9 +130,9 @@ jobs:
     # every collected test exactly once.
     name: test (windows, py${{ matrix.python-version }}, shard ${{ matrix.shard }}/2)
     runs-on: windows-latest
-    # 30, not the 15 the Linux test job uses: one slow Windows runner must not
+    # 35, not the 20 the Linux test job uses: one slow Windows runner must not
     # turn a green suite into a timeout that reads as a test failure.
-    timeout-minutes: 30
+    timeout-minutes: 35
     # The suite reads/writes UTF-8 files; Windows' cp1252 default would break plain
     # text I/O. UTF-8 mode (PEP 686's Python 3.15 default) makes the runner match the
     # files under test; the conftest guard enforces the same for local win32 runs.
@@ -149,7 +149,7 @@ jobs:
       - name: Set the test deadline
         # First, so the clock starts as close to the job's own as a step can. The
         # test step is stopped (by scripts/run_test_benchmark.py) short of the
-        # job's `timeout-minutes: 30` above — change them together — so a wedged
+        # job's `timeout-minutes: 35` above — change them together — so a wedged
         # run ends as a red step whose metrics still upload, not as a cancelled
         # job with nothing to read. The five-minute reserve covers the wrapper's
         # Windows stop bound (taskkill 30s + job sweep + reap 15s), the summary,
@@ -157,7 +157,7 @@ jobs:
         shell: pwsh
         run: |
           $start = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-          Add-Content -Path $env:GITHUB_ENV -Value "TEST_DEADLINE_EPOCH=$($start + 30 * 60 - 300)"
+          Add-Content -Path $env:GITHUB_ENV -Value "TEST_DEADLINE_EPOCH=$($start + 35 * 60 - 300)"
 
       - uses: actions/checkout@v7
         with:
