@@ -4,6 +4,7 @@ artifact trim, and the `clean` CLI command."""
 import argparse
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -230,6 +231,21 @@ def test_reconcile_orphan_worktrees_journals_destroyed_submodule_clone(project, 
     (record,) = _journal_records(run_dir, "worktree-teardown-degraded")
     assert record["path"] == str(wt)
     assert str(clone) in record["error"]
+    assert f"gitlink commit {sha}" in record["error"]
+
+
+def test_reconcile_orphan_worktrees_journals_a_clone_only_the_prune_destroys(project, tmp_path):
+    """A checkout removed by hand has nothing left to probe, but the prune still takes
+    its admin dir, and the clone in it, along with this run's."""
+    repo, run_dir, wt, clone, sha = _run_worktree_with_committed_submodule(project, tmp_path)
+    verify.worktree_add(repo, run_dir / "worktrees" / "other", "other", "main")
+    shutil.rmtree(wt)
+
+    runs.reconcile_orphan_worktrees(repo, run_dir)
+
+    assert not clone.exists()
+    (record,) = _journal_records(run_dir, "worktree-teardown-degraded")
+    assert record["path"] == str(clone)
     assert f"gitlink commit {sha}" in record["error"]
 
 

@@ -832,6 +832,124 @@ class PluginsPolicy:
 
 
 @dataclass(frozen=True)
+class WorkspaceApp:
+    """Roles describe relationships only. Items still select individual repositories."""
+
+    name: str
+    roles: tuple[tuple[str, tuple[str, ...]], ...]
+
+    @property
+    def repos(self) -> set[str]:
+        return {name for _, names in self.roles for name in names}
+
+
+@dataclass(frozen=True)
+class WorkspacePolicy:
+    """Sibling Git repositories under a parent folder (`multirepo`). ``bmad`` names
+    the documents repository and ``repos`` the code ones, both relative to that
+    folder; ``verify`` holds each code repository's own commands, and ``integration``
+    a command per combination of repositories."""
+
+    enabled: bool = False
+    bmad: str = ""
+    repos: tuple[tuple[str, str], ...] = ()
+    verify: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    integration: tuple[tuple[tuple[str, ...], str], ...] = ()
+    apps: tuple[WorkspaceApp, ...] = ()
+
+    @property
+    def shared_repos(self) -> tuple[str, ...]:
+        """Count each application once, even when a full-stack repo has two roles."""
+        seen: set[str] = set()
+        shared: set[str] = set()
+        for app in self.apps:
+            members = app.repos
+            shared.update(seen & members)
+            seen.update(members)
+        return tuple(name for name, _ in self.repos if name in shared)
+
+
+_WORKSPACE_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]*")
+
+
+def _workspace_apps(cfg: dict[str, Any], repos: dict[str, Any]) -> tuple[WorkspaceApp, ...]:
+    raw: Any = cfg.get("apps", {})
+    if not isinstance(raw, dict):
+        raise PolicyError("workspace.apps must be a table of applications")
+    apps: list[WorkspaceApp] = []
+    for app, entries in raw.items():
+        if not _WORKSPACE_NAME.fullmatch(app) or not isinstance(entries, dict) or not entries:
+            raise PolicyError(f"invalid workspace.apps.{app}: expected a named table of roles")
+        roles: list[tuple[str, tuple[str, ...]]] = []
+        for role, value in entries.items():
+            names = [value] if isinstance(value, str) else value
+            if (
+                not _WORKSPACE_NAME.fullmatch(role)
+                or not isinstance(names, list)
+                or not names
+                or not all(isinstance(name, str) and name in repos for name in names)
+                or len(set(names)) != len(names)
+            ):
+                raise PolicyError(
+                    f"invalid workspace.apps.{app}.{role}: expected a role with one or more "
+                    f"distinct names from [workspace.repos], got {value!r}"
+                )
+            roles.append((role, tuple(names)))
+        apps.append(WorkspaceApp(app, tuple(roles)))
+    return tuple(apps)
+
+
+def _workspace(doc: dict[str, Any]) -> WorkspacePolicy:
+    cfg = _section(doc, "workspace")
+    enabled = _typed_bool(cfg, "workspace", "enabled", False)
+    bmad = _typed_str(cfg, "workspace", "bmad", "")
+    repos = _section(cfg, "repos")
+    if enabled and (not bmad.strip() or not repos):
+        raise PolicyError("workspace requires bmad and at least one workspace.repos entry")
+    for name, path in repos.items():
+        if not _WORKSPACE_NAME.fullmatch(name) or not isinstance(path, str) or not path.strip():
+            raise PolicyError(f"invalid workspace.repos entry {name!r}")
+    checks: dict[str, tuple[str, ...]] = {}
+    for name, commands in _section(cfg, "verify").items():
+        if (
+            name not in repos
+            or not isinstance(commands, list)
+            or not all(isinstance(c, str) and c.strip() for c in commands)
+        ):
+            raise PolicyError(f"invalid workspace.verify.{name}")
+        checks[name] = tuple(commands)
+    pairs: list[tuple[tuple[str, ...], str]] = []
+    groups: list[Any] = cfg.get("integration", [])
+    if not isinstance(cfg.get("integration", []), list):
+        raise PolicyError("workspace.integration must be an array of tables")
+    for item in groups:
+        if not isinstance(item, dict):
+            raise PolicyError("invalid workspace.integration table")
+        names: Any = item.get("repos")
+        command: Any = item.get("command")
+        if (
+            not isinstance(names, list)
+            or len(names) < 2
+            or not all(isinstance(n, str) and n in repos for n in names)
+            or len(set(names)) != len(names)
+            or not isinstance(command, str)
+            or not command.strip()
+        ):
+            raise PolicyError(
+                "workspace.integration requires distinct configured repos and a command"
+            )
+        pairs.append((tuple(names), command))
+    return WorkspacePolicy(
+        enabled,
+        bmad,
+        tuple(repos.items()),
+        tuple(checks.items()),
+        tuple(pairs),
+        _workspace_apps(cfg, repos),
+    )
+
+
+@dataclass(frozen=True)
 class Policy:
     gates: GatesPolicy = field(default_factory=GatesPolicy)
     limits: LimitsPolicy = field(default_factory=LimitsPolicy)
@@ -852,9 +970,22 @@ class Policy:
     operator: OperatorPolicy = field(default_factory=OperatorPolicy)
     mux: MuxPolicy = field(default_factory=MuxPolicy)
     skills: SkillsPolicy = field(default_factory=SkillsPolicy)
+    workspace: WorkspacePolicy = field(default_factory=WorkspacePolicy)
+
+    @property
+    def unit_isolation(self) -> str:
+        """Where a unit's own checkout (the one holding the BMAD artifacts) lives.
+        ``scm.isolation``, except that a workspace always gives the documents a
+        worktree, so an item's status is published only once its code has landed;
+        there ``scm.isolation`` decides about the code repositories alone."""
+        return "worktree" if self.workspace.enabled else self.scm.isolation
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        snapshot = asdict(self)
+        if not self.workspace.apps:
+            # Keep existing workspace snapshots byte-identical.
+            del snapshot["workspace"]["apps"]
+        return snapshot
 
     def plugin_setting(self, name: str, key: str, default: Any = None) -> Any:
         """A single setting for plugin ``name`` from its [plugins.<name>] table,
@@ -1051,6 +1182,18 @@ def load(path: Path | None) -> Policy:
         raise PolicyError(f"{path}: {e}") from e
 
 
+def load_workspace(path: Path) -> WorkspacePolicy:
+    """The ``[workspace]`` table alone, for resolving where a project's paths live.
+
+    That runs before, and often without, the full :func:`load`, so nothing else in
+    the file is judged or warned about here. A file or table that cannot be read
+    answers a disabled workspace: :func:`load` reports it to whoever needs a policy."""
+    try:
+        return _workspace(tomllib.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, PolicyError):
+        return WorkspacePolicy()
+
+
 def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
     """Parse and validate policy TOML text; empty text yields all defaults.
 
@@ -1065,6 +1208,7 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
     except tomllib.TOMLDecodeError as e:
         raise PolicyError(f"invalid policy TOML: {e}") from e
 
+    workspace = _workspace(doc)
     gates_d = _section(doc, "gates")
     limits_d = _section(doc, "limits")
     verify_d = _section(doc, "verify")
@@ -1451,7 +1595,9 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
     if not all(isinstance(s, str) for s in raw_seed):
         raise PolicyError(f"scm.worktree_seed entries must be strings: got {list(raw_seed)!r}")
     scm = ScmPolicy(
-        isolation=_typed_str(scm_d, "scm", "isolation", ScmPolicy.isolation),
+        isolation=_typed_str(
+            scm_d, "scm", "isolation", "worktree" if workspace.enabled else ScmPolicy.isolation
+        ),
         branch_per=_typed_str(scm_d, "scm", "branch_per", ScmPolicy.branch_per),
         target_branch=_typed_str(scm_d, "scm", "target_branch", ScmPolicy.target_branch),
         merge_strategy=_typed_str(scm_d, "scm", "merge_strategy", ScmPolicy.merge_strategy),
@@ -1654,6 +1800,13 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         raise PolicyError(
             f"mux.backend must be a backend name (letters, digits, . _ -): got {mux.backend!r}"
         )
+    if workspace.enabled and sweep.auto != "never":
+        # A sweep reads and changes code through one checkout; nothing maps a ledger
+        # entry to the repositories it concerns.
+        raise PolicyError(
+            f'sweep.auto must be "never" in a workspace, which has no sweep support: '
+            f"got {sweep.auto!r}"
+        )
     return Policy(
         gates=gates,
         limits=limits,
@@ -1673,6 +1826,7 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         tui=tui,
         operator=operator,
         mux=mux,
+        workspace=workspace,
         skills=SkillsPolicy(
             user_roots=_typed_bool(skills_d, "skills", "user_roots", SkillsPolicy.user_roots),
         ),
@@ -1936,7 +2090,7 @@ clean_tmp = true             # let engine plugins clean their /tmp scratch on fi
 [scm]
 # Source-control isolation + merge-back. Defaults reproduce today's behavior:
 # work happens in place on the checked-out branch, with no branches.
-isolation = "none"           # none | worktree
+# isolation = "none"         # default: worktree in workspace mode, none otherwise
 branch_per = "story"         # story | run (worktree mode only; "run" forces delete_branch = false)
 target_branch = ""           # "" = the branch checked out at run start
 merge_strategy = "merge"     # ff | merge | squash (worktree mode: how a unit is composed onto the latest target in its integration candidate before the target fast-forwards; sweep bundles merge directly)
@@ -2060,6 +2214,23 @@ enabled = true
 # own (for example ~/.agents/skills after `npx skills add -g`), as declared in
 # its profile's [user_skills] table. Off = only the project's skill trees.
 # user_roots = false
+
+# One BMAD plan over several sibling Git repositories, run from the parent folder
+# that holds them (docs/workspaces-guide.md). Paths are folders directly under it.
+# [workspace]
+# enabled = true
+# bmad = "bmad-docs"            # the repository with _bmad/ and the plan
+# [workspace.repos]             # the names stories and tickets list under `repos`
+# backend = "backend"
+# frontend = "frontend"
+# [workspace.apps.shop]         # optional roles; reuse a repo across apps to share it
+# backend = "backend"
+# frontend = "frontend"
+# [workspace.verify]            # per repository, after [verify] commands
+# backend = ["uv run pytest -q"]
+# [[workspace.integration]]     # once, when an item targets all of these
+# repos = ["backend", "frontend"]
+# command = "npm --prefix frontend run test:login"
 """
 
 

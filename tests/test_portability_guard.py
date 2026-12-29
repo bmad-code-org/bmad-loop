@@ -789,6 +789,8 @@ JOURNAL_BENIGN_FIELDS = frozenset(
         "adapter_dev",
         "adapter_review",
         "already_resolved",
+        # `workspace-commit`: whether the item changed that code repository, a bool.
+        "changed",
         # `sweep-decision-option-mismatch`'s caller discriminator: the STORED
         # answer's own effect, a closed `DECISION_EFFECTS` value (build/close/
         # keep-open) taken from the answer, never authored text. Both lanes of
@@ -1635,6 +1637,18 @@ JOURNAL_DYNAMIC_KIND_SPELLINGS = {
 # the scan's, not the tree's.
 JOURNAL_KINDS = frozenset(
     {
+        # multirepo.py, plus the engine's `workspace-unverified` and worktree_flow's
+        # `workspace-seed-undelivered`: a workspace item's code repositories. `repo` is
+        # the operator's own alias or checkout name, `commit`/`ref` name its Git
+        # objects, `path`/`paths` its checkouts.
+        "workspace-attempt-parked",
+        "workspace-cleanup-warning",
+        "workspace-closed",
+        "workspace-commit",
+        "workspace-landed",
+        "workspace-seed-undelivered",
+        "workspace-tip-unread",
+        "workspace-unverified",
         # adapters/generic.py — the only adapter-side writer. The engine hands its
         # `Journal` to every adapter it owns (`CodingCLIAdapter.journal`, #680) so
         # the wait loop can record what only it sees: the live transcript's idle

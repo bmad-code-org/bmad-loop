@@ -49,6 +49,9 @@ Severity = Literal["ok", "warning", "problem"]
 VALIDATE_CHECKS: frozenset[str] = frozenset(
     {
         "bmad-config",
+        "workspace.layout",
+        "workspace.targets",
+        "workspace.verify",
         # BMAD v7 with no `[core] active_initiative`: artifacts fall back to output_folder
         "bmad-config.initiative-unset",
         # BMAD v7 resolved under tickets mode past leftover v6 artifact keys

@@ -349,6 +349,28 @@ bmad-loop drives a BMAD sprint unattended: a deterministic Python loop launches 
 - **Tested by:** `tests/test_policy.py`, `tests/test_cli.py`, `tests/test_tickets_e2e.py`, `tests/test_coordinator.py`, `tests/test_coordinator_engine.py`, `tests/test_coordinator_io.py`, `tests/test_workerrun.py`, `tests/test_integrationlock.py`, `tests/test_engine_worktree.py`, `tests/test_tickets_engine.py`, `tests/test_tickets_source.py`, `tests/test_sweep.py`, `tests/test_sweep_coordinator.py`, `tests/test_runs.py`, `tests/test_cleanup.py`, `tests/test_tui_data.py`, `tests/test_tui_app.py`, `tests/test_engine.py`, `tests/test_process_host.py`, `tests/test_runsetup.py`, `tests/test_model.py`
 - **Docs:** [Running tickets in parallel](tickets-guide.md#running-tickets-in-parallel), [Parallel bundles](sweep-guide.md#parallel-bundles), [[scm] settings](reference/configuration.md#scm), [[parallel] settings](reference/configuration.md#parallel)
 
+### Multi-repository workspaces
+
+- **Stability:** experimental
+- **Description:** Opt-in mode run from a parent folder outside Git, where one repository holds the BMAD documents and each story or ticket changes any combination of the sibling code repositories.
+- **Properties:**
+  - Optional application groups describe repository roles and identify shared repositories for mapping, development and review. Each item retains its own explicit targets.
+  - Off by default. `[workspace]` names the BMAD repository and the code repositories; a missing, duplicate or nested one is refused with the setting named.
+  - An item's `repos` metadata selects its code repositories. Without it a sole code repository is selected, and with several the run pauses before any session.
+  - One dev session and one review session cover all the item's repositories; the review gets their combined diff, labeled by repository.
+  - Code repositories use worktrees by default, or your own checkouts under `isolation = "none"`; the BMAD documents always use a worktree.
+  - Every targeted repository is checked, only changed ones get a commit, and a documents-only change never completes an item.
+  - `[[workspace.integration]]` commands run once when all the repositories they name are targeted, on the versions about to land.
+  - Every merge, the documents' included, is composed before the first branch moves; code then lands one repository at a time and the documents last. A failure pauses the run, keeps the landed merges and leaves the item open; resume lands only the rest, without a new session.
+  - A merged result that differs from what was checked is checked again before it counts as landed, a conflict merged by hand included. A check that rewrites tracked files on that pass pauses the run.
+  - An edit or commit in a repository the item does not target pauses the run and is kept as it is.
+  - A rejected attempt is parked on a recovery ref in each code repository before the next one starts from the original commit.
+  - Parallel tickets run together only when their code repositories do not overlap, and one run at a time is active in a workspace.
+  - Sweeps are refused in a workspace.
+- **Config:** `[workspace] enabled`, `[workspace] bmad`, `[workspace.repos]`, `[workspace.apps.<name>]`, `[workspace.verify]`, `[[workspace.integration]]`, `[scm] isolation`; `/bmad-loop-map-repos`
+- **Tested by:** `tests/test_multirepo.py`, `tests/test_tickets_source.py`, `tests/test_policy.py`
+- **Docs:** [Workspaces guide](workspaces-guide.md), [[workspace] settings](reference/configuration.md#workspace)
+
 ## Agents & platforms
 
 ### Multi-CLI profiles

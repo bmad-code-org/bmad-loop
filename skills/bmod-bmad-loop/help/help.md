@@ -15,11 +15,12 @@ BMAD Loop runs BMAD implementation work unattended. Its orchestrator, the `bmad-
 
 ## The skills
 
-| Skill               | For                                                                                                        | When to recommend                                                                |
-| ------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `bmad-loop-setup`   | Installs or upgrades the orchestrator, then runs `bmad-loop init` and `bmad-loop validate` in the project. | The user wants to install, set up, wire or upgrade bmad-loop.                    |
-| `bmad-loop-resolve` | An interactive session that disambiguates a frozen plan or spec so a paused unit can be re-driven.         | A run paused on a CRITICAL escalation; the user runs `/bmad-loop-resolve <key>`. |
-| `bmad-loop-sweep`   | Read-only triage of the deferred-work ledger. Only `bmad-loop sweep` invokes it.                           | Never directly; recommend `bmad-loop sweep` instead.                             |
+| Skill                 | For                                                                                                        | When to recommend                                                                |
+| --------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `bmad-loop-setup`     | Installs or upgrades the orchestrator, then runs `bmad-loop init` and `bmad-loop validate` in the project. | The user wants to install, set up, wire or upgrade bmad-loop.                    |
+| `bmad-loop-resolve`   | An interactive session that disambiguates a frozen plan or spec so a paused unit can be re-driven.         | A run paused on a CRITICAL escalation; the user runs `/bmad-loop-resolve <key>`. |
+| `bmad-loop-map-repos` | Proposes and saves which code repositories each story or ticket targets.                                   | After planning in a multi-repository workspace (`[workspace]` in the policy).    |
+| `bmad-loop-sweep`     | Read-only triage of the deferred-work ledger. Only `bmad-loop sweep` invokes it.                           | Never directly; recommend `bmad-loop sweep` instead.                             |
 
 ## Start here
 

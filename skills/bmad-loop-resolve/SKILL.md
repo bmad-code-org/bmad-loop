@@ -63,6 +63,30 @@ make belongs under `code_root`, while artifact and spec work remains anchored un
 implement or commit during this resolution session; name the correct tree when guiding
 the human.
 
+**`code_repos` is present only in a workspace**, where one item changes several sibling
+repositories. `code_root` is then the BMAD repository, which holds no code. Each entry is
+one code repository the item targets:
+
+```json
+"code_repos": {
+  "backend": {
+    "checkout": "/abs/path/the/attempt/edited",
+    "repository": "/abs/path/to/backend",
+    "target": "main"
+  }
+}
+```
+
+Read `checkout` to see what the escalated attempt did there. The re-drive does not
+continue it: it starts over from `target`, so a code fix the human must make first belongs
+in `repository`, committed on `target`. When both paths are the same folder, tell the
+human to commit only the fix. The re-drive sets uncommitted edits aside. If the fix
+retains any rejected commit in its history, the run pauses. Guide the human to start
+with a clean checkout and use the revisions in the pause message to run
+`git -C <repository> rebase --onto <original-base> <rejected-tip>`. This replays the
+fix on the original baseline. Have them check the result and run
+`bmad-loop resume <run-id>` from the workspace root.
+
 **`spec_reaches_the_redrive` says whether your edit has a future.** The re-drive
 reads one tree; `spec_file` may name another. Under worktree isolation the run's mount
 is discarded before the re-drive reads anything, so a spec inside that mount is

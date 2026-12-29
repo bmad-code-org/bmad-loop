@@ -807,10 +807,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     returning, so one run shows the whole picture. It installs nothing — that
     in-process call rather than a ``uv run`` child is what lets CI invoke it under
     ``--no-project``. It does read ``origin`` (via :func:`repo_url`), so it wants a
-    git checkout, which every context that runs it has; on a clone whose ``origin``
-    is a fork the compare-link arm reports the fork, which is accurate rather than
-    spurious. ``actions/checkout`` sets ``origin`` to the *base* repo even for a
-    fork PR, so CI is unaffected.
+    git checkout. A fork running its own CI can inherit the upstream compare
+    link while its current release still points to the upstream tag. Once it
+    cuts its own release, the compare link must point to its own origin.
     The `version-sync` job name is load-bearing for branch protection — when wiring
     this in, change the step's command, never the job.
 
@@ -840,6 +839,9 @@ def cmd_check(args: argparse.Namespace) -> int:
         print("changelog: `## [Unreleased]` heading present")
     m = UNRELEASED_COMPARE_RE.search(text)
     url = repo_url()
+    allowed = {url}
+    if f"[{version}]: {DEFAULT_REPO_URL}/releases/tag/v{version}" in text.splitlines():
+        allowed.add(DEFAULT_REPO_URL)
     if m is None:
         print(
             "changelog: MISSING `[Unreleased]:` compare link ref "
@@ -847,10 +849,10 @@ def cmd_check(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         rc = 1
-    elif m.group("repo") != url:
+    elif m.group("repo") not in allowed:
         print(
             f"changelog: `[Unreleased]:` compares against {m.group('repo')} "
-            f"— expected this repository, {url}",
+            f"— expected {' or '.join(sorted(allowed))}",
             file=sys.stderr,
         )
         rc = 1

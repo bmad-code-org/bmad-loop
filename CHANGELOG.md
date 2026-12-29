@@ -9,6 +9,19 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Group repositories by application in `[workspace.apps.<name>]` and show shared
+  repositories during mapping, validation, development and review.
+- Run one BMAD plan over several sibling Git repositories: `[workspace]` in the parent
+  folder's `policy.toml` names the BMAD repository and the code repositories, and each
+  story or ticket lists its own (`repos`). One dev and one review session cover them all;
+  code lands one repository at a time and the documents last, and a partial merge pauses
+  and resumes with what is left. `[workspace.verify]` and `[[workspace.integration]]` add
+  per-repository and cross-repository checks. Every merge, the documents' included, is
+  composed before the first branch moves, and a result that differs from what was checked,
+  a conflict merged by hand included, is checked again. A check that rewrites tracked files
+  on that pass pauses the run. Parallel tickets run together when
+  their repositories do not overlap. Sweeps are refused in a workspace.
+- Add the `bmad-loop-map-repos` skill, which proposes and saves each item's repositories.
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
   admitted once its `after` prerequisites have landed, and lands on the target in dispatch
@@ -315,7 +328,10 @@ breaking changes may land in a minor release.
 
 - Journal a `worktree-teardown-degraded` line for each worktree-private submodule clone
   a unit-worktree teardown (close, resume discard, abandon, `clean`) destroys, naming the
-  clone and the gitlink commit it holds, instead of deleting it unrecorded.
+  clone and the gitlink commit it holds, instead of deleting it unrecorded. Reclaiming a
+  run's worktrees also names the clones of checkouts already gone that its prune takes.
+- Save TUI settings with the TEA plugin enabled when `repo_root` is a folder above the BMAD
+  project: the screen looked for TEA in the code root, not in the project as a run does.
 - Warn, after `delete` removes a run, about each worktree-private submodule clone its kept
   unit worktrees held, naming the clone and gitlink commit, also for any checkout already
   gone that the repository-wide prune takes, and reporting a clone the prune kept (a

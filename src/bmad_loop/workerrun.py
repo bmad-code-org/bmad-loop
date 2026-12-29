@@ -100,6 +100,8 @@ class WorkerSeed:
     store_topology: dict[str, str | None]
     # A re-cut unit's earlier spend (`StoryTask.spend_carry`), None otherwise.
     carry: dict[str, Any] | None = None
+    # The code repositories the coordinator reserved for the unit (workspace mode).
+    repos: tuple[str, ...] = ()
 
     @classmethod
     def from_parent(
@@ -108,7 +110,9 @@ class WorkerSeed:
         """Seed a worker from its coordinator's state, copying the pins verbatim.
         A unit the coordinator re-cut (its persisted placeholder counts a
         ``recut_count``) also carries that placeholder's spend, so the worker's
-        task starts from every earlier attempt's tokens and worked time."""
+        task starts from every earlier attempt's tokens and worked time. In a
+        workspace the placeholder's reserved repositories are pinned too: other
+        tickets were admitted on the promise that this one stays inside them."""
         placeholder = parent.tasks.get(unit)
         carry = None
         if placeholder is not None and placeholder.recut_count:
@@ -125,6 +129,7 @@ class WorkerSeed:
             parent_initiative=parent.parent_initiative,
             store_topology=dict(parent.store_topology),
             carry=carry,
+            repos=placeholder.reserved_repos if placeholder is not None else (),
         )
 
 

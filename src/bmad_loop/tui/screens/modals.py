@@ -22,7 +22,7 @@ from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 
-from ... import stories, tickets_source, worksource
+from ... import multirepo, stories, tickets_source, worksource
 from ...escalation import display_pause_reason, resume_skipped_escalation_keys
 from ...model import RunState
 from .. import data, widgets
@@ -350,7 +350,7 @@ class StartRunModal(BaseDialog):
                 Text("stories mode needs a spec folder (stories.yaml + SPEC.md)", style="yellow")
             )
             return
-        folder = stories.resolve_spec_folder(self._project, spec_folder)
+        folder = stories.resolve_spec_folder(multirepo.documents_root(self._project), spec_folder)
         try:
             rows = stories.story_rows(folder)
         except stories.StoriesError as e:

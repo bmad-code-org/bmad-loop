@@ -4277,6 +4277,7 @@ def delete_run(
             if held_worktrees
             else []
         )
+        code_clone_records = _code_worktree_clone_degrades(run_res, state)
         retrying_rmtree(run_dir)
         notes: list[str] = []
         fault: str | None = None
@@ -4296,6 +4297,14 @@ def delete_run(
                 )
             if fault is not None:
                 notes.append(f"run {run_dir.name} deleted, but {fault}")
+        for code_repo, records in code_clone_records.items():
+            left = _prune_deleted_run_worktrees(code_repo, run_res)
+            if left is not None:
+                notes.append(f"run {run_dir.name} deleted, but {left}")
+            notes.extend(
+                f"run {run_dir.name} deleted; {_pruned_clone_line(clone, line, left)}"
+                for clone, line in records
+            )
         notes.extend(
             f"run {run_dir.name} deleted; {_pruned_clone_line(clone, line, fault)}"
             for clone, line in clone_records
@@ -4403,6 +4412,37 @@ def _kept_worktree_clone_degrades(
                 f"({e}); {DESTROYED_UNRECORDED}",
             )
         ]
+
+
+def _code_worktree_clone_degrades(
+    run_res: Path, state: RunState | None
+) -> dict[Path, list[CloneDegrade]]:
+    """:func:`_kept_worktree_clone_degrades` for a workspace run's code repositories:
+    each one the run recorded, with the clones its prune is about to take. A
+    repository with nothing to report is still named, since it is pruned as well."""
+    if state is None:
+        return {}
+    # lazy: workspace -> recovery_flow -> runs, and multirepo -> verify -> runs
+    from .multirepo import recorded_repos
+    from .workspace import private_submodule_clone_records, stranded_submodule_clone_records
+
+    found: dict[Path, list[CloneDegrade]] = {}
+    for repo in recorded_repos(state.tasks.values()):
+        seen: set[Path] = set()
+        records: list[CloneDegrade] = []
+        try:
+            for wt in verify.worktree_list(repo):
+                resolved = wt.resolve()
+                if resolved.is_relative_to(run_res) and os.path.lexists(resolved / ".git"):
+                    seen.add(resolved)
+                    records.extend(private_submodule_clone_records(repo, wt))
+            records.extend(stranded_submodule_clone_records(repo, seen))
+        except (verify.GitError, OSError, RuntimeError, ValueError) as e:
+            records.append(
+                (None, f"cannot inspect {repo}'s worktrees for private submodule clones ({e})")
+            )
+        found[repo] = records
+    return found
 
 
 def _prune_deleted_run_worktrees(repo: Path, run_res: Path) -> str | None:
@@ -4557,7 +4597,14 @@ def _archive_run_locked(project: Path, run_dir: Path) -> Path:
 # still see and resume, not one you can still re-read every artifact of. Imported
 # from the writer rather than re-spelled, so the reclaim cannot drift from the
 # directory `Journal.write_verify_stream` actually creates.
-_HEAVY_RUN_ENTRIES = ("worktrees", "candidates", "candidate-pool", VERIFY_DIR)
+_HEAVY_RUN_ENTRIES = (
+    "worktrees",
+    "candidates",
+    "candidate-pool",
+    "code",
+    "code-candidates",
+    VERIFY_DIR,
+)
 
 
 def heavy_run_entries(run_dir: Path) -> list[Path]:
@@ -4839,40 +4886,76 @@ def reconcile_orphan_worktrees(
     ``handled`` — reporting it removed would be false.
 
     Before each removal (never under dry_run), every worktree-private submodule
-    clone it is about to destroy is journaled to ``run_dir`` as a
+    clone it is about to destroy, and after the prune every one that took or spared of a
+    checkout already gone
+    (:func:`~bmad_loop.workspace.stranded_submodule_clone_records`), is journaled to
+    ``run_dir`` as a
     ``worktree-teardown-degraded`` record
     (:func:`~bmad_loop.workspace.private_submodule_clone_degrades`), pinned to the
     run's state; a line that cannot be journaled (state unreadable, append failed)
     joins ``fault`` rather than raising."""
-    # lazy: workspace -> recovery_flow -> runs
-    from .workspace import private_submodule_clone_degrades
+    from .multirepo import recorded_repos  # lazy: multirepo -> verify -> runs
 
     run_res = run_dir.resolve()
+    state = _state_or_none(run_dir)
+    if state is not None and (code_repos := recorded_repos(state.tasks.values())):
+        # A workspace run also mounted worktrees of its code repositories. Each is
+        # reconciled on its own terms, so one that cannot be listed hides no other.
+        done: list[Path] = []
+        problems: list[str] = []
+        for each in dict.fromkeys([repo, *code_repos]):
+            part, problem = _reconcile_repo_worktrees(each, run_dir, run_res, dry_run=dry_run)
+            done += part
+            if problem is not None:
+                problems.append(f"{each}: {problem}")
+        return done, "; ".join(problems) or None
+    return _reconcile_repo_worktrees(repo, run_dir, run_res, dry_run=dry_run)
+
+
+def _reconcile_repo_worktrees(
+    repo: Path, run_dir: Path, run_res: Path, *, dry_run: bool
+) -> tuple[list[Path], str | None]:
+    """:func:`reconcile_orphan_worktrees` for one repository."""
+    # lazy: workspace -> recovery_flow -> runs
+    from .workspace import private_submodule_clone_degrades, stranded_submodule_clone_records
+
     try:
         worktrees = verify.worktree_list(repo)
     except verify.GitError as exc:
         return [], f"cannot list git worktrees, so none were reconciled: {exc}"
-    handled: list[Path] = []
-    left: list[str] = []
-    unjournaled: list[str] = []
-    journal: Journal | None = None
+    owned: list[Path] = []
     for wt in worktrees:
         try:
             wt.resolve().relative_to(run_res)
         except (ValueError, OSError):
             continue  # not this run's worktree (incl. the main checkout)
+        owned.append(wt)
+    handled: list[Path] = []
+    left: list[str] = []
+    unjournaled: list[str] = []
+    journal: Journal | None = None
+
+    def record(path: Path, line: str) -> None:
+        nonlocal journal
+        if journal is None:
+            try:
+                journal = Journal(run_dir, pin=load_state(run_dir))
+            except Exception as exc:  # unreadable/corrupt state: no pin to write under
+                unjournaled.append(f"{line} (unjournaled, run state unreadable: {exc})")
+                return
+        try:
+            journal.append("worktree-teardown-degraded", path=str(path), error=line)
+        except OSError as exc:
+            unjournaled.append(f"{line} (journal append failed: {exc})")
+
+    # The prune below is repository-wide: it also takes the admin entry, and any
+    # submodule clone in it, of every checkout that is already gone, whichever run held
+    # it. Read before the removals, whose own clones the loop reports.
+    stranded = stranded_submodule_clone_records(repo) if owned and not dry_run else []
+    for wt in owned:
         if not dry_run:
             for line in private_submodule_clone_degrades(repo, wt):
-                if journal is None:
-                    try:
-                        journal = Journal(run_dir, pin=load_state(run_dir))
-                    except Exception as exc:  # unreadable/corrupt state: no pin to write under
-                        unjournaled.append(f"{line} (unjournaled, run state unreadable: {exc})")
-                        continue
-                try:
-                    journal.append("worktree-teardown-degraded", path=str(wt), error=line)
-                except OSError as exc:
-                    unjournaled.append(f"{line} (journal append failed: {exc})")
+                record(wt, line)
             try:
                 verify.worktree_remove(repo, wt, force=True)
             except verify.GitError:
@@ -4883,6 +4966,8 @@ def reconcile_orphan_worktrees(
         handled.append(wt)
     if (handled or left) and not dry_run:
         verify.worktree_prune(repo)
+        for clone, line in stranded:
+            record(clone or repo, _pruned_clone_line(clone, line, None))
     faults: list[str] = []
     if left:
         faults.append("worktree(s) still on disk after a failed removal: " + ", ".join(left))
@@ -5790,10 +5875,10 @@ def task_spec_root(task: StoryTask, state: RunState) -> Path:
     """
     mount_project = state.mount_project(task)
     if mount_project is None:
-        return Path(state.project)
+        return state.bmad_root
     raw = Path(task.spec_file or "")
     if raw.is_absolute() and not raw.is_relative_to(mount_project):
-        return Path(state.project)
+        return state.bmad_root
     return mount_project
 
 
@@ -5839,13 +5924,13 @@ def task_stories_root(task: StoryTask | None, state: RunState) -> Path:
     Accepts `None` so the two call sites do not each re-spell the no-task fallback.
     """
     if task is None or not task.worktree_path:
-        return Path(state.project)
+        return state.bmad_root
     mount = Path(task.worktree_path)
     try:
         if not mount.is_dir():
-            return Path(state.project)
+            return state.bmad_root
     except OSError:
-        return Path(state.project)
+        return state.bmad_root
     # The mount's PROJECT, as `_stories_folder` joins on `workspace.paths.project`
     # (DW-379): the mount itself unless the project is nested in the code root.
     return state.mount_project(task) or mount
@@ -6399,7 +6484,7 @@ def _upstream_artifacts_folder(state: RunState) -> Path:
     """
     from .stories import resolve_spec_folder
 
-    return resolve_spec_folder(Path(state.project), state.spec_folder)
+    return resolve_spec_folder(state.bmad_root, state.spec_folder)
 
 
 def stories_reach_the_redrive(task: StoryTask, state: RunState, *, isolated_redrive: bool) -> bool:
@@ -7013,7 +7098,7 @@ def _redrive_spec_status(state: RunState, task: StoryTask, *, isolated_redrive: 
         return ""
     if not isolated_redrive:
         try:
-            text = (Path(state.project) / raw).read_text(encoding="utf-8")
+            text = (state.bmad_root / raw).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return ""
         return status_of(parse_frontmatter(text))
@@ -8815,9 +8900,15 @@ def _mounted_reverify_refusal(
         exclude = verify.verify_dev_exclude_relpaths(
             wt_paths, spec_path, task.restore_patch, root=wt_paths.repo_root
         )
-        has_product = bool(verify.commits_above(wt, baseline)) or verify.attempt_dirty(
-            wt, baseline, task.baseline_untracked, exclude=exclude
-        )
+        if task.code_repos:
+            # A workspace item's product is in its code checkouts, never in this one.
+            from .multirepo import patches  # lazy: multirepo -> verify -> runs
+
+            has_product = any(patches(task.code_repos).values())
+        else:
+            has_product = bool(verify.commits_above(wt, baseline)) or verify.attempt_dirty(
+                wt, baseline, task.baseline_untracked, exclude=exclude
+            )
     except verify.GitError as e:
         return f"cannot inspect the worktree for story {story_key}'s attempt ({e})"
     if not has_product:

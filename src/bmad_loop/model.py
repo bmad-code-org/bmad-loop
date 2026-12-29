@@ -658,6 +658,10 @@ class StoryTask:
     # The ``sweep-migrated`` row's counts (converted / entries_now / open_now),
     # persisted with the identity so a replay needs no migrate-* record reads.
     migration_delivery_counts: dict[str, int] | None = None
+    reserved_repos: tuple[str, ...] = ()
+    code_repos: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Saved with a session until its unassigned checkouts have been compared.
+    pending_bystanders: dict[str, dict[str, Any]] = field(default_factory=dict)
     baseline_commit: str | None = None
     # untracked, non-ignored paths present at baseline capture (repo-relative
     # posix). On rollback only paths NOT in this set are removed, so files the
@@ -1061,7 +1065,8 @@ class StoryTask:
     def recut_placeholder(self, preserve_ref: str) -> StoryTask:
         """The fresh PENDING task a re-cut unit is re-dispatched from.
 
-        It keeps what names the unit (``ticket``, ``dw_ids``, ``bundle_file``)
+        It keeps what names the unit (``ticket``, ``dw_ids``, ``bundle_file``,
+        ``reserved_repos``)
         and what accrues across every attempt (``tokens``, ``sessions``,
         ``token_budget_warned``, ``worked_s``, ``restart_worked_s``). It counts
         the re-cut (``recut_count``) and appends ``preserve_ref``, where the
@@ -1083,6 +1088,7 @@ class StoryTask:
             ticket=self.ticket,
             dw_ids=list(self.dw_ids),
             bundle_file=self.bundle_file,
+            reserved_repos=self.reserved_repos,
             tokens=deepcopy(self.tokens),
             sessions=deepcopy(self.sessions),
             token_budget_warned=self.token_budget_warned,
@@ -1271,6 +1277,17 @@ class StoryTask:
             return None
         return record
 
+    def repo_summary(self) -> str:
+        def describe(record: dict[str, str]) -> str:
+            if record.get("commit") == record.get("base"):
+                return "unchanged"
+            for key in ("landed", "commit"):
+                if record.get(key):
+                    return f"{key} {record[key][:10]}"
+            return "pending"
+
+        return ", ".join(f"{name} {describe(r)}" for name, r in self.code_repos.items())
+
     def to_dict(self, mount_project: Path | None = None) -> dict[str, Any]:
         """``mount_project`` anchors the relative spec spellings: see
         :meth:`_serialized_worktree_path`. ``RunState.to_dict`` passes each task's."""
@@ -1301,6 +1318,9 @@ class StoryTask:
                 if self.migration_delivery_counts is not None
                 else None
             ),
+            **({"reserved_repos": list(self.reserved_repos)} if self.reserved_repos else {}),
+            **({"code_repos": self.code_repos} if self.code_repos else {}),
+            **({"pending_bystanders": self.pending_bystanders} if self.pending_bystanders else {}),
             "baseline_commit": self.baseline_commit,
             "baseline_untracked": self.baseline_untracked,
             "baseline_artifacts": self.baseline_artifacts,
@@ -1594,6 +1614,9 @@ class StoryTask:
                 if d.get("migration_delivery_counts") is not None
                 else None
             ),
+            reserved_repos=tuple(d.get("reserved_repos", ())),
+            code_repos=d.get("code_repos", {}),
+            pending_bystanders=d.get("pending_bystanders", {}),
             baseline_commit=d.get("baseline_commit"),
             baseline_untracked=(
                 [str(p) for p in d["baseline_untracked"]]
@@ -2017,6 +2040,10 @@ class RunState:
     # every carried session's. None for every other run; written present-only so
     # legacy-shaped state round-trips byte-stable.
     worker_carry: dict[str, Any] | None = None
+    # A worker run in a workspace only: the code repositories its coordinator reserved
+    # for the unit (`workerrun.WorkerSeed.repos`). The worker resolves its targets from
+    # the live metadata and refuses to mount any other set. Present-only as above.
+    worker_repos: tuple[str, ...] = ()
     # A NESTED auto-sweep's pin: the id of the run whose engine composed this
     # sweep in its own process (`runsetup.compose_sweep`, from
     # `runs.owner_run_dir()`), or None for a top-level `bmad-loop sweep`, a worker
@@ -2211,6 +2238,17 @@ class RunState:
         state.json (empty ``repo_root``) degrades to precisely what it did before
         rather than to a path that does not exist."""
         return Path(self.repo_root or self.project)
+
+    @property
+    def bmad_root(self) -> Path:
+        """The BMAD project of this run's main checkout: where its specs, stories and
+        ticket tree are. ``project``, except in a workspace run: that one is launched
+        from the parent folder, and its code root is always the BMAD repository
+        (``bmadconfig.load_paths`` refuses any other layout)."""
+        workspace: object = self.policy_snapshot.get("workspace")
+        if isinstance(workspace, dict) and cast("dict[str, object]", workspace).get("enabled"):
+            return self.code_root
+        return Path(self.project)
 
     def mount_project(self, task: StoryTask) -> Path | None:
         """The mount project of ``task``'s recorded mount, or None without one.
@@ -2418,6 +2456,8 @@ class RunState:
         }
         if self.worker_carry is not None:
             d["worker_carry"] = dict(self.worker_carry)  # present-only
+        if self.worker_repos:
+            d["worker_repos"] = list(self.worker_repos)  # present-only
         return d
 
     @classmethod
@@ -2453,6 +2493,7 @@ class RunState:
             worker_slots=_optional_int(d.get("worker_slots")),
             worker_base=_optional_str(d.get("worker_base")),
             worker_carry=_optional_dict(d.get("worker_carry")),
+            worker_repos=tuple(d.get("worker_repos", ())),
             owner_run=_optional_str(d.get("owner_run")),
             sweep_options_version=int(d.get("sweep_options_version", 0)),
             sweep_options_digest=str(d.get("sweep_options_digest", "")),

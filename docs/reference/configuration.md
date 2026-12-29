@@ -301,6 +301,15 @@ Terminal-multiplexer backend (machine-specific — policy.toml is gitignored).
 | `backend` | string | `""` | a registered backend name — see [multiplexer backends](../multiplexer-backends.md) | force a registered transport backend by name (see `bmad-loop mux`); leave blank to auto-select — BMAD_LOOP_MUX_BACKEND outranks it · takes effect on the next bmad-loop invocation |
 | `honor_ambient_psmux_data_dir` | boolean | `false` |  | psmux only: on — an absolute PSMUX_DATA_DIR your profile exports into every shell is used as the registry instead of bmad-loop's derived per-project one · off (default) — it is overridden · leave off for a value typed into one shell · takes effect on the next bmad-loop invocation; a running TUI refuses launches until restarted |
 
+### `[workspace]`
+
+One BMAD plan over several sibling Git repositories. Define [workspace.repos], optional [workspace.apps.&lt;name&gt;] role mappings, [workspace.verify] and [[workspace.integration]] in policy.toml.
+
+| Key | Type | Default | Allowed | Description |
+| --- | --- | --- | --- | --- |
+| `enabled` | boolean | `false` |  | run from a parent folder outside Git: the BMAD documents and the code live in sibling repositories · [scm] isolation then defaults to worktree · needs bmad and at least one [workspace.repos] entry |
+| `bmad` | string | `""` |  | folder of the repository holding the BMAD documents, directly under the workspace |
+
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: policy-reference -->
 

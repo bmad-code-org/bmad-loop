@@ -663,6 +663,29 @@ def test_decide_ready_admits_independent_rows_up_to_the_limit():
     assert ready.stop is None
 
 
+def test_disjoint_repos_in_one_round():
+    views = _views(start=tuple(ticket_row(f"1.{i}") for i in range(1, 5)))
+    mapping = {
+        "1.1": ("backend", "frontend"),
+        "1.2": ("backend",),
+        "1.3": ("mobile",),
+        "1.4": ("busy",),
+    }
+    result = ts.decide_ready(
+        *views,
+        {},
+        {},
+        (),
+        pending=frozenset(),
+        barrier_epics=frozenset(),
+        limit=4,
+        repo_targets=lambda row: mapping[row.ref],
+        reserved_repos=frozenset({"busy"}),
+    )
+    assert [d.ref for d in result.dispatches] == ["1.1", "1.3"]
+    assert ("1.2", "repo-busy") in result.held and ("1.4", "repo-busy") in result.held
+
+
 def test_decide_ready_limit_zero_admits_nothing():
     ready = _ready(_views(start=(ticket_row("1.1"),)), limit=0)
     assert (ready.dispatches, ready.stop) == ((), None)

@@ -16,6 +16,7 @@ import warnings
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
+from functools import partial
 from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,7 @@ from . import (
     initiativechain,
     install,
     machine,
+    multirepo,
     operatoractions,
 )
 from . import policy as policy_mod
@@ -385,7 +387,7 @@ def _reject_isolation_conflict(paths: bmadconfig.ProjectPaths, pol) -> int | Non
 
     `validate` deliberately does not call this — it reports rather than aborts, so
     it renders the same message as a Finding and keeps running its other gates."""
-    conflict = bmadconfig.worktree_isolation_conflict(paths, pol.scm.isolation)
+    conflict = bmadconfig.worktree_isolation_conflict(paths, pol.unit_isolation)
     if conflict is None:
         return None
     print(conflict, file=sys.stderr)
@@ -433,7 +435,7 @@ def _reject_store_topology(
     called exactly as before chains existed."""
     chained = {} if initiative is None else {"initiative": initiative}
     conflict = ticketstore.store_conflict(
-        project, source, pol.scm.isolation, recorded=recorded, **chained
+        project, source, pol.unit_isolation, recorded=recorded, **chained
     )
     if conflict is None:
         return None
@@ -598,7 +600,7 @@ def _reject_plugin_trust(paths: bmadconfig.ProjectPaths, pol, grants: GrantSet) 
     try:
         # materialize: a granted plugin's snapshot write fails HERE, not from the
         # engine's registry build after a resume has re-armed its run.
-        verdicts = preflight(paths.repo_root, pol, grants, materialize=True)
+        verdicts = preflight(paths.plugin_root, pol, grants, materialize=True)
     except PluginError as e:
         print(f"error: {e}", file=sys.stderr)
         return ExitCode.FAILURE
@@ -894,6 +896,46 @@ def _check_hook_events_complete(
     report.warn("hooks.events-incomplete", "; ".join(parts), detail)
 
 
+def _workspace_line(pol: policy_mod.Policy, paths: bmadconfig.ProjectPaths) -> str:
+    repos = ", ".join(f"{name}={path}" for name, path in pol.workspace.repos)
+    line = f"workspace: BMAD {paths.project}, code {repos} (isolation: {pol.scm.isolation})"
+    context = multirepo.application_context(pol.workspace)
+    return f"{line}. {context}" if context else line
+
+
+def _validate_workspace(
+    report: ValidationReport,
+    pol: policy_mod.Policy,
+    paths: bmadconfig.ProjectPaths,
+    source: str,
+    spec_folder: str,
+) -> None:
+    """validate's workspace rows: the resolved layout, each code repository with no
+    command of its own or shared, and the items no run could route yet."""
+    workspace = pol.workspace
+    report.ok("workspace.layout", _workspace_line(pol, paths))
+    for name, _ in workspace.repos:
+        if not pol.verify.commands and not dict(workspace.verify).get(name):
+            report.warn(
+                "workspace.verify", f"{name}: no verification commands; built-in checks only"
+            )
+    try:
+        unmapped = multirepo.unmapped_items(paths, workspace, source, spec_folder)
+    except (verify.GitError, sprintstatus.SprintStatusError, OSError, ValueError) as e:
+        # The queue checks below judge the same file; this row only loses its answer.
+        report.warn("workspace.targets", f"cannot read the repo assignments: {e}")
+        return
+    if unmapped:
+        report.warn(
+            "workspace.targets",
+            f"{len(unmapped)} item(s) without valid repos, a run pauses on each: "
+            + "; ".join(unmapped[:5])
+            + ("; ..." if len(unmapped) > 5 else "")
+            + ". `/bmad-loop-map-repos` proposes them",
+            {"items": unmapped},
+        )
+
+
 def _report_bmad_config(report: ValidationReport, paths: bmadconfig.ProjectPaths) -> None:
     """The `bmad-config` ok line, plus the v7 warnings. A v6 config reports exactly
     as it always has; a v7 one names the era and the active initiative, warns when
@@ -1006,9 +1048,15 @@ def cmd_validate(args: argparse.Namespace) -> int:
         else:
             warnings.showwarning(w.message, w.category, w.filename, w.lineno, w.file, w.line)
     source, spec_folder = _resolve_source(args, loaded_pol)
+    config_root = project
 
     try:
         paths = bmadconfig.load_paths(project, want_tickets=source == worksource.SOURCE_TICKETS)
+        if loaded_pol is not None and loaded_pol.workspace.enabled:
+            # The documents repository is the BMAD project every check below reads;
+            # what sits beside the policy is read from `config_root`.
+            project = paths.project
+            _validate_workspace(report, loaded_pol, paths, source, spec_folder)
         _report_bmad_config(report, paths)
     except bmadconfig.BmadConfigError as e:
         report.fail("bmad-config", str(e))
@@ -1038,7 +1086,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
             report.warn("policy.deprecated", message)
         for name in dict.fromkeys(role_names.values()):
             try:
-                profile = get_profile(name, project)
+                profile = get_profile(name, config_root)
                 profiles.append(profile)
                 profile_by_name[name] = profile
             except ProfileError as e:
@@ -1052,7 +1100,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     # most projects have never configured either half of. Needs both halves loaded;
     # either failing already has its own finding above.
     if paths is not None and pol is not None:
-        conflict = bmadconfig.worktree_isolation_conflict(paths, pol.scm.isolation)
+        conflict = bmadconfig.worktree_isolation_conflict(paths, pol.unit_isolation)
         if conflict is not None:
             report.fail(
                 "policy.isolation-repo-root",
@@ -1061,7 +1109,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
             )
         # DW-485: advisory, one per dir, and silent when nothing is shared — the
         # same no-`ok`-twin reasoning as the gate above.
-        for key, shared in bmadconfig.shared_artifact_dirs(paths, pol.scm.isolation):
+        for key, shared in bmadconfig.shared_artifact_dirs(paths, pol.unit_isolation):
             report.warn(
                 "policy.isolation-shared-artifact-dir",
                 f"{key} ({shared}) is inside repo_root ({paths.repo_root}) but outside "
@@ -1081,9 +1129,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     # under isolation = "none" points it at another checkout), so read the manifests
     # that run will load. A failed BMAD config already failed above; fall back to
     # the project dir so the manifest check still reports something.
-    plugin_root = paths.repo_root if paths is not None else project
+    plugin_root = paths.plugin_root if paths is not None else project
     _validate_plugin_manifests(plugin_root, report)
-    _validate_plugin_trust(plugin_root, project, pol, report)
+    _validate_plugin_trust(plugin_root, config_root, pol, report)
     _validate_bundled_plugins(
         plugin_root, paths.project if paths is not None else project, pol, report
     )
@@ -1098,7 +1146,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     from .plugins import store as plugin_store
 
     dev_profiles = (
-        _scoped_profiles(project, pol, plugin_root, plugin_store.load_grants(project))
+        _scoped_profiles(config_root, pol, plugin_root, plugin_store.load_grants(config_root))
         if pol is not None
         else {}
     )
@@ -1435,7 +1483,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                     "hook trust unverifiable: git did not answer (see git.probe), "
                     "so the git layout was not read"
                 )
-            elif profile.packaged and pol is not None and pol.scm.isolation == "worktree":
+            elif profile.packaged and pol is not None and pol.unit_isolation == "worktree":
                 isolation_message = _codex_isolation_trust_message(project, worktree_hook_root)
 
             if not profile.packaged:
@@ -1695,7 +1743,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                     {"role": role, "profile": prof.name, "missing": list(missing)},
                 )
             if prof is not None:
-                _report_permission_mode(report, role, cfg, prof, pol.scm.isolation)
+                _report_permission_mode(report, role, cfg, prof, pol.unit_isolation)
         # Opt-in only, like the environment probes: it launches the coding CLI.
         # Unlike `environment.probes-not-run` there is no "not run" line — the
         # default claude profile declares parked-prompt patterns, so that line
@@ -1730,12 +1778,14 @@ def cmd_validate(args: argparse.Namespace) -> int:
             {"trees": _tree_names(dev_trees), "dev_primitive": resolved},
         )
     report.extend(base_findings)
-    _report_skill_roots(report, project, pol, dev_profiles, opencode_versions)
+    _report_skill_roots(report, project, pol, dev_profiles, opencode_versions, config_root)
     # The same probe `_require_base_skills` runs, against the same code root, so a
     # skill linked out of the repo under worktree isolation fails both alike.
     if dev_trees and pol is not None:
         report.extend(
-            install.skill_trees_outside(project, clean_root, dev_trees, isolation=pol.scm.isolation)
+            install.skill_trees_outside(
+                project, clean_root, dev_trees, isolation=pol.unit_isolation
+            )
         )
     report.extend(install.dev_primitive_warnings(project, dev_trees))
     # Opt-in only: the probe executes project-controlled content (the stub's argv and
@@ -1749,7 +1799,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     # probes it so validate and the sweep refusal agree. Only when a triage tree
     # resolved: an unloadable triage profile is already reported above, and an ok
     # line over an empty probe would be a green sentence about nothing.
-    triage_trees = _triage_trees(project, pol) if pol is not None else []
+    triage_trees = _triage_trees(config_root, pol) if pol is not None else []
     if triage_trees:
         sweep_findings = install.missing_sweep_skill(project, triage_trees)
         if not sweep_findings:
@@ -2052,7 +2102,7 @@ def cmd_plugins(args: argparse.Namespace) -> int:
 
     if action == "revoke":
         return _plugins_revoke(project, args.name)
-    root = bmadconfig.load_paths(project).repo_root
+    root = bmadconfig.load_paths(project).plugin_root
     if action in ("enable", "accept"):
         return _plugins_grant(project, root, args.name, accept=action == "accept")
     return _plugins_list(project, root, args)
@@ -2402,6 +2452,7 @@ def _report_skill_roots(
     pol,
     dev_profiles: dict[SkillScope, list[str]],
     opencode_versions: Mapping[str, tuple[int, int, int] | None],
+    config_root: Path | None = None,
 ) -> None:
     """validate's user-root lines, over the same scopes the preflight gates on.
 
@@ -2435,7 +2486,7 @@ def _report_skill_roots(
             continue
         for name in names:
             try:
-                profile = get_profile(name, project)
+                profile = get_profile(name, config_root or project)
             except ProfileError:
                 continue
             # Keyed by the loaded profile's canonical name: a policy alias
@@ -2468,7 +2519,7 @@ def _report_skill_roots(
                 )
 
 
-def _dev_skill_for_role(pol, project: Path, role: str) -> str:
+def _dev_skill_for_role(pol, paths: bmadconfig.ProjectPaths, role: str) -> str:
     """The dev-primitive skill name ``role``'s adapter would invoke, for dry-run
     previews. Mirrors `_require_base_skills`' profile→scope lookup so the
     preview and the real dispatch (``Engine._dev_skill``) resolve identically —
@@ -2479,12 +2530,12 @@ def _dev_skill_for_role(pol, project: Path, role: str) -> str:
 
     try:
         scope = skill_locate.scope_for(
-            get_profile(pol.adapter.resolved(role).name, project),
+            get_profile(pol.adapter.resolved(role).name, paths.config_root),
             resolve_user=pol.skills.user_roots,
         )
     except ProfileError:
         scope = None
-    return install.dev_primitive_or_default(project, scope)
+    return install.dev_primitive_or_default(paths.project, scope)
 
 
 def _unknown_adapter_kinds(project: Path, pol) -> list[str]:
@@ -2678,7 +2729,7 @@ def _report_launch_probes(
         if cfg.extra_args is not None:
             from_extra.append(role)
 
-    isolation = pol.scm.isolation
+    isolation = pol.unit_isolation
     for resolved, model, roles, from_extra in launches.values():
         result = probe_mod.launch_screen_probe(
             resolved, binary=resolved.binary, project=project, model=model
@@ -2858,7 +2909,7 @@ def _warn_hook_relay_unregistered(
     channel) adds that resuming will hit the same silent channel."""
     from .adapters.profile import ProfileError, get_profile
 
-    if pol.scm.isolation == "worktree":
+    if pol.unit_isolation == "worktree":
         roles = tuple(role for role in roles if role not in install.DEV_PRIMITIVE_ROLES)
     by_profile: dict[str, tuple[CLIProfile, list[str]]] = {}
     for role in roles:
@@ -2939,9 +2990,9 @@ def _fatal_plugin_problems(paths: bmadconfig.ProjectPaths, pol) -> list[str]:
     from .plugins import PluginError, store
     from .plugins.registry import preflight
 
-    grants = store.load_grants(paths.project)
+    grants = store.load_grants(paths.config_root)
     try:
-        verdicts = preflight(paths.repo_root, pol, grants)
+        verdicts = preflight(paths.plugin_root, pol, grants)
     except PluginError as e:
         return [str(e)]
     return _fatal_trust_messages(verdicts, grants)
@@ -3009,7 +3060,9 @@ def _warn_preflight_would_abort(
     It reads the grant store the way the launch would, without its warning."""
     from .plugins import store
 
-    trees = _skill_scopes(paths.project, pol, paths.repo_root, store.load_grants(paths.project))
+    trees = _skill_scopes(
+        paths.config_root, pol, paths.plugin_root, store.load_grants(paths.config_root)
+    )
     # Under `[skills] user_roots` a run drives a copy outside the project; say so,
     # runnable or not, so the preview names what the sessions will load.
     for found in install.skill_root_findings(paths.project, trees):
@@ -3032,7 +3085,7 @@ def _warn_preflight_would_abort(
             else []
         )
         + (
-            install.missing_sweep_skill(paths.project, _triage_trees(paths.project, pol))
+            install.missing_sweep_skill(paths.project, _triage_trees(paths.config_root, pol))
             if require_sweep
             else []
         )
@@ -3041,7 +3094,7 @@ def _warn_preflight_would_abort(
     problems += [
         p.message
         for p in install.skill_trees_outside(
-            paths.project, paths.repo_root, trees, isolation=pol.scm.isolation
+            paths.project, paths.repo_root, trees, isolation=pol.unit_isolation
         )
         if p.severity == "problem"
     ]
@@ -3049,7 +3102,7 @@ def _warn_preflight_would_abort(
         problems += [
             p.message
             for p in install.tickets_parent_problems(
-                paths, pol.scm.isolation, pol.gates.retrospective
+                paths, pol.unit_isolation, pol.gates.retrospective
             )
         ]
     # the store the launch judges: a tickets run's, or the one a sweep works
@@ -3059,10 +3112,10 @@ def _warn_preflight_would_abort(
         else _sweep_store_source(paths, pol) if require_sweep else None
     )
     if store_source is not None and (
-        store := ticketstore.store_conflict(paths.project, store_source, pol.scm.isolation)
+        store := ticketstore.store_conflict(paths.project, store_source, pol.unit_isolation)
     ):
         problems.insert(0, store)
-    conflict = bmadconfig.worktree_isolation_conflict(paths, pol.scm.isolation)
+    conflict = bmadconfig.worktree_isolation_conflict(paths, pol.unit_isolation)
     if conflict is not None:
         problems.insert(0, conflict)
     try:
@@ -3070,7 +3123,7 @@ def _warn_preflight_would_abort(
             problems.insert(0, verify.under_floor_git_message(found))
     except verify.GitError as e:
         problems.insert(0, f"git is required but could not be run: {e}")
-    problems += _unknown_adapter_kinds(paths.project, pol)
+    problems += _unknown_adapter_kinds(paths.config_root, pol)
     problems += _fatal_plugin_problems(paths, pol)
     if not problems:
         return
@@ -3147,6 +3200,7 @@ def _require_base_skills(
     root: Path,
     grants: GrantSet,
     *,
+    workspace_root: Path | None = None,
     require_stories: bool = False,
     require_tickets: bool = False,
     review_owed: bool = False,
@@ -3169,13 +3223,20 @@ def _require_base_skills(
     route tickets mode dispatches through. ``review_owed`` keeps the review tree
     gated (`_skill_scopes`).
 
+    ``workspace_root`` is a workspace's parent folder (``ProjectPaths.workspace_root``),
+    where its CLI profiles and plugins are; the skills are under ``project`` either way.
+
     Every question is asked of the same scopes ``cmd_validate`` builds, so a skill
     resolved from a user root under ``[skills] user_roots`` passes both alike."""
-    skill_trees = _skill_scopes(project, pol, root, grants, review_owed=review_owed)
+    skill_trees = _skill_scopes(
+        workspace_root or project, pol, workspace_root or root, grants, review_owed=review_owed
+    )
     findings = install.missing_base_skills(project, skill_trees)
     # A skill linked out of the repo is refused here rather than escalated mid-run,
     # where worktree seeding would skip it.
-    findings += install.skill_trees_outside(project, root, skill_trees, isolation=pol.scm.isolation)
+    findings += install.skill_trees_outside(
+        project, root, skill_trees, isolation=pol.unit_isolation
+    )
     if require_stories:
         # missing_base_skills above reports (and refuses) an unresolved primitive
         findings += install.missing_stories_support(project, skill_trees, skip_unresolved=True)
@@ -3700,7 +3761,7 @@ def _validate_tickets_mode_queue(
             dev_trees,
             probe_capability=probes,
             branch_per=pol.scm.branch_per if pol is not None else None,
-            isolation=pol.scm.isolation if pol is not None else "none",
+            isolation=pol.unit_isolation if pol is not None else "none",
             extra_args_roles=(
                 _store_extra_args_roles(pol, worksource.SOURCE_TICKETS) if pol is not None else ()
             ),
@@ -3981,7 +4042,7 @@ def _validate_isolated_ledger_ignored(
     path that exists but is not a regular file, and on a git fault (``git.probe``
     owns that report).
     """
-    if pol is None or pol.scm.isolation != "worktree":
+    if pol is None or pol.unit_isolation != "worktree":
         return
     ledger = paths.deferred_work
     repo = paths.repo_root
@@ -4600,7 +4661,7 @@ def _check_tickets_preflight(paths: bmadconfig.ProjectPaths, pol) -> int | None:
         [],
         probe_capability=True,
         branch_per=pol.scm.branch_per,
-        isolation=pol.scm.isolation,
+        isolation=pol.unit_isolation,
         extra_args_roles=_store_extra_args_roles(pol, worksource.SOURCE_TICKETS),
         sandboxed_roles=_store_sandboxed_roles(pol, worksource.SOURCE_TICKETS),
         retrospective=pol.gates.retrospective,
@@ -4673,6 +4734,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
+    if pol.workspace.enabled:
+        print(_workspace_line(pol, paths))
     if args.dry_run:
         return _dry_run(paths, pol, args, source, spec_folder)
 
@@ -5145,7 +5208,7 @@ def _launch_run(
     launched_roles = worksource.launch_roles(source, pol.gates.retrospective)
     _warn_bypass_dropped(pol, project, launched_roles, profiles=profiles, journal=composed.journal)
     _warn_hook_relay_unregistered(
-        pol, project, launched_roles, profiles=profiles, journal=composed.journal
+        pol, paths.project, launched_roles, profiles=profiles, journal=composed.journal
     )
     print(f"run {composed.run_id} starting (attach: bmad-loop attach)")
     return composed
@@ -5177,10 +5240,11 @@ def _launch_gates(
 
     plugin_grants = _launch_plugin_grants(project)
     if not _require_base_skills(
-        project,
+        paths.project,
         pol,
         paths.repo_root,
         plugin_grants,
+        workspace_root=paths.workspace_root,
         require_stories=traits.stories_primitive,
         require_tickets=source == worksource.SOURCE_TICKETS,
     ):
@@ -5223,7 +5287,9 @@ def _chain_ticket_tree(
 ) -> tickettree.TicketTree:
     """A main-checkout tree pinned to the parent initiative ``parent`` (the live
     ``[core] active_initiative``), reading through a child's ``folder`` when given."""
-    return tickettree.TicketTree(project, pinned_initiative=parent, folder=folder)
+    return tickettree.TicketTree(
+        multirepo.documents_root(project), pinned_initiative=parent, folder=folder
+    )
 
 
 def _fresh_pick(
@@ -5506,7 +5572,7 @@ def _child_store(
     if built is not None and built.initiative == slug:
         recorded = runs.live_store_topology(built, project)
         return ticketstore.StoreTopology.from_dict(recorded) if recorded else None
-    result = ticketstore.assess_store(paths.with_initiative(slug), pol.scm.isolation, chained=True)
+    result = ticketstore.assess_store(paths.with_initiative(slug), pol.unit_isolation, chained=True)
     if isinstance(result, ticketstore.StoreRefusal):
         return ticketstore.store_topology_conflict(result) or result.code
     return result
@@ -5902,10 +5968,10 @@ def _dry_run_sprint(
 ) -> int:
     """Print the sprint-status queue ``run`` would process, one story per block."""
     _warn_preflight_would_abort(paths, pol)
-    _warn_bypass_dropped(pol, paths.project, _sprint_launch_roles(pol))
+    _warn_bypass_dropped(pol, paths.config_root, _sprint_launch_roles(pol))
 
     def render(role: str, prompt: str) -> str:
-        return _render_invocation(pol, paths.project, role, prompt)
+        return _render_invocation(pol, paths.config_root, role, prompt)
 
     ss = sprintstatus.load(paths.sprint_status)
     _warn_unknown_keys(ss)
@@ -5922,8 +5988,8 @@ def _dry_run_sprint(
     print(f"would process {len(queue)} stories (gates={pol.gates.mode}):")
     if (events_dir := _events_dir_preview(paths.project)) is not None:
         print(f"  env (every session): BMAD_LOOP_EVENTS_DIR={events_dir}")
-    dev_skill = _dev_skill_for_role(pol, paths.project, "dev")
-    review_skill = _dev_skill_for_role(pol, paths.project, "review")
+    dev_skill = _dev_skill_for_role(pol, paths, "dev")
+    review_skill = _dev_skill_for_role(pol, paths, "review")
     for story in queue:
         print(f"\n  {story.key} (epic {story.epic}, status {story.status})")
         print(f"    dev:    {render('dev', f'/{dev_skill} {story.key}')}")
@@ -5949,7 +6015,7 @@ def _dry_run_stories(
     """Print the linear stories-mode schedule (list order, checkpoints, live
     on-disk state) — no topo waves, one story per line, spawns nothing."""
     _warn_preflight_would_abort(paths, pol, require_stories=True)
-    _warn_bypass_dropped(pol, paths.project, ("dev", "review"))
+    _warn_bypass_dropped(pol, paths.config_root, ("dev", "review"))
     folder = stories_mod.resolve_spec_folder(paths.project, spec_folder)
     # The real dispatch always uses the project-relative folder (the engine
     # relativizes it); render the identical string here so dry-run and run agree —
@@ -5979,7 +6045,7 @@ def _dry_run_stories(
     if (events_dir := _events_dir_preview(paths.project)) is not None:
         print(f"  env (every session): BMAD_LOOP_EVENTS_DIR={events_dir}")
     print("linear schedule (list order — no depends_on, strictly serial):")
-    dev_skill = _dev_skill_for_role(pol, paths.project, "dev")
+    dev_skill = _dev_skill_for_role(pol, paths, "dev")
     for row in rows:
         print(f"\n  {row.position}. {row.id}  ({row.label}){_checkpoint_badge(row)}  {row.title}")
         # A spec_checkpoint story whose plan is not yet on disk dispatches leg 1
@@ -5989,7 +6055,7 @@ def _dry_run_stories(
         dispatch = f"/{dev_skill} Spec folder: {rel}. Story id: {row.id}."
         if plan_halt:
             dispatch += " Halt after planning."
-        print(f"    dev:    {_render_invocation(pol, paths.project, 'dev', dispatch)}")
+        print(f"    dev:    {_render_invocation(pol, paths.config_root, 'dev', dispatch)}")
         env = f"BMAD_LOOP_MODE=1 BMAD_LOOP_STORY_KEY={row.id} BMAD_LOOP_SPEC_FOLDER={rel}"
         if plan_halt:
             env += " BMAD_LOOP_PLAN_HALT=1"
@@ -6138,7 +6204,7 @@ def _dry_run_tickets(
     (:func:`_dry_run_ticket_block`), or, on a parent initiative, the chain it
     would build (:func:`_dry_run_chain`). Reads only — it never marks a ticket."""
     _warn_preflight_would_abort(paths, pol, require_tickets=True)
-    _warn_bypass_dropped(pol, paths.project, ("dev", "review"))
+    _warn_bypass_dropped(pol, paths.config_root, ("dev", "review"))
     parent = _chain_parent(paths)
     if isinstance(parent, int):
         return parent
@@ -6274,7 +6340,7 @@ def _dry_run_ticket_block(
     if (events_dir := _events_dir_preview(paths.project)) is not None:
         print(f"  env (every session): BMAD_LOOP_EVENTS_DIR={events_dir}")
     print("build order (initiative epic table, then entry order):")
-    dev_skill = _dev_skill_for_role(pol, paths.project, "dev")
+    dev_skill = _dev_skill_for_role(pol, paths, "dev")
     for position, row in enumerate(ready, 1):
         status = row.status or "no plan"
         print(f"\n  {position}. {row.ref}  ({status}){_ticket_badge(row)}  {row.title}")
@@ -6285,7 +6351,7 @@ def _dry_run_ticket_block(
             thorough=tickets_source.wants_thorough(pol.tickets.thorough_review, row.risk),
             plan_halt=plan_halt,
         )
-        print(f"    dev:    {_render_invocation(pol, paths.project, 'dev', dispatch)}")
+        print(f"    dev:    {_render_invocation(pol, paths.config_root, 'dev', dispatch)}")
         env = f"BMAD_LOOP_MODE=1 BMAD_LOOP_STORY_KEY={row.ref}"
         if plan_halt:
             env += " BMAD_LOOP_PLAN_HALT=1"
@@ -6328,7 +6394,7 @@ def _print_stories_status(state: RunState, project: Path) -> None:
     markers and title, read from the run's pinned spec folder. Mode-aware
     counterpart of the sprint-backlog line — the run stamped ``source`` and
     ``spec_folder`` at start, so no flag is needed to re-derive the mode."""
-    folder = stories_mod.resolve_spec_folder(project, state.spec_folder)
+    folder = stories_mod.resolve_spec_folder(multirepo.documents_root(project), state.spec_folder)
     try:
         rows = stories_mod.story_rows(folder)
     except stories_mod.StoriesError as e:
@@ -6357,7 +6423,9 @@ def _status_ticket_tree(
     parent), so a board for another initiative is never shown under this run;
     ``folder`` is a parent's child folder to read through
     (:func:`runs.recorded_tree_pin`)."""
-    return tickettree.TicketTree(project, pinned_initiative=pinned_initiative, folder=folder)
+    return tickettree.TicketTree(
+        multirepo.documents_root(project), pinned_initiative=pinned_initiative, folder=folder
+    )
 
 
 def _print_tickets_status(state: RunState, project: Path) -> None:
@@ -6613,7 +6681,7 @@ def _sweep_factory(
         # notify path the `load` above already takes on an unparseable policy.toml,
         # which is the same kind of event — the config on disk changed under a run
         # that had already started.
-        conflict = bmadconfig.worktree_isolation_conflict(paths, pol.scm.isolation)
+        conflict = bmadconfig.worktree_isolation_conflict(paths, pol.unit_isolation)
         if conflict is not None:
             raise RuntimeError(conflict)
         # a chained child's sweep works the child's store: `paths` are re-rooted on it
@@ -6621,7 +6689,7 @@ def _sweep_factory(
             {} if parent_initiative is None else {"initiative": paths.active_initiative}
         )
         store = ticketstore.store_conflict(
-            project, _sweep_store_source(paths, pol), pol.scm.isolation, **chained
+            project, _sweep_store_source(paths, pol), pol.unit_isolation, **chained
         )
         if store is not None:
             raise RuntimeError(store)
@@ -6704,6 +6772,14 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             )
             return ExitCode.FAILURE
         return _sweep_archive(project, paths, args)
+
+    if policy_mod.load_workspace(_policy_path(project)).enabled:
+        print(
+            "error: sweep does not support a workspace: a ledger entry does not say which code "
+            "repositories it concerns",
+            file=sys.stderr,
+        )
+        return ExitCode.FAILURE
 
     try:
         only_ids = _parse_sweep_only(only_arg) if only_arg is not None else None
@@ -7011,7 +7087,7 @@ def _sweep_dry_run(
     if selection.selected or projected_selected:
         # Before the projected-legacy early return below: a sweep launches triage
         # and then dev + review for its bundles, whichever preview branch prints.
-        _warn_bypass_dropped(pol, paths.project, ("triage", "dev", "review"))
+        _warn_bypass_dropped(pol, paths.config_root, ("triage", "dev", "review"))
         print("a sweep would triage the open entries in one LLM session, then run bundles")
         if projected_selected and (only_ids is not None or min_severity is not None):
             print(
@@ -7029,7 +7105,7 @@ def _sweep_dry_run(
                 else [entry.id for entry in selection.selected]
             )
             prompt += " --only " + ",".join(ordered)
-        print(f"  triage: {_render_invocation(pol, paths.project, 'triage', prompt)}")
+        print(f"  triage: {_render_invocation(pol, paths.config_root, 'triage', prompt)}")
     return 0
 
 
@@ -7145,10 +7221,11 @@ def _prepare_resume_locked(project: Path, run_dir: Path, *, accept_baseline: boo
         return rc
     plugin_grants = _launch_plugin_grants(project)  # read ONCE; see the trust gate below
     if not _require_base_skills(
-        project,
+        paths.project,
         pol,
         paths.repo_root,
         plugin_grants,
+        workspace_root=paths.workspace_root,
         require_stories=worksource.resumed_traits_for(state.source).stories_primitive,
         require_tickets=tickets,
         review_owed=any(t.salvage_refile_pending for t in state.tasks.values()),
@@ -7788,7 +7865,7 @@ def _resume_paused_run(
         )
         _warn_hook_relay_unregistered(
             pol,
-            project,
+            loaded_paths.project,
             resumed_roles,
             profiles=profiles,
             journal=composed.journal,
@@ -7992,7 +8069,7 @@ def _resolve_restore_patch(
     # carry, so pass it: a policy edit between escalation and resolve can't skew
     # the guard.
     err = runs.validate_restore_latch(
-        state, task, story_key, worktree_isolation=pol.scm.isolation == "worktree"
+        state, task, story_key, worktree_isolation=pol.unit_isolation == "worktree"
     )
     if err is not None:
         return None, err
@@ -8527,13 +8604,16 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 state,
                 run_dir,
                 story_key,
-                isolation=pol.scm.isolation,
+                isolation=pol.unit_isolation,
                 project_root=project,
                 code_root=pre_session_code_root,
             )
-            if pre_session_code_root != project:
+            # The skill, the specs and the hooks are in the BMAD project, which in a
+            # workspace is not the folder the command was pointed at.
+            session_root = multirepo.documents_root(project)
+            if pre_session_code_root != session_root:
                 print(
-                    f"warning: resolve session stays project-rooted at {project.as_posix()!r}; "
+                    f"warning: resolve session stays project-rooted at {session_root.as_posix()!r}; "
                     "code fixes and commits belong in the run's code root at "
                     f"{pre_session_code_root.as_posix()!r}",
                     file=sys.stderr,
@@ -8545,7 +8625,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             try:
                 produced = resolve.run_session(
                     adapters["dev"],
-                    project,
+                    session_root,
                     run_dir,
                     story_key,
                     # This CALL precedes the re-arm below, so the generation it passes is
@@ -8626,12 +8706,12 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         # Unguarded, exactly like the first load above: nothing has been mutated yet, so
         # an unreadable policy aborts before the re-arm rather than guessing a mode — and
         # `resolution.json` is already on disk, so `--no-interactive` resumes the work.
-        isolation_before_session = pol.scm.isolation
+        isolation_before_session = pol.unit_isolation
         pol = policy_mod.load(_policy_path(project))
-        if pol.scm.isolation != isolation_before_session:
+        if pol.unit_isolation != isolation_before_session:
             print(
                 f"warning: [scm] isolation changed "
-                f"{isolation_before_session} -> {pol.scm.isolation} during the resolve "
+                f"{isolation_before_session} -> {pol.unit_isolation} during the resolve "
                 "session; re-arming against the new mode (the agent was told where the "
                 "correction had to land under the old one)",
                 file=sys.stderr,
@@ -8808,7 +8888,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 run_dir,
                 story_key,
                 restore_patch=restore_patch,
-                isolated_redrive=pol.scm.isolation == "worktree",
+                isolated_redrive=pol.unit_isolation == "worktree",
                 resolution_recorded=resolution_recorded,
                 # The tree this invocation is acting in, which is also the tree
                 # `build_context` published a `spec_file` from. `state.project` is where the
@@ -8851,7 +8931,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         # that resuming now spends the escalation on a session that cannot route
         # (`runs.rearm_holds_the_resume`). The escape hatch is the command this prints,
         # which the operator reaches the moment their correction is committed.
-        if state.worker_of and pol.scm.isolation == "worktree":
+        if state.worker_of and pol.unit_isolation == "worktree":
             # A parallel WORKER re-drives from the commit its coordinator pinned at
             # dispatch, which no correction reaches: name its two exits, not a commit.
             base = f" ({task.dispatch_base[:12]})" if task.dispatch_base else ""
@@ -9414,9 +9494,11 @@ def _resolve_epic_close(
                 file=sys.stderr,
             )
             return 1
-        skill = project / epic_scope.tree / resolve.EPIC_CLOSE_SKILL / "SKILL.md"
+        # The skill, the ticket tree and the hooks are in the BMAD project, which in a
+        # workspace is not the folder the command was pointed at.
+        skill = paths.project / epic_scope.tree / resolve.EPIC_CLOSE_SKILL / "SKILL.md"
         if epic_scope.tree and (
-            skill_locate.locate(project, epic_scope, resolve.EPIC_CLOSE_SKILL) is None
+            skill_locate.locate(paths.project, epic_scope, resolve.EPIC_CLOSE_SKILL) is None
         ):
             print(
                 f"cannot resolve {run_id}: the dev adapter's skill tree has no "
@@ -9489,13 +9571,13 @@ def _resolve_epic_close(
             try:
                 session_rc = resolve.run_epic_close_session(
                     adapter,
-                    project,
+                    paths.project,
                     run_dir,
                     slug,
                     prompt,
                     model=dev_cfg.model,
                     effort=dev_cfg.effort,
-                    skill_dir=skill_locate.prompt_skill_dir(project, epic_scope, prompt),
+                    skill_dir=skill_locate.prompt_skill_dir(paths.project, epic_scope, prompt),
                 )
             except NotImplementedError:
                 print(
@@ -10439,7 +10521,12 @@ def _resolve_reverify_finished(
         return rc
     plugin_grants = _launch_plugin_grants(project)  # read ONCE, for both preflights
     if not _require_base_skills(
-        project, pol, paths.repo_root, plugin_grants, review_owed=task.salvage_refile_pending
+        paths.project,
+        pol,
+        paths.repo_root,
+        plugin_grants,
+        workspace_root=paths.workspace_root,
+        review_owed=task.salvage_refile_pending,
     ):
         return 1
     # #496/#497: the resume's plugin-trust preflight, mirrored ahead of the mint.
@@ -10569,9 +10656,32 @@ def _print_parked(parked: list[operatoractions.ParkedStory]) -> int:
     return 0
 
 
-def _reverify(project: Path, cwd: Path) -> str | None:
+def _parked_checkouts(
+    paths: bmadconfig.ProjectPaths, story: operatoractions.ParkedStory, pol: policy_mod.Policy
+) -> multirepo.Records:
+    """The code checkouts a workspace story's commands run in, now that its work has
+    landed: the configured repositories its BMAD metadata names. Raises when that
+    cannot be told, since a gate that ran nowhere would read as passed."""
+    _, repos = multirepo.roots(paths.config_root, pol.workspace)
+    if story.ticket:
+        row = _confirm_ticket_tree(paths.project).find(story.ref).row
+        names = multirepo.resolve_item(
+            paths, pol.workspace, story.ref, epic=row.epic, entry_id=row.id or ""
+        )
+    else:
+        names = multirepo.resolve_item(paths, pol.workspace, story.story_key)
+    return {name: {"active": str(repos[name])} for name in names}
+
+
+def _reverify(
+    project: Path,
+    cwd: Path,
+    checkouts: Callable[[policy_mod.Policy], multirepo.Records] | None = None,
+) -> str | None:
     """Re-run the project's deterministic verify commands, returning a failure
-    reason or None when they all passed.
+    reason or None when they all passed. ``project`` is where the policy is. In a
+    workspace they run in the code repositories ``checkouts`` names, integration
+    checks included, and not being able to name them is a failure.
 
     Deliberately NOT `verify_commands_outcome`: that classifies into the engine
     loop's vocabulary (retry/fixable/escalate), and a CLI confirm has no attempt
@@ -10579,7 +10689,15 @@ def _reverify(project: Path, cwd: Path) -> str | None:
     does not". The environment-fault reading IS reused, so a missing binary reads
     as the operator's environment rather than as their story having regressed."""
     pol = policy_mod.load(_policy_path(project))
-    if not pol.verify.commands:
+    records: multirepo.Records | None = None
+    commands = pol.verify.commands
+    if pol.workspace.enabled and checkouts is not None:
+        try:
+            records = checkouts(pol)
+        except (verify.GitError, tickettree.TicketsError, OSError) as e:
+            return f"cannot tell which code repositories to check: {e}"
+        commands = multirepo.effective_commands(pol, records)
+    if not commands:
         print("note: --reverify: no [verify] commands are configured — nothing to re-run")
         return None
     # The environment preflight (DW-523), same gate as every other composition:
@@ -10590,29 +10708,31 @@ def _reverify(project: Path, cwd: Path) -> str | None:
             f"environment probe {probe.failed.command!r} failed ({probe.reason}) — the run "
             "environment, not the story; fix it and re-run"
         )
-    print(f"re-running {len(pol.verify.commands)} verify command(s)...")
+    print(f"re-running {len(commands)} verify command(s)...")
     env_fault_rc = pol.verify.env_fault_rc
-    for result in verify.run_verify_commands(pol, cwd):
-        fault = verify.env_fault_reason(result, cwd, env_fault_rc=env_fault_rc)
+    for result in (
+        multirepo.commands(pol, records) if records else verify.run_verify_commands(pol, cwd)
+    ):
+        fault = verify.env_fault_reason(result, result.cwd or cwd, env_fault_rc=env_fault_rc)
         if fault is not None:
             if result.spawn_error is None and env_fault_rc and result.returncode == env_fault_rc:
                 # The command RAN and said so on purpose; "could not run" would
                 # misreport it (same order as verify's cause: spawn, then declared).
                 return (
-                    f"{result.command!r} reported an environment fault "
+                    f"{result.shown!r} reported an environment fault "
                     f"(rc={result.returncode}, [verify] env_fault_rc)"
                 )
-            return f"{result.command!r} could not run: {fault}"
+            return f"{result.shown!r} could not run: {fault}"
         if verify._timed_out_leg(result):
             # Operator-facing, unlike the engine's neutral reason: naming the key
             # here is the point — only the operator decides the gate is slow.
             return (
-                f"{result.command!r} timed out after {pol.verify.command_timeout_min} min — "
+                f"{result.shown!r} timed out after {pol.verify.command_timeout_min} min — "
                 "raise [verify] command_timeout_min in policy.toml if this gate is "
                 "legitimately this slow"
             )
         if result.returncode != 0:
-            return f"{result.command!r} failed (rc {result.returncode}):\n{result.output_tail}"
+            return f"{result.shown!r} failed (rc {result.returncode}):\n{result.output_tail}"
     print("  verify commands passed")
     return None
 
@@ -10666,6 +10786,8 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     except bmadconfig.BmadConfigError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    if pol is not None and pol.workspace.enabled:
+        project = paths.project  # park records travel with the documents repository
     parked = operatoractions.resolve(project, paths)
     if args.json:
         # Before any early return and before any prompt: --json IS the listing,
@@ -10723,7 +10845,9 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         print("")
 
     if args.reverify:
-        failure = _reverify(project, paths.repo_root)
+        failure = _reverify(
+            paths.config_root, paths.repo_root, partial(_parked_checkouts, paths, story)
+        )
         if failure is not None:
             print(
                 f"error: --reverify failed, so {key} was NOT confirmed: {failure}",
@@ -10769,7 +10893,9 @@ def _resume_confirmation(
         f"you will not be asked to acknowledge anything again.\n"
     )
     if args.reverify:
-        failure = _reverify(project, paths.repo_root)
+        failure = _reverify(
+            paths.config_root, paths.repo_root, partial(_parked_checkouts, paths, story)
+        )
         if failure is not None:
             print(
                 f"error: --reverify failed, so {story.story_key} was NOT advanced: {failure}",
@@ -10890,7 +11016,7 @@ def _land_confirmation(
     deletion and — when the code checkout tracks the store — the plan
     (:func:`_confirmed_plan_operands`)."""
     if story.ticket:
-        target = _mark_ticket_confirmed(project, story, spec)
+        target = _mark_ticket_confirmed(paths, story, spec)
         if target is None:
             return 1
         files = _confirmed_plan_operands(project, story, spec)
@@ -10941,7 +11067,7 @@ def _land_confirmation(
 
 
 def _mark_ticket_confirmed(
-    project: Path, story: operatoractions.ParkedStory, spec: Path
+    paths: bmadconfig.ProjectPaths, story: operatoractions.ParkedStory, spec: Path
 ) -> str | None:
     """Mark a confirmed ticket park's plan through the ticket chokepoint: reason
     ``confirm``, to ``done`` under ``[tickets] mark_done = "auto"``, else to
@@ -10950,10 +11076,10 @@ def _mark_ticket_confirmed(
     already at the target (an interrupted confirmation) is a no-op. Returns the
     target, or None after printing why nothing was marked — the park entry stays,
     so a re-run finishes the job."""
-    pol = _confirm_policy(project)
+    pol = _confirm_policy(paths.config_root)
     if pol is None:
         print(
-            f"error: cannot read {_policy_path(project)}, so whether {story.story_key} "
+            f"error: cannot read {_policy_path(paths.config_root)}, so whether {story.story_key} "
             f"lands done or built (`[tickets] mark_done`) is unknown — its plan was NOT "
             f"marked and the park entry has been left in place. Repair the policy, then "
             f"re-run `bmad-loop confirm {story.story_key}`. {_SECOND_SECTION_NOTE}",
@@ -10962,7 +11088,7 @@ def _mark_ticket_confirmed(
         return None
     target = "done" if pol.tickets.mark_done == "auto" else "built"
     try:
-        _confirm_ticket_tree(project).mark(
+        _confirm_ticket_tree(paths.project).mark(
             story.ref, target, reason="confirm", expected_plan=spec, journal=_ConfirmMarkLog()
         )
     except tickettree.TicketsError as e:
@@ -11105,8 +11231,8 @@ def _commit_confirmation(
         # Named as the review session would spell it (a pre-rename project still
         # drives `bmad-dev-auto`); an unreadable policy leaves it generic.
         target = story.spec_path if story.spec_path is not None else "the story's spec"
-        pol = _confirm_policy(project)
-        skill = "the build skill" if pol is None else _dev_skill_for_role(pol, project, "review")
+        pol = _confirm_policy(paths.config_root)
+        skill = "the build skill" if pol is None else _dev_skill_for_role(pol, paths, "review")
         print(
             f"  follow-up review still owed: invoke {skill} on {target} "
             "(it routes a done or built spec to a fresh review pass)"
@@ -11430,7 +11556,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         # missing data. Mirrors tui/screens/dashboard.py. Do not "simplify" this
         # to `if weighted` now that weighted is the displayed value.
         tokens = f"{task.tokens.weighted_total(weight):,}t ({raw:,} raw)" if raw else "-"
-        extra = task.defer_reason or task.commit_sha or ""
+        extra = task.defer_reason or task.repo_summary() or task.commit_sha or ""
         if task.preserve_ref:
             extra = f"{extra} [{task.preserve_ref}]".lstrip()
         worker = state.workers.get(key)
@@ -12964,6 +13090,17 @@ def cmd_init(args: argparse.Namespace) -> int:
         # missing policy file yields defaults -> ("claude",)
         pol = policy_mod.load(_policy_path(project))
         clis = tuple(dict.fromkeys(pol.adapter.resolved(role).name for role in ROLES))
+    workspace = policy_mod.load(_policy_path(project)).workspace
+    if workspace.enabled:
+        try:
+            docs, _ = multirepo.roots(project, workspace)
+        except (verify.GitError, OSError) as e:
+            print(f"error: {_policy_path(project)}: {e}", file=sys.stderr)
+            return 1
+        print(f"workspace: {project}; installing hooks and skills in its BMAD repository {docs}")
+        return install_into(
+            docs, clis=clis, skills=args.skills, force_skills=args.force_skills, config_root=project
+        )
     return install_into(project, clis=clis, skills=args.skills, force_skills=args.force_skills)
 
 

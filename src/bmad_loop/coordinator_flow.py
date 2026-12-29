@@ -176,12 +176,12 @@ class CoordinatorFlowMixin(_MixinBase):
         self._worker_spawner: WorkerSpawner = worker_spawner or ProcessWorkerSpawner()
         self._coordinator_sleep = coordinator_sleep
         self._digest_probe: Callable[[], str] = digest_probe or (
-            lambda: _live_config_digest(self.paths.project)
+            lambda: _live_config_digest(self._control_root)
         )
         # ...and the plugin grant store's digest, compared with the set this run
         # stamped at launch or resume (`runs.read_trusted_grants_digest`).
         self._grants_probe: Callable[[], str] = grants_probe or (
-            lambda: _live_grants_digest(self.paths.project)
+            lambda: _live_grants_digest(self._control_root)
         )
         # story key -> handle of a worker this process started (in memory only).
         self._worker_handles: dict[str, WorkerHandle] = {}
@@ -590,7 +590,7 @@ class CoordinatorFlowMixin(_MixinBase):
             record = WorkerRecord.from_dict(key, self.state.workers[key])
             if record.state == "recut":
                 continue  # no process: `_redispatch_recut` dispatches it afresh
-            run_dir = runs.run_dir_for(self.paths.project, record.run_id)
+            run_dir = runs.run_dir_for(self._control_root, record.run_id)
             liveness = self._worker_liveness(record, run_dir)
             if liveness == "dead" and not record.pid and runs.is_run(run_dir):
                 try:
@@ -680,7 +680,7 @@ class CoordinatorFlowMixin(_MixinBase):
                 self._start_drain(Drain("pause", key))
                 continue
             handle = self._worker_spawner.resume(
-                self.paths.project,
+                self._control_root,
                 record.run_id,
                 worker_log_path(self.run_dir, key),
                 slot=record.slot,
@@ -809,7 +809,7 @@ class CoordinatorFlowMixin(_MixinBase):
             return
         keys = list(dict.fromkeys([*self.state.in_flight_keys(), *self._worker_handles]))
         results = stop_worker_runs(
-            self.paths.project,
+            self._control_root,
             self.state,
             spawner=self._worker_spawner,
             keys=keys,
@@ -884,12 +884,12 @@ class CoordinatorFlowMixin(_MixinBase):
         stop signal landing mid-probe) is a stop, never drift."""
         if self._policy_drifted:
             return True
-        pinned, _fault = runs.read_trusted_config_digest(self.paths.project, self.state.run_id)
+        pinned, _fault = runs.read_trusted_config_digest(self._control_root, self.state.run_id)
         trusted = self.state.trusted_config_digest if pinned is None else pinned
         if self._probe(self._digest_probe) != trusted:
             self._latch_drift(_POLICY_DRIFT_REASON)
         else:
-            stamp, _fault = runs.read_trusted_grants_digest(self.paths.project, self.state.run_id)
+            stamp, _fault = runs.read_trusted_grants_digest(self._control_root, self.state.run_id)
             if stamp is None or self._probe(self._grants_probe) != stamp:
                 self._latch_drift(_GRANTS_DRIFT_REASON)
         return self._policy_drifted
@@ -966,7 +966,7 @@ class CoordinatorFlowMixin(_MixinBase):
         worker's finished state (`_readopt_workers`)."""
         for key in self.state.in_flight_keys():
             record = WorkerRecord.from_dict(key, self.state.workers[key])
-            run_dir = runs.run_dir_for(self.paths.project, record.run_id)
+            run_dir = runs.run_dir_for(self._control_root, record.run_id)
             liveness = self._worker_liveness(record, run_dir)
             outcome: dict[str, Any] | None = None
             if liveness == "dead":
@@ -989,7 +989,7 @@ class CoordinatorFlowMixin(_MixinBase):
             if state in ("built", "deferred"):
                 try:
                     task = adopt_worker_unit(
-                        project=self.paths.project,
+                        project=self._control_root,
                         parent_run_dir=self.run_dir,
                         parent_run_id=self.state.run_id,
                         worker_run_dir=run_dir,
@@ -1316,7 +1316,7 @@ class CoordinatorFlowMixin(_MixinBase):
         key = record.story_key
         handle = self._worker_spawner.spawn(
             WorkerSpawnRequest(
-                project=self.paths.project,
+                project=self._control_root,
                 parent_run_id=self.state.run_id,
                 unit=key,
                 base=record.dispatch_base,
@@ -1335,5 +1335,5 @@ class CoordinatorFlowMixin(_MixinBase):
         taken = {str(r.get("run_id", "")) for r in self.state.workers.values()}
         while True:
             run_id = runs.new_run_id()
-            if run_id not in taken and not runs.run_dir_for(self.paths.project, run_id).exists():
+            if run_id not in taken and not runs.run_dir_for(self._control_root, run_id).exists():
                 return run_id

@@ -68,6 +68,9 @@ Each project gets a subtree keyed by the first 16 hex characters of the SHA-256 
 ├── worktrees/                  per-story git worktrees ([scm] isolation = "worktree")
 ├── candidates/<unit>/          composed integration candidates (detached worktrees; kept when integration escalates)
 ├── candidate-pool/parked/      the run's one parked candidate, re-pointed by the next compose instead of a fresh checkout; dropped when the engine exits its run loop (a killed engine leaves it for the next compose or the trim)
+├── code/<item>/<repo>/         workspace runs: worktrees of the code repositories
+├── code-candidates/<item>/     workspace runs: composed merges, kept when landing pauses
+├── repo-context/<item>/        workspace runs: the combined diff handed to a session
 ├── shared-append.attributes    worktree mode with [parallel] shared_append: the per-merge attributes file the candidate composes with
 ├── workers/<ticket>.log        parallel tickets runs: each worker run's process output
 ├── worker-outcome.json         worker runs: the unit's outcome for the parent run
@@ -77,7 +80,7 @@ Each project gets a subtree keyed by the first 16 hex characters of the SHA-256 
 ├── crash.txt                   traceback of an unexpected engine exception
 ├── feedback/<story>-<n>.md     verification-failure feedback handed to the next session
 ├── deferred/<story>/           stashed spec of a deferred story
-├── failed/<unit>/changes.patch diff of a dropped unit
+├── failed/<unit>/changes.patch diff of a dropped unit (workspace runs add <repo>.patch per code repository)
 ├── failed/<unit>/recut-<n>.patch  parallel runs: a re-cut unit's edits to skip-worktree-pinned hook configs
 ├── resolve/<story>/            escalation context.json and the resolve agent's resolution.json
 ├── restore/<story>.patch       tickets mode: a plan's intent-gap patch, moved out of the tree at re-arm
@@ -281,7 +284,7 @@ Both stop modes write `stop-request.json` (`{"requested_at": …, "mode": "hard"
 | Never touches | live runs, other projects' sessions and windows, the window you run it from                                  | `--keep` runs, paused / crashed / interrupted / running runs, runs whose agent session may be live, sweep runs holding unlanded ledger closes                                                                          | a live engine or agent session; `--force` hard-stops a live engine first and skips the session guard (the session is left running); a sweep run holding unlanded ledger closes, a worker run whose parent is unfinished, or a run lending a worktree to an unfinished replay, even with `--force` | same as `delete`                                                     |
 | TUI           | `c`                                                                                                          | —                                                                                                                                                                                                                      | `D`                                                                                                                                                                                                                                                                                               | `A`                                                                  |
 
-- "Trimmed" means the heavy `worktrees/`, `candidates/`, `candidate-pool/` and `verify/` entries are removed; a trimmed run stays resumable.
+- "Trimmed" means the heavy `worktrees/`, `candidates/`, `candidate-pool/`, `code/`, `code-candidates/` and `verify/` entries are removed; a trimmed run stays resumable.
 - Retention: concluded runs are counted oldest first; all but the newest `[cleanup] run_retention` (or `clean --retain N`) are past retention. When `retention_days` is above 0, a run must also be older than that many days.
 - Unverifiable engine liveness produces a warning; it does not block.
 - A sweep run holding ledger closes whose code never landed (or one that cannot be checked for them) is never archived, deleted, trimmed or worktree-reconciled by `clean`, `delete` or `archive`: `bmad-loop resume <run>` lands or reopens them first.

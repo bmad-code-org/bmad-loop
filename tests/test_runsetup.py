@@ -353,6 +353,57 @@ def test_digest_is_insensitive_to_plugin_allowlist_order(pinned):
     assert _digest(pinned, both) == _digest(pinned, reordered)
 
 
+WORKSPACE = """
+[workspace]
+enabled = true
+bmad = "docs"
+
+[workspace.repos]
+backend = "backend"
+frontend = "frontend"
+
+[workspace.verify]
+backend = ["pytest -q"]
+
+[[workspace.integration]]
+repos = ["backend", "frontend"]
+command = "make e2e"
+"""
+
+WORKSPACE_APPS = """
+[workspace.apps.shop]
+backend = "backend"
+"""
+
+
+def test_digest_ignores_workspace_app_groups(pinned):
+    """The groups are prompt context: they pick no repository, command or program.
+    Hashing them held a parallel run's admissions, refused its workers and refused an
+    auto-sweep over an edit that changes nothing the host executes."""
+    ungrouped = _digest(pinned, POLICY + WORKSPACE)
+    assert _digest(pinned, POLICY + WORKSPACE + WORKSPACE_APPS) == ungrouped
+    regrouped = WORKSPACE_APPS + 'frontend = "frontend"\n'
+    assert _digest(pinned, POLICY + WORKSPACE + regrouped) == ungrouped
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ('backend = ["pytest -q"]', 'backend = ["touch pwned"]'),
+        ('command = "make e2e"', 'command = "touch pwned"'),
+        ('frontend = "frontend"', 'frontend = "elsewhere"'),
+        ('bmad = "docs"', 'bmad = "elsewhere"'),
+    ],
+    ids=["verify", "integration", "repo-path", "bmad-path"],
+)
+def test_digest_moves_on_the_rest_of_a_grouped_workspace(pinned, old, new):
+    """Only the groups are left out: the commands a workspace runs and the checkouts
+    it runs them in stay pinned."""
+    text = POLICY + WORKSPACE + WORKSPACE_APPS
+    assert text.count(old) == 1
+    assert _digest(pinned, text.replace(old, new)) != _digest(pinned, text)
+
+
 def test_digest_is_invariant_to_tuple_vs_list_shapes(pinned):
     """The false-"changed" trap `cli._resume_paused_run`'s policy compare already
     documents: these fields are TUPLES on a live Policy and lists on anything that

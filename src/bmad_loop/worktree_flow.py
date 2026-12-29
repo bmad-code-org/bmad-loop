@@ -40,6 +40,7 @@ from . import (
     deferredwork,
     gates,
     integrationlock,
+    multirepo,
     runs,
     skill_locate,
     sprintstatus,
@@ -2000,7 +2001,9 @@ class WorktreeFlow:
         ledger_left_out_of_unit_commit: Callable[[], bool] = lambda: False,
         sprint_board: Callable[[], bool] | None = None,
         hard_stop: Callable[[], NoReturn] | None = None,
-        verify_candidate: Callable[[StoryTask, Path], VerifyOutcome] | None = None,
+        verify_candidate: (
+            Callable[[StoryTask, Path, multirepo.Records | None], VerifyOutcome] | None
+        ) = None,
     ) -> None:
         self.paths = paths
         self.policy = policy
@@ -2049,7 +2052,7 @@ class WorktreeFlow:
 
     @property
     def isolated(self) -> bool:
-        return self.policy.scm.isolation == "worktree"
+        return self.policy.unit_isolation == "worktree"
 
     def mount_confinement_root(self, task: StoryTask) -> Path | None:
         """The dir the teardown rmtree fallback is confined to for ``task``'s
@@ -2123,15 +2126,24 @@ class WorktreeFlow:
         repo = self.paths.repo_root
         with ExitStack() as stack:
             try:
-                stack.enter_context(
-                    integrationlock.integration_lock(
-                        repo,
-                        journal=self.journal,
-                        timeout_s=self._integration_lock_timeout_s(),
-                        run_id=self.state.run_id,
-                        story_key=key,
+                repos = [repo]
+                if task and task.code_repos:
+                    # A workspace item lands in its code repositories too. Every run
+                    # takes its locks in one order, by Git common dir and whatever
+                    # part each repository plays, so two runs never wait on each other.
+                    by_common = {r["common"]: Path(r["repo"]) for r in task.code_repos.values()}
+                    by_common[str(verify.git_common_dir(repo))] = repo
+                    repos = [by_common[common] for common in sorted(by_common)]
+                for each in repos:
+                    stack.enter_context(
+                        integrationlock.integration_lock(
+                            each,
+                            journal=self.journal,
+                            timeout_s=self._integration_lock_timeout_s(),
+                            run_id=self.state.run_id,
+                            story_key=key,
+                        )
                     )
-                )
             except integrationlock.IntegrationLockTimeout as e:
                 self._pause(
                     f"another run is integrating into "
@@ -3404,6 +3416,8 @@ class WorktreeFlow:
                 # The unit's code is on the target now: make the writes the engine
                 # latched for after landing (a shared ticket store's mark).
                 self._land_post_landing_writes(task)
+                if task.code_repos:
+                    multirepo.cleanup(self, task)
         else:  # DEFERRED — capture the diff, keep or drop per keep_failed
             patch = close_unit_workspace(
                 unit,
@@ -3435,6 +3449,50 @@ class WorktreeFlow:
             # A torn-down worktree takes the record's purpose with it; a kept one
             # keeps the record, which gc_run_worktrees' refusal reads (DW-502).
             self._drop_pinned_config_record(task)
+            self.close_code_checkouts(task)
+
+    def close_code_checkouts(self, task: StoryTask) -> None:
+        """Close a deferred workspace item's code checkouts, or pause. Called where it
+        is deferred, and again by a resume when that was cut short."""
+        if not multirepo.unclosed(task):
+            return
+        try:
+            multirepo.discard(self, task)
+        except (verify.GitError, OSError) as exc:
+            self._pause(
+                f"{task.story_key} was deferred, but its code checkouts could not be "
+                f"closed: {exc}. Then `bmad-loop resume {self.state.run_id}`",
+                task.story_key,
+                cause=exc,
+            )
+
+    def seed_code_checkout(self, task: StoryTask) -> multirepo.Seeder:
+        """The seeder for ``task``'s code worktrees and their merge candidates: the
+        gitignored ``[scm] worktree_seed`` inputs, read from each code repository's
+        own checkout. An entry only some of the repositories have is normal; one a
+        repository has that did not arrive is journaled."""
+
+        def seed(repo: Path, checkout: Path) -> None:
+            seeds = list(dict.fromkeys(self.policy.scm.worktree_seed))
+            if not seeds:
+                return
+            provision_worktree(
+                checkout,
+                (),
+                repo,
+                seed_files=seeds,
+                on_degraded=lambda msg: self._exclude_degraded(task.story_key, msg),
+                project=repo,
+            )
+            if missing := worktree_seed_undelivered(checkout, repo, seeds, project=repo):
+                self.journal.append(
+                    "workspace-seed-undelivered",
+                    story_key=task.story_key,
+                    repo=repo.name,
+                    paths=missing,
+                )
+
+        return seed
 
     @staticmethod
     def _pinned_config_forensic_extra(task: StoryTask, unit: UnitWorkspace) -> str:
@@ -4240,7 +4298,7 @@ class WorktreeFlow:
         ok: bool | None
         if configured == "never":
             mode, ok, cause = "skipped", None, "never"
-        elif not self.policy.verify.commands:
+        elif task.code_repos or not self.policy.verify.commands:
             mode, ok, cause = "skipped", None, "no-commands"
         elif self._verify_candidate is None:
             mode, ok, cause = "skipped", None, "no-verifier"
@@ -4283,7 +4341,7 @@ class WorktreeFlow:
                     project=self.paths.project,
                     user_roots=self.policy.skills.user_roots,
                 )
-                outcome = self._verify_candidate(task, path)
+                outcome = self._verify_candidate(task, path, None)
                 mode, ok = "ran", outcome.ok
         if record:
             recorded = task.integration_candidate
@@ -4418,7 +4476,12 @@ class WorktreeFlow:
             + " — the target checkout was not touched and the candidate is preserved "
             f"for inspection: {middle}; then {self.escalated_merge_remedy(task)}. {e}"
         )
-        if isinstance(e, verify.MergeConflictError) and self._recut_requested(task, "conflict"):
+        if (
+            isinstance(e, verify.MergeConflictError)
+            # a workspace item's code is committed: only the merges are retried
+            and not task.code_repos
+            and self._recut_requested(task, "conflict")
+        ):
             # Raised inside `integration_guard`; the coordinator re-cuts the unit
             # after the lock released (`CoordinatorFlowMixin._recut_unit`).
             raise UnitRecut(task.story_key, "conflict", reason, path)
@@ -4552,6 +4615,52 @@ class WorktreeFlow:
                 f"worker run {self.state.run_id} must not integrate {task.story_key}"
             )
 
+    def _compose_code(self, task: StoryTask) -> multirepo.Landing:
+        """Merge and check a workspace item's code on the side, or pause."""
+        verifier = self._verify_candidate
+
+        def check(folder: Path, records: multirepo.Records) -> VerifyOutcome:
+            if verifier is None:
+                return VerifyOutcome.passed()
+            return verifier(task, folder, records)
+
+        try:
+            return multirepo.compose(self, task, self.seed_code_checkout(task), check)
+        except (verify.GitError, OSError) as exc:
+            self._pause_unmerged_code(task, exc)
+
+    def _require_documents_mergeable(self, task: StoryTask, target: str, revision: str) -> None:
+        """Raise now, while no code repository has moved, whatever the main checkout's
+        state would refuse the documents merge for once they have. Reads only."""
+        repo = self.paths.repo_root
+        try:
+            verify.plan_incoming_collisions(
+                repo, target, revision, protected=self._carried_artifact_rels(repo, task)
+            )
+        except (verify.GitError, OSError, RuntimeError) as exc:
+            self._pause(
+                f"{task.story_key}: the BMAD documents cannot be merged into {target} as its "
+                f"checkout stands, so no code was merged either: {exc}. Clear that, then "
+                f"`bmad-loop resume {self.state.run_id}`",
+                task.story_key,
+                cause=exc,
+            )
+
+    def _land_code(self, task: StoryTask, landing: multirepo.Landing) -> None:
+        try:
+            multirepo.land(self, task, landing)
+        except (verify.GitError, OSError) as exc:
+            self._pause_unmerged_code(task, exc)
+
+    def _pause_unmerged_code(self, task: StoryTask, exc: Exception) -> NoReturn:
+        self._pause(
+            f"{task.story_key} is not fully merged ({task.repo_summary()}): {exc}. "
+            "Merged repositories are kept; "
+            f"`bmad-loop resume {self.state.run_id}` lands the rest",
+            task.story_key,
+            cause=exc,
+        )
+
     def merge_local(
         self,
         task: StoryTask,
@@ -4602,6 +4711,9 @@ class WorktreeFlow:
                 )
         if not replay or first_integration:
             self._emit("pre_merge", task)
+        # A workspace item: its code is merged and checked on the side here, the
+        # documents are composed below, and only then does any target move.
+        code = self._compose_code(task) if task.code_repos else None
         scm = self.policy.scm
         merge_strategy = scm.merge_strategy if replay_strategy is None else replay_strategy
         repo = self.paths.repo_root
@@ -4854,6 +4966,10 @@ class WorktreeFlow:
                 )
                 merge_ref = candidate.sha
                 advance_strategy = "ff"
+        if code is not None:
+            if candidate is not None:
+                self._require_documents_mergeable(task, target, merge_ref)
+            self._land_code(task, code)
         try:
             if landed:
                 collision_plan = verify.IncomingCollisionPlan((), (), ())
@@ -6437,6 +6553,8 @@ class WorktreeFlow:
         sweep unit is offered only the re-arm, because `runs.adopt_refusal` refuses
         `--adopt-branch` for sweep runs."""
         run = self.state.run_id
+        if multirepo.committed(task):
+            return f"`bmad-loop resume {run}` to retry the merge"
         rearm = f"`bmad-loop resolve {run}` to re-arm and re-drive it"
         if self.state.run_type == "sweep" or task.dw_ids:
             return f"{rearm}; a plain resume skips an escalated story"
@@ -6457,7 +6575,17 @@ class WorktreeFlow:
         twice during integration, and a receipt-carrying unit's pre-check candidate
         that failed to compose or verify or whose target moved again after it. Its ``changes.patch`` records
         pinned-config edits as the DEFERRED arm's does (DW-501); the worktree is kept,
-        so the pinned-config record stays."""
+        so the pinned-config record stays.
+
+        A workspace item pauses instead once its code is committed, with nothing torn
+        down: escalation would offer a re-drive of finished code, while a resume
+        retries only the merges that are still owed."""
+        if multirepo.committed(task):
+            self._pause(
+                f"{task.story_key}: the BMAD documents are not merged, so it is not marked done "
+                f"({task.repo_summary()}). {reason}",
+                task.story_key,
+            )
         close_unit_workspace(
             unit,
             success=False,
@@ -6587,6 +6715,8 @@ class WorktreeFlow:
             self.drop_candidate_pool()
             return
         for task in self.state.tasks.values():
+            if task.phase in (Phase.DONE, Phase.AWAITING_OPERATOR):
+                multirepo.cleanup(self, task)
             if task.phase in (Phase.DONE, Phase.AWAITING_OPERATOR) and task.worktree_path:
                 wt = Path(task.worktree_path)
                 if wt.is_dir():

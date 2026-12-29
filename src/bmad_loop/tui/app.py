@@ -33,6 +33,7 @@ from .. import (
     deferredwork,
     devcontract,
     frontmatter,
+    multirepo,
     policy,
     resolve,
     runs,
@@ -106,7 +107,9 @@ def _replan_ticket_tree(
     ``tickets.py`` under ``project_root`` (the plan's live root), pinned to the run's
     initiative, through a parent's child ``folder`` when given. Tests replace it
     with a ``FakeTicketTree``."""
-    return tickettree.TicketTree(project_root, pinned_initiative=pinned_initiative, folder=folder)
+    return tickettree.TicketTree(
+        multirepo.documents_root(project_root), pinned_initiative=pinned_initiative, folder=folder
+    )
 
 
 # Textual has no unlimited toast lifetime (`timeout=None` is the 5s default), and
@@ -362,11 +365,11 @@ class BmadLoopApp(App[None]):
             conflict = None
             if loaded is not None:
                 pol = self._load_policy()
-                conflict = bmadconfig.worktree_isolation_conflict(loaded, pol.scm.isolation)
+                conflict = bmadconfig.worktree_isolation_conflict(loaded, pol.unit_isolation)
                 if conflict is None:
                     # the ticket-store topology `cmd_run` refuses next (tickets mode)
                     conflict = ticketstore.store_conflict(
-                        self.project, pol.stories.source, pol.scm.isolation
+                        self.project, pol.stories.source, pol.unit_isolation
                     )
         except (policy.PolicyError, OSError):
             conflict = None
@@ -1520,7 +1523,7 @@ class BmadLoopApp(App[None]):
         try:
             pol, deprecations = load_policy_noting_deprecations(self.project / POLICY_FILE)
             self.call_from_thread(self.note_policy_deprecations, deprecations)
-            isolation = pol.scm.isolation
+            isolation = pol.unit_isolation
             recorded = load_state(run_dir)
         except (policy.PolicyError, OSError, KeyError, ValueError) as e:
             self.call_from_thread(
@@ -1729,7 +1732,7 @@ class BmadLoopApp(App[None]):
                 severity="error",
             )
             return
-        isolation = live_policy.scm.isolation
+        isolation = live_policy.unit_isolation
         # The lock-free read the locked re-read below is pinned to; None (unread,
         # or unreadable) leaves that re-read the first, by path.
         recorded: RunState | None
@@ -2076,7 +2079,7 @@ class BmadLoopApp(App[None]):
         task = self._paused_task(state)
         if task:
             return runs.live_spec_root(task, state, self.project)
-        return runs.rebase_recorded_project_path(Path(state.project), state, self.project)
+        return runs.rebase_recorded_project_path(state.bmad_root, state, self.project)
 
     def _paused_spec_root_identity(self, state: RunState) -> os.stat_result | None:
         """The pin for `_paused_spec_root` (DW-423) — kept beside it so the root and its

@@ -42,6 +42,7 @@ from . import (
     devcontract,
     envvars,
     gates,
+    multirepo,
     operatoractions,
     skill_locate,
     ticketstore,
@@ -113,10 +114,12 @@ from .model import (
 )
 from .mountpaths import rebased_project
 from .platform_util import (
+    LockUnavailableError,
     UnconfinedWriteError,
     atomic_replace,
     atomic_write_text,
     atomic_write_text_confined,
+    file_lock,
     make_dirs_confined,
     require_root_pinned,
     retrying_unlink,
@@ -1121,7 +1124,11 @@ class Engine:
         # resume, or the auto-sweep child's own — says why it never started.
         if registry is None:
             try:
-                registry = PluginRegistry.build(self.paths.repo_root, policy, grants=plugin_grants)
+                registry = PluginRegistry.build(
+                    self._control_root if policy.workspace.enabled else self.paths.repo_root,
+                    policy,
+                    grants=plugin_grants,
+                )
             except PluginTrustError as e:
                 for refusal in e.refusals:
                     self._journal_plugin_refusal(refusal, fatal=True)
@@ -1187,6 +1194,8 @@ class Engine:
         # pass vouched for. A root, not a flag: probes may be cwd-sensitive, so a
         # pass in one worktree vouches for nothing in another.
         self._env_probes_fresh_root: Path | None = None
+        # Why this workspace could not be claimed (`_workspace_claim`).
+        self._workspace_busy: str | None = None
         # `[verify] reuse_unchanged` (#1002): the green dev/fix pass a skip-review
         # gate may reuse, and why there is none. Transient on purpose — never
         # persisted: a resumed process has run no pass it could vouch for. Minted
@@ -1236,7 +1245,11 @@ class Engine:
             unit_branch_epic=lambda task: self._unit_branch_epic(task),
             ledger_left_out_of_unit_commit=lambda: self._ledger_left_out_of_unit_commit(),
             sprint_board=lambda: self._has_sprint_board(),
-            verify_candidate=lambda task, cwd: self._verify_integration_candidate(task, cwd),
+            verify_candidate=lambda task, cwd, records: (
+                self._verify_integration_candidate(task, cwd, records)
+                if records
+                else self._verify_integration_candidate(task, cwd)
+            ),
         )
         # Attempt rollback + recovery-ref preservation flow (issue #244 PR 2/2).
         # Same narrow-deps + engine-callbacks pattern as _worktree_flow: `emit` is
@@ -1359,7 +1372,8 @@ class Engine:
             if slot_env:
                 env_token = install_env_overlay(slot_env)
         try:
-            return self._run_inner()
+            with self._workspace_claim():
+                return self._run_inner()
         finally:
             # A crash, or a nested re-raise, unwinding past `_run_inner` still banks
             # the open stretch. Best-effort: an IO error here must never mask the
@@ -1454,6 +1468,13 @@ class Engine:
             try:
                 # Before `_finish_inflight` (inside `_loop`) re-opens any clock: a
                 # clock still open here was left by an engine that never unwound.
+                if self._workspace_busy:
+                    self._escalation_pause(
+                        f"{self._workspace_busy}. Once clear, `bmad-loop resume {self.state.run_id}`"
+                    )
+                for task in self.state.tasks.values():
+                    if task.pending_bystanders:
+                        self._check_bystanders(task)
                 self._recover_work_clocks()
                 # Warn once per top-level run before pre_run: a plugin `pause` veto in
                 # _emit_run_boundary("pre_run") raises RunPaused, which would otherwise
@@ -1476,6 +1497,7 @@ class Engine:
                 if not self.state.worker_of:
                     self._ensure_target_branch()
                     self._prune_preserve_refs()
+                self._close_deferred_repos()
                 self._replay_unlatched_ledger_carries()
                 if not self.state.worker_of:
                     self._replay_post_landing_writes()
@@ -2541,6 +2563,7 @@ class Engine:
         self._env_probes_fresh_root = None
         # The same holds for a green verify pass (#1002).
         self._invalidate_verify_reuse("rollback")
+        self._rewind_repos(task)
         self._recovery_flow.rollback_or_pause(task, cause=cause, restart=restart)
         self._after_code_rollback(task)
 
@@ -2634,6 +2657,7 @@ class Engine:
         `attempt_dirty` and `_rollback_cleanup_plan` both read as "nothing here is this
         attempt's to remove", and the same one `sweep`'s migration refusal already uses.
         """
+        self._rewind_repos(task, restart=True)
         discard_worktree(
             self.paths.repo_root,
             task.worktree_path,
@@ -4258,7 +4282,178 @@ class Engine:
         del task
         return None
 
+    @property
+    def _control_root(self) -> Path:
+        """The folder whose ``.bmad-loop`` holds this run: the workspace parent in
+        workspace mode, else the project."""
+        if self.policy.workspace.enabled:
+            return multirepo.workspace_root(self.run_dir)
+        return self.paths.project
+
+    @contextlib.contextmanager
+    def _workspace_claim(self) -> Iterator[None]:
+        """Hold the workspace for this run (one top-level run at a time), so a second
+        launch cannot take a code repository this one has reserved. A worker and a
+        nested child run under their owner's claim. A busy workspace is latched and
+        reported from inside the run, as a pause."""
+        if not self.policy.workspace.enabled or self.state.worker_of or self._is_nested:
+            yield
+            return
+        with contextlib.ExitStack() as held:
+            try:
+                held.enter_context(
+                    file_lock(self.run_dir.parents[1] / "workspace.lock", blocking=False)
+                )
+            except LockUnavailableError:
+                self._workspace_busy = "another run is active in this workspace"
+            else:
+                self._workspace_busy = self._workspace_worker_blocker()
+            yield
+
+    def _workspace_worker_blocker(self) -> str | None:
+        """A detached worker can outlive the process holding workspace.lock.
+        Check both the worker and its coordinator's launch record under the lock:
+        the worker may not have published its state yet. Leave our own workers
+        to normal re-adoption on resume."""
+        from .coordinator_io import workers_that_may_run
+        from .runs import engine_liveness, list_run_dirs
+
+        project = self._control_root
+        dirs, fault = list_run_dirs(project)
+        if fault:
+            return f"cannot check workspace workers: {fault}"
+        for directory in dirs:
+            if directory.name == self.state.run_id:
+                continue
+            try:
+                other = load_state(directory)
+                if other.worker_of:
+                    if (
+                        other.worker_of != self.state.run_id
+                        and engine_liveness(directory) != "dead"
+                    ):
+                        return (
+                            f"worker {directory.name} of run {other.worker_of} may still be active"
+                        )
+                elif other.workers:
+                    keys, faults = workers_that_may_run(project, other)
+                    if faults:
+                        return f"cannot check worker {faults[0][1]} of run {directory.name}: {faults[0][2]}"
+                    if keys:
+                        return f"worker for {keys[0]} of run {directory.name} may still be active"
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                return f"cannot check workspace workers for run {directory.name}: {exc}"
+        return None
+
+    def _check_bystanders(self, task: StoryTask) -> None:
+        """Check before consuming a saved result, including after a crash or stop."""
+        task_id = task.sessions[-1].task_id
+        try:
+            before = multirepo.pending_bystanders(self._control_root, self.policy, task)
+            strayed = multirepo.changed_bystanders(before, self.policy, self._recorded_landings)
+        except (OSError, ValueError, KeyError, TypeError, verify.GitError) as exc:
+            self._escalation_pause(
+                f"cannot tell whether {task_id} left the other checkouts alone: {exc}. "
+                f"Then `bmad-loop resume {self.state.run_id}`",
+                task.story_key,
+                cause=exc,
+            )
+        # A change consumes the check with the pause record. Resuming that
+        # specific pause acknowledges it. An unreadable checkout stays pending.
+        task.pending_bystanders.clear()
+        if strayed:
+            self._escalation_pause(
+                f"{', '.join(map(str, strayed))} changed during {task_id}, but "
+                f"{task.story_key} does not work there. Nothing there was committed or "
+                f"reset: inspect it, then `bmad-loop resume {self.state.run_id}`",
+                task.story_key,
+            )
+        self._save()
+
+    def _recorded_landings(self) -> set[str]:
+        """Every revision this run, or a worker's coordinator, recorded as landed or
+        about to land on a code target. Saved before the target moves, so a target
+        standing on anything else was moved by someone else."""
+        state = self.state
+        if state.worker_of:
+            state = load_state(run_dir_for(self._control_root, state.worker_of))
+        return {
+            record[field]
+            for task in state.tasks.values()
+            for record in task.code_repos.values()
+            for field in ("intent", "landed")
+            if field in record
+        }
+
+    def _prepare_repos(self, task: StoryTask) -> None:
+        """Resolve ``task``'s target repositories and mount their checkouts, or pause
+        naming the metadata or checkout to fix. Nothing has been dispatched yet."""
+        workspace = self.policy.workspace
+        binding = task.ticket
+        try:
+            names = multirepo.resolve_item(
+                self.paths,
+                workspace,
+                task.story_key,
+                self.state.spec_folder,
+                binding.epic_slug if binding else "",
+                binding.id if binding else "",
+            )
+            reserved = self.state.worker_repos
+            if reserved and set(names) != set(reserved):
+                raise multirepo.WorkspaceError(
+                    f"its coordinator reserved {', '.join(reserved)}, but it is now assigned "
+                    f"{', '.join(names)}, which another ticket may be working in. Restore the "
+                    "assignment"
+                )
+            multirepo.prepare(
+                self._control_root,
+                self.run_dir,
+                self.policy,
+                task,
+                names,
+                self._save,
+                self._worktree_flow.seed_code_checkout(task),
+            )
+        except (verify.GitError, OSError) as exc:
+            self._escalation_pause(
+                f"{task.story_key} cannot start: {exc}. Then `bmad-loop resume "
+                f"{self.state.run_id}`",
+                task.story_key,
+                cause=exc,
+            )
+        if self.policy.verify.commands:
+            return
+        for name in names:
+            if not dict(workspace.verify).get(name):
+                self.journal.append("workspace-unverified", story_key=task.story_key, repo=name)
+
+    def _close_deferred_repos(self) -> None:
+        """Finish a deferral that was cut short before every code checkout of its item
+        was closed. The item is settled, so no other resume path comes back to it."""
+        for task in self.state.tasks.values():
+            if task.phase == Phase.DEFERRED:
+                self._worktree_flow.close_code_checkouts(task)
+
+    def _rewind_repos(self, task: StoryTask, *, restart: bool = False) -> None:
+        """Undo a rejected attempt in the code checkouts, ahead of the documents
+        rollback: the attempt is parked on recovery refs first, and a checkout that
+        cannot be rewound pauses with it untouched."""
+        if not task.code_repos:
+            return
+        try:
+            if restart:
+                multirepo.restart(self.policy, task, self.state.run_id, self.journal, self._save)
+            else:
+                multirepo.rewind(self.policy, task, self.state.run_id, self.journal)
+        except (verify.GitError, OSError) as exc:
+            self._escalation_pause(
+                f"{exc}. Then `bmad-loop resume {self.state.run_id}`", task.story_key, cause=exc
+            )
+
     def _dev_phase(self, task: StoryTask, resume_result: SessionResult | None = None) -> bool:
+        if self.policy.workspace.enabled:
+            self._prepare_repos(task)
         if resume_result is None:
             # DW-523: probe before anything below mutates the task, so an
             # `environment` pause leaves nothing to roll back on resume.
@@ -5812,6 +6007,18 @@ class Engine:
         # annotation rides this story's own commit. `snapshot` is armed inside
         # the close, before its write, so both failure arms below hold the ids to
         # reopen no matter where in the window a raise lands.
+        if task.code_repos:
+            try:
+                multirepo.finalize(
+                    self._control_root, self.policy, task, message, self._save, self.journal
+                )
+            except (verify.GitError, OSError) as exc:
+                self._escalation_pause(
+                    f"cannot commit {task.story_key}'s code: {exc}. Then `bmad-loop resume "
+                    f"{self.state.run_id}`",
+                    task.story_key,
+                    cause=exc,
+                )
         snapshot: list[_ArmedClose] = []
         park_record: tuple[Path, str | None] | None = None
         plan_undo: object | None = None
@@ -5881,7 +6088,17 @@ class Engine:
             self._restore_deferred_closes(task, snapshot)
             self._restore_park_record(task, park_record)
             unrestored = self._undo_terminal_plan_write(task, plan_undo)
-            self._escalate(task, f"commit failed: {e}" + (f"; {unrestored}" if unrestored else ""))
+            reason = f"commit failed: {e}" + (f"; {unrestored}" if unrestored else "")
+            if task.code_repos:
+                # The code is committed and verified, so nothing is left to re-drive:
+                # the task stays COMMITTING and a resume retries this commit alone.
+                self._escalation_pause(
+                    f"{task.story_key}: the BMAD documents {reason}. Its code commits are kept; "
+                    f"clear the cause, then `bmad-loop resume {self.state.run_id}`",
+                    task.story_key,
+                    cause=e,
+                )
+            self._escalate(task, reason)
         except BaseException:
             # A failed commit is not the only way out of this window: the signal
             # handler `_run` installed raises RunStopped from wherever the main
@@ -7910,7 +8127,7 @@ class Engine:
         ``pass-mutated-tree``, and the token carries a :class:`LedgerPin`.
         """
         self._invalidate_verify_reuse("superseded")
-        if verify.preflight_required(self.policy):
+        if verify.preflight_required(self.policy, self._workspace_commands(task.code_repos)):
             # The environment preflight (DW-523): a failed probe is an env fault
             # with cause "probe", returned BEFORE any command runs — so there are
             # no command records, and the env fault rides the existing escalation
@@ -7918,10 +8135,14 @@ class Engine:
             probe = self._run_environment_probes(task, site=f"verify:{verification_stage}")
             if not probe.ok:
                 return verify.environment_preflight_outcome(probe), NO_VERIFY_COMMANDS
-        mintable = self._verify_reuse_mintable(verification_stage)
+        mintable = not task.code_repos and self._verify_reuse_mintable(verification_stage)
         exclude = self._verify_reuse_exclude() if mintable else ()
         before = self._verify_reuse_snapshot(exclude) if mintable else None
-        results = tuple(verify.run_verify_commands(self.policy, self.workspace.root))
+        results = tuple(
+            multirepo.commands(self.policy, task.code_repos)
+            if task.code_repos
+            else verify.run_verify_commands(self.policy, self.workspace.root)
+        )
         sequence = self._journal_verify_command_results(task, verification_stage, results)
         self._stop_if_verify_interrupted(results)
         outcome = verify.verify_command_results_outcome(
@@ -7935,9 +8156,18 @@ class Engine:
             self._mint_verify_reuse(task, verification_stage, exclude, before, outcome, records)
         return outcome, records
 
-    def _verify_integration_candidate(self, task: StoryTask, cwd: Path) -> VerifyOutcome:
+    def _workspace_commands(self, records: multirepo.Records | None) -> tuple[str, ...] | None:
+        """What a verify pass over a workspace item's checkouts would run; None, the
+        ``[verify] commands`` themselves, for any other task."""
+        return multirepo.effective_commands(self.policy, records) if records else None
+
+    def _verify_integration_candidate(
+        self, task: StoryTask, cwd: Path, records: multirepo.Records | None = None
+    ) -> VerifyOutcome:
         """Run ``[verify] commands`` on a unit's composed integration candidate at
-        ``cwd`` (`WorktreeFlow._prepare_candidate`) and classify the result.
+        ``cwd`` (`WorktreeFlow._prepare_candidate`) and classify the result. With
+        ``records``, a workspace item's composed code checkouts, its own commands run
+        in those; ``cwd`` is the folder holding them.
 
         The environment preflight probes the candidate root first; the command
         results are journalled under the ``candidate`` verification stage, and a
@@ -7951,11 +8181,15 @@ class Engine:
         overlay = self._candidate_verify_env()
         env_token = install_env_overlay(overlay) if overlay else None
         try:
-            if verify.preflight_required(self.policy):
+            if verify.preflight_required(self.policy, self._workspace_commands(records)):
                 probe = self._run_environment_probes(task, site="verify:candidate", root=cwd)
                 if not probe.ok:
                     return verify.environment_preflight_outcome(probe)
-            results = tuple(verify.run_verify_commands(self.policy, cwd))
+            results = tuple(
+                multirepo.commands(self.policy, records)
+                if records
+                else verify.run_verify_commands(self.policy, cwd)
+            )
             self._journal_verify_command_results(task, "candidate", results)
             self._stop_if_verify_interrupted(results)
             return verify.verify_command_results_outcome(
@@ -8661,7 +8895,7 @@ class Engine:
                 verification_stage=verification_stage,
                 verification_sequence=verification_sequence,
                 command_index=command_index,
-                command=result.command,
+                command=result.shown,
                 returncode=result.returncode,
                 output_tail=result.output_tail,
                 # The discriminator rides the record because its readers are
@@ -8721,6 +8955,8 @@ class Engine:
         re-latches the replay through `_finish_inflight`'s post-replay arm instead of
         falling to resume-restart. Every other outcome clears it."""
         origin = task.reverify_from
+        for checkout in task.code_repos.values():
+            checkout.pop("closed", None)  # kept by the deferral, and in use again
         record = latest_completed_dev_record(task)
         if record is None or record.result_json is None:
             task.reverify_from = ""
@@ -10230,7 +10466,7 @@ class Engine:
             # value cannot drift from the directory `runsetup.make_adapters`
             # pointed this run's SignalWatcher at — the producer and the consumer
             # of one channel, derived by one function from the same two inputs.
-            "BMAD_LOOP_EVENTS_DIR": str(events_dir_for(self.paths.project, self.run_dir.name)),
+            "BMAD_LOOP_EVENTS_DIR": str(events_dir_for(self._control_root, self.run_dir.name)),
             "BMAD_LOOP_TASK_ID": task_id,
             "BMAD_LOOP_STORY_KEY": task.story_key,
             # A worker run's slot pair (`workerrun`); empty for every other run.
@@ -10405,6 +10641,27 @@ class Engine:
                         user_skill_rows.append(
                             (skill, found.root, module_record_version(found.path.parent, skill))
                         )
+        bystanders: dict[Path, multirepo.Bystander] = {}
+        if task.code_repos:
+            if cfg.permission_mode == "sandboxed":
+                # The packaged sandbox grants cover the session's own checkout only.
+                # Widening them is the operator's decision, never this loop's.
+                self._escalation_pause(
+                    f"[adapter] {role} runs {cfg.name} sandboxed, which cannot write the code "
+                    'repositories of a workspace item: set permission_mode = "bypass" for it, '
+                    f"then `bmad-loop resume {self.state.run_id}`",
+                    task.story_key,
+                )
+            try:
+                multirepo.validate_records(self._control_root, self.policy, task)
+                prompt += multirepo.session_context(task, self.run_dir, self.policy.workspace)
+                bystanders = multirepo.observe_bystanders(self._control_root, self.policy, task)
+            except (OSError, verify.GitError) as exc:
+                self._escalation_pause(
+                    f"{exc}. Then `bmad-loop resume {self.state.run_id}`",
+                    task.story_key,
+                    cause=exc,
+                )
         spec = SessionSpec(
             task_id=task_id,
             role=role,
@@ -10483,6 +10740,12 @@ class Engine:
             skill_dir=skill_dir,
             user_skill_ids=user_skill_ids,
         )
+        # A process death during dispatch must not leave the preceding session's
+        # tip as evidence that new in-place commits belong to the operator.
+        if any("tip" in record for record in task.code_repos.values()):
+            for record in task.code_repos.values():
+                record.pop("tip", None)
+            self._save()
         self.journal.set_active_log(task_id)
         for skill, root, version in user_skill_rows:
             self.journal.append(
@@ -10510,7 +10773,12 @@ class Engine:
         result: SessionResult | None = None
         ended = False
         try:
-            result = adapter.run(spec)
+            try:
+                result = adapter.run(spec)
+            finally:
+                # Persist with the replayable result (or the crash/stop state),
+                # before usage accounting can fail.
+                multirepo.note_tips(task, self.journal)
             # Worked time leaves out what the adapter measured as waiting, not
             # working: a usage-window quota wait and a prompt parked on a human.
             # Banked first, so the subtraction meets the stretch that holds them.
@@ -10606,6 +10874,8 @@ class Engine:
             # that window, the resume path can see the session instead of a stale
             # dev-running task with no evidence; usage stays best-effort metadata,
             # not a durability gate.
+            if bystanders:
+                multirepo.checkpoint_bystanders(task, bystanders)
             self._save()
             usage = adapter.read_usage(result)
             task.attach_session_usage(task_id, usage)
@@ -10692,6 +10962,8 @@ class Engine:
             owner = owner_run_dir()
             if owner is not None and read_stop_request_mode(owner) == "hard":
                 raise RunStopped(via="stop-request")
+        if bystanders:
+            self._check_bystanders(task)
         self._emit(
             "post_session",
             task,

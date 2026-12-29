@@ -459,6 +459,16 @@ def status_document(state: RunState, *, graceful_stop_pending: bool = False) -> 
             "followup_review_recommended": task.followup_review_recommended,
             "adapters_used": adapters_used,
             "ticket": _ticket_projection(task),
+            **(
+                {
+                    "repositories": {
+                        name: {k: r[k] for k in ("base", "target", "commit", "landed") if k in r}
+                        for name, r in task.code_repos.items()
+                    }
+                }
+                if task.code_repos
+                else {}
+            ),
             "worker": _worker_projection(state, key),
         }
         # per observed model (DW-618): present only when a session was split

@@ -231,6 +231,31 @@ def _window_ids(mux: PsmuxMultiplexer, session: str) -> set[str]:
             time.sleep(0.1)
 
 
+def _read_set_option(
+    mux: PsmuxMultiplexer, session: str, key: str, *, rewrite: list[str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """`show-options` for a session option the test has just set, re-asked while
+    psmux answers exit 0 with nothing.
+
+    psmux's client stops reading on any socket error but a timeout and exits 0
+    with what it got (`send_control_with_response_bounded`, source-read at
+    v3.4.0), so one empty answer is not proof the option is unset. `set-option`
+    goes through the same call, so its exit 0 is not proof of the write either:
+    pass that argv as ``rewrite`` to repeat it before each re-read.
+
+    An option that is really unset stays empty for the whole 5s and comes back
+    empty, so a changed premise still fails. A read that answers or fails is
+    never re-asked."""
+    deadline = time.monotonic() + 5
+    while True:
+        proc = mux._run(["show-options", "-qv", "-t", session, key], check=False)
+        if proc.returncode != 0 or proc.stdout.strip() or time.monotonic() >= deadline:
+            return proc
+        time.sleep(0.1)
+        if rewrite is not None:
+            mux._run(rewrite, check=False)
+
+
 def _mint_probe_window(
     mux: PsmuxMultiplexer, session: str, name: str, cwd: Path, argv: list[str] = PARKED_ARGV
 ) -> str:
@@ -521,7 +546,8 @@ def test_premise_version_leads_with_a_tmux_triple():
 
 def test_premise_window_scoped_option_write_lands_at_session_scope(probe):
     mux, session, windows = probe
-    written = mux._run(["set-option", "-w", "-t", windows[0], "@probe", "v"], check=False)
+    write = ["set-option", "-w", "-t", windows[0], "@probe", "v"]
+    written = mux._run(write, check=False)
     assert written.returncode == 0, "set-option -w no longer even accepts a window target"
     read_back = mux._run(["show-options", "-wqv", "-t", windows[0], "@probe"], check=False)
     # rc first: an empty stdout from a FAILED read would satisfy the emptiness
@@ -533,7 +559,7 @@ def test_premise_window_scoped_option_write_lands_at_session_scope(probe):
     )
     # Not merely unstored: the -w write silently landed in the session's single
     # map. That misrouting is why the channel encodes the window id in the KEY.
-    at_session = mux._run(["show-options", "-qv", "-t", session, "@probe"], check=False)
+    at_session = _read_set_option(mux, session, "@probe", rewrite=write)
     assert at_session.returncode == 0, f"session-scope read failed: {at_session.stderr.strip()!r}"
     assert at_session.stdout.strip() == "v", (
         "the -w write no longer lands at session scope — the option channel's "
@@ -587,7 +613,7 @@ def test_premise_option_values_survive_the_control_line(probe):
         written = mux._run(["set-option", "-t", session, "@rt", value], check=False)
         if written.returncode != 0:
             return False, ""
-        got = mux._run(["show-options", "-qv", "-t", session, "@rt"], check=False)
+        got = _read_set_option(mux, session, "@rt")
         assert (
             got.returncode == 0
         ), f"probe setup: show-options after {value!r} failed: {got.stderr.strip()!r}"
@@ -1017,7 +1043,7 @@ def test_adopted_a_dash_leading_option_value_is_stored(probe):
         seeded = mux._run(["set-option", "-t", session, "@k", "seed"], check=False)
         assert seeded.returncode == 0, f"probe setup: seeding @k failed: {seeded.stderr.strip()!r}"
         mux.set_session_option(session, "@k", value)
-        got = mux._run(["show-options", "-qv", "-t", session, "@k"], check=False)
+        got = _read_set_option(mux, session, "@k")
         assert got.returncode == 0, f"probe setup: reading @k back failed: {got.stderr.strip()!r}"
         assert got.stdout.strip() == value, (
             f"psmux no longer stores the `-`-leading option value {value!r} (psmux/psmux#583, "
@@ -1056,7 +1082,7 @@ def test_premise_an_argv_flag_shaped_option_value_is_not_stored(probe, value, ou
     seeded = mux._run(["set-option", "-t", session, "@k", "seed"], check=False)
     assert seeded.returncode == 0, f"probe setup: seeding @k failed: {seeded.stderr.strip()!r}"
     written = mux._run(["set-option", "-t", session, "@k", value], check=False)
-    got = mux._run(["show-options", "-qv", "-t", session, "@k"], check=False)
+    got = _read_set_option(mux, session, "@k")
     assert got.returncode == 0, f"probe setup: reading @k back failed: {got.stderr.strip()!r}"
     observed = (written.returncode, got.stdout.strip())
     assert observed == outcome, (

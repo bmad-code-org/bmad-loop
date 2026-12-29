@@ -9107,6 +9107,11 @@ def _verify_shared_gates(
         byte-for-byte — while the observation arm records it as unknown rather
         than as a confident answer it never got.
         """
+        if task.code_repos:
+            # The documents checkout proves nothing about a workspace item's code.
+            from . import multirepo
+
+            return any(multirepo.patches(task.code_repos).values())
         return _changes_since(
             paths.repo_root,
             proof_baseline,
@@ -9866,6 +9871,10 @@ class CommandResult:
     POSITIONAL arguments; a field inserted anywhere else would silently re-bind
     them.
 
+    ``label`` and ``cwd`` are set on a workspace item's results, whose commands run
+    in several checkouts: the repositories a command ran for, and where. ``command``
+    stays the text that ran, because the environment-fault reading parses it.
+
     ``interrupted`` marks a result a HARD stop request cut short (DW-353): the
     command was killed mid-run, or never spawned because an earlier command was
     already interrupted. It is not a verdict on the command — never a failure,
@@ -9882,6 +9891,13 @@ class CommandResult:
     stderr_full_bytes: int | None = None
     spawn_error: str | None = None
     interrupted: bool = False
+    label: str = ""
+    cwd: Path | None = None
+
+    @property
+    def shown(self) -> str:
+        """``command`` as an operator or a journal should read it."""
+        return f"[{self.label}] {self.command}" if self.label else self.command
 
 
 class VerifyInterrupted(Exception):
@@ -10315,7 +10331,7 @@ def _env_fault_outcome(result: CommandResult, reason: str, cause: str) -> Verify
     (fix the environment, re-arm) is the same because the remedy is."""
     output = "" if result.spawn_error is not None else f"\n{result.output_tail}"
     return VerifyOutcome.escalate(
-        f"verify environment fault ({reason}): {result.command}\n"
+        f"verify environment fault ({reason}): {result.shown}\n"
         f"{_ENV_FAULT_CLAUSES[cause]} — this is the run environment, "
         "not the story; fix the environment, then re-arm the escalation "
         "(the attempt budget resets on re-arm), or keep the attempt's work with "
@@ -10357,13 +10373,13 @@ def verify_command_results_outcome(
     An interrupted result (DW-353) is not classifiable at all and raises
     :class:`VerifyInterrupted` before anything else is read: the engine raises
     ``RunStopped`` on one before reaching here, so this is a backstop."""
-    interrupted = [result.command for result in results if result.interrupted]
+    interrupted = [result.shown for result in results if result.interrupted]
     if interrupted:
         raise VerifyInterrupted(
             f"verify results interrupted by a hard stop request: {', '.join(interrupted)}"
         )
     for result in results:
-        found = _env_fault_cause(result, cwd, env_fault_rc=env_fault_rc)
+        found = _env_fault_cause(result, result.cwd or cwd, env_fault_rc=env_fault_rc)
         if found is not None:
             cause, reason = found
             return _env_fault_outcome(result, reason, cause)
@@ -10375,7 +10391,7 @@ def verify_command_results_outcome(
                     f"timed out after {command_timeout_min} min (the per-command verify time limit)"
                 )
             return VerifyOutcome.retry(
-                f"verify command failed (rc={result.returncode}): {result.command}\n{detail}",
+                f"verify command failed (rc={result.returncode}): {result.shown}\n{detail}",
                 fixable=True,
             )
     return VerifyOutcome.passed()
@@ -10410,11 +10426,14 @@ class ProbeOutcome:
 ProbeSink = Callable[[ProbeOutcome], None]
 
 
-def preflight_required(policy: Policy) -> bool:
+def preflight_required(policy: Policy, commands: Sequence[str] | None = None) -> bool:
     """Whether a verify composition runs the environment preflight: only when it
-    would run a ``[verify]`` command at all, and only when probes are configured.
-    With no probes (the default) nothing extra spawns, journals or changes."""
-    return bool(policy.verify.commands) and bool(policy.environment.probes)
+    would run a verify command at all, and only when probes are configured.
+    With no probes (the default) nothing extra spawns, journals or changes.
+    ``commands`` is what the composition would run when that is not
+    ``[verify] commands`` (a workspace item: :func:`multirepo.effective_commands`)."""
+    would_run = policy.verify.commands if commands is None else commands
+    return bool(would_run) and bool(policy.environment.probes)
 
 
 def _timed_out_leg(result: CommandResult) -> bool:
@@ -11085,8 +11104,13 @@ def verify_commands_outcome(
     on_results: CommandSink | None = None,
     on_probes: ProbeSink | None = None,
     reuse: VerifyReuse | None = None,
+    records: dict[str, dict[str, str]] | None = None,
 ) -> VerifyOutcome:
     """Run the policy's deterministic verify commands and classify the results.
+
+    ``records`` are a workspace item's code checkouts. Its commands then run in those
+    (:func:`multirepo.commands`) instead of ``cwd``; the preflight, the sink and the
+    classification are the same ones either way.
 
     ``on_results`` observes the results BEFORE they are classified, which is the
     same order ``Engine._verify_commands_with_results`` uses on the dev side:
@@ -11123,7 +11147,11 @@ def verify_commands_outcome(
     (``hard-stop``) instead, so the stop is honoured before any commit. On a
     decline the commands run as if no reuse had been asked. ``on_decision`` must not raise, under the same contract as
     ``on_results``."""
-    if preflight_required(policy):
+    from . import multirepo
+
+    if preflight_required(
+        policy, multirepo.effective_commands(policy, records) if records else None
+    ):
         probe = run_environment_probes(policy, cwd)
         if on_probes is not None:
             on_probes(probe)
@@ -11140,7 +11168,7 @@ def verify_commands_outcome(
         reuse.on_decision(decision)
         if decision.reused:
             return reuse.outcome
-    results = run_verify_commands(policy, cwd)
+    results = multirepo.commands(policy, records) if records else run_verify_commands(policy, cwd)
     if on_results is not None:
         on_results(tuple(results))
     return verify_command_results_outcome(
@@ -11155,6 +11183,7 @@ def _verify_review_commands(
     policy: Policy,
     paths: ProjectPaths,
     *,
+    task: StoryTask | None = None,
     on_results: CommandSink | None = None,
     on_probes: ProbeSink | None = None,
     reuse: VerifyReuse | None = None,
@@ -11204,8 +11233,14 @@ def _verify_review_commands(
     fourth gate reaching past it would re-open #695. Enforced, not merely stated
     — see ``tests/test_portability_guard.py``.
     """
+    records = task.code_repos if task is not None else {}
     return verify_commands_outcome(
-        policy, paths.repo_root, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy,
+        paths.repo_root,
+        on_results=on_results,
+        on_probes=on_probes,
+        reuse=None if records else reuse,
+        records=records,
     )
 
 
@@ -11297,7 +11332,7 @@ def verify_review(
         )
 
     return _verify_review_commands(
-        policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
     )
 
 
@@ -11344,7 +11379,7 @@ def verify_review_stories(
     if status != "done":
         return VerifyOutcome.retry(f"spec status is {status!r}, expected 'done'")
     return _verify_review_commands(
-        policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
     )
 
 
@@ -11399,7 +11434,7 @@ def verify_review_tickets(
         if actions is not None:
             return actions
         return _verify_review_commands(
-            policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+            policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
         )
     expected = PLAN_DONE if entered_status == PLAN_DONE else PLAN_BUILT
     if status != expected:
@@ -11416,7 +11451,7 @@ def verify_review_tickets(
             )
         return VerifyOutcome.retry(f"plan status is {status!r}, expected {expected!r}: {plan}")
     return _verify_review_commands(
-        policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
     )
 
 
@@ -11510,7 +11545,7 @@ def verify_review_bundle(
         )
 
     return _verify_review_commands(
-        policy, paths, on_results=on_results, on_probes=on_probes, reuse=reuse
+        policy, paths, task=task, on_results=on_results, on_probes=on_probes, reuse=reuse
     )
 
 

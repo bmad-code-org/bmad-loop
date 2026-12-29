@@ -1353,7 +1353,7 @@ class DashboardScreen(Screen[None]):
             # (which reads as missing data). "-" means the task has no tokens at all.
             tokens = f"{weighted:,}" if has_tokens else "-"
             raw = f"{task.tokens.total:,}" if has_tokens else "-"
-            info = task.defer_reason or (task.commit_sha or "")[:12]
+            info = task.defer_reason or task.repo_summary() or (task.commit_sha or "")[:12]
             agent = _story_agent(agents, key)
             live = data.live_work_stretch(task, key, agent, now) if running else 0.0
             clock = worked_cell(

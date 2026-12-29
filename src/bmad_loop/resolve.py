@@ -406,7 +406,9 @@ def build_context(
         # code and git may live in the run's separately configured repository root.
         # Serialize the caller's live snapshot without another canonicalization step:
         # these are stable POSIX-form context strings, not a new path-resolution seam.
-        "project_root": current_project_root.as_posix(),
+        "project_root": rebase_recorded_project_path(
+            state.bmad_root, state, current_project_root
+        ).as_posix(),
         "code_root": current_code_root.as_posix(),
         # Absolute, matching the shape `bmad-loop-resolve/SKILL.md` documents: an
         # isolated unit's `spec_file` is persisted RELATIVE to the mount project
@@ -481,6 +483,22 @@ def build_context(
         # branch. A spec shared with the re-drive keeps the ordinary resolution.
         "worker_of": state.worker_of or None,
     }
+    # Workspace mode: `code_root` is then the BMAD repository itself, so name the code
+    # repositories the item targets: the checkout its attempt edited, and the operator's
+    # own one, on the branch a re-drive is cut from.
+    if task and task.code_repos:
+        context["code_repos"] = {
+            name: {
+                **{
+                    field: rebase_recorded_project_path(
+                        Path(record[key]), state, current_project_root
+                    ).as_posix()
+                    for field, key in (("checkout", "active"), ("repository", "repo"))
+                },
+                "target": record["target"],
+            }
+            for name, record in task.code_repos.items()
+        }
     # Stories mode: hand the resolver the manifest intent (the story entry) and a
     # sentinel indicator, so it sees WHAT the story is meant to do and WHETHER the
     # frozen spec even exists yet (a sentinel has no plan to edit — resolve the

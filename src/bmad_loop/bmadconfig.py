@@ -118,12 +118,28 @@ class ProjectPaths:
     # outside the project (``ticketstore``). Every artifact dir under it is shared:
     # :meth:`rebased` leaves it unmoved, and a worktree mount is redirected to it.
     shared_store: Path | None = None
+    # workspace mode only: the parent folder the run was launched from. ``project`` is
+    # then the BMAD documents repository beside the code (`multirepo`).
+    workspace_root: Path | None = None
 
     def __post_init__(self) -> None:
         if self.output_folder is None:
             object.__setattr__(self, "output_folder", (self.project / "_bmad-output").resolve())
         if self.repo_root is None:
             object.__setattr__(self, "repo_root", self.project)
+
+    @property
+    def config_root(self) -> Path:
+        """The folder whose ``.bmad-loop`` holds the policy, the CLI profiles and the
+        runs, and whose path keys the plugin grants, which live outside it
+        (``runs.plugin_grants_path``). What BMAD itself reads (skills, hooks,
+        ``tickets.py``, park records) is always under ``project``."""
+        return self.workspace_root or self.project
+
+    @property
+    def plugin_root(self) -> Path:
+        """The folder a run discovers project plugins in."""
+        return self.workspace_root or self.repo_root
 
     @property
     def sprint_status(self) -> Path:
@@ -165,6 +181,7 @@ class ProjectPaths:
             ),
             ignored_v6_keys=self.ignored_v6_keys,
             shared_store=self.shared_store,
+            workspace_root=self.workspace_root,
         )
 
     def with_initiative(self, child: str) -> ProjectPaths:
@@ -697,6 +714,29 @@ def _load_legacy(config_path: Path) -> dict[object, object]:
 
 
 def load_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
+    """The BMAD paths of ``project``, or, when its policy enables a workspace, those of
+    the workspace's BMAD repository."""
+    from . import multirepo, policy, verify  # lazy: verify imports this module
+
+    config = project / ".bmad-loop" / "policy.toml"
+    workspace = policy.load_workspace(config)
+    if not workspace.enabled:
+        return load_project_paths(project, want_tickets=want_tickets)
+    try:
+        docs, _ = multirepo.roots(project, workspace)
+    except (verify.GitError, OSError) as exc:
+        raise BmadConfigError(f"{config}: {exc}") from exc
+    paths = load_project_paths(docs, want_tickets=want_tickets)
+    owned = (paths.output_folder, paths.implementation_artifacts, paths.planning_artifacts)
+    if paths.repo_root != docs or any(not folder.is_relative_to(docs) for folder in owned):
+        raise BmadConfigError(
+            f"{config}: every BMAD path must lie inside the workspace.bmad repository {docs}"
+        )
+    return replace(paths, workspace_root=project.resolve())
+
+
+def load_project_paths(project: Path, *, want_tickets: bool = False) -> ProjectPaths:
+    """Read this BMAD project directly, ignoring any workspace policy on disk."""
     # `want_tickets`: the caller is about to drive the v7 ticket tree, so a mixed
     # install (v6 keys left beside the v7 marker) resolves as v7 — module docstring.
     # The root must canonicalize or there is no consistent ProjectPaths to hand back

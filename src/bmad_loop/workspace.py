@@ -1021,7 +1021,7 @@ def _gitfile_admin(wt: Path) -> Path | None:
 
 
 def stranded_submodule_clone_records(
-    repo_root: Path, probed: Iterable[Path] = ()
+    repo_root: Path, probed: Iterable[Path] = (), *, checkout: Path | None = None
 ) -> list[CloneDegrade]:
     """One :data:`CloneDegrade` per worktree-private submodule clone held by an
     admin entry of ``repo_root`` whose checkout has no ``.git`` left; ``[]`` when
@@ -1040,6 +1040,9 @@ def stranded_submodule_clone_records(
     dir the gitfile of a checkout in ``probed`` names (a checkout moved by hand,
     which that probe already reported). The gitlink commits are read from the
     admin dir's HEAD.
+
+    ``checkout`` limits the answer to that one worktree's entry, for a caller about to
+    remove it alone.
 
     A locked entry is reported too: git keeps it, but only until it is unlocked
     and pruned, so the caller confirms afterwards which clones really went.
@@ -1069,7 +1072,7 @@ def stranded_submodule_clone_records(
     records: list[CloneDegrade] = []
     for admin in admin_dirs:
         try:
-            records.extend(_stranded_entry_records(admin, claimed))
+            records.extend(_stranded_entry_records(admin, claimed, checkout))
         except (verify.GitError, OSError, RuntimeError, ValueError) as e:
             records.append(
                 (
@@ -1081,7 +1084,9 @@ def stranded_submodule_clone_records(
     return records
 
 
-def _stranded_entry_records(admin: Path, claimed: set[Path]) -> list[CloneDegrade]:
+def _stranded_entry_records(
+    admin: Path, claimed: set[Path], checkout: Path | None
+) -> list[CloneDegrade]:
     """:func:`stranded_submodule_clone_records`' records for one admin entry."""
     pointer = admin / "gitdir"
     if pointer.is_symlink() or not pointer.is_file():
@@ -1092,6 +1097,8 @@ def _stranded_entry_records(admin: Path, claimed: set[Path]) -> list[CloneDegrad
     marker = admin / back  # an absolute back-pointer replaces the base
     if os.path.lexists(marker) or admin.resolve() in claimed:
         return []  # a live checkout: its own probe answers for it
+    if checkout is not None and marker.parent.resolve() != checkout.resolve():
+        return []
     modules = admin / "modules"
     if not modules.is_dir() or modules.is_symlink():
         return []
