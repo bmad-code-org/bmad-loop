@@ -36,9 +36,9 @@ Module identity (name, code, version) comes from `./assets/module.yaml`.
 - The user asked for one in their arguments — `upgrade`, `update`, `upgrade tool and skills`, or similar.
 - The orchestrator tool is already installed under uv: run `uv tool list` and look for a `bmad-loop` entry. (A bare `bmad-loop --version` is **not** sufficient on its own — it can be satisfied by a source checkout or unrelated virtualenv; see step 1 below.)
 
-Otherwise it is a **fresh install**. State the decision to the user before proceeding — e.g. "Detected an existing bmad-loop install — running an upgrade: tool + skills" or "No existing install detected — running a fresh setup".
+Otherwise it is a **fresh install**. State the decision to the user before proceeding — e.g. "Detected a uv-managed installation. I’ll check its version before upgrading" or "No existing install detected — running a fresh setup".
 
-If the user provides arguments (e.g. `accept all defaults`, `--headless`, `upgrade`), use them and skip interactive prompting. Still display the full confirmation summary at the end.
+Use supplied choices for setup. Defaults and unattended mode do not authorize changing a pin, registering persistent hooks or replacing existing skill directories. In unattended mode, report missing approvals and stop before the affected action.
 
 ## Register Help Entries
 
@@ -65,30 +65,13 @@ Unless the user explicitly asked to skip it (e.g. `skills only` / `--no-tool`), 
 
 2. **Install or upgrade from the Git repository** (the `[tui]` extra pulls in the Textual dashboard so `bmad-loop tui` works). `uv tool install` puts `bmad-loop` in uv's own managed environment, so there's no PEP 668 externally-managed conflict and no need for `--user`, an activated virtualenv, or `--break-system-packages`.
 
-   - **Fresh install** (no uv-managed `bmad-loop`):
+   Check the existing uv source and version. Preserve any pin unless the user selects a different release. For a fresh install or upgrade, show the exact published tag from the official repository and the proposed command. Use a moving branch only when explicitly requested. If the release cannot be verified, stop and ask for a ref.
 
-     ```bash
-     uv tool install "bmad-loop[tui] @ git+https://github.com/bmad-code-org/bmad-loop.git"
-     ```
+   ```bash
+   uv tool install "bmad-loop[tui] @ git+https://github.com/bmad-code-org/bmad-loop.git@v<X.Y.Z>"
+   ```
 
-     Pin a release tag for reproducibility by appending `@v<X.Y.Z>` to the Git URL.
-
-   - **Upgrade** (uv already manages `bmad-loop`):
-
-     1. Record the current version first so you can report the delta: `bmad-loop --version`.
-     2. Default — follow `main` (or the currently pinned tag):
-
-        ```bash
-        uv tool upgrade bmad-loop --reinstall
-        ```
-
-        The `--reinstall` is **required** for a Git source: a plain `uv tool upgrade` reuses the cached commit and won't pull new code. Then **offer to pin a release tag** for reproducibility — if the user wants a specific version, move to it with:
-
-        ```bash
-        uv tool install --force "bmad-loop[tui] @ git+https://github.com/bmad-code-org/bmad-loop.git@v<X.Y.Z>"
-        ```
-
-     3. Re-run `bmad-loop --version` and note the before → after for the confirmation step.
+   For an approved change of release, use `uv tool install --force` with the selected tag. For an explicitly requested refresh of the existing Git source, use `uv tool upgrade bmad-loop --reinstall`. Verify `bmad-loop --version` before continuing.
 
 3. **Bootstrap the project** — install the coding-CLI hooks, the bundled `bmad-loop-*` skills, the `.bmad-loop/policy.toml` template, and the gitignore entry (idempotent).
 
@@ -96,7 +79,7 @@ Unless the user explicitly asked to skip it (e.g. `skills only` / `--no-tool`), 
 
    > "Which coding CLI(s) should the orchestrator drive — `claude`, `codex`, `gemini`, `copilot`, and/or `antigravity`? You can pick more than one. [claude]"
 
-   Build the command with one `--cli <name>` per selected CLI (the flag is repeatable). **On an upgrade, append `--force-skills`** so the per-project skill copies are actually refreshed — without it `init` skips every existing skill dir and the project keeps stale skills against the upgraded tool. On a fresh install, omit it.
+   Show the CLI targets, persistent hooks, policy and ignore changes. Obtain approval before running init. Existing skill directories stay intact by default. On upgrade identify any stale copies, list their paths and warn that replacing them also overwrites local edits and the setup skill itself. Use `--force-skills` only after separate approval. If declined, explain any version mismatch. For externally managed skills use `--no-skills`.
 
    ```bash
    # fresh install, claude only (default)
@@ -105,15 +88,11 @@ Unless the user explicitly asked to skip it (e.g. `skills only` / `--no-tool`), 
    # fresh install, multiple, e.g. claude + codex + gemini
    bmad-loop init --project "{project-root}" --cli claude --cli codex --cli gemini
 
-   # upgrade — refresh the bundled skills in place
+   # only after explicit approval to replace the listed skill directories
    bmad-loop init --project "{project-root}" --cli claude --force-skills
    ```
 
    Names must be exactly `claude`, `codex`, `gemini`, `copilot`, or `antigravity` — `init` errors on an unknown profile and lists the valid ones. `init` prints any one-time first-run notes per CLI (e.g. start `claude` once in the project and accept the workspace-trust + hooks-approval dialogs before `bmad-loop run` — spawned sessions can't answer first-run dialogs). Relay those notes to the user.
-
-   **Skills are installed automatically:** `init` lays the bundled `bmad-loop-*` skills into the right tree for each selected CLI — `.claude/skills/` for `claude`, `.agents/skills/` for `codex`/`gemini`/`copilot`/`antigravity`. On a fresh install, existing skill dirs are left untouched; on an upgrade, `--force-skills` overwrites them with the bundled copies from the upgraded tool (use `--no-skills` to skip the step and manage skills yourself).
-
-   > **Note:** `--force-skills` also overwrites `bmad-loop-setup` itself (it ships in the same bundle). That's expected and safe — the freshly laid-down setup skill takes effect on the **next** invocation, and your `_bmad/custom/*.toml` overrides (keyed by skill directory name) are untouched.
 
 4. **Preflight** — verify config, sprint-status, git, tmux, and the coding CLI:
 
@@ -139,8 +118,7 @@ Unless the user explicitly asked to skip it (e.g. `skills only` / `--no-tool`), 
 
 Report:
 
-- **Fresh install:** the installed `bmad-loop --version`, that `bmad-loop init` registered hooks, installed the `bmad-loop-*` skills, and wrote policy/gitignore for the selected coding CLI(s) (name each one — e.g. "hooks + skills installed for claude, codex").
-- **Upgrade:** the before → after `bmad-loop --version` (e.g. "upgraded 0.3.1 → 0.3.2", or "already current at 0.3.2"), and that the `bmad-loop-*` skills were **refreshed** (not skipped) with `--force-skills` in each CLI tree.
+- The previous and verified tool versions, selected source, CLI targets and persistent changes made. List which skills were installed, replaced or kept, and any pending work.
 
 Also report:
 

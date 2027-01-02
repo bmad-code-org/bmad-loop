@@ -221,6 +221,20 @@ A stored answer is usable only if it is a JSON object whose `effect` is `build`,
 
 ## What gets published
 
+For a spec-only correction under ignored `implementation_artifacts`, the
+executing session can request an artifact-only check. The engine first
+checks for ordinary changes. If there are none, `verify_dev_bundle` compares
+the scoped ignored files with the snapshot taken before this attempt.
+A pre-existing file with unchanged size and modification time cannot
+satisfy the check. This comparison shows activity, not content quality.
+The journal records `bundle-artifact-only-accepted` and the count.
+Configured checks, review and ledger closure still apply.
+
+In an isolated worktree, publication separately checks the accepted spec,
+its explicitly listed deliverables and destination baselines. A receipt
+alone grants no permission to copy files. See the receipt and publication
+cases in `tests/test_sweep.py`.
+
 The sweep commits each ledger or store change it makes as its own file-scoped commit: only that file is staged, and the whole file is committed.
 
 | Commit message                                                              | When                                                                                                                                                                             |

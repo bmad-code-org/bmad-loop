@@ -51,8 +51,10 @@ bmad-loop runs BMAD stories unattended. It reads your sprint board (or a v6 `bma
 
 ## Quick start
 
+Choose a [release tag](https://github.com/bmad-code-org/bmad-loop/releases) and replace `v<version>` below. Review the project hooks before running `init`.
+
 ```bash
-uv tool install "bmad-loop[tui] @ git+https://github.com/bmad-code-org/bmad-loop.git"
+uv tool install "bmad-loop[tui] @ git+https://github.com/bmad-code-org/bmad-loop.git@v<version>"
 
 cd /path/to/your/bmad/project
 bmad-loop init                   # bundled skills, hooks, .bmad-loop/policy.toml, gitignore
@@ -64,7 +66,7 @@ bmad-loop tui                    # …or drive everything from the dashboard
 
 > **One-time setup:** start the coding CLI once in the project (`claude`) and accept its workspace-trust and hooks prompts before `bmad-loop run`. Spawned sessions can't answer first-run dialogs; see [First-run notes](docs/setup-guide.md#first-run-notes) for each CLI.
 
-On BMAD v7, add the skills with `npx skills add bmad-code-org/bmad-loop`, run `/bmad setup bmad-loop` and then `/bmad-loop-setup`, and set `[stories] source = "tickets"`; see [Installing on BMAD v7](docs/setup-guide.md#installing-on-bmad-v7-bmad-setup).
+On BMAD v7, add the skills with `npx bmad-method install -m bmad-loop`, run `/bmad setup bmad-loop` and then `/bmad-loop-setup`, and set `[stories] source = "tickets"`; see [Installing on BMAD v7](docs/setup-guide.md#installing-on-bmad-v7-bmad-setup).
 
 Every subcommand, flag, `--json` document and exit code is in the [CLI reference](docs/reference/cli.md).
 
@@ -147,9 +149,9 @@ A live dashboard over every run, and a launcher for new ones. It observes runs o
 
 ## Installing and upgrading
 
-`bmad-loop init` installs the three bundled skills — `bmad-loop-resolve`, `bmad-loop-sweep` and `bmad-loop-setup` — into each CLI's skills directory, plus the hook relay and the policy file. Your BMAD install is never modified. If the BMAD-method installer already placed the skills, run `claude "/bmad-loop-setup accept all defaults"`: it installs the tool, wires the hooks, and runs the preflight. On BMAD v7, `npx skills add bmad-code-org/bmad-loop` and `/bmad setup bmad-loop` place the skills and the `bmod-bmad-loop` module record, and `/bmad-loop-setup` then does the rest.
+`bmad-loop init` installs the three bundled skills — `bmad-loop-resolve`, `bmad-loop-sweep` and `bmad-loop-setup` — into each CLI's skills directory, plus the hook relay and the policy file. Your BMAD install is never modified. If the BMAD-method installer already placed the skills, run `claude "/bmad-loop-setup"` to review the release and hooks, then run the preflight. On BMAD v7, `npx bmad-method install -m bmad-loop` and `/bmad setup bmad-loop` place the skills and the `bmod-bmad-loop` module record, and `/bmad-loop-setup` then does the rest.
 
-To upgrade, run `claude "/bmad-loop-setup upgrade"`, or by hand `uv tool upgrade bmad-loop --reinstall` followed by `bmad-loop init --force-skills` in each project. Pinned-tag installs, other CLIs, upgrading and uninstalling are in the [setup guide](docs/setup-guide.md).
+To upgrade, run `claude "/bmad-loop-setup upgrade"`. Review the selected tag and back up local edits before approving any skill replacements. Pinned-tag installs, other CLIs, upgrading and uninstalling are in the [setup guide](docs/setup-guide.md).
 
 ## Configuration
 
