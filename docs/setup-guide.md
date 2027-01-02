@@ -11,7 +11,7 @@ an optional extra.
 
 There are three ways the skills land in a project. The orchestrator's wheel **bundles**
 the skills, so the simplest path is **`uv tool install` + `bmad-loop init`**, which installs them
-itself. On BMAD v7, **`npx skills add` + `bmad setup`** installs them as a module; on
+itself. On BMAD v7, **`npx bmad-method install -m bmad-loop` + `/bmad setup bmad-loop`** installs them as a module; on
 BMAD v6, the **BMAD-method installer** copies them. Either way the
 `/bmad-loop-setup` skill installs the orchestrator tool, picks which coding CLIs to
 drive, and bootstraps the project. For the one-page summary,
@@ -65,13 +65,13 @@ see [Installing and upgrading](../README.md#installing-and-upgrading) in the REA
 BMAD v7 installs modules from `bmod.toml` records. bmad-loop ships one: the
 `bmod-bmad-loop` skill folder is the module record (metadata, never invoked), and each
 `bmad-loop-*` skill carries a `bmod.toml` naming it. Add the record and its skills
-(`npx skills add` asks which skills to install; pick all four), then let `bmad setup`
+with the project installer, then let `bmad setup`
 register the module:
 
 ```bash
-npx skills add bmad-code-org/bmad-loop          # or: --skill '*' -y to skip the picker
+npx bmad-method install -m bmad-loop
 claude "/bmad setup bmad-loop"
-claude "/bmad-loop-setup accept all defaults"
+claude "/bmad-loop-setup"
 ```
 
 `bmad setup` reads the record's requirements: the `bmad` skill and `bmad-build-auto`
@@ -100,19 +100,17 @@ when the installer already placed them, `init` simply skips the existing copies.
 After the installer runs, complete setup with one command:
 
 ```bash
-claude "/bmad-loop-setup accept all defaults"
+claude "/bmad-loop-setup"
 ```
 
 `/bmad-loop-setup` handles both first-time setup and later upgrades — re-run it any time. It:
 
 1. Installs **or upgrades** the `bmad-loop` tool from Git (see
-   [Installing the tool and TUI](#installing-the-tool-and-tui)). On an upgrade it runs
-   `uv tool upgrade bmad-loop --reinstall`.
+   [Installing the tool and TUI](#installing-the-tool-and-tui)). It proposes a published tag and preserves existing pins unless you select a change.
 2. Asks **which coding CLI(s)** the orchestrator should drive, then runs `bmad-loop init`
    to install the `bmad-loop-*` skills + register hooks + write the `.bmad-loop/policy.toml`
    template + add gitignore entries, including policy.toml itself, which is per-machine (see [Choosing which CLIs to drive](#choosing-which-clis-to-drive)
-   and [Initializing CLIs other than claude](#initializing-clis-other-than-claude)). On an
-   upgrade it passes `--force-skills` so the per-project skill copies are refreshed.
+   and [Initializing CLIs other than claude](#initializing-clis-other-than-claude)). Review persistent hooks first. Upgrades keep existing skill directories unless you separately approve replacement with `--force-skills`.
 3. Runs `bmad-loop validate` as a preflight (see [Verify](#verify)).
 4. Refreshes `_bmad/bmad-loop/module-help.csv`, the module's help entries. That is the
    only file it writes under `_bmad/` — module registration, the central `config.toml`,
@@ -131,7 +129,7 @@ If you are working from a clone of this repo, sync the project env and let
 ```bash
 uv sync --extra tui                                             # the orchestrator tool + TUI
 uv run bmad-loop init --project /path/to/project --cli claude   # installs skills + hooks + policy
-claude "/bmad-loop-setup accept all defaults"                   # install the tool + wire the project
+claude "/bmad-loop-setup"                   # install the tool + wire the project
 ```
 
 Add `--cli codex --cli gemini` to also populate `.agents/skills/`. `init` always
@@ -356,25 +354,21 @@ untouched — the default is correct.
 The `[tui]` extra pulls in the Textual dashboard (`textual` + `tomlkit` + `pyte`) so
 `bmad-loop tui` works. The core tool needs only `pyyaml` and `regex` (plus `psutil` on Windows).
 
-**Together (recommended):**
+Choose a [published tag](https://github.com/bmad-code-org/bmad-loop/releases) and replace `v<version>` in these examples. Omitting the tag tracks the moving `main` branch.
 
 ```bash
-uv tool install "bmad-loop[tui] @ git+https://github.com/bmad-code-org/bmad-loop.git"
+uv tool install "bmad-loop[tui] @ git+https://github.com/bmad-code-org/bmad-loop.git@v<version>"
 ```
-
-**A pinned release tag** (reproducible; recommended for day-to-day use): append the tag to the URL,
-as in `...bmad-loop.git@v<version>` (see the [releases](https://github.com/bmad-code-org/bmad-loop/releases) for tags).
-Without a tag the install tracks `main`.
 
 **Tool first, TUI later (separately):** install the core without the extra, then add the
 dashboard whenever you want it by re-running the same command **with** `[tui]`:
 
 ```bash
 # core tool only
-uv tool install "bmad-loop @ git+https://github.com/bmad-code-org/bmad-loop.git"
+uv tool install "bmad-loop @ git+https://github.com/bmad-code-org/bmad-loop.git@v<version>"
 
 # add the TUI later — re-run with the extra (uv upgrades the install in place)
-uv tool install --upgrade "bmad-loop[tui] @ git+https://github.com/bmad-code-org/bmad-loop.git"
+uv tool install --upgrade "bmad-loop[tui] @ git+https://github.com/bmad-code-org/bmad-loop.git@v<version>"
 ```
 
 Until the extra is present, `bmad-loop tui` prints a clear error
@@ -390,13 +384,13 @@ Confirm with `bmad-loop --version`.
 
 Upgrading is two steps: the tool, and the per-project skill copies that `init` laid down
 (a tool upgrade does not touch them). The simplest path is to re-run the setup skill, which
-detects the existing install and runs both steps:
+detects the existing install and asks before changing pins or replacing skills.
 
 ```bash
 claude "/bmad-loop-setup upgrade"
 ```
 
-By hand (non-Claude CLIs, CI, scripts):
+For a manual upgrade, review the current Git source and back up any local edits first. The optional `--force-skills` step replaces existing directories, including the setup skill. For skills managed by another installer, use `--no-skills` instead.
 
 ```bash
 # 1. upgrade the tool; --reinstall is required for a git source, or uv reuses the cached commit
@@ -486,7 +480,7 @@ them to whoever owns the machine:
     folded into the parent session that spawned it. The transcript has no model id, so the
     observed model is not recorded. agy 1.1.3 wrote no counts, so its sessions read as
     untracked.
-- **opencode** — install the HTTP client extra (`uv tool install "bmad-loop[tui,opencode] @ git+https://github.com/bmad-code-org/bmad-loop.git"`) and
+- **opencode** — install the HTTP client extra (`uv tool install "bmad-loop[tui,opencode] @ git+https://github.com/bmad-code-org/bmad-loop.git@v<version>"`) and
   authenticate once, **globally**, with `opencode auth login` (not per-project — there is no
   workspace-trust dialog to answer). Supports OpenCode 1.x ≥ 1.18 and 2.x ≥ 2.0.21; see
   [OpenCode versions](#opencode-versions). Set the model as

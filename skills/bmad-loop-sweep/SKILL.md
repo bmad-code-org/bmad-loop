@@ -119,9 +119,10 @@ behalf. That session may write `Artifact only: true` on its own line beside
 in its own last genuine `## Auto Run Result` only when its actual deliverables
 qualify, never based on old artifacts alone. The marker must be authored in the
 current session, outside fenced blocks and without an orchestrator repair note; frontmatter does
-not assert it, and the value must be the strict boolean `true`. The ordinary
-proof-of-work probe must first positively find no changes, and the receipt gate
-requires a positive ignored-file listing scoped to that directory. All other
+not assert it, and the value must be the strict boolean `true`. The marker requests an independent check by the engine. After the ordinary
+probe confirms no changes, the engine compares the ignored files in that
+directory with the attempt's starting snapshot. At least one must be new
+or changed (size or modification time). All other
 verification and ledger-close checks still apply. In an isolated worktree, successful
 integration publishes the accepted ignored bundle spec before teardown. Additional
 ignored regular files must be named in the accepted spec's `artifact_deliverables`

@@ -500,6 +500,9 @@ breaking changes may land in a minor release.
 
 ### Security
 
+- Preserve pinned tool versions in Loop Setup. Ask before registering persistent hooks
+  and separately before replacing installed skills. Explain how Sweep verifies ignored
+  artifacts against the snapshot taken at the start of an attempt.
 - Trust plugins by origin and pin project plugins by content: a project plugin with hooks,
   workflows, seeds or `[python]` runs only under an operator grant (a sha256 of its
   directory, stored per machine out of tree); builtins stay trusted. Startup fails when a
